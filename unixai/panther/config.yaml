@@ -163,6 +163,54 @@ plugins:
     enabled: true
     open_position: 0.0
     closed_position: 1.0
+  # 16-DoF arms-only continuous stream for ActuCore ik/armnavi and the local
+  # Panther grasp task.  The card stays in dry_run until explicitly started.
+  arm_servo:
+    enabled: true
+    dry_run: true
+    expected_hz: 30.0
+    # 20 deg/s ceiling; below the actuator's verified 45 deg/s outer bound.
+    arm_speed: 0.3491
+    max_accel_rad_s2: 3.0
+  # OmniPicker grasp card.  Force level is a squeeze-depth setting, not a
+  # measured force; holding is judged from finger position only (see PR #715).
+  eef_grasp:
+    enabled: true
+    dry_run: true
+    approach_mode: side
+    standoff_m: 0.12
+    insert_depth_m: 0.12
+    retreat_m: 0.14
+    # TCP pocket centre behind the fingertip midpoint is an estimate pending
+    # on-robot calibration; the fixed finger geometry is from the URDF.
+    pocket_depth_m: 0.03
+    envelope_radius_m: 0.06
+    finger_length_m: 0.098
+    open_margin_mm: 35.0
+    minimum_clearance_mm: 5.0
+    settle_timeout_s: 2.0
+    preshape_timeout_s: 1.5
+    # A settled reading only counts as a pre-open/release result when it is
+    # within this normalized position tolerance of the commanded target.
+    settle_position_tolerance: 0.02
+    holding_threshold: 0.012
+    feedback_max_age_s: 0.5
+    poll_interval_s: 0.05
+    check_settle_s: 1.0
+    open_position: 0.0
+    force_levels:
+      gentle: {squeeze_mm: 3.0}
+      medium: {squeeze_mm: 5.0}
+      firm: {squeeze_mm: 8.0}
+    # Measured on the development robot's RIGHT OmniPicker only.  The left
+    # gripper must be measured before width-based actions are used there.
+    width_calibration:
+      right: {offset_mm: 44.5, amplitude_mm: 53.8, phase_rad: 0.22, rate_rad: 2.51, closed_position: 0.927}
+  # Interactive right-arm pick task.  Its tuning lives in grasp_config.yaml.
+  grasp:
+    enabled: true
+    dry_run: true
+    task_config: grasp_config.yaml
   lifting:
     enabled: true
     min_position_m: 0.4

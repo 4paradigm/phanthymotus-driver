@@ -171,6 +171,9 @@ class PantherDevice:
 
     _teleop_active = False
     _teleop_grippers_owned = False
+    _arm_servo = None
+    _eef_grasp = None
+    _grasp_task = None
     _loco_relative_move = None
     _odom_latest: dict | None = None
 
@@ -197,6 +200,9 @@ class PantherDevice:
         self._base_servo = None
         self._loco_relative_move = None
         self._controlled_spatial = None
+        self._arm_servo = None
+        self._eef_grasp = None
+        self._grasp_task = None
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
         self._callback_errors: dict[str, dict] = {}
@@ -395,6 +401,21 @@ class PantherDevice:
     def close(self) -> None:
         if self._closed:
             return
+        if self._grasp_task is not None:
+            try:
+                self._grasp_task.stop()
+            except Exception as exc:
+                print(f"[grasp] shutdown stop failed: {exc}", flush=True)
+        if self._arm_servo is not None:
+            try:
+                self._arm_servo.stop()
+            except Exception as exc:
+                print(f"[arm_servo] shutdown stop failed: {exc}", flush=True)
+        if self._eef_grasp is not None:
+            try:
+                self._eef_grasp.stop()
+            except Exception as exc:
+                print(f"[eef_grasp] shutdown stop failed: {exc}", flush=True)
         if self._base_servo is not None:
             self._base_servo.stop()
         if self._loco_relative_move is not None:
@@ -971,6 +992,34 @@ class PantherDevice:
             out["source_topics"][side] = f"/{side}_gripper/joint_states"
         return out
 
+    def gripper_sample(self, side: str, *, max_age_s: float = 0.5) -> dict:
+        """Compact, fresh OmniPicker feedback for eef_grasp/task evaluation.
+
+        Effort is returned for diagnostics only.  On the development Panther it
+        is the same fixed limit whether the gripper holds or closes empty.
+        """
+        if side not in ("left", "right"):
+            raise ValueError("side must be left or right")
+        msg, received = self._get(f"gripper_{side}")
+
+        def first(field):
+            values = getattr(msg, field, None) if msg is not None else None
+            if not values:
+                return None
+            try:
+                value = float(values[0])
+            except (TypeError, ValueError):
+                return None
+            return value if math.isfinite(value) else None
+
+        return {
+            "available": msg is not None,
+            "fresh": fresh(received, max_age_s),
+            "received_mono": received,
+            "position": first("position"),
+            "effort": first("effort"),
+        }
+
     def _ensure_motion_ready(self) -> None:
         status = self.robot_state()
         if not status["ready_for_motion"]:
@@ -1541,6 +1590,10 @@ class PantherDevice:
                 raise RuntimeError("an arm move is already active; call stop first")
             if self._teleop_active:
                 raise RuntimeError("arm_control cannot run while teleop_control is active")
+            if self._grasp_task is not None and self._grasp_task.is_active():
+                raise RuntimeError("arm_control cannot run while the grasp task is active; call grasp.stop first")
+            if self._arm_servo is not None:
+                self._arm_servo.pause_for_explicit_command()
             action_id = str(args.get("action_id") or f"panther_arm_{uuid4().hex[:12]}")
             active = {"action_id": action_id, "action": action, "side": side,
                       "duration_s": duration, "stop": threading.Event(), "handles": {},
@@ -1679,6 +1732,17 @@ class PantherDevice:
         with self._arm_lock:
             if live and self._arm_active is not None:
                 raise RuntimeError("teleop_control cannot start while arm_control motion is active")
+            if live and self._grasp_task is not None and self._grasp_task.is_active():
+                raise RuntimeError(
+                    "teleop_control cannot start while the grasp task is active; call grasp.stop first"
+                )
+            if (live and enable_gripper and self._eef_grasp is not None
+                    and self._eef_grasp.is_holding()):
+                raise RuntimeError(
+                    "eef_grasp is holding an object; release it before enabling teleop gripper control"
+                )
+            if live and self._arm_servo is not None:
+                self._arm_servo.pause_for_explicit_command()
             if self.arm_joint_positions() is None:
                 raise RuntimeError("fresh /joint_states for all 16 arm joints is required")
             ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
@@ -1719,15 +1783,33 @@ class PantherDevice:
             self._teleop_grippers_owned = False
 
     def teleop_publish_arms(self, positions_16: list[float]) -> None:
+        with self._arm_lock:
+            if not self._teleop_active:
+                raise RuntimeError("teleop_control does not own the Panther arms")
+            self._publish_arm_positions(positions_16)
+
+    def _publish_arm_positions(self, positions_16: list[float]) -> None:
         if len(positions_16) != 16:
             raise ValueError("dual_arm_forward_position_controller requires 16 joint positions")
         from std_msgs.msg import Float64MultiArray
         msg = Float64MultiArray()
         msg.data = [float(v) for v in positions_16]
+        self._dual_arm_pub.publish(msg)
+
+    def eef_grasp_command(self, side: str, position: float) -> None:
+        """Publish one gripper command for the grasp task (teleop still wins)."""
+        if side not in ("left", "right"):
+            raise ValueError("side must be left or right")
+        position = finite_number(position, "position")
+        if not 0.0 <= position <= 1.0:
+            raise ValueError("position must be in [0, 1]")
+        self._ensure_motion_ready()
+        states = self.controller_states()
+        self._require_states(states, {f"{side}_unix_gripper3_controller": "active"})
         with self._arm_lock:
-            if not self._teleop_active:
-                raise RuntimeError("teleop_control does not own the Panther arms")
-            self._dual_arm_pub.publish(msg)
+            if self._teleop_grippers_owned:
+                raise RuntimeError("Panther grippers are reserved by teleop_control")
+            self._publish_gripper_position(side, position)
 
     def teleop_publish_gripper(self, side: str, position: float) -> None:
         with self._arm_lock:
@@ -1785,6 +1867,15 @@ class PantherDevice:
         with self._arm_lock:
             if self._teleop_grippers_owned:
                 raise RuntimeError("Panther grippers are reserved by teleop_control")
+            if self._grasp_task is not None and self._grasp_task.is_active():
+                raise RuntimeError("the grasp task is active; use grasp.stop before the regular gripper card")
+            if self._eef_grasp is not None:
+                pinned = [item for item in sides if self._eef_grasp.is_holding(item)]
+                if pinned:
+                    raise RuntimeError(
+                        "eef_grasp is holding an object on " + ", ".join(pinned)
+                        + "; call eef_grasp.release before commanding that gripper"
+                    )
             for item in sides:
                 self._publish_gripper_position(item, position)
         return {"state": "commanded", "side": side, "mode": "parallel", "position": position}
@@ -2214,4 +2305,3 @@ class PantherDevice:
     def vision_capture_configure_mic(self, mic_config: dict) -> None:
         """Reuse the mic card's resolved device and UID overrides for recordings."""
         self._vision.mic_config = dict(mic_config)
-

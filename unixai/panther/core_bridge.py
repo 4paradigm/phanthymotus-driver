@@ -26,6 +26,8 @@ TOPIC_SUFFIXES = {
     "camera_depth": ("camera/depth", "image/depth-zlib"),
     "camera_left": ("camera/left", "image/jpeg"),
     "camera_right": ("camera/right", "image/jpeg"),
+    # state/grasp (motus.grasp/1) consumed by ActuCore armnavi's control/grasp loop.
+    "eef_grasp_state": ("eef_grasp/state", "state/grasp"),
 }
 XYZ_POINT_STEP = 12  # Three little-endian float32 coordinates.
 
@@ -235,4 +237,3 @@ def _run_lane(messages, profile: str, domain: int, namespace: str, card: str) ->
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-
