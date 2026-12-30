@@ -621,8 +621,10 @@ class StatePlugin:
     def stop(self) -> None:
         self._running = False
 
-    def current_motion(self) -> tuple[str, list[str]]:
+    def current_motion(self, *, require_fresh: bool = False) -> tuple[str, list[str]]:
         with self._lock:
+            if require_fresh and self._snapshot("motion_state")["stale"]:
+                return "", []
             return self._current_motion, list(self._available_motions)
 
     def motion_snapshot(self) -> tuple[str, list[str], int]:
@@ -3370,17 +3372,31 @@ class SafeMotionModePlugin:
         self._last_confirmed_mode = mode
         return self._completed(mode, origin, path, final.get("current", current), changed=True)
 
-    def request_target(self, target: str, args: dict, *, expected_actions=None) -> dict:
-        """Internal raw-state request used by the separate dance facade."""
+    def request_target(
+        self, target: str, args: dict, *, expected_actions=None,
+        exact_from: str | None = None, reassert: bool = False,
+    ) -> dict:
+        """Request a firmware state internally for dance, gait, or motion_recorder."""
         args = dict(args or {})
         force = bool(args.get("force", False))
         wait = bool(args.get("wait", True))
         timeout = float(args.get("timeout_sec", self._config["control"]["mode_transition_timeout_sec"]))
-        current, available = self._state.current_motion()
         target = str(target or "")
+        if exact_from is not None:
+            # Gait and recorder transitions must match exact firmware names;
+            # posture aliases group walk, rl_basic and lower_body_balance.
+            current, available = self._state.current_motion(require_fresh=True)
+            if not current:
+                return {"state": "rejected", "error": "motion state is stale", "current": current}
+            allowed = (current == exact_from and target in available) or (
+                reassert and current == target
+            )
+        else:
+            current, available = self._state.current_motion()
+            allowed = force or _motion_mode_matches_any(target, available)
         if not target:
             return {"state": "rejected", "error": "target motion is required", "current": current}
-        if (not available or not _motion_mode_matches_any(target, available)) and not force:
+        if not allowed:
             return {
                 "state": "rejected",
                 "error": f"no available transition for {target} from {current}",
@@ -3395,8 +3411,15 @@ class SafeMotionModePlugin:
         deadline = time.monotonic() + timeout
         result = {"state": "timeout", "target": target, "current": current}
         while time.monotonic() < deadline:
-            current, _ = self._state.current_motion()
-            if _motion_mode_action(current) in expected:
+            current, _ = self._state.current_motion(
+                require_fresh=(exact_from is not None)
+            )
+            matched = (
+                current == target
+                if exact_from is not None
+                else _motion_mode_action(current) in expected
+            )
+            if matched:
                 result = {"state": "completed", "target": target, "current": current}
                 break
             time.sleep(0.05)
@@ -6080,6 +6103,7 @@ class SpeakerPlugin:
         self._interrupt_group: MotionInterruptGroup | None = None
         self._running = False
         self._session = 0
+        self._sub_token = 0
         self._lifecycle_lock = threading.RLock()
         self._chunks_played = 0
         self._dropped = 0
@@ -6091,7 +6115,7 @@ class SpeakerPlugin:
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["start", "stop", "info", "get_volume", "set_volume"],
+                    "enum": ["start", "stop", "interrupt", "info", "get_volume", "set_volume"],
                 },
                 "input_topic": {
                     "type": "string",
@@ -6111,6 +6135,10 @@ class SpeakerPlugin:
                     "description": "完整播放 G1 开机音后订阅画布音频 topic",
                 },
                 "stop": {"params": [], "description": "停止播放并释放订阅"},
+                "interrupt": {
+                    "params": [],
+                    "description": "打断当前语音并清空缓冲，保持画布音频订阅在线",
+                },
                 "info": {"params": [], "description": "查询播放状态、缓冲与计数"},
                 "get_volume": {
                     "params": [],
@@ -6128,7 +6156,8 @@ class SpeakerPlugin:
                 "timeout": 30,
             },
             "x-hooks": {
-                "on_interrupt_speak": {"action": "stop"},
+                "on_interrupt_speak": {"action": "interrupt"},
+                "on_interrupt_speaker": {"action": "stop"},
             },
         }
         schema["x-resource"] = "mouth"
@@ -6160,10 +6189,115 @@ class SpeakerPlugin:
         with self._lifecycle_lock:
             return self._startup_action_id is not None
 
+    def _close_player(self, process) -> None:
+        if process is None:
+            return
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except Exception:
+            pass  # 已退出的 aplay 可能已关闭/回收 stdin
+        try:
+            if process.poll() is None:
+                process.terminate()
+        except Exception:
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except Exception:
+                pass  # stop 必须对已消失或已回收的进程幂等
+        threading.Thread(
+            target=self._reap_process,
+            args=(process,),
+            daemon=True,
+            name="t800-speaker-reap",
+        ).start()
+
+    def interrupt_playback(self) -> dict:
+        """Flush active playback and restart aplay without dropping the topic subscription."""
+        with self._lifecycle_lock:
+            if self._state == "idle" or not self._input_topic:
+                return {"state": self._state, "interrupted": False}
+            topic = self._input_topic
+            was_starting = self._state == "starting"
+            need_subscribe = was_starting or self._subscription is None
+            if need_subscribe:
+                from audio_msgs.msg import AudioChunk
+            if was_starting:
+                self._startup_cancel.set()
+                self._startup_action_id = None
+                self._startup_thread = None
+                self._sub_token += 1
+                old_sub, self._subscription = self._subscription, None
+                if old_sub is not None:
+                    self._ros2.run_on_executor(
+                        "core", lambda: self._node.destroy_subscription(old_sub)
+                    )
+            self._running = False
+            self._session += 1
+            session = self._session
+            process, self._process = self._process, None
+            self._close_player(process)
+            self._thread = None
+            self._queue = queue.Queue(maxsize=50)
+            live_queue = self._queue
+            try:
+                new_process = self._spawn_player()
+            except Exception as exc:
+                self._last_error = str(exc)
+                self._state = "error"
+                return {
+                    "state": "error",
+                    "interrupted": False,
+                    "message": f"speaker playback failed: {exc}",
+                }
+            if new_process is None or new_process.poll() is not None:
+                code = new_process.returncode if new_process is not None else "unknown"
+                self._last_error = f"aplay exited with code {code}"
+                self._state = "error"
+                return {
+                    "state": "error",
+                    "interrupted": False,
+                    "message": self._last_error,
+                }
+            self._process = new_process
+            if need_subscribe:
+                sub_token = self._sub_token
+                try:
+                    self._subscription = _create_isolated_subscription(
+                        self._node,
+                        AudioChunk,
+                        topic,
+                        lambda msg: self._on_chunk(msg, sub_token=sub_token),
+                        _AUDIO_QOS,
+                    )
+                except Exception as exc:
+                    self._close_player(new_process)
+                    self._process = None
+                    self._last_error = str(exc)
+                    self._state = "error"
+                    return {
+                        "state": "error",
+                        "interrupted": False,
+                        "message": f"speaker subscribe failed: {exc}",
+                    }
+            self._last_error = ""
+            self._running = True
+            self._state = "ready"
+            self._thread = threading.Thread(
+                target=self._play_loop,
+                args=(session, new_process, live_queue),
+                daemon=True,
+                name="t800-speaker",
+            )
+            self._thread.start()
+            return {"state": "ready", "interrupted": True, "topic": topic}
+
     def _stop_locked(self) -> None:
         self._running = False
         self._startup_cancel.set()
         self._session += 1  # 使旧播放线程失效，防止其状态更新覆盖新会话
+        self._sub_token += 1  # 使旧订阅回调失效
         sub, self._subscription = self._subscription, None
         if sub is not None:
             self._ros2.run_on_executor(
@@ -6176,28 +6310,7 @@ class SpeakerPlugin:
                 break
         process = self._process
         self._process = None
-        if process is not None:
-            try:
-                if process.stdin is not None:
-                    process.stdin.close()
-            except Exception:
-                pass  # 已退出的 aplay 可能已关闭/回收 stdin
-            try:
-                if process.poll() is None:
-                    process.terminate()
-            except Exception:
-                try:
-                    if process.poll() is None:
-                        process.kill()
-                except Exception:
-                    pass  # stop 必须对已消失或已回收的进程幂等
-            threading.Thread(
-                target=self._reap_process,
-                args=(process,),
-                daemon=True,
-                name="t800-speaker-reap",
-            ).start()
-        thread = self._thread
+        self._close_player(process)
         # Session ownership makes stale player/startup workers harmless; an
         # interrupt hook must not join them before returning to Agent Core.
         self._thread = None
@@ -6297,11 +6410,12 @@ class SpeakerPlugin:
                     if startup_cancel.is_set() or self._session != session:
                         completion = "cancelled"
                         return
+                    sub_token = self._sub_token
                     self._subscription = _create_isolated_subscription(
                         self._node,
                         AudioChunk,
                         topic,
-                        lambda msg: self._on_chunk(msg, session, live_queue),
+                        lambda msg: self._on_chunk(msg, sub_token=sub_token),
                         _AUDIO_QOS,
                     )
                     self._running = True
@@ -6378,9 +6492,12 @@ class SpeakerPlugin:
         msg,
         session: int | None = None,
         live_queue: queue.Queue | None = None,
+        *,
+        sub_token: int | None = None,
     ) -> None:
-        # 丢弃不属于当前会话的回调:stop() 后残留的 ROS 回调若在新会话
-        # 播放器已就绪后执行,会把旧 topic 的 PCM 入队泄漏到新连接。
+        # 丢弃不属于当前订阅或当前会话的残留回调。
+        if sub_token is not None and sub_token != self._sub_token:
+            return
         if session is not None and session != self._session:
             return
         if not self._running:
@@ -6455,14 +6572,9 @@ class SpeakerPlugin:
             if not topic:
                 return {"state": "error", "message": "Missing input_topic", "error": "Missing input_topic"}
             return self._start_play(topic)
+        if action == "interrupt":
+            return self.interrupt_playback()
         if action == "stop":
-            if self._interrupt_group is not None:
-                group_result = self._interrupt_group.interrupt()
-                result = dict(group_result["outputs"].get("speaker") or {
-                    "state": group_result["state"],
-                })
-                result["interrupted_outputs"] = group_result["outputs"]
-                return result
             return self.halt()
         if action == "get_volume":
             try:
@@ -7056,7 +7168,10 @@ class ControlledSpatialPlugin:
     _TAG_APPROACH_MIN_M_S = 0.20
     _TAG_STRIDE_M_S = 0.30
     _TAG_ALIGN_MIN_RAD_S = 0.35
-    _TAG_TURN_MAX_SHIFT_M = 0.30  # Measured from the start of rotation, not the tag.
+    _TAG_TURN_MAX_SHIFT_M = 0.45  # Measured after braking to stop, from the start of rotation.
+    _TAG_BRAKE_SETTLE_SPEED_M_S = 0.06
+    _TAG_BRAKE_MAX_WAIT_S = 0.8
+    _TAG_TURN_ENTRY_MAX_RADIUS_M = 0.30
     _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
     _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
     _NAV_STALL_DISTANCE_EPSILON_M = 0.05 # 保守初估：5cm 平移进度阈值，待真机标定
@@ -7103,6 +7218,9 @@ class ControlledSpatialPlugin:
             plugin_config.get("nav_stall_yaw_epsilon_rad", self._NAV_STALL_YAW_EPSILON_RAD)
         )
         self._nav_min_speed_m_s = float(plugin_config.get("nav_min_speed_m_s", 0.15))  # 保守初估：克服起步死区
+        self._nav_tag_turn_max_shift_m = float(
+            plugin_config.get("nav_tag_turn_max_shift_m", self._TAG_TURN_MAX_SHIFT_M)
+        )
         self._pose_fresh_s = float(plugin_config.get("nav_pose_fresh_s", 1.0))  # 沿用 ros.source_timeout_sec=1.0
         for name, value, bound in (
             ("navigation_timeout_s", self._nav_timeout_s, 3600),
@@ -7115,6 +7233,7 @@ class ControlledSpatialPlugin:
             ("nav_stall_distance_epsilon_m", self._nav_stall_distance_epsilon_m, 5.0),
             ("nav_stall_yaw_epsilon_rad", self._nav_stall_yaw_epsilon_rad, math.pi),
             ("nav_min_speed_m_s", self._nav_min_speed_m_s, 2.0),
+            ("nav_tag_turn_max_shift_m", self._nav_tag_turn_max_shift_m, 2.0),
             ("nav_pose_fresh_s", self._pose_fresh_s, 10.0),
         ):
             if not math.isfinite(value) or value <= 0 or value > bound:
@@ -7987,12 +8106,19 @@ class ControlledSpatialPlugin:
         last_stamp = None
         turn_origin = None
         turn_shift = 0.
+        approached_linear = False
+        braking_for_turn = False
+        brake_deadline = 0.0
+        prev_odom_pose = None
+        prev_odom_stamp = None
+        odom_speed_m_s = 0.0
         align_error = None
         align_deadline = deadline
         hold = False
         stall_pose: dict | None = None
         stall_since = time.monotonic()
         arrival_steps = 0
+        turn_enter_radius = min(radius, self._TAG_TURN_ENTRY_MAX_RADIUS_M)
         while True:
             if self._nav_cancel.is_set():
                 return {"status": "cancelled", "reason": "stop_nav"}
@@ -8018,20 +8144,43 @@ class ControlledSpatialPlugin:
 
             max_turn = nav.get("max_turn", self._nav_max_turn_rad_s)
             in_position = dist <= radius
+            in_turn_entry = dist <= turn_enter_radius
             arrived = in_position and abs(yaw_error) <= yaw_tolerance
+            odom_updated = False
             if odom_stamp != last_stamp:
+                odom_updated = True
+                if prev_odom_pose is not None and odom_stamp > prev_odom_stamp:
+                    odom_speed_m_s = math.hypot(
+                        pose["x"] - prev_odom_pose["x"],
+                        pose["y"] - prev_odom_pose["y"],
+                    ) / (odom_stamp - prev_odom_stamp)
+                prev_odom_pose = pose
+                prev_odom_stamp = odom_stamp
                 # Don't restart motion on a single outlier after braking.
                 hold = is_tag and arrival_steps > 0 and not arrived
                 last_stamp = odom_stamp
                 arrival_steps = arrival_steps + 1 if arrived else 0
-            # The approach can end near the edge of the arrival circle.
-            # Bound unintended translation relative to where the pivot began,
-            # independently of the distance remaining to the tag.
-            if is_tag and turn_origin is None and in_position and not arrived and not hold:
-                turn_origin = (pose["x"], pose["y"])
+            if arrived:
+                braking_for_turn = False
+            # Brake to a stop after linear approach before anchoring turn_origin,
+            # so braking coasting does not consume the pivot drift budget.
+            if is_tag and turn_origin is None and not arrived and not hold:
+                if braking_for_turn:
+                    if (
+                        (odom_updated and odom_speed_m_s <= self._TAG_BRAKE_SETTLE_SPEED_M_S)
+                        or now >= brake_deadline
+                    ):
+                        braking_for_turn = False
+                        turn_origin = (pose["x"], pose["y"])
+                elif in_turn_entry:
+                    if approached_linear:
+                        braking_for_turn = True
+                        brake_deadline = now + self._TAG_BRAKE_MAX_WAIT_S
+                    else:
+                        turn_origin = (pose["x"], pose["y"])
             if turn_origin is not None:
                 turn_shift = math.hypot(pose["x"] - turn_origin[0], pose["y"] - turn_origin[1])
-                if turn_shift > self._TAG_TURN_MAX_SHIFT_M:
+                if turn_shift > self._nav_tag_turn_max_shift_m:
                     return {
                         "status": "error", "pose": pose,
                         "error": f"tag alignment drifted {turn_shift:.3f} m from turn start",
@@ -8061,7 +8210,10 @@ class ControlledSpatialPlugin:
             if arrived or hold:
                 phase = "hold"
                 vx = vy = vyaw = 0.0
-            elif in_position or turn_origin is not None:
+            elif braking_for_turn:
+                phase = "brake_for_turn"
+                vx = vy = vyaw = 0.0
+            elif turn_origin is not None or (not is_tag and in_position):
                 phase = "align_tag"
                 turn = self._NAV_K_YAW * abs(yaw_error)
                 if is_tag:
@@ -8080,6 +8232,8 @@ class ControlledSpatialPlugin:
                 else:
                     phase = "approach"
                     vx = min(max(self._NAV_K_LINEAR * dist, min_forward), nav["speed"])
+                    if vx > 0.0:
+                        approached_linear = True
                     vyaw = clamp(self._NAV_K_YAW * heading_error, -max_turn, max_turn)
                     # Close enough to cross the inner half of the arrival
                     # circle on this heading: avoid steering on noisy bearings.
@@ -8646,7 +8800,7 @@ class GaitPlugin:
     PREFIX = "gait"
     _RESTORE_TIMEOUT_SEC = 2.0
 
-    def __init__(self, config: dict, motion_mode: "MotionModePlugin", state: StatePlugin):
+    def __init__(self, config: dict, motion_mode: SafeMotionModePlugin, state: StatePlugin):
         self._motion_mode = motion_mode
         self._state = state
         plugin_config = config.get("plugins", {}).get("gait", {})
@@ -8778,7 +8932,7 @@ class GaitPlugin:
 
     def _status(self) -> dict:
         settling = self._refresh_selection_settling()
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
         profile = self._profile_for_motion(current)
         with self._selection_lock:
             selecting = self._selection_action_id is not None
@@ -8803,7 +8957,7 @@ class GaitPlugin:
         }
 
     def _list_profiles(self) -> dict:
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
         profiles = []
         for name, definition in self._profiles.items():
             resolved = self._resolve(name, current, available)
@@ -8823,6 +8977,31 @@ class GaitPlugin:
             "profiles": profiles,
         }
 
+    def _request_transition(self, *, restore: bool = False) -> dict:
+        # Called under _selection_lock. Reasserting the origin supersedes a
+        # pending request even when feedback still shows the original state.
+        origin, target = self._selection_origin, self._selection_target
+        return self._motion_mode.request_target(
+            origin if restore else target,
+            {"force": False, "wait": False},
+            exact_from=target if restore else origin,
+            reassert=restore,
+        )
+
+    def _restore_origin_locked(self) -> dict:
+        _, _, generation = self._motion_feedback_snapshot()
+        if not self._selection_origin:
+            self._selection_restore_requested = False
+            self._selection_restore_generation = generation
+            return {"state": "not_requested"}
+        try:
+            result = self._request_transition(restore=True)
+        except Exception as exc:
+            result = {"error": str(exc)}
+        self._selection_restore_requested = result.get("state") == "requested"
+        self._selection_restore_generation = generation
+        return result
+
     def _select(self, args: dict) -> dict:
         requested_profile = str(args.get("gait", ""))
         profile = GAIT_PROFILE_ALIASES.get(
@@ -8830,7 +9009,9 @@ class GaitPlugin:
         )
         if profile not in self._profiles:
             return {"error": f"unknown gait: {profile}", "gaits": list(self._profiles)}
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
+        if not current:
+            return {"state": "rejected", "error": "motion state is missing or stale"}
         target = self._resolve(profile, current, available)
         if target is None:
             return {
@@ -8856,11 +9037,7 @@ class GaitPlugin:
                     if cancel_event.is_set():
                         result = {"state": "cancelled"}
                     else:
-                        result = self._motion_mode.dispatch("switch", {
-                            "target": target,
-                            "force": False,
-                            "wait": False,
-                        })
+                        result = self._request_transition()
                 if "error" in result:
                     completion = "error"
                 else:
@@ -8875,7 +9052,7 @@ class GaitPlugin:
                             result = {"state": "cancelled"}
                             break
                         current_motion, available_motion = (
-                            self._state.current_motion()
+                            self._state.current_motion(require_fresh=True)
                         )
                         if current_motion == target:
                             result = {
@@ -8888,7 +9065,7 @@ class GaitPlugin:
                     else:
                         if result.get("state") != "cancelled":
                             current_motion, available_motion = (
-                                self._state.current_motion()
+                                self._state.current_motion(require_fresh=True)
                             )
                             result = {
                                 "state": "timeout",
@@ -8900,28 +9077,7 @@ class GaitPlugin:
                         with self._selection_lock:
                             if self._selection_action_id == action_id:
                                 cancel_event.set()
-                                _, _, restore_generation = (
-                                    self._motion_feedback_snapshot()
-                                )
-                                try:
-                                    restore_result = (
-                                        self._motion_mode.dispatch("switch", {
-                                            "target": self._selection_origin,
-                                            "force": True,
-                                            "wait": False,
-                                        })
-                                        if self._selection_origin
-                                        else {"state": "not_requested"}
-                                    )
-                                except Exception as exc:
-                                    restore_result = {"error": str(exc)}
-                                self._selection_restore_requested = (
-                                    bool(self._selection_origin)
-                                    and "error" not in restore_result
-                                )
-                                self._selection_restore_generation = (
-                                    restore_generation
-                                )
+                                self._restore_origin_locked()
                     if result.get("state") == "cancelled":
                         completion = "cancelled"
                     elif result.get("state") in (
@@ -9053,19 +9209,6 @@ class GaitPlugin:
                 if not self._selection_settling:
                     return {"state": "idle"}
                 origin = self._selection_settle_origin
-                _, _, restore_generation = self._motion_feedback_snapshot()
-                try:
-                    restore_result = self._motion_mode.dispatch("switch", {
-                        "target": origin,
-                        "force": True,
-                        "wait": False,
-                    })
-                except Exception as exc:
-                    restore_result = {"error": str(exc)}
-                self._selection_restore_requested = (
-                    "error" not in restore_result
-                )
-                self._selection_restore_generation = restore_generation
                 retrying_settle = True
             else:
                 retrying_settle = False
@@ -9073,23 +9216,7 @@ class GaitPlugin:
                 origin = self._selection_origin
                 target = self._selection_target
                 cancel_event.set()
-                _, _, restore_generation = self._motion_feedback_snapshot()
-                try:
-                    restore_result = (
-                        self._motion_mode.dispatch("switch", {
-                            "target": origin,
-                            "force": True,
-                            "wait": False,
-                        })
-                        if origin
-                        else {"state": "not_requested"}
-                    )
-                except Exception as exc:
-                    restore_result = {"error": str(exc)}
-                self._selection_restore_requested = (
-                    bool(origin) and "error" not in restore_result
-                )
-                self._selection_restore_generation = restore_generation
+            restore_result = self._restore_origin_locked()
         if retrying_settle:
             settling = self._refresh_selection_settling()
             return {
@@ -9621,13 +9748,18 @@ class MotionRecorderPlugin:
                     "lower_body_balance is not available from "
                     f"{current or 'unknown'}"
                 )
-            mode_result = self._motion_mode.dispatch("switch", {
-                "target": "lower_body_balance",
-                "force": False,
-                "wait": True,
-            })
-            if "error" in mode_result:
-                raise RuntimeError(str(mode_result["error"]))
+            mode_result = self._motion_mode.request_target(
+                "lower_body_balance",
+                {"force": False, "wait": True},
+                exact_from=current,
+            )
+            if "error" in mode_result or mode_result.get("state") != "completed":
+                raise RuntimeError(
+                    str(
+                        mode_result.get("error")
+                        or f"failed to enter lower_body_balance: {mode_result.get('state')}"
+                    )
+                )
             current, _ = self._state.current_motion()
             if current != "lower_body_balance":
                 raise RuntimeError(

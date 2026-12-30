@@ -321,7 +321,12 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertGreater(loco.moves[0]["vx"], .20)
         self.assertEqual(0., loco.moves[0]["vyaw"])
         first_turn = next(i for i, cmd in enumerate(loco.moves) if cmd["vyaw"])
-        self.assertTrue(all(0. < cmd["vx"] <= .30 for cmd in loco.moves[:first_turn]))
+        approach_cmds = [cmd for cmd in loco.moves[:first_turn] if cmd["vx"] > 0.]
+        brake_cmds = [cmd for cmd in loco.moves[:first_turn] if cmd["vx"] == 0.]
+        self.assertTrue(approach_cmds)
+        self.assertTrue(brake_cmds)
+        self.assertTrue(all(cmd["vx"] <= .30 and cmd["vyaw"] == 0. for cmd in approach_cmds))
+        self.assertTrue(all(cmd["vy"] == 0. and cmd["vyaw"] == 0. for cmd in brake_cmds))
         self.assertTrue(all(cmd["vx"] == cmd["vy"] == 0. and -.6 <= cmd["vyaw"] <= 0.
                             for cmd in loco.moves[first_turn:]))
         end = spatial._last_navigation["pose"]
@@ -420,7 +425,7 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
     def test_tag_alignment_excess_translation_from_turn_start_aborts(self):
         loco = SimulatedLocomotion(None)
         # Even moving *towards* the goal is unexpected during a pure turn.
-        positions = iter([.12, .24, .31])
+        positions = iter([.18, .36, .48])
         loco._advance = lambda args: loco.publish_pose(next(positions), 0., -.1 * len(loco.moves))
         action = self._start_tag(loco, .29, -1., nav_stall_timeout_s=.15)
         self.assertTrue(self.wait_for_navigation_end(2))
@@ -468,7 +473,7 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
 
     def test_tag_persistent_drift_resumes_correction_with_loco_limits(self):
         loco = SimulatedLocomotion(None, limits=(.16, .1, .22))
-        samples = iter([(-.03, 0.), (-.03, 0.), (0., .17), (0., .10), (0., .10)])
+        samples = iter([(-.03, 0.), (-.03, 0.), (0., .17), (0., .17), (0., .10), (0., .10)])
         def advance(args):
             x, yaw = next(samples)
             loco.publish_pose(x, 0., yaw)
@@ -476,8 +481,8 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         action = self._start_tag(loco, .29, 0.)
         self.assertTrue(self.wait_for_navigation_end(2))
         self.assertEqual(["completed"], self.notifier.statuses(action))
-        self.assertEqual([0., 0., .16, 0., 0.], [m["vx"] for m in loco.moves])
-        self.assertEqual([0., 0., 0., -.22, 0.], [m["vyaw"] for m in loco.moves])
+        self.assertEqual([0., 0., .16, 0., 0., 0.], [m["vx"] for m in loco.moves])
+        self.assertEqual([0., 0., 0., 0., -.22, 0.], [m["vyaw"] for m in loco.moves])
 
     def test_tag_no_progress_near_goal_is_not_success(self):
         loco = SimulatedLocomotion(None, advance_pose=False)
@@ -859,6 +864,73 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertTrue(self.wait_for_navigation_end())
         self.assertEqual(["error"], self.notifier.statuses(result["action_id"]))
         self.assertIn("timed out", spatial._last_navigation["error"])
+
+    def test_tag_approach_brakes_before_recording_turn_origin_replay_tag_7(self):
+        # Replay real hall tag 7 failure: linear approach crosses 0.30 m, then
+        # coasts ~0.25 m while braking before rotating 2.52 rad to the saved yaw.
+        loco = SimulatedLocomotion(None)
+        x = 0.0
+        yaw = 0.0
+        coast_steps = iter([0.08, 0.08, 0.06, 0.03, 0.0])
+
+        def advance(args):
+            nonlocal x, yaw
+            if args["vx"] > 0.0:
+                x += 0.03
+                loco.publish_pose(x, 0.0, yaw)
+            elif args["vyaw"] == 0.0:
+                delta = next(coast_steps, 0.0)
+                x += delta
+                loco.publish_pose(x, 0.0, yaw)
+            else:
+                yaw += 0.20 * args["vyaw"]
+                loco.publish_pose(x, 0.0, yaw)
+
+        loco._advance = advance
+        action = self._start_tag(loco, 0.36, 2.52, speed=0.5)
+        self.assertTrue(self.wait_for_navigation_end(3))
+        self.assertEqual(["completed"], self.notifier.statuses(action))
+        first_turn = next(i for i, cmd in enumerate(loco.moves) if cmd["vyaw"] != 0.0)
+        braking_slice = [cmd for cmd in loco.moves[:first_turn] if cmd["vx"] == 0.0]
+        self.assertGreaterEqual(len(braking_slice), 4)
+        self.assertTrue(all(cmd["vy"] == 0.0 and cmd["vyaw"] == 0.0 for cmd in braking_slice))
+        self.assertLessEqual(abs(self._wrap(2.52 - yaw)), 0.15)
+        self.assertEqual(1, loco.halt_count)
+
+    @staticmethod
+    def _wrap(angle):
+        return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+    def test_tag_arrival_radius_040_approaches_within_030_before_turning(self):
+        # Match T800 config nav_arrival_radius_m=0.40: with heading still off,
+        # approach keeps moving until <= 0.30 m, brakes, turns, then completes
+        # cleanly even if hold settles at 0.344 m / 0.103 rad.
+        loco = SimulatedLocomotion(None)
+        positions = iter([
+            (0.08, 0.0),     # dist=0.36 -> inside 0.40 but yaw_error=0.40 -> keep approaching
+            (0.16, 0.0),     # dist=0.28 -> triggers brake_for_turn
+            (0.16, 0.0),     # settled zero speed -> turn_origin recorded
+            (0.16, 0.20),    # turning towards yaw=0.40
+            (0.16, 0.32),    # aligned (yaw_error=0.08), dist=0.28 -> arrived (step 1)
+            (0.128, 0.308),  # smooth slip back toward 0.344 m
+            (0.096, 0.297),  # hold settles at dist=0.344 m, yaw_error=0.103 rad
+            (0.096, 0.297),
+        ])
+
+        def advance(args):
+            px, pyaw = next(positions, (0.096, 0.297))
+            loco.publish_pose(px, 0.0, pyaw)
+
+        loco._advance = advance
+        action = self._start_tag(loco, 0.44, 0.40, nav_arrival_radius_m=0.40)
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["completed"], self.notifier.statuses(action))
+        self.assertGreater(loco.moves[0]["vx"], 0.0)
+        self.assertGreater(loco.moves[1]["vx"], 0.0)
+        self.assertEqual(0.0, loco.moves[2]["vx"])
+        self.assertEqual(0.0, loco.moves[2]["vyaw"])
+        self.assertGreater(loco.moves[3]["vyaw"], 0.0)
+        self.assertEqual(1, loco.halt_count)
 
 
 if __name__ == "__main__":

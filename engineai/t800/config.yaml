@@ -136,8 +136,9 @@ plugins:
     # 里程计闭环导航参数（无避障，速度上限运行时始终受 loco.speed_limits() 夹紧；
     # 以下均为未在 T800 真机标定的初始保守值或沿用 g1/驱动默认基准，见 README）
     navigation_timeout_s: 180      # 沿用 g1 契约初值
-    nav_arrival_radius_m: 0.30     # 沿用 g1 契约初值
+    nav_arrival_radius_m: 0.40     # T800 rl_basic 7 站实机标定（approach 仍推进至 <=0.30m 再刹停转向）
     nav_yaw_tolerance_rad: 0.15    # 沿用 g1 契约初值
+    nav_tag_turn_max_shift_m: 0.45 # T800 rl_basic 180° 原地踏步转向横移上限（刹停后计原点）
     nav_max_turn_rad_s: 0.6        # 保守初估（待真机标定）
     nav_min_speed_m_s: 0.15        # 保守初估（待真机标定）
     nav_step_duration_s: 0.5       # 看门狗单步租约（连续导航期间自动续期，失联超时归零）

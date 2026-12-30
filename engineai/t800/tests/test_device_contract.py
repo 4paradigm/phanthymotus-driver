@@ -1736,7 +1736,7 @@ class DevicePluginContractTests(unittest.TestCase):
 
     def test_safe_motion_mode_rejects_removed_modes(self):
         plugin = self._safe_mode_plugin()
-        for action in ("idle", "passive"):
+        for action in ("idle", "passive", "switch"):
             with self.subTest(action=action):
                 result = plugin.dispatch(action, {})
                 self.assertEqual("rejected", result["state"])
@@ -2654,7 +2654,7 @@ class DevicePluginContractTests(unittest.TestCase):
         tool = plugin.get_tool()
         self.assertEqual([{"format": "audio/pcm-16k"}], tool["topic_in"])
         self.assertEqual(
-            ["start", "stop", "info", "get_volume", "set_volume"],
+            ["start", "stop", "interrupt", "info", "get_volume", "set_volume"],
             tool["inputSchema"]["properties"]["action"]["enum"],
         )
         self.assertIn("set_volume", tool["inputSchema"]["x-action-params"])
@@ -3110,6 +3110,151 @@ class DevicePluginContractTests(unittest.TestCase):
                 new_player_runner.join(timeout=1)
             self.device.queue.Queue = real_queue
             self.device.threading.Thread = real_thread
+
+    def test_speaker_interrupt_hook_flushes_audio_without_dropping_subscription(self):
+        plugin = self.device.SpeakerPlugin(CONFIG, "robot", self.ros)
+        hooks = plugin.get_tool()["inputSchema"]["x-hooks"]
+        self.assertEqual({"action": "interrupt"}, hooks["on_interrupt_speak"])
+        self.assertEqual({"action": "stop"}, hooks["on_interrupt_speaker"])
+
+        processes = []
+
+        def spawn_player():
+            proc = FakeAudioProcess()
+            processes.append(proc)
+            return proc
+
+        plugin._check_pulse = lambda: None
+        plugin._run_command = lambda _cmd: ""
+        plugin._spawn_player = spawn_player
+        plugin._clock = lambda: 0.0
+        plugin._startup_wait = lambda _event, _seconds: False
+        plugin._acp_notify = lambda *_args: None
+        try:
+            started = plugin.dispatch("start", {"input_topic": "/perception/tts"})
+            self.assertEqual("starting", started["state"])
+            plugin._startup_thread.join(timeout=1.0)
+            old_sub = plugin._subscription
+            old_proc = processes[-1]
+            old_proc.stdin.writes.clear()
+
+            plugin._on_chunk(types.SimpleNamespace(format="audio/pcm-16k", data=[1, 2]))
+            deadline = time.monotonic() + 1.0
+            while not old_proc.stdin.writes and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual([b"\x01\x02"], old_proc.stdin.writes)
+
+            interrupted = plugin.dispatch("interrupt", {})
+            self.assertEqual("ready", interrupted["state"])
+            self.assertTrue(interrupted["interrupted"])
+            self.assertIsNotNone(old_proc.returncode)
+            self.assertIs(old_sub, plugin._subscription)
+            self.assertEqual([old_sub], plugin._node.subscriptions)
+            self.assertEqual(2, len(processes))
+
+            new_proc = processes[-1]
+            plugin._subscription.callback(
+                types.SimpleNamespace(format="audio/pcm-16k", data=[9, 8, 7, 6])
+            )
+            deadline = time.monotonic() + 1.0
+            while not new_proc.stdin.writes and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual([b"\x09\x08\x07\x06"], new_proc.stdin.writes)
+            self.assertEqual("playing", plugin.dispatch("info", {})["state"])
+        finally:
+            plugin.stop()
+
+    def test_speaker_interrupt_during_startup_cancels_beep_and_subscribes_live(self):
+        plugin = self.device.SpeakerPlugin(CONFIG, "robot", self.ros)
+        processes = []
+
+        def spawn_player():
+            proc = FakeAudioProcess()
+            processes.append(proc)
+            return proc
+
+        startup_waiting = threading.Event()
+        completions = []
+        plugin._check_pulse = lambda: None
+        plugin._run_command = lambda _cmd: ""
+        plugin._spawn_player = spawn_player
+        plugin._startup_wait = lambda cancel_ev, _sec: (
+            startup_waiting.set() or cancel_ev.wait(timeout=1.0)
+        )
+        plugin._acp_notify = lambda *args: completions.append(args)
+
+        audio_pkg = types.ModuleType("audio_msgs")
+        audio_msg_mod = types.ModuleType("audio_msgs.msg")
+        audio_msg_mod.AudioChunk = type("AudioChunk", (), {})
+        audio_pkg.msg = audio_msg_mod
+        with mock.patch.dict(sys.modules, {"audio_msgs": audio_pkg, "audio_msgs.msg": audio_msg_mod}):
+            try:
+                started = plugin.dispatch("start", {"input_topic": "/perception/tts"})
+                self.assertTrue(startup_waiting.wait(timeout=1.0))
+                startup_thread = plugin._startup_thread
+
+                interrupted = plugin.dispatch("interrupt", {})
+                self.assertEqual("ready", interrupted["state"])
+                self.assertTrue(interrupted["interrupted"])
+                self.assertEqual("/perception/tts", interrupted["topic"])
+                self.assertIsNotNone(plugin._subscription)
+                self.assertFalse(plugin.motion_active())
+                startup_thread.join(timeout=1.0)
+                self.assertEqual(started["action_id"], completions[0][0])
+                self.assertEqual("cancelled", completions[0][1])
+
+                new_proc = processes[-1]
+                plugin._subscription.callback(
+                    types.SimpleNamespace(format="audio/pcm-16k", data=[3, 4])
+                )
+                deadline = time.monotonic() + 1.0
+                while not new_proc.stdin.writes and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual([b"\x03\x04"], new_proc.stdin.writes)
+            finally:
+                plugin.stop()
+
+    def test_motion_interrupt_group_does_not_drop_speaker_subscription(self):
+        from main import T800DeviceBundle
+
+        processes = []
+
+        def spawn_player(_self=None):
+            proc = FakeAudioProcess()
+            processes.append(proc)
+            return proc
+
+        plugins = {"state": {"enabled": False}, "speaker": {"enabled": True}}
+        with (
+            mock.patch.dict(sys.modules, {"device": self.device}),
+            mock.patch.object(self.device.SpeakerPlugin, "_check_pulse", lambda _s: None),
+            mock.patch.object(self.device.SpeakerPlugin, "_run_command", lambda _s, _c: ""),
+            mock.patch.object(self.device.SpeakerPlugin, "_spawn_player", spawn_player),
+        ):
+            bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
+            speaker = next(p for p in bundle._plugins if isinstance(p, self.device.SpeakerPlugin))
+            speaker._startup_wait = lambda _e, _t: False
+            speaker._acp_notify = lambda *_a: None
+            bundle._active_plugins = [speaker]
+            try:
+                bundle.dispatch("speaker", {"action": "start", "input_topic": "/perception/tts"})
+                speaker._startup_thread.join(timeout=1.0)
+                sub = speaker._subscription
+                self.assertIsNotNone(sub)
+
+                bundle._motion_interrupt_group.interrupt()
+                self.assertIs(sub, speaker._subscription)
+                self.assertEqual([sub], speaker._node.subscriptions)
+                self.assertEqual("ready", speaker.dispatch("info", {})["state"])
+
+                new_proc = processes[-1]
+                sub.callback(types.SimpleNamespace(format="audio/pcm-16k", data=[5, 6]))
+                deadline = time.monotonic() + 1.0
+                while not new_proc.stdin.writes and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual([b"\x05\x06"], new_proc.stdin.writes)
+            finally:
+                speaker.stop()
 
     def test_native_node_control_and_composed_safety(self):
         native = self.device.NativeNodeControlPlugin(CONFIG, "robot", self.ros)

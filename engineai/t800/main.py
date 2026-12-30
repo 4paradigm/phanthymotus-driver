@@ -269,7 +269,10 @@ class T800DeviceBundle:
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
     })
-    _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {"start", "info", "status", "list", "pause"}
+    _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {
+        "start", "info", "status", "list", "pause",
+        "interrupt", "get_volume", "set_volume",
+    }
 
     def __init__(self, config: dict, namespace: str, ros2: DualDomainROS2):
         from device import (
@@ -379,7 +382,7 @@ class T800DeviceBundle:
         if speaker is not None:
             speaker.set_interrupt_group(motion_interrupt_group)
             motion_interrupt_group.register(
-                "speaker", speaker.halt, speaker.motion_active
+                "speaker", speaker.interrupt_playback, speaker.motion_active
             )
 
         if plugins.get("dance", {}).get("enabled", True) and "safe_motion_mode" in instances:
