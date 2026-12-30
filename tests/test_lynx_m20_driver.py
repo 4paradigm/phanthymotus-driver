@@ -508,7 +508,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_container_preserves_repository_depth_for_entrypoint(self):
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("/work/deep_robotics/lynx_m20/", dockerfile)
-        self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
+        self.assertIn("exec python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
 
     def test_no_stale_s10_identity_remains(self):

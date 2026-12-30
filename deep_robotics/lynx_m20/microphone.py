@@ -55,6 +55,7 @@ class HikvisionMicrophonePlugin(AudioActions):
                 "capture_chunks": self.capture_chunks,
                 "partial_frames_dropped": self.partial_frames_dropped,
                 "bridge_queue_dropped": getattr(self.publisher, "dropped", lambda: 0)(),
+                "bridge_queue_expired": getattr(self.publisher, "expired", lambda: 0)(),
                 "bridge_max_queue_wait_ms": getattr(self.publisher, "max_wait_ms", lambda: 0)(),
                 "last_error": self.error or result["last_error"],
                 "topic_out": [self._output.copy()]}

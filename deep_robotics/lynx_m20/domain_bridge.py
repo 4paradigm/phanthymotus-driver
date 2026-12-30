@@ -121,6 +121,7 @@ class CoreBridge:
 
         return SimpleNamespace(publish=publish, set_active=set_active,
                                dropped=lambda: dropped + generation.expired.value,
+                               expired=lambda: generation.expired.value,
                                max_wait_ms=lambda: generation.max_wait_ms.value)
 
     def start(self):
@@ -222,10 +223,10 @@ def _publish_core(profile, domain, lanes, stop, ready):
                             age_ms = round((time.monotonic() - queued_at) * 1000)
                             if generation.epoch.value != token:
                                 continue
+                            generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
                             if age_ms > AUDIO_IPC_MAX_AGE_MS:
                                 generation.expired.value += 1
                                 continue
-                            generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
                             publisher.publish(deserialize_message(encoded, msg_type))
                             failed.value = False
                 except Exception as exc:

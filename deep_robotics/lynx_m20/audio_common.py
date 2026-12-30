@@ -39,11 +39,7 @@ def _audio_options(section, prefix, *keys):
         value = os.environ.get(f"M20_{prefix.upper()}_{key.upper()}")
         if value is not None:
             value = value.strip()
-            if key == "speaker_volume":
-                # Reject malformed values at open, never fall back to a louder default.
-                options[key] = int(value) if value.isascii() and value.isdecimal() and len(value) <= 2 else None
-            else:
-                options[key] = value.lower() == "true" if key in ("exclusive", "enabled") else value
+            options[key] = value.lower() == "true" if key in ("exclusive", "enabled") else value
     return options
 
 
@@ -56,8 +52,7 @@ def device_config(config):
     audio = config.get("audio")
     if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
         return None
-    return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host",
-                          "tls_server_name", "speaker_volume")
+    return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host", "tls_server_name")
 
 
 def device_host(cfg):
