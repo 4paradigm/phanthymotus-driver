@@ -978,3 +978,7 @@ It uses pyalsaaudio when a working one is installed and otherwise captures
 through `arecord`, so PC1 needs no pip install and no internet. If its capture
 fails, the process exits rather than keep an empty port open, and the next
 health check restarts it.
+
+## Fixed-station button press
+
+See [press_button commissioning and offline tests](PRESS_BUTTON.md). Motion is disabled by default.

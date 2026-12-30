@@ -364,12 +364,13 @@ class TianyiDeviceBundle:
             self._plugins.append(NavStatePlugin(plugins_cfg["nav_state"], namespace, ros2, slamtec_client))
             print("[bundle] NavStatePlugin loaded")
 
+        loco_state = None
         if plugins_cfg.get("loco_state", {}).get("enabled", False):
             from loco_state import LocoStatePlugin
             loco_state_url = os.environ.get("SLAMTEC_URL", cfg.get("slamtec", {}).get(
                 "base_url", "http://192.168.11.1:1448"))
-            self._plugins.append(LocoStatePlugin(
-                plugins_cfg["loco_state"], namespace, ros2, loco_state_url))
+            loco_state = LocoStatePlugin(plugins_cfg["loco_state"], namespace, ros2, loco_state_url)
+            self._plugins.append(loco_state)
             print("[bundle] LocoStatePlugin loaded")
 
         if plugins_cfg.get("power_board", {}).get("enabled", False):
@@ -473,6 +474,10 @@ class TianyiDeviceBundle:
             from device import HealthCheckPlugin
             self._plugins.append(HealthCheckPlugin(plugins_cfg["robot_faults"], namespace, ros2, slamtec_client))
             print("[bundle] HealthCheckPlugin loaded (health_check)")
+
+        if plugins_cfg.get("press_button", {}).get("enabled", False):
+            from press_button_ros import build_card
+            self._plugins.append(build_card(plugins_cfg, ros2, loco_state))
 
         if plugins_cfg.get("weigh", {}).get("enabled", False):
             # Wrist force/torque weighing card (experimental, off by default). It

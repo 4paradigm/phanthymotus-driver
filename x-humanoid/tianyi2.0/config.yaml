@@ -165,6 +165,11 @@ plugins:
     head_recording_enabled: false
   robot_faults:
     enabled: true
+  press_button:
+    # 仅暴露卡片。真机需独占调试、现场标定并单次确认，详见 PRESS_BUTTON.md。
+    enabled: true
+    allow_motion: false
+    targets: {}
   weigh:
     # 手掌托举称重（实验性），默认关闭。prepare 抬臂、立手指、空手去皮；weigh 等物品放上并测量
     # （不动手臂）；reset 张开手指、放下手臂。手臂和手指指令由本卡自己下发，不经过 arm / hand 卡。
