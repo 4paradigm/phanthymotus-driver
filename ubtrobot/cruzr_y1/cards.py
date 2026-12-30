@@ -242,6 +242,18 @@ class MotionGate:
                 return False
             return True
 
+    def clear_factory_planner_stale(self):
+        with self.lock:
+            if self.factory_stale_path is not None:
+                try:
+                    self.factory_stale_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False
+            self.factory_planner_stale = False
+            return True
+
     def require_factory_planner_current(self):
         if not self.factory_planner_current():
             raise ValueError('factory_planner_stale: restart the robot to re-synchronise '

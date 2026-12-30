@@ -371,7 +371,7 @@ class TeachCard:
     MOTION_ACTIONS = ('start_trajectory', 'play', 'home')
 
     def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None,
-                 follower_factory=None, play_factory=None, home_factory=None):
+                 follower_factory=None, play_factory=None, home_factory=None, resync_factory=None):
         self.gate, self.notify = gate, notify or _acp_notify
         self.robot = Robot(worker)
         # The arm model as it was given, for the board session, which reads it
@@ -380,6 +380,7 @@ class TeachCard:
         self.follower_factory = follower_factory or board_follow.BoardFollow
         self.play_factory = play_factory or board_play.BoardPlay
         self.home_factory = home_factory or board_home.BoardHome
+        self.resync_factory = resync_factory
         # How the arms are built, for checking them against the robot before a
         # move. Until it is read no arm is moved: `arm_model_error` says why not.
         self.arm_model_error = None
@@ -749,6 +750,13 @@ class TeachCard:
         # feedback when it is tried again.
         if self.owner is not None:
             self.gate.mark_factory_planner_stale()
+            try:
+                self.resync_factory()
+            except Exception as exc:
+                print('[teach] factory planner resync failed: ' + str(exc), flush=True)
+            else:
+                if not self.gate.clear_factory_planner_stale():
+                    print('[teach] could not clear factory planner stale marker', flush=True)
         self.gate.release(self.owner)
         self.owner = self.recorder = self.playing = None
 

@@ -117,6 +117,25 @@ class BoardKeyTests(unittest.TestCase):
         with self.assertRaisesRegex(board_login.BoardError, 'board_key_not_private'):
             board_login.check()
 
+    def test_restart_arm_app_waits_for_the_ready_log(self):
+        replies = [
+            SimpleNamespace(returncode=0, stdout=b'', stderr=b''),
+            SimpleNamespace(returncode=0, stdout=b'2026-04-28T03:59:00Z\n', stderr=b''),
+            SimpleNamespace(returncode=0, stdout=b'starting\n', stderr=b''),
+            SimpleNamespace(returncode=0, stdout=b'Components in robot are ready to enter the task loop\n', stderr=b''),
+        ]
+        commands = []
+        def ssh(command):
+            commands.append(command)
+            return ['ssh', command]
+        with patch.object(board_login, 'ssh_command', side_effect=ssh), \
+                patch.object(board_login.subprocess, 'run', side_effect=replies) as run, \
+                patch.object(board_login.time, 'sleep'):
+            self.assertTrue(board_login.restart_arm_app())
+        self.assertEqual(4, run.call_count)
+        self.assertIn('docker restart', commands[0])
+        self.assertIn('docker logs --since 2026-04-28T03:59:00Z', commands[2])
+
 
 if __name__ == '__main__':
     unittest.main()

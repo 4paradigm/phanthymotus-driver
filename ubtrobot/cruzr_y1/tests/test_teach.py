@@ -481,6 +481,20 @@ class TeachCardTests(unittest.TestCase):
         self.assertEqual('error', reply['state'])
         self.assertIn('factory_planner_stale', reply['error'])
 
+    def test_a_successful_factory_resync_clears_the_planner_guard(self):
+        calls = []
+        self.card.resync_factory = lambda: calls.append(True)
+        self.home(arms=['left'], skipped={'right': 'already_home'})
+        self.assertEqual([True], calls)
+        self.assertTrue(self.gate.factory_planner_current())
+
+    def test_a_failed_factory_resync_keeps_the_planner_guard(self):
+        def fail():
+            raise RuntimeError('arm app not ready')
+        self.card.resync_factory = fail
+        self.home(arms=['left'], skipped={'right': 'already_home'})
+        self.assertFalse(self.gate.factory_planner_current())
+
     def test_board_playback_runs_and_lets_go_afterwards(self):
         holder = self.fake_board_play()
         latest = self.play_to(list(HANGING), name='board')

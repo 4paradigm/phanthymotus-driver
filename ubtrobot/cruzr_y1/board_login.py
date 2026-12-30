@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 
 ACCOUNT = '3rbadm'
 BOARD = '192.168.1.112'
@@ -19,6 +20,10 @@ STORED = os.environ.get('CRUZR_Y1_BOARD_LOGIN_DIR', '/opt/phanthy-motus/data/cru
 STORED_KEY = os.path.join(STORED, 'ssh_key')
 STORED_KNOWN_HOSTS = os.path.join(STORED, 'known_hosts')
 CHECK_TIMEOUT_S = 12
+ARM_APP = 'walker-motion.manipulation_robot_app-1'
+ARM_APP_READY = b'Components in robot are ready to enter the task loop'
+ARM_APP_RESTART_TIMEOUT_S = 45
+ARM_SSH_TIMEOUT_S = 20
 # A private key as it is written in a file, or as it is left after pasting
 # without its line breaks.
 PRIVATE_KEY = re.compile(r'-----BEGIN ([A-Z ]*PRIVATE KEY)-----(.*?)-----END \1-----', re.S)
@@ -163,3 +168,39 @@ def check():
     if done.returncode:
         said = done.stderr.lower()
         raise BoardError(next((reason for words, reason in SSH_COMPLAINTS if words in said), 'ssh_failed:%d' % done.returncode))
+
+
+def _run_board(command, timeout):
+    try:
+        return subprocess.run(ssh_command(command), stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise BoardError('board_did_not_answer') from None
+    except OSError as exc:
+        raise BoardError('ssh_failed:' + type(exc).__name__) from None
+
+
+def restart_arm_app():
+    """Restart the factory arm app so its planner reloads the current joint state.
+
+    The arm's command buffers remain owned by the teach card while this runs.
+    The app logs this line after it has re-subscribed to the joint feedback.
+    """
+    done = _run_board('sudo -n docker restart ' + ARM_APP, ARM_SSH_TIMEOUT_S)
+    if done.returncode:
+        raise BoardError('arm_app_restart_failed:%d' % done.returncode)
+    started = _run_board("sudo -n docker inspect --format '{{.State.StartedAt}}' " + ARM_APP,
+                         ARM_SSH_TIMEOUT_S)
+    if started.returncode:
+        raise BoardError('arm_app_start_time_unknown')
+    since = started.stdout.decode().strip()
+    if not since:
+        raise BoardError('arm_app_start_time_unknown')
+    deadline = time.monotonic() + ARM_APP_RESTART_TIMEOUT_S
+    while time.monotonic() < deadline:
+        logs = _run_board('sudo -n docker logs --since ' + since + ' ' + ARM_APP,
+                          ARM_SSH_TIMEOUT_S)
+        if logs.returncode == 0 and ARM_APP_READY in logs.stdout:
+            return True
+        time.sleep(0.5)
+    raise BoardError('arm_app_not_ready')

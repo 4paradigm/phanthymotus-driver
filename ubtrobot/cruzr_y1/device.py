@@ -1015,6 +1015,7 @@ class BatterySensorPlugin(_JsonSensorPlugin):
 
 def build_plugins(config: dict, namespace: str, ros2):
     from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, FactoryMotionPlugin
+    from board_login import restart_arm_app
     from teach import TeachCard
     from lift import LiftPlugin
     from chest_panel import ChestPanelPlugin
@@ -1040,7 +1041,8 @@ def build_plugins(config: dict, namespace: str, ros2):
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('teach'):
-        cards.append(TeachCard(plugins['teach'], worker, gate, urdf=model.urdf))
+        cards.append(TeachCard(plugins['teach'], worker, gate, urdf=model.urdf,
+                               resync_factory=restart_arm_app))
     if enabled('camera') or enabled('vision_capture'):
         camera = CameraCard(plugins.get('camera', {}), namespace, worker, ros2)
         if enabled('camera'):
