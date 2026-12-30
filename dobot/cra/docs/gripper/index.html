@@ -524,8 +524,8 @@ dialog pre{font-size:12px;white-space:pre-wrap;word-break:break-word;line-height
   <div class="muted" id="caption">大寰 PGIA-140-80-W</div>
   <span id="placed"></span>
  </div><p class="muted" id="miss" hidden>没有匹配的工具</p></div>
- <div class="settings"><h3>当前配置</h3><dl><div><dt>速度</dt><dd id="dispSpeed"></dd></div><div><dt>夹持力</dt><dd id="dispForce"></dd></div><div><dt>通信</dt><dd>RTU 模拟</dd></div></dl><p>停止模拟项目后，点工具齿轮修改。留空的参数不写入。</p></div>
- <div class="site"><h3><svg class="ic"><use href="#warn"/></svg>现场待核实</h3><p>供电与接线、通信路径、站号和串口格式、固件版本及指尖方向均待实测。</p></div>
+ <div class="settings"><h3>当前配置</h3><dl><div><dt>速度</dt><dd id="dispSpeed"></dd></div><div><dt>夹持力</dt><dd id="dispForce"></dd></div><div><dt>通信</dt><dd>控制柜 RS-485 模拟</dd></div></dl><p>停止模拟项目后，点工具齿轮修改。速度和夹持力留空时沿用设备设置。</p></div>
+ <div class="site"><h3><svg class="ic"><use href="#warn"/></svg>现场待核实</h3><p>控制柜 RS-485 端子、供电与接线、唯一主站、固件支持、通信参数及指尖方向均待实测。</p></div>
 </aside>
 <section class="stage" aria-label="单实例执行画布">
  <div class="rail"><span id="counter">执行画布　1 / 1</span><div class="zoom"><button id="minus" class="mini" aria-label="缩小">−</button><button id="ratio" class="mini num" title="恢复原始大小">125%</button><button id="plus" class="mini" aria-label="放大">＋</button></div></div>
@@ -556,7 +556,7 @@ dialog pre{font-size:12px;white-space:pre-wrap;word-break:break-word;line-height
  <div class="between"><h2 class="paper-title"><svg class="ic"><use href="#wave"/></svg>状态演示</h2><button class="mini" id="logBtn"><svg class="ic"><use href="#list"/></svg>执行记录</button></div>
  <div class="scene" role="group" aria-label="状态示例"><button data-scene="move">运动中</button><button data-scene="empty">到位未夹物</button><button data-scene="held">已夹住</button><button data-scene="drop">物体掉落</button></div>
  <select id="extra" class="control" aria-label="异常与拦截示例"><option value="">更多场景 · 异常与拦截</option>
- <optgroup label="执行前拦截"><option value="noDevice">无设备或无权限</option><option value="notInit">未初始化</option><option value="initing">初始化中</option><option value="busy">示教占用</option><option value="preAlarm">执行前报警</option><option value="expired">执行前反馈过期</option><option value="callback">完成回调不可用</option></optgroup>
+ <optgroup label="执行前拦截"><option value="noDevice">控制柜通信不可用</option><option value="notInit">未初始化</option><option value="initing">初始化中</option><option value="busy">示教占用</option><option value="preAlarm">执行前报警</option><option value="expired">执行前反馈过期</option><option value="callback">完成回调不可用</option></optgroup>
  <optgroup label="执行期间异常"><option value="partial">速度写入失败</option><option value="alarm">设备报警</option><option value="stale">仅收到旧反馈</option><option value="offline">通信中断</option><option value="timeout">超时</option></optgroup></select>
 
  <div class="figure"><span id="origin">示例快照</span>
@@ -625,16 +625,20 @@ dialog pre{font-size:12px;white-space:pre-wrap;word-break:break-word;line-height
    <label class="half">夹持力（%）<input class="control" id="force" type="number" min="20" max="100" step="1" inputmode="numeric" placeholder="沿用设备设置"><span class="muted">20～100，整数</span></label>
   </div>
   <p class="muted">设定值适用于之后每次执行。留空不改写该项。保存配置不会触发运动。</p>
-  <hr><h3>通信设置 · 仅模拟</h3>
+  <hr><h3>控制柜连接 · 与关节卡共享</h3>
   <div class="fields">
-   <label>通信方式 *<select class="control" id="transport"><option>Modbus RTU · 离线模拟</option></select></label>
-   <label>设备路径 *<input class="control" id="path" placeholder="/dev/serial/by-id/…" autocomplete="off"><span class="muted">示例为虚拟路径。实机须手动确认稳定路径与独占访问。</span></label>
+   <label class="half">控制柜 IPv4 地址 *<input class="control" id="controller_ip" data-scope="shared" placeholder="192.0.2.1" autocomplete="off" spellcheck="false"><span class="muted">controller_ip · 示例地址</span></label>
+   <label class="half">反馈端口 *<select class="control" id="feedback_port" data-scope="shared"><option>30004</option><option>30005</option><option>30006</option></select><span class="muted">feedback_port</span></label>
+  </div>
+  <p class="muted">此页仅模拟共享配置。Jetson 通过 TCP 29999 发送指令，反馈端口用于接收机械臂状态。</p>
+  <hr><h3>控制柜 RS-485 · Modbus RTU</h3>
+  <div class="fields">
    <label class="third">站号 *<input class="control" id="station" type="number" min="1" max="247" step="1"></label>
-   <label class="third">波特率 *<input class="control" id="baud" type="number" min="1" step="1"></label>
+   <label class="third">波特率 *<select class="control" id="baud"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></label>
    <label class="third">串口格式 *<select class="control" id="format"><option>8N1</option><option>8E1</option><option>8O1</option></select></label>
   </div></fieldset>
   <div id="cfgError" role="alert" hidden></div>
-  <p class="muted" style="margin-top:12px">出厂参考为 1、115200、8N1。接线、供电、模式及现场参数待核实。原型不探测串口，不回零，不标定。</p>
+  <p class="muted" style="margin-top:12px">夹爪出厂参考为 1、115200、8N1。现场接线、供电和固件支持待核实。原型不会连接控制柜。</p>
  </section><footer><button class="btn" data-close>取消</button><button class="btn solid" id="save">保存</button></footer>
 </dialog>
 <dialog id="detail" aria-labelledby="detailTitle"><header><h2 id="detailTitle">gripper</h2><button class="ctrl" data-close aria-label="关闭详情"><svg class="ic"><use href="#close"/></svg></button></header><section>
@@ -652,13 +656,16 @@ dialog pre{font-size:12px;white-space:pre-wrap;word-break:break-word;line-height
 <h3>越疆适配</h3><p>速度与夹持力由工具库齿轮配置。停止项目、修改并保存后，重新启动模拟项目。两项留空都沿用设备设置。位置 0 有效。每次执行都要重新确认。</p>
 <h3>建议新增</h3><p>确认自动清空、严格整数校验、任务期间锁定和终态回填均为原型增强。状态演示和执行记录是卡外验收工具，示意图不反映指尖标定。</p>
 <h3>三种不同结果</h3><p>状态 1 表示到位未夹物。状态 2 表示已夹住，实际位置可能与目标不同。状态 3 表示物体掉落，任务失败。通信失效时显示未知。</p>
-<h3>待实测</h3><p>核对供电、接线、通信主站、固件、站号、串口格式、开合方向、指尖偏置与掉落监测时窗。模拟取消不表示物理停爪。刷新本页即清空模拟配置和记录。</p>
+<h3>控制柜通信</h3><p>控制柜地址和反馈端口与关节卡共享。越疆控制柜作为唯一 Modbus RTU 主站，经 RS-485 读写夹爪。此页使用示例地址，仅在本地演示。</p>
+<h3>待实测</h3><p>核对控制柜端子、供电与接线、固件对单寄存器写入的支持、站号、串口格式、开合方向、指尖偏置与掉落监测时窗。模拟取消不表示物理停爪。刷新本页即清空模拟配置和记录。</p>
 </section></dialog>
 <div id="toast" role="status" hidden></div>
 <script>
 'use strict';
 // DOMAIN_START
-const LIMITS={position:[0,1000,'目标位置'],speed:[1,100,'速度'],force:[20,100,'夹持力'],station:[1,247,'站号'],baud:[1,Number.MAX_SAFE_INTEGER,'波特率']};
+const keys=['speed','force','controller_ip','feedback_port','station','baud','format'];
+const defaultConfig={controller_ip:'192.0.2.1',feedback_port:30004,station:1,baud:115200,format:'8N1'};
+const LIMITS={position:[0,1000,'目标位置'],speed:[1,100,'速度'],force:[20,100,'夹持力'],feedback_port:[30004,30006,'反馈端口'],station:[1,247,'站号'],baud:[1,Number.MAX_SAFE_INTEGER,'波特率']};
 function numberIssue(key,n){
  const [lo,hi,label]=LIMITS[key];
  if(key==='baud'&&![9600,19200,38400,57600,115200].includes(n))return '支持 9600、19200、38400、57600 或 115200';
@@ -673,17 +680,19 @@ function inputValue(key,text,bad=false){
  return {value,error:numberIssue(key,value)};
 }
 function configIssue(c){
- for(const key of ['force','speed','station','baud']){
+ const extra=Object.keys(c).find(k=>!keys.includes(k));
+ if(extra!==undefined)return [extra,'配置含不支持的字段'];
+ const parts=typeof c.controller_ip==='string'?c.controller_ip.trim().split('.'):[];
+ if(parts.length!==4||parts.some(s=>!/^(0|[1-9]\d{0,2})$/.test(s)||Number(s)>255))return ['controller_ip','请填写有效的控制柜 IPv4 地址'];
+ for(const key of ['force','speed','feedback_port','station','baud']){
   if(['speed','force'].includes(key)&&!Object.hasOwn(c,key))continue;
   const error=numberIssue(key,c[key]);if(error)return [key,error];
  }
- if(typeof c.path!=='string'||!/^\/dev\/(?:dobot-gripper|serial\/(?:by-id|by-path)\/[A-Za-z0-9_][A-Za-z0-9_.:+-]*)$/.test(c.path))return ['path','请填写稳定设备路径，例如 /dev/serial/by-id/SIM-ONLY'];
  if(!['8N1','8E1','8O1'].includes(c.format))return ['format','无效的模拟串口格式'];
- if(c.transport!=='Modbus RTU · 离线模拟')return ['transport','仅支持离线模拟'];
  return null;
 }
 const warnings={
- noDevice:['设备不可用','未找到设备或缺少访问权限，未写入。'],
+ noDevice:['控制柜通信不可用','无法通过控制柜读取夹爪状态，未写入。请核对控制柜连接和 RS-485 配置。'],
  notInit:['未初始化','初始化反馈为 0。未发出动作，不自动回零。',0,0],
  initing:['初始化中','初始化反馈为 2。等待初始化完成后再确认。',2,0],
  busy:['示教占用','手臂控制权已被占用。拒绝本次请求，不排队。',1,0],
@@ -733,6 +742,7 @@ function start(a,c,scenario,id,occupied=false){
   t.events.push(t.snapshot.message);return t;
  }
  t.id=id;t.state='running';t.events.push('通过预检，模拟占用 arm 和夹爪');
+ t.events.push('模拟控制柜 RS-485 主站 · 站号 '+c.station+' · '+c.baud+' · '+c.format);
  const reg={force:'0x0101',speed:'0x0104',position:'0x0103'};
  for(const key of ['force','speed']){
   if(!Object.hasOwn(c,key)){t.events.push(LIMITS[key][2]+'沿用设备设置，跳过写入');continue}
@@ -797,8 +807,7 @@ function step(t,fraction){
 
 const $=id=>document.getElementById(id);
 const buttons=[...document.querySelectorAll('[data-scene]')];
-const keys=['speed','force','station','baud','format','path','transport'];
-let config={station:1,baud:115200,format:'8N1',path:'/dev/serial/by-id/SIM-ONLY',transport:'Modbus RTU · 离线模拟'};
+let config={...defaultConfig};
 let project=true,added=true,scenario='held',current=null,preview=true,seq=0,clock,toastId,times=[],startedAt;
 const busy=()=>current?.state==='running';
 const reading=n=>n==null?'未知':n+' ‰';

@@ -10,11 +10,11 @@ import pytest
 from common.vendor_runtime import DriverBundle, marked_strings
 from dobot.cra.device import DobotSensors
 from dobot.cra.gripper import GripperPlugin
-from dobot.cra.ownership import ArmOwnership
+from test_dobot_joint_move import setup_control
 from dobot.cra.pgia import PGIAError
 
 
-CONFIG = {"path": "/dev/dobot-gripper"}
+CONFIG = {"station": 1}
 MOVE = {"position": 500, "confirm_motion": True}
 
 
@@ -32,7 +32,7 @@ class Slave:
     def open(self):
         self.opens += 1
         if self.fail_open:
-            raise PGIAError("serial unavailable")
+            raise PGIAError("controller unavailable")
 
     def close(self):
         self.closes += 1
@@ -62,7 +62,7 @@ class Slave:
 def rig(monkeypatch):
     monkeypatch.setenv("DOBOT_GRIPPER_MOTION_ENABLED", "1")
     slave, events = Slave(), []
-    driver = GripperPlugin(ArmOwnership(), {"gripper": {"motion_timeout_s": .15, "observation_s": .01}},
+    driver = GripperPlugin(setup_control()[2], {"gripper": {"motion_timeout_s": .15, "observation_s": .01}},
                            transport=Mock(return_value=slave), notify=lambda *event: events.append(event))
     driver.poll_interval = .002
     driver.response_timeout = .2
@@ -116,14 +116,15 @@ def test_only_explicit_confirmed_main_fields(rig, args):
     ("speed", [0, 101, True, 1.2, "10"]), ("force", [19, 101, False, 50.5, "20"]),
     ("station", [0, 248, True, 1.5]), ("baud", [1, 115200.0, "115200"]),
     ("format", ["8N2", None]), ("transport", ["tcp"]),
-    ("path", ["/dev/ttyUSB0", "/tmp/x", "/dev/mem", "/dev/serial/by-id/..", "/dev/serial/by-path/a/b", 1]),
+    ("path", ["/dev/dobot-gripper", ""]), ("feedback_port", [29999, True]),
+    ("controller_ip", ["invalid", "127.0.0.1:29999"]),
 ])
 def test_configuration_rejected_without_io_or_reusing_last_device(rig, key, invalid):
     driver, slave, _ = rig
     for value in invalid:
         with pytest.raises(ValueError):
             driver.dispatch("config", {**CONFIG, key: value})
-        with pytest.raises(RuntimeError, match="path"):
+        with pytest.raises(RuntimeError, match="configure"):
             driver.dispatch("set_position", MOVE)
     assert not slave.opens
 
@@ -131,14 +132,13 @@ def test_configuration_rejected_without_io_or_reusing_last_device(rig, key, inva
 @pytest.mark.parametrize("target,speed,force", [(0, 1, 20), (1000, 100, 100)])
 def test_inclusive_limits_and_verified_settings(rig, target, speed, force):
     driver, slave, _ = rig
-    path = "/dev/serial/by-id/usb-PGIA:0-port0"
-    driver.dispatch("config", {"path": path, "station": 247, "baud": 9600, "format": "8E1",
+    driver.dispatch("config", {"station": 247, "baud": 9600, "format": "8E1",
                                "force": force, "speed": speed, "instance_id": "a"})
     driver.dispatch("start", {"instance_id": "a"})
     assert not slave.opens
     slave.after = [(1, target)]
     status, result = run(rig, target)
-    driver._transport.assert_called_once_with(path, 247, 9600, "8E1", .25)
+    driver._transport.assert_called_once_with(driver.control, 247, 9600, "8E1")
     assert (status, result["grip_state"]) == ("completed", "at_target_empty")
     assert result["applied"] == {"force": force, "speed": speed}
     assert slave.writes == [(0x0101, force), (0x0104, speed), (0x0103, target)]
@@ -153,7 +153,7 @@ def test_clear_gear_and_stop_do_not_restore_settings(rig):
     assert result["last_sample"]["actual_position"] == 610 and result["applied"] == {}
     assert slave.writes == [(0x0103, 500)]
     driver.dispatch("stop", {})
-    with pytest.raises(RuntimeError, match="path"):
+    with pytest.raises(RuntimeError, match="configure"):
         driver.dispatch("set_position", MOVE)
 
 
@@ -163,7 +163,7 @@ def test_opt_in_and_tls_required_before_motion(monkeypatch):
     monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
     monkeypatch.delenv("AGENT_CORE_URL", raising=False)
     for expected in ("disabled", "AGENT_CORE_CA_CERT", "HTTPS"):
-        driver = GripperPlugin(ArmOwnership(), {}, transport=Mock(return_value=slave))
+        driver = GripperPlugin(setup_control()[2], {}, transport=Mock(return_value=slave))
         driver.dispatch("config", CONFIG)
         with pytest.raises(RuntimeError, match=expected):
             driver.dispatch("set_position", MOVE)
@@ -260,6 +260,8 @@ def test_arm_busy_is_not_preempted(rig, owner):
     try:
         with pytest.raises(RuntimeError, match=owner):
             driver.dispatch("set_position", MOVE)
+        info = driver.dispatch("info", {})
+        assert owner in info["error"] and info["feedback"]["grip_state"] == "unknown"
         driver.dispatch("stop", {})
         assert driver.ownership.owner == owner and not slave.opens
     finally:
@@ -268,8 +270,7 @@ def test_arm_busy_is_not_preempted(rig, owner):
 
 def test_no_duplicate_job_reconfiguration_or_cross_card_stop(rig):
     driver, slave, events = rig
-    sensors = DobotSensors({})
-    driver.ownership = sensors.control.ownership
+    sensors = DobotSensors({}, client=driver.control.feedback, controller=driver.control)
     sensors.completion._notify = Mock()
     sensors.teach._notify = Mock()
     ticket = driver.dispatch("set_position", MOVE)["action_id"]
@@ -281,7 +282,10 @@ def test_no_duplicate_job_reconfiguration_or_cross_card_stop(rig):
     for card in ("joint_move", "teach"):
         with pytest.raises(RuntimeError, match="occupied"):
             sensors.dispatch("stop_motion", {"_tool_name": card, "confirm_move": True})
-        assert sensors.dispatch("stop", {"_tool_name": card})["state"] == "idle"
+        with pytest.raises(RuntimeError, match="active arm"):
+            sensors.dispatch("stop", {"_tool_name": card})
+    with pytest.raises(RuntimeError, match="active arm"):
+        sensors.dispatch("config", {"_tool_name": "joints", "controller_ip": "127.0.0.2"})
     info = driver.dispatch("info", {})
     assert info["state"] == "running" and not marked_strings(info)
     assert not slave.opens and not events
@@ -412,8 +416,77 @@ def test_interrupt_hook_preserves_config_and_shutdown_prevents_new_work(rig):
     driver, slave, _ = rig
     hook = driver.get_tools()[0]["inputSchema"]["x-hooks"]["on_interrupt_motion"]
     driver.dispatch(hook["action"], hook["params"])
-    assert driver.dispatch("info", {})["path_configured"]
+    assert driver.dispatch("info", {})["configured"]
     driver.stop()
     with pytest.raises(RuntimeError, match="shutting down"):
         driver.dispatch("set_position", MOVE)
     assert not slave.writes
+
+
+@pytest.mark.parametrize("address,port", [("127.0.0.2", 30004), ("127.0.0.1", 30005)])
+def test_other_card_endpoint_change_invalidates_saved_gripper(rig, address, port):
+    driver, slave, _ = rig
+    old = driver._cfg["endpoint"]
+    driver.control.reconfigure(address, port)
+    assert driver.dispatch("start", {}) == {"state": "unconfigured"}
+    assert not driver.dispatch("info", {})["configured"]
+    with pytest.raises(RuntimeError, match="configure"):
+        driver.dispatch("set_position", MOVE)
+    with pytest.raises(RuntimeError, match="changed"):
+        driver.control.reserve_gripper(old)
+    assert not slave.opens
+    driver.dispatch("config", {"station": 2})
+    assert driver.dispatch("info", {})["configured"]
+
+
+def test_uncertain_target_requires_fresh_terminal_feedback_from_same_device(rig):
+    driver, slave, _ = rig
+    slave.fail_write = 0x0103
+    status, result = run(rig)
+    assert status == "error" and result["verification_required"]
+    driver.dispatch("stop", {})
+    for wrong in ({"station": 2}, {"station": 1, "controller_ip": "127.0.0.2"}):
+        driver.dispatch("config", wrong)
+        assert "verify" in driver.dispatch("info", {})["error"]
+    assert slave.opens == 1
+    driver.dispatch("config", {"station": 1, "controller_ip": "127.0.0.1"})
+    for code in (0, 3, 9):
+        slave.before[0x0201] = code
+        assert driver.dispatch("info", {})["state"] == "error"
+        with pytest.raises(RuntimeError, match="verify"):
+            driver.dispatch("set_position", MOVE)
+        for owner in ("joint_move", "teach"):
+            with pytest.raises(RuntimeError, match="verify"):
+                driver.ownership.acquire(owner)
+            lease = driver.ownership.acquire(owner, stopping=True)
+            driver.ownership.release(lease)
+    slave.before[0x0201] = 2
+    assert driver.dispatch("info", {})["state"] == "idle"
+    for owner in ("joint_move", "teach", "gripper"):
+        driver.ownership.release(driver.ownership.acquire(owner))
+    assert slave.writes == [(0x0103, 500)]
+
+
+def test_slow_master_close_invalidates_info(rig, monkeypatch):
+    driver, slave, _ = rig
+    now = [1.0]
+    monkeypatch.setattr("dobot.cra.gripper.time.monotonic", lambda: now[0])
+    close = slave.close
+
+    def delayed_close():
+        close()
+        now[0] += driver.stale_after
+
+    slave.close = delayed_close
+    info = driver.dispatch("info", {})
+    assert "stale" in info["error"] and info["feedback"] == {"grip_state": "unknown"}
+
+
+def test_blocked_local_interlock_does_not_claim_a_target_was_transmitted(rig):
+    from dobot.cra.pgia import PGIAWriteBlocked
+    driver, slave, _ = rig
+    slave.write = Mock(side_effect=PGIAWriteBlocked("not stationary"))
+    status, result = run(rig)
+    assert status == "error" and result["position_write"] == "not_sent"
+    assert "verification_required" not in result
+    driver.ownership.release(driver.ownership.acquire("teach"))

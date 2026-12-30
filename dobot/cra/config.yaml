@@ -19,10 +19,9 @@ joint_move:
   enable_timeout_s: 5
   motion_timeout_s: 300
   target_tolerance_deg: 0.5
-# Direct Modbus RTU only. The gripper tool must supply a stable device path.
+# Cabinet RS-485 uses the shared Dashboard connection and its timeouts.
 gripper:
   motion_timeout_s: 15
-  serial_timeout_s: 0.25
   observation_s: 0.3
 teach:
   data_dir: data/dobot-teach

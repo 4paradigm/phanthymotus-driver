@@ -93,7 +93,7 @@ class MotionCompletion(CompletionDelivery):
         with self._lock:
             if self._active is not None and action not in ("pause", "stop_motion"):
                 raise RuntimeError("another joint_move action is active")
-            lease = self.control.ownership.acquire(self.tool_name)
+            lease = self.control.ownership.acquire(self.tool_name, stopping=action == "stop_motion")
             interrupting = self._active is not None
             if self._active is not None:
                 self._active["cancel"].set()

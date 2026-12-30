@@ -1,195 +1,277 @@
-"""PGIA V3.4 RTU frames, using only a simulated serial port."""
+"""Controller RS485 transport, real V4 SDK formatting against a fake Dashboard."""
 
-import sys
-import unittest
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+import pytest
 
+from dobot.cra.gripper import GripperPlugin
 from dobot.cra.pgia import PGIA, PGIAError
+from test_dobot_joint_move import set_mode, setup_control
 
 
-PORT = '/dev/simulated-pgia'
+def response(command, value="", code=0):
+    return f"{code},{{{value}}},{command};"
 
 
-class FakeSerial:
-    def __init__(self):
-        self.writes = []
-        self.rx = b''
-        self.reply = b''
-        self.closed = False
-        self.chunk_size = 8
-        self.timeouts = []
+@pytest.fixture
+def cabinet():
+    feedback, dashboard, control, calls = setup_control()
+    set_mode(feedback, 5)
+    dashboard.values = {"ModbusRTUCreate": 0, "GetHoldRegs": 1}
+    dashboard.reject = None
 
-    @property
-    def in_waiting(self):
-        return len(self.rx)
+    def serve(command):
+        dashboard.commands.append(command)
+        if dashboard.failure:
+            raise dashboard.failure
+        if dashboard.reply is not None:
+            return dashboard.reply
+        name = command.split("(")[0]
+        return response(command, dashboard.values.get(name, ""), -1 if name == dashboard.reject else 0)
 
-    def write(self, request):
-        self.writes.append(request)
-        self.rx = self.reply
-        return len(request)
-
-    def read(self, size):
-        self.timeouts.append(self.timeout)
-        size = min(size, self.chunk_size)
-        chunk, self.rx = self.rx[:size], self.rx[size:]
-        return chunk
-
-    def close(self):
-        self.closed = True
+    dashboard.send_receive_text = serve
+    yield feedback, dashboard, control, calls
+    control.close()
 
 
-class PGIATest(unittest.TestCase):
-    def setUp(self):
-        self.bus = FakeSerial()
-        self.factory = Mock(return_value=self.bus)
-        serial = SimpleNamespace(Serial=self.factory)
-        modules = patch.dict(sys.modules, serial=serial)
-        modules.start()
-        self.addCleanup(modules.stop)
-        self.driver = PGIA(PORT, 1, 115200, '8N1', 0.25)
-        self.addCleanup(self.driver.close)
+@pytest.fixture
+def master(cabinet):
+    control = cabinet[2]
+    lease = control.ownership.acquire("gripper")
+    link = PGIA(control, 1, 115200, "8N1")
+    try:
+        yield link
+    finally:
+        link.close()
+        control.ownership.release(lease)
 
-    def test_explicit_exclusive_open_and_idempotent_close(self):
-        with self.assertRaisesRegex(PGIAError, 'closed'):
-            self.driver.read(0x0200)
-        self.factory.assert_not_called()
-        self.driver.open()
-        self.driver.open()
-        self.factory.assert_called_once_with(
-            port=PORT, baudrate=115200, bytesize=8, parity='N', stopbits=1,
-            timeout=0.25, write_timeout=0.25, exclusive=True,
-        )
-        self.assertEqual(self.bus.writes, [])
-        self.driver.close()
-        self.driver.close()
-        self.assertTrue(self.bus.closed)
 
-    def test_pyserial_optional_until_open_and_errors_redacted(self):
-        with patch.dict(sys.modules, serial=None):
-            with self.assertRaisesRegex(PGIAError, 'pyserial'):
-                PGIA(PORT, 1, 115200, '8N1', 0.25).open()
-        self.factory.side_effect = OSError(PORT)
-        with self.assertRaises(PGIAError) as error:
-            self.driver.open()
-        self.assertNotIn(PORT, str(error.exception))
-        self.assertEqual(self.bus.writes, [])
+@pytest.mark.parametrize("index,station,baud,parity", [(0, 1, 115200, "N"), (4, 247, 9600, "E"), (2, 7, 57600, "O")])
+def test_explicit_port_settings_and_one_controller_socket(cabinet, master, index, station, baud, parity):
+    _, dashboard, control, calls = cabinet
+    dashboard.values.update(ModbusRTUCreate=index, GetHoldRegs=65535)
+    link = PGIA(control, station, baud, f"8{parity}1")
+    with pytest.raises(PGIAError, match="closed"):
+        link.read(0x0201)
+    assert not calls
+    for _ in range(2):
+        link.open()
+        link.open()
+        assert link.read(0x0201) == 65535
+        link.write(0x0103, 0)
+        link.close()
+        link.close()
+    assert calls == [("127.0.0.1", 29999)]
+    assert dashboard.commands == [
+        f'ModbusRTUCreate({station},{baud},"{parity}",8,1)',
+        f'GetHoldRegs({index},513,1,"U16")',
+        f"SetSingleHoldReg({index},259,0)", f"ModbusClose({index})",
+    ] * 2
+    assert control.snapshot()["dashboard_connected"] and not dashboard.closed
 
-    def test_reject_broadcast_bad_framing_and_unbounded_timeout(self):
-        for station in (0, False, True, 248, 1.0):
-            with self.assertRaises(PGIAError):
-                PGIA(PORT, station, 115200, '8N1', 0.25)
-        for timeout in (0, -1, None, True, float('inf'), float('nan')):
-            with self.assertRaises(PGIAError):
-                PGIA(PORT, 1, 115200, '8N1', timeout)
-        with self.assertRaises(PGIAError):
-            PGIA(PORT, 1, 115200, '8N2', 0.25)
-        self.factory.assert_not_called()
 
-    def test_single_register_reads_and_fragmented_response(self):
-        self.driver.open()
-        self.bus.chunk_size = 1
-        self.bus.reply = bytes.fromhex('01 03 02 00 02 39 85')
-        self.assertEqual(self.driver.read(0x0201), 2)
-        self.assertEqual(self.bus.writes, [bytes.fromhex('01 03 02 01 00 01 D4 72')])
-        self.assertEqual(len(self.bus.timeouts), 7)
-        self.assertTrue(all(0 < t <= 0.25 for t in self.bus.timeouts))
-        self.assertEqual(self.bus.timeouts, sorted(self.bus.timeouts, reverse=True))
-        self.bus.reply = bytes.fromhex('01 03 02 AB CD 06 E1')
-        for address in (0x0101, 0x0103, 0x0104, 0x0200, 0x0202, 0x0205, 0x0301):
-            self.assertEqual(self.driver.read(address), 0xABCD)
-            self.assertEqual(self.bus.writes[-1][:6], b'\x01\x03' + address.to_bytes(2, 'big') + b'\x00\x01')
+@pytest.mark.parametrize("station,baud,framing", [
+    (0, 115200, "8N1"), (True, 115200, "8N1"), (248, 115200, "8N1"),
+    (1, 115200.0, "8N1"), (1, 1234, "8N1"), (1, 115200, "8N2"),
+])
+def test_reject_broadcast_or_unsupported_settings(cabinet, station, baud, framing):
+    with pytest.raises(PGIAError):
+        PGIA(cabinet[2], station, baud, framing)
+    assert not cabinet[3]
 
-    def test_configured_station_and_parity(self):
-        for parity in ('E', 'O'):
-            driver = PGIA(PORT, 247, 9600, f'8{parity}1', 0.5)
-            driver.open()
-            self.assertEqual(self.factory.call_args.kwargs['parity'], parity)
-            self.bus.reply = bytes.fromhex('F7 03 02 03 E8 70 EF')
-            self.assertEqual(driver.read(0x0202), 1000)
-            self.assertEqual(self.bus.writes[-1], bytes.fromhex('F7 03 02 02 00 01 30 E4'))
-            driver.close()
 
-    def test_single_register_writes_and_limits(self):
-        self.driver.open()
-        for address, value, echo in (
-            (0x0101, 20, '010601010014D9F9'), (0x0101, 100, '010601010064D81D'),
-            (0x0104, 1, '0106010400010837'), (0x0104, 100, '010601040064C81C'),
-            (0x0103, 0, '0106010300007836'), (0x0103, 1000, '0106010303E87888'),
-        ):
-            self.bus.reply = bytes.fromhex(echo)
-            self.assertIsNone(self.driver.write(address, value))
-            self.assertEqual(self.bus.writes[-1], self.bus.reply)
-        self.assertEqual(len(self.bus.writes), 6)
+def test_register_allowlist_and_limits(cabinet, master):
+    master.open()
+    for address in (0x0100, 0x0102, 0x0200, 0x0205, 0x0301, 0xFFFF, 259.0, True):
+        with pytest.raises(PGIAError):
+            master.write(address, 30)
+    with pytest.raises(PGIAError):
+        master.read(0x0203)
+    for address, low, high in ((0x0101, 20, 100), (0x0103, 0, 1000), (0x0104, 1, 100)):
+        for value in (low - 1, high + 1, True, False, 30.0, '30', None):
+            with pytest.raises(PGIAError):
+                master.write(address, value)
+        for value in (low, high):
+            master.write(address, value)
+    assert len(cabinet[1].commands) == 7
 
-    def test_no_initialization_alarm_clear_or_invalid_writes(self):
-        self.driver.open()
-        for address in (0x0100, 0x0102, 0x0200, 0x0205, 0x0301, 0xFFFF, 259.0, True):
-            with self.assertRaises(PGIAError):
-                self.driver.write(address, 30)
-        for address, invalid in ((0x0101, [19, 101]), (0x0104, [0, 101]), (0x0103, [-1, 1001])):
-            for value in invalid + [True, False, 30.0, '30', None]:
-                with self.assertRaises(PGIAError):
-                    self.driver.write(address, value)
-        with self.assertRaises(PGIAError):
-            self.driver.read(0x0203)
-        self.assertEqual(self.bus.writes, [])
 
-    def test_fail_closed_on_corrupt_or_unexpected_frames(self):
-        for reply, reason in (
-            ('', 'timeout'), ('01030200', 'incomplete'), ('01030200023985FF', 'length'),
-            ('01030200028539', 'CRC'), ('02030200027D85', 'station'), ('010402000238F1', 'function'),
-            ('0103040002D984', 'byte count'), ('018302C0F1', 'exception 0x02'), ('0183020000', 'CRC'),
-        ):
-            with self.subTest(reply=reply):
-                self.bus.rx = b''
-                self.bus.closed = False
-                self.bus.reply = bytes.fromhex(reply)
-                self.driver.open()
-                with self.assertRaisesRegex(PGIAError, reason):
-                    self.driver.read(0x0201)
-                self.assertTrue(self.bus.closed)
-                with self.assertRaisesRegex(PGIAError, 'closed'):
-                    self.driver.read(0x0201)
+@pytest.mark.parametrize("index", ["", "0,1", "-1", "5", "0.5", "true", "0x01"])
+def test_unusable_index_is_never_used_or_guessed(cabinet, master, index):
+    dashboard = cabinet[1]
+    dashboard.values["ModbusRTUCreate"] = index
+    with pytest.raises(PGIAError, match="index"):
+        master.open()
+    with pytest.raises(PGIAError, match="closed"):
+        master.write(0x0103, 0)
+    master.close()
+    assert dashboard.commands == ['ModbusRTUCreate(1,115200,"N",8,1)']
+    assert dashboard.closed
 
-    def test_never_replay_uncertain_write(self):
-        for reply, reason in (
-            ('010601030002F9F7', 'acknowledgement'), ('0106010400010837', 'acknowledgement'),
-            ('0186030261', 'exception 0x03'), ('', 'timeout'),
-        ):
-            with self.subTest(reply=reply):
-                self.bus.writes.clear()
-                self.bus.reply = bytes.fromhex(reply)
-                self.driver.open()
-                with self.assertRaisesRegex(PGIAError, reason):
-                    self.driver.write(0x0103, 1)
-                with self.assertRaisesRegex(PGIAError, 'closed'):
-                    self.driver.write(0x0103, 1)
-                self.assertEqual(self.bus.writes, [bytes.fromhex('01 06 01 03 00 01 B9 F6')])
 
-    def test_unexpected_traffic_blocks_writes(self):
-        self.driver.open()
-        self.bus.rx = b'\x01'
-        with self.assertRaisesRegex(PGIAError, 'before request'):
-            self.driver.write(0x0103, 1000)
-        self.assertEqual(self.bus.writes, [])
+@pytest.mark.parametrize("value", ["", "-1", "65536", "1,2", "NaN", "true", "1.0", "1 2"])
+def test_single_unsigned_word_only(cabinet, master, value):
+    dashboard = cabinet[1]
+    dashboard.values["GetHoldRegs"] = value
+    master.open()
+    with pytest.raises(PGIAError, match="U16"):
+        master.read(0x0201)
+    master.close()
+    assert dashboard.commands[-1] == "ModbusClose(0)"
 
-    def test_late_valid_reply_cannot_satisfy_the_request(self):
-        self.driver.open()
-        self.bus.reply = bytes.fromhex('01 03 02 00 02 39 85')
-        # Header received after 200 ms, payload another 100 ms later.
-        with patch('dobot.cra.pgia.time.monotonic', side_effect=[0, 0, 0.2, 0.2, 0.3]):
-            with self.assertRaisesRegex(PGIAError, 'timeout'):
-                self.driver.read(0x0201)
-        self.assertTrue(self.bus.closed)
-        self.assertAlmostEqual(self.bus.timeouts[-1], 0.05)
 
-    def test_serial_exceptions_and_short_write_do_not_retry(self):
-        for result in (3, OSError(PORT)):
-            self.bus.write = Mock(side_effect=[result])
-            self.driver.open()
-            with self.assertRaises(PGIAError) as error:
-                self.driver.write(0x0103, 1000)
-            self.assertNotIn(PORT, str(error.exception))
-            self.bus.write.assert_called_once()
-            self.assertTrue(self.bus.closed)
+@pytest.mark.parametrize("reply", [
+    '0,{2},GetHoldRegs(0,514,1,"U16");', '0,{2},GetHoldRegs(1,513,1,"U16");',
+    '0,{2},GetHoldRegs(0,513,2,"U16");', '0,{2},GetHoldRegs(0,513,1,"U32");',
+    '0,{2},GetInRegs(0,513,1,"U16");', '0,{2},GetHoldRegs(0,513,1,"U16")',
+    '0,{2},GetHoldRegs(0,513,1,"U16");0,{2},GetHoldRegs(0,513,1,"U16");',
+    'Not Tcp Mode', 'malformed',
+])
+def test_mismatched_or_unframed_response_invalidates_socket_and_index(cabinet, master, reply):
+    dashboard = cabinet[1]
+    master.open()
+    dashboard.reply = reply
+    with pytest.raises(PGIAError, match="GetHoldRegs"):
+        master.read(0x0201)
+    with pytest.raises(PGIAError, match="closed"):
+        master.write(0x0103, 1)
+    master.close()
+    assert dashboard.closed and len(dashboard.commands) == 2
+
+
+@pytest.mark.parametrize("failure", ["rejected", "wrong_value", "payload", "timeout"])
+def test_uncertain_write_never_falls_back_or_retries(cabinet, master, failure):
+    dashboard = cabinet[1]
+    master.open()
+    if failure == "rejected":
+        dashboard.reject = "SetSingleHoldReg"
+    elif failure == "wrong_value":
+        dashboard.reply = response("SetSingleHoldReg(0,259,2)")
+    elif failure == "payload":
+        dashboard.values["SetSingleHoldReg"] = "1"
+    else:
+        dashboard.failure = TimeoutError("private device address")
+    with pytest.raises(PGIAError) as error:
+        master.write(0x0103, 1)
+    assert "private" not in str(error.value)
+    master.close()
+    assert [cmd for cmd in dashboard.commands if cmd.startswith("Set")] == ["SetSingleHoldReg(0,259,1)"]
+
+
+@pytest.mark.parametrize("name", ["ModbusRTUCreate", "GetHoldRegs", "ModbusClose"])
+def test_controller_errors_are_reported_and_lease_released(cabinet, name, monkeypatch):
+    monkeypatch.setenv("DOBOT_GRIPPER_READ_ENABLED", "1")
+    _, dashboard, control, _ = cabinet
+    dashboard.reject = name
+    plugin = GripperPlugin(control, {})
+    plugin.dispatch("config", {"station": 1})
+    info = plugin.dispatch("info", {})
+    assert name in info["error"] and "ErrorID=-1" in info["error"]
+    assert info["feedback"] == {"grip_state": "unknown"}
+    assert control.ownership.owner is None
+    assert dashboard.commands.count("ModbusClose(0)") == (0 if name == "ModbusRTUCreate" else 1)
+    if name == "ModbusClose":
+        assert dashboard.closed and "release unknown" in info["error"]
+
+
+def test_no_gripper_lease_no_commands(cabinet):
+    _, _, control, calls = cabinet
+    with pytest.raises(PGIAError):
+        PGIA(control, 1, 115200, "8N1").open()
+    assert not calls
+
+
+def test_no_reconnect_with_a_stale_index(cabinet, master):
+    _, dashboard, control, calls = cabinet
+    master.open()
+    control.close()
+    with pytest.raises(PGIAError):
+        master.read(0x0200)
+    master.close()
+    assert len(calls) == len(dashboard.commands) == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("connected", False), ("stale", True), ("data", None), ("robot_type_code", 114),
+    ("controller_ip", "127.0.0.2"),
+])
+def test_require_correct_fresh_cr3a_feedback_before_creating_master(cabinet, master, field, value):
+    feedback, dashboard, _, calls = cabinet
+    feedback.sample[field] = value
+    with pytest.raises(PGIAError, match="fresh CR3A"):
+        master.open()
+    assert not calls and not dashboard.commands
+
+
+@pytest.mark.parametrize("field,value", [
+    ("robot_mode", 9), ("robot_mode", 3), ("error_status", True), ("collision_state", True),
+    ("running_status", True), ("drag_status", True), ("pause_cmd_flag", True),
+    ("arm_approach_state", True), ("brake_released", [True] * 6),
+])
+def test_interlocks_rechecked_before_each_write(cabinet, master, field, value):
+    feedback, dashboard, _, _ = cabinet
+    master.open()
+    master.write(0x0101, 40)
+    feedback.sample["data"][field] = value
+    with pytest.raises(PGIAError, match="stationary"):
+        master.write(0x0103, 10)
+    master.close()
+    assert dashboard.commands == ['ModbusRTUCreate(1,115200,"N",8,1)', 'SetSingleHoldReg(0,257,40)',
+                                  'ModbusClose(0)']
+
+
+def test_info_only_uses_cabinet_after_configuration_and_never_writes(cabinet, monkeypatch):
+    feedback, dashboard, control, calls = cabinet
+    monkeypatch.delenv("DOBOT_GRIPPER_MOTION_ENABLED", raising=False)
+    monkeypatch.delenv("DOBOT_GRIPPER_READ_ENABLED", raising=False)
+    disabled = GripperPlugin(control, {})
+    disabled.dispatch("config", {"station": 2})
+    info = disabled.dispatch("info", {})
+    assert info["configured"] and not info["read_enabled"] and not calls
+    monkeypatch.setenv("DOBOT_GRIPPER_READ_ENABLED", "1")
+    plugin = GripperPlugin(control, {})
+    plugin.start()
+    plugin.get_tools()
+    assert not plugin.dispatch("info", {})["configured"]
+    plugin.dispatch("config", {"controller_ip": feedback.address, "feedback_port": feedback.port,
+                               "station": 2, "speed": 40})
+    plugin.dispatch("start", {})
+    assert not calls
+    info = plugin.dispatch("info", {})
+    assert info["configured"] and info["transport"] == "controller_rs485"
+    assert info["read_enabled"] and not info["motion_enabled"]
+    with pytest.raises(RuntimeError, match="disabled"):
+        plugin.dispatch("set_position", {"position": 200, "confirm_motion": True})
+    assert info["feedback"]["actual_position"] == 1
+    assert control.ownership.owner is None
+    assert dashboard.commands == ['ModbusRTUCreate(2,115200,"N",8,1)',
+                                  *[f'GetHoldRegs(0,{addr},1,"U16")' for addr in (512, 514, 513, 517)],
+                                  "ModbusClose(0)"]
+    plugin.dispatch("stop", {})
+    assert not plugin.dispatch("info", {})["configured"]
+    assert len(dashboard.commands) == 6
+
+
+def test_alarm_after_position_write_blocks_terminal_confirmation(cabinet, master):
+    feedback, dashboard, _, _ = cabinet
+    master.open()
+    master.write(0x0103, 10)
+    feedback.sample["data"]["error_status"] = True
+    with pytest.raises(PGIAError, match="stationary"):
+        master.read(0x0201)
+    master.close()
+    assert dashboard.commands[-1] == "ModbusClose(0)"
+
+
+def test_dashboard_deadline_includes_all_fragments(monkeypatch):
+    from unittest.mock import Mock
+    from dobot.cra.control import DashboardConnection
+    link = DashboardConnection("127.0.0.1", 29999)
+    link.set_timeout(1, 1)
+    link._connected = True
+    link._socket = Mock()
+    link._socket.recv.side_effect = [b"0,", b"{}", b",ModbusClose(0);"]
+    clock = iter([0.0, 0.1, 0.8, 1.1])
+    monkeypatch.setattr("dobot.cra.control.time.monotonic", lambda: next(clock))
+    with pytest.raises(TimeoutError, match="deadline"):
+        link.send_receive_text("ModbusClose(0)")
+    assert link._socket.recv.call_count == 2
+    link._socket.settimeout.assert_called_with(pytest.approx(0.2))

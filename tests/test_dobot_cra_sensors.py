@@ -645,6 +645,11 @@ def _assert_gripper_schema(card):
     assert schema["x-completion"]["actions"] == ["set_position"]
     assert schema["x-completion"]["timeout"] > 0
     config = card["configSchema"]
+    props = config["properties"]
+    assert set(props) == {"controller_ip", "feedback_port", "station", "baud", "format", "speed", "force"}
+    assert props["controller_ip"]["scope"] == props["feedback_port"]["scope"] == "shared"
+    assert props["controller_ip"]["x-sensitive"]
+    assert [props[key]["default"] for key in ("station", "baud", "format")] == [1, 115200, "8N1"]
     for name, minimum in (("speed", 1), ("force", 20)):
         field = config["properties"][name]
         assert (field["type"], field["multipleOf"]) == ("number", 1)
@@ -665,12 +670,13 @@ def test_metadata_and_mcp_http_contract(monkeypatch, capsys):
     for key in ("DOBOT_CONTROLLER_IP", "DOBOT_FEEDBACK_PORT", "DOBOT_MODEL_NAME"):
         monkeypatch.delenv(key, raising=False)
     connect = Mock(side_effect=AssertionError("unexpected robot connection"))
-    serial_open = Mock(side_effect=AssertionError("unexpected serial connection"))
+    master_open = Mock(side_effect=AssertionError("unexpected Modbus master creation"))
     monkeypatch.setattr(DobotConnection, "connect", connect)
-    monkeypatch.setattr(PGIA, "open", serial_open)
+    monkeypatch.setattr(PGIA, "open", master_open)
     bundle = DriverBundle(build_plugins(config, config["ros_namespace"], None))
     plugin = next(p for p in bundle.plugins if isinstance(p, DobotSensors))
     gripper = next(p for p in bundle.plugins if isinstance(p, GripperPlugin))
+    assert gripper.control is plugin.control
     assert gripper.ownership is plugin.control.ownership
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "dobot-cra", metadata["id"]))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -753,4 +759,4 @@ def test_metadata_and_mcp_http_contract(monkeypatch, capsys):
     # DriverBundle logs lifecycle errors and continues with the other plugins.
     assert "failed:" not in capsys.readouterr().out
     connect.assert_not_called()
-    serial_open.assert_not_called()
+    master_open.assert_not_called()

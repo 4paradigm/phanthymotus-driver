@@ -1,8 +1,7 @@
-"""Single PGIA actuator on a dedicated direct Modbus RTU bus."""
+"""Single PGIA actuator on the shared CRA controller's RS-485 port."""
 from __future__ import annotations
 
 import os
-import re
 import threading
 import time
 from contextlib import contextmanager
@@ -13,21 +12,18 @@ from common.vendor_runtime import action_schema, tool
 
 if __package__:
     from .completion import CompletionDelivery
-    from .feedback import positive_number
-    from .pgia import PGIA, PGIAError
+    from .feedback import connection_properties, endpoint, positive_number
+    from .pgia import BAUDS, FORMATS, PGIA, PGIAError, PGIAWriteBlocked
 else:
     from completion import CompletionDelivery
-    from feedback import positive_number
-    from pgia import PGIA, PGIAError
+    from feedback import connection_properties, endpoint, positive_number
+    from pgia import BAUDS, FORMATS, PGIA, PGIAError, PGIAWriteBlocked
 
 
 STATES = {0: "moving", 1: "at_target_empty", 2: "gripped", 3: "dropped"}
 LABELS = {"moving": "运动中", "at_target_empty": "到位未夹物", "gripped": "已夹住",
           "dropped": "物体掉落", "unknown": "夹持状态未知"}
-DEFAULTS = {"path": "", "station": 1, "baud": 115200, "format": "8N1"}
-BAUDS = (9600, 19200, 38400, 57600, 115200)
-FORMATS = ("8N1", "8E1", "8O1")
-PATH = re.compile(r"/dev/(?:dobot-gripper|serial/(?:by-id|by-path)/[a-zA-Z0-9_][a-zA-Z0-9_.:+-]*)")
+DEFAULTS = {"station": 1, "baud": 115200, "format": "8N1"}
 SETTINGS = {"force": (0x0101, 20), "speed": (0x0104, 1)}
 POSITION = 0x0103
 
@@ -47,8 +43,6 @@ def _configuration(args):
     if args.keys() - DEFAULTS.keys() - SETTINGS.keys():
         raise ValueError("unsupported gripper configuration field")
     cfg = {**DEFAULTS, **args}
-    if not isinstance(cfg["path"], str) or (cfg["path"] and not PATH.fullmatch(cfg["path"])):
-        raise ValueError("use /dev/dobot-gripper or a stable /dev/serial/by-id or by-path device")
     _integer(cfg["station"], "station", 1, 247)
     if type(cfg["baud"]) is not int or cfg["baud"] not in BAUDS or cfg["format"] not in FORMATS:
         raise ValueError("unsupported PGIA baud or format")
@@ -73,20 +67,23 @@ class GripperPlugin(CompletionDelivery):
     poll_interval = 0.05
     stale_after = 1.0
 
-    def __init__(self, ownership, config, transport=PGIA, notify=None):
+    def __init__(self, control, config, transport=PGIA, notify=None):
         super().__init__("gripper", notify)
-        self.ownership = ownership
+        self.control = control
+        self.ownership = control.ownership
         self._transport = transport
         self._enabled = os.getenv("DOBOT_GRIPPER_MOTION_ENABLED") == "1"
+        # Even read-only traffic allocates a master and configures the cabinet bus.
+        self._read_enabled = self._enabled or os.getenv("DOBOT_GRIPPER_READ_ENABLED") == "1"
         settings = config.get("gripper", {})
         self.timeout = positive_number(settings.get("motion_timeout_s", 15), "gripper.motion_timeout_s")
-        self.serial_timeout = positive_number(settings.get("serial_timeout_s", .25), "gripper.serial_timeout_s")
         self.observation = positive_number(settings.get("observation_s", .3), "gripper.observation_s")
-        if self.observation >= self.timeout or self.serial_timeout > 1:
-            raise ValueError("invalid gripper observation or serial timeout")
-        self.contract_timeout = self.timeout + self.response_timeout + 25
+        if self.observation >= self.timeout:
+            raise ValueError("invalid gripper observation time")
+        self.contract_timeout = (self.timeout + self.response_timeout + control.connect_timeout
+                                 + 3 * control.receive_timeout + 25)
         self._lock = threading.RLock()
-        self._cfg = dict(DEFAULTS)
+        self._cfg = None
         self._active = None
         self._closed = False
         self._stop_error = None
@@ -105,22 +102,21 @@ class GripperPlugin(CompletionDelivery):
         schema["x-resource"] = "arm"
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop", "params": {"interrupt_only": True}}}
-        card = tool("gripper", "actuator", "大寰 PGIA-140-80-W 二指夹爪，位置 0～1000‰。任务完成后请核对夹持反馈。", schema)
+        card = tool("gripper", "actuator", "越疆控制柜 RS485 控制大寰 PGIA-140-80-W，位置 0～1000‰。任务完成后请核对夹持反馈。", schema)
         card["configSchema"] = {"type": "object", "properties": {
+            **connection_properties(),
             "speed": _number(1, 100, "速度 1～100%，整数，留空沿用设备设置"),
             "force": _number(20, 100, "夹持力 20～100%，整数，留空沿用设备设置"),
-            "path": {"type": "string", "scope": "tool", "x-sensitive": True,
-                     "description": "直连 Modbus RTU 设备路径，容器映射为 /dev/dobot-gripper，留空禁用"},
             "station": {**_number(1, 247, "Modbus 站号 1～247"), "default": 1},
             "baud": {"type": "number", "enum": list(BAUDS), "default": 115200, "scope": "tool",
                      "description": "波特率"},
             "format": {"type": "string", "enum": list(FORMATS), "default": "8N1", "scope": "tool",
-                       "description": "串口格式"},
+                       "description": "控制柜 RS485 串口格式"},
         }}
         return [card]
 
     def start(self):
-        # Bundle startup is safe without a UART, robot, or even pyserial.
+        # Tool discovery and startup never allocate a controller Modbus master.
         with self._lock:
             self._closed = False
 
@@ -134,7 +130,7 @@ class GripperPlugin(CompletionDelivery):
 
     def _cancel(self, interrupt_only=False):
         if not interrupt_only:
-            self._cfg = dict(DEFAULTS)
+            self._cfg = self._sample = None
         if self._active:
             self._active["cancel"].set()
             return {"state": "stopping", "physical_stop_confirmed": False}
@@ -151,42 +147,70 @@ class GripperPlugin(CompletionDelivery):
                 raise RuntimeError("gripper is shutting down")
             if action == "info":
                 return self._info()
-            if action == "config":
-                # Full replacement: clearing a field must not replay its last value.
-                try:
-                    cfg = _configuration(args)
-                except ValueError:
-                    if not self._active:
-                        self._cfg = dict(DEFAULTS)
-                    raise
-                if self._active and cfg != self._cfg:
-                    raise ValueError("gripper is busy, cannot reconfigure")
-                if cfg != self._cfg:
-                    self._cfg, self._sample = cfg, None
-                return {"state": "configured", "path_configured": bool(cfg["path"])}
-            if action == "start":
-                return {"state": "ready" if self._cfg["path"] else "unconfigured"}
+            if action in ("config", "start"):
+                return self._configure(action, args)
             if action == "set_position":
                 return self._submit(args)
             raise ValueError("unsupported gripper action")
 
+    def _configured(self):
+        client = self.control.feedback
+        return (self._cfg is not None and bool(client.address)
+                and self._cfg["endpoint"] == (client.address, client.port))
+
+    @staticmethod
+    def _device(cfg):
+        return cfg["endpoint"][0], cfg["station"]
+
+    def _configure(self, action, args):
+        client = self.control.feedback
+        address = args.pop("controller_ip", client.address)
+        port = args.pop("feedback_port", client.port)
+        try:
+            # A config replay replaces tool fields. A lifecycle start without
+            # tool fields must not clear settings just supplied by the canvas.
+            address, port = endpoint(address, port)
+            cfg = self._cfg
+            if action == "config" or args:
+                cfg = {**_configuration(args), "endpoint": (address, port)}
+            if self._active and cfg != self._cfg:
+                raise ValueError("gripper is busy, cannot reconfigure")
+            if (address, port) != (client.address, client.port):
+                self.control.reconfigure(address, port)
+        except (ValueError, RuntimeError):
+            if not self._active:
+                self._cfg = self._sample = None
+            raise
+        if cfg != self._cfg:
+            self._cfg, self._sample = cfg, None
+        if action == "start":
+            return {"state": "ready" if self._configured() else "unconfigured"}
+        return {"state": "configured", "controller_configured": bool(client.address)}
+
     @contextmanager
     def _connection(self, cfg):
-        link = self._transport(cfg["path"], cfg["station"], cfg["baud"], cfg["format"], self.serial_timeout)
+        link = self._transport(self.control, cfg["station"], cfg["baud"], cfg["format"])
         try:
             link.open()
             yield link
-        finally:
+        except Exception:
+            # Preserve the original fault, especially a dropped object.
+            try:
+                link.close()
+            except PGIAError:
+                pass
+            raise
+        else:
             link.close()
 
     def _read(self, link):
         started = time.monotonic()
-        init = link.read(0x0200)
-        position = link.read(0x0202)
-        code = link.read(0x0201)
-        alarm = link.read(0x0205)
-        if time.monotonic() - started >= self.stale_after:
-            raise PGIAError("stale PGIA feedback")
+        values = []
+        for address in (0x0200, 0x0202, 0x0201, 0x0205):
+            values.append(link.read(address))
+            if time.monotonic() - started >= self.stale_after:
+                raise PGIAError("stale PGIA feedback")
+        init, position, code, alarm = values
         actual = position if 0 <= position <= 1000 else None
         valid = init == 1 and not alarm and (actual is not None or code == 3)
         sample = {"initialization": init, "actual_position": actual, "grip_code": code, "alarm": alarm,
@@ -205,16 +229,23 @@ class GripperPlugin(CompletionDelivery):
             state = "stopping" if active["cancel"].is_set() else "running"
             if self._sample and time.monotonic() - self._sample[0] < self.stale_after:
                 sample = self._sample[1]
-        elif self._cfg["path"]:
+        elif self._configured() and self._read_enabled:
             try:
-                with self._connection(self._cfg) as link:
-                    sample = self._read(link)
-                if sample["grip_state"] in ("at_target_empty", "gripped"):
-                    self._stop_error = None
-            except PGIAError as exc:
+                lease = self.control.reserve_gripper(self._cfg["endpoint"], verify=self._device(self._cfg))
+                try:
+                    with self._connection(self._cfg) as link:
+                        sample = self._read(link)
+                    if time.monotonic() - self._sample[0] >= self.stale_after:
+                        raise PGIAError("stale PGIA feedback")
+                    if sample["grip_state"] in ("at_target_empty", "gripped"):
+                        self.ownership.set_gripper_verification(lease, None)
+                        self._stop_error = None
+                finally:
+                    self.ownership.release(lease)
+            except RuntimeError as exc:
                 sample, error = None, str(exc)
         if self._stop_error and not active:
-            state, error = "error", self._stop_error
+            state, error = "error", error or self._stop_error
         info = self.get_tools()[0]
         feedback = sample or {"grip_state": "unknown"}
         label = LABELS[feedback["grip_state"]]
@@ -226,9 +257,13 @@ class GripperPlugin(CompletionDelivery):
                                     f"报警 {sample['alarm']}。")
         if error:
             info["description"] += "请检查夹爪状态和通信。"
+        if not self._read_enabled:
+            info["description"] += "控制柜 RS485 读取未开放。"
         if not self._enabled:
             info["description"] += "运动未开放。"
-        info.update(state=state, path_configured=bool(self._cfg["path"]), motion_enabled=self._enabled,
+        info.update(state=state, controller_configured=bool(self.control.feedback.address),
+                    configured=self._configured(), transport="controller_rs485", motion_enabled=self._enabled,
+                    read_enabled=self._read_enabled, verification_required=bool(self._stop_error),
                     active_action_id=str(active["id"]) if active else None, error=error,
                     feedback=feedback, last_completion=self.last_completion)
         return info
@@ -239,8 +274,8 @@ class GripperPlugin(CompletionDelivery):
         target = _integer(args["position"], "position", 0, 1000)
         if self._active:
             raise RuntimeError("gripper is busy")
-        if not self._cfg["path"]:
-            raise RuntimeError("configure a dedicated PGIA serial path first")
+        if not self._configured():
+            raise RuntimeError("configure the shared controller IP and gripper settings first")
         if not self._enabled:
             raise RuntimeError("gripper motion disabled by DOBOT_GRIPPER_MOTION_ENABLED")
         context = None
@@ -254,7 +289,7 @@ class GripperPlugin(CompletionDelivery):
                "cfg": self._cfg, "target": target}
         thread = threading.Thread(target=self._run, args=(job, context), daemon=True, name="pgia-position")
         job["thread"] = thread
-        job["lease"] = self.ownership.acquire("gripper")
+        job["lease"] = self.control.reserve_gripper(self._cfg["endpoint"])
         self._jobs[ticket] = self._active = job
         self._sample = None
         try:
@@ -293,6 +328,8 @@ class GripperPlugin(CompletionDelivery):
                     self._stop_error = None
                 elif result["position_write"] != "not_sent":
                     self._stop_error = result["reason"]
+                    self.ownership.set_gripper_verification(job["lease"], self._device(job["cfg"]))
+                    result["verification_required"] = True
                 if job["cancel"].is_set():
                     result.update(cancel_requested=True, physical_stop_confirmed=False)
                     if status == "completed" or result.get("reason") == "cancelled":
@@ -342,7 +379,11 @@ class GripperPlugin(CompletionDelivery):
             with self._lock:
                 self._check(job)
                 result["unverified_setting"] = key
-                link.write(address, value)
+                try:
+                    link.write(address, value)
+                except PGIAWriteBlocked:
+                    del result["unverified_setting"]
+                    raise
             if link.read(address) != value:
                 raise PGIAError(f"PGIA {key} readback mismatch")
             result["applied"][key] = value
@@ -352,7 +393,11 @@ class GripperPlugin(CompletionDelivery):
         with self._lock:
             self._check(job)
             result["position_write"] = "uncertain"
-            link.write(POSITION, job["target"])
+            try:
+                link.write(POSITION, job["target"])
+            except PGIAWriteBlocked:
+                result["position_write"] = "not_sent"
+                raise
             result["position_write"] = "acknowledged"
         if link.read(POSITION) != job["target"]:
             raise PGIAError("PGIA target readback mismatch")

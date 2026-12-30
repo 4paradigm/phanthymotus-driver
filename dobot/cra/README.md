@@ -1,6 +1,6 @@
 # Dobot CRA joints, joint_move, teach and gripper
 
-基于官方 V4 Python SDK 的 Jetson Docker 驱动，另支持独立串口直连大寰 PGIA-140-80-W。
+基于官方 V4 Python SDK 的 Jetson Docker 驱动，通过越疆控制柜 RS-485 控制大寰 PGIA-140-80-W。
 本版提供四张可见卡片和后台 `model` 资源。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
 
 ## 卡片
@@ -18,12 +18,14 @@
 
 ## 夹爪
 
-仅实现 Jetson 通过 USB 转 RS-485 独占直连夹爪的 Modbus RTU 路径。无需新增服务端口。
-默认不映射串口且禁止运动。启动、保存配置均不访问夹爪，未连接夹爪时原有卡片仍可使用。
-接线、供电、固件、通信方式和方向尚待现场确认。详见[夹爪配置、操作与验收](docs/gripper/README.md)。
+Jetson 复用 TCP 29999 连接，控制柜通过柜体 485A / 485B 作为 Modbus RTU 主站读写夹爪。
+无需 USB 转接器、串口映射或额外服务。升级时删除旧工具配置中的 `path`，重新保存夹爪齿轮。
+默认不访问夹爪。只读核验可单独开启 `DOBOT_GRIPPER_READ_ENABLED=1`，保持运动关闭。
+需核实现场固件支持 `SetSingleHoldReg`。
+供电、接线、通信参数和方向待实测。详见[夹爪配置、操作与验收](docs/gripper/README.md)。
 
 夹爪与关节运动、示教互斥。夹爪中断只取消软件任务，不能保证物理停爪。
-开启 `DOBOT_GRIPPER_MOTION_ENABLED=1` 后，整个 CRA 服务的 MCP 入口只接受本机连接并拒绝浏览器 Origin。
+启用只读或运动（`DOBOT_GRIPPER_MOTION_ENABLED=1`，含读取）时，整个 CRA 服务的 MCP 入口只接受本机连接并拒绝浏览器 Origin。
 
 ## 关节输出
 
@@ -56,8 +58,8 @@ JSON 输出示例（数值为示例）：
 
 ## 卡片介绍
 
-内部 `info` 只返回卡片介绍、参数 schema、配置 schema 和输入输出口定义。
-`joints` 通过输出口持续发布数据，不提供业务 action；joint_move 按需建立 Dashboard 命令连接。
+关节和示教的 `info` 返回卡片介绍、参数 schema、配置 schema 和输入输出口定义。夹爪还返回当前反馈和最近任务结果。
+`joints` 通过输出口持续发布数据。关节运动、示教和夹爪按需共用 Dashboard 命令连接。
 
 ## 固定直角结构
 
@@ -113,10 +115,10 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest tests/test_dobot_*.p
 
 ## PR 验收
 
-1. 可见卡片为 `joints`、`joint_move` 和 `teach`；`model` 保留为后台资源。
+1. 可见卡片为 `joints`、`joint_move`、`teach` 和 `gripper`，`model` 保留为后台资源。
 2. 骨架使用六轴实际角度，默认 30 Hz；JSON 的六个角度字段分别占一行。
 3. systemcontrol 不注册，joint_move 不提供独立使能或上电动作；运动前未使能时自动使能。
-4. 反馈失效时骨架为空、角度为 null；`info` 只返回卡片介绍。
+4. 反馈失效时骨架为空、角度为 null。夹爪反馈不可用时标记为未知。
 5. 本地模拟验证不操作真机，模型与实际机械臂的显示效果由现场验收。
 
 ## 关节运动
@@ -293,6 +295,6 @@ J6 0→+3°→0 的跟随滞后约 92 ms，去滞后后 RMS 误差 0.027°，过
 
 早期版本录制目录中遗留的 `native.csv` 不再使用，delete_trajectory 时一并删除。不自动记录/回放 DO，也不改变工具负载设置。
 
-示教部分仅使用标准库和既有 SDK。夹爪的串口依赖为 pyserial 3.5。
+示教和夹爪通信使用标准库和既有 SDK。
 本地测试覆盖真实回环 TCP 的官方 SDK、1440 字节反馈、MCP HTTP、ACP、录制与 ServoJ 回放/暂停/继续/停止模拟；
 模拟器不代表控制器固件行为。

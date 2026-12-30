@@ -10,14 +10,14 @@ import time
 from common.vendor_runtime import action_schema, tool
 
 if __package__:
-    from .feedback import FeedbackClient, positive_number
+    from .feedback import FeedbackClient, connection_properties, positive_number
     from .model import JOINT_NAMES, model_resource, resolve_model
     from .control import JOINT_LIMITS_DEG, RobotController
     from .completion import MotionCompletion
     from .teaching import Teaching
     from .gripper import GripperPlugin
 else:
-    from feedback import FeedbackClient, positive_number
+    from feedback import FeedbackClient, connection_properties, positive_number
     from model import JOINT_NAMES, model_resource, resolve_model
     from control import JOINT_LIMITS_DEG, RobotController
     from completion import MotionCompletion
@@ -57,15 +57,7 @@ class DobotSensors:
     def get_tools(self):
         definitions = [tool(name, "sensor", description, topic_out=self._topics[name])
                        for name, description in CARD_DESCRIPTIONS.items()]
-        # The removed connection card's shared configuration now lives on joints.
-        definitions[0]["configSchema"] = {
-            "type": "object", "properties": {
-                "controller_ip": {"type": "string", "description": "控制柜 IPv4 地址（LAN2 默认 192.168.200.1）",
-                                  "scope": "shared", "x-sensitive": True},
-                "feedback_port": {"type": "integer", "enum": [30004, 30005, 30006], "default": 30004,
-                                  "description": "反馈端口；30006 自动使用至少 3 秒超时", "scope": "shared"},
-            },
-        }
+        definitions[0]["configSchema"] = {"type": "object", "properties": connection_properties()}
         angle_fields = [f"{joint}_deg" for joint in JOINT_NAMES]
         offset_fields = [f"{joint}_offset_deg" for joint in JOINT_NAMES]
         motion_schema = action_schema({
@@ -205,10 +197,7 @@ class DobotSensors:
                 if action == "stop":
                     if name == "teach":
                         self.teach.shutdown()
-                    # The independent RTU worker never uses the arm command socket.
-                    if self.control.ownership.owner not in (None, "gripper"):
-                        raise RuntimeError("stop the active arm operation before closing the shared command connection")
-                    self.control.close()
+                    self.control.close(require_idle=True)
                 elif action == "start":
                     self.client.start()
                 return {"state": {"start": "ready", "stop": "idle", "config": "configured"}[action]}
@@ -241,4 +230,4 @@ class DobotSensors:
 
 def build_plugins(config, namespace, ros2):
     sensors = DobotSensors(config, namespace, ros2)
-    return [sensors, GripperPlugin(sensors.control.ownership, config)]
+    return [sensors, GripperPlugin(sensors.control, config)]
