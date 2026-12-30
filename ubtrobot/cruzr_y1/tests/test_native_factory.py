@@ -167,36 +167,17 @@ class NativeFactoryTests(unittest.TestCase):
     def ask(self, skills, ident, task):
         return skills.call('skills.start', {'action_id': ident, 'skill': 'Motion', 'instruction': {'actionId': task}})
 
-    def test_lost_outcome_blocks_everything_but_leaving_lead_through(self):
+    def test_lost_outcome_blocks_subsequent_submissions(self):
         for method in ('CreateWorkflow', 'StartWorkflow'):
             with self.subTest(method=method):
                 rpc, replies = self.motion_rpc(**{method: TimeoutError('lost')})
                 skills = NativeSkills(rpc)
                 with self.assertRaises(TimeoutError):
-                    self.ask(skills, 'right', 'lead_through_start_right_arm')
-                self.assertEqual('unknown', skills.jobs['right']['state'])
+                    self.ask(skills, 'one', 'avatar/greetings')
+                self.assertEqual('unknown', skills.jobs['one']['state'])
                 del replies[method]
                 with self.assertRaisesRegex(RuntimeError, 'outcome_unknown'):
-                    self.ask(skills, 'other', 'lead_through_start_left_arm')
-                # The factory must still say that nothing is running.
-                for busy in ({'current': {'state': 'WORKFLOW_STATE_INTERRUPTED'}}, {'stale': {}}):
-                    replies['InFlightWorkflowStatus'] = busy
-                    with self.assertRaisesRegex(RuntimeError, 'factory_workflow_busy'):
-                        self.ask(skills, 'exit-' + next(iter(busy)), 'lead_through_stop_left_arm')
-                del replies['InFlightWorkflowStatus']
-                self.assertEqual('running', self.ask(skills, 'exit', 'lead_through_stop_left_arm')['state'])
-                self.assertEqual('unknown', skills.jobs['right']['state'])
-
-    def test_leaving_lead_through_waits_for_a_submission_in_progress(self):
-        seen = []
-        def start(args):
-            with self.assertRaisesRegex(RuntimeError, 'workflow_active'):
-                self.ask(skills, 'exit', 'lead_through_stop_left_arm')
-            seen.append(args)
-        rpc, _ = self.motion_rpc(StartWorkflow=start)
-        skills = NativeSkills(rpc)
-        self.ask(skills, 'one', 'lead_through_start_left_arm')
-        self.assertEqual(1, len(seen))
+                    self.ask(skills, 'two', 'avatar/greetings')
 
     def test_only_the_schedulers_own_refusal_of_a_start_is_terminal(self):
         for reason, state in (('start_workflow_error', 'failed'), ('transport_error', 'unknown'), (None, 'unknown')):

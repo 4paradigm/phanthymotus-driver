@@ -188,11 +188,25 @@ def arm_motor_sample(message):
             'estop':None, 'fault':None, 'lead_through':None}
 
 
+class ArmSafetySample:
+    """Convert one actuator frame, retaining the previous frame's error ids."""
+
+    def __init__(self):
+        self.previous = set()
+
+    def __call__(self, message):
+        sample = arm_motor_sample(message)
+        previous = self.previous
+        self.previous = set(sample.get('nonzero_error_ids') or [])
+        return {**sample, 'previous_nonzero_error_ids': sorted(previous)}
+
+
 class FactorySensors:
     def __init__(self, url='ws://192.168.1.112:9090'):
         self.url, self.lock, self.readers = url, threading.RLock(), {}
         self.motor_query = threading.Lock()
         self.joint_owners = set()
+        self.arm_reader = None
 
     def arm_diagnostics(self, connect=None):
         """Bounded, dedicated read; never start or stop the shared joints stream."""
@@ -241,13 +255,36 @@ class FactorySensors:
         The robot-level EStopControl remains the emergency-stop authority; the
         arm motors have no separate JointControl status entry. The actuator
         topic adds per-arm emergency-stop mode and fault hints. Its fields have
-        no public enum, so a nonzero status or error code, a retained first-frame
+        no public enum, so a nonzero status or error code, a retained previous-frame
         error, or the documented ERROR control mode is treated as a fault, and
         only the documented EMERGENCY_STOP mode is treated as an arm e-stop.
         A clean read does not by itself prove an e-stop was released; the
         system EStopControl source does that.
+
+        The actuator state is read through one persistent subscription and a
+        timestamped snapshot. Estop polling and the teach safety monitor can
+        read it concurrently without opening a new WebSocket or taking the
+        motor-diagnostics lock on every call.
         """
-        sample = self.arm_diagnostics()
+        with self.lock:
+            if self.arm_reader is None:
+                self.arm_reader = Subscription(
+                    self.url,
+                    [(ARM_STATE_TOPIC, 'mc_state_msgs/ActuatorState')],
+                    ArmSafetySample(),
+                    throttle_ms=50,
+                ).start()
+            reader = self.arm_reader
+        sample = None
+        deadline = time.monotonic() + FACTORY_MAX_AGE_S
+        while sample is None:
+            try:
+                sample = reader.snapshot()
+            except RuntimeError as exc:
+                if (not str(exc).startswith('factory_source_loading')
+                        or time.monotonic() >= deadline):
+                    raise
+                time.sleep(.02)
         motors = sample.get('motors') if isinstance(sample, dict) else None
         if not isinstance(motors, list) or len(motors) != 14:
             raise RuntimeError('arm_motor_coverage_invalid')
@@ -311,6 +348,9 @@ class FactorySensors:
     def close(self):
         with self.lock:
             readers, self.readers = list(self.readers.values()), {}
+            arm_reader, self.arm_reader = self.arm_reader, None
             self.joint_owners.clear()
         for reader in readers:
             reader.close()
+        if arm_reader is not None:
+            arm_reader.close()

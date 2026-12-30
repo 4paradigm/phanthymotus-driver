@@ -67,7 +67,9 @@ class MotorTests(unittest.TestCase):
         sensors = FactorySensors()
         sample = arm_motor_sample(self.frame())
         sample['previous_nonzero_error_ids'] = []
-        sensors.arm_diagnostics = Mock(return_value=sample)
+        reader = Mock()
+        reader.snapshot.return_value = sample
+        sensors.arm_reader = reader
         clean = sensors.arm_safety()
         self.assertEqual({'left_arm': {'available': True, 'estop': False, 'fault': False},
                           'right_arm': {'available': True, 'estop': False, 'fault': False}}, clean)
@@ -76,7 +78,7 @@ class MotorTests(unittest.TestCase):
             value = arm_motor_sample(self.frame())
             value['previous_nonzero_error_ids'] = []
             next(m for m in value['motors'] if m['name'] == name).update(fields)
-            sensors.arm_diagnostics.return_value = value
+            reader.snapshot.return_value = value
             return sensors.arm_safety()
 
         stopped = changed('L_shoulder_pitch_motor', control_mode=4)
@@ -90,8 +92,34 @@ class MotorTests(unittest.TestCase):
         self.assertTrue(errored['right_arm']['fault'])
         value = arm_motor_sample(self.frame())
         value['previous_nonzero_error_ids'] = [1]
-        sensors.arm_diagnostics.return_value = value
+        reader.snapshot.return_value = value
         self.assertTrue(sensors.arm_safety()['left_arm']['fault'])
+
+    def test_arm_safety_reads_one_shared_subscription(self):
+        with patch('factory_ros.Subscription') as subscription:
+            reader = subscription.return_value.start.return_value
+            sample = arm_motor_sample(self.frame())
+            sample['previous_nonzero_error_ids'] = []
+            reader.snapshot.return_value = sample
+            sensors = FactorySensors()
+            sensors.arm_diagnostics = Mock(side_effect=AssertionError('per-call read'))
+            self.assertFalse(sensors.arm_safety()['left_arm']['fault'])
+            self.assertFalse(sensors.arm_safety()['right_arm']['fault'])
+            subscription.assert_called_once()
+            self.assertEqual([(ARM_STATE_TOPIC, 'mc_state_msgs/ActuatorState')],
+                             subscription.call_args.args[1])
+            self.assertEqual(50, subscription.call_args.kwargs['throttle_ms'])
+
+    def test_arm_safety_waits_for_the_loading_snapshot(self):
+        sensors = FactorySensors()
+        sample = arm_motor_sample(self.frame())
+        sample['previous_nonzero_error_ids'] = []
+        reader = Mock()
+        reader.snapshot.side_effect = [RuntimeError('factory_source_loading: waiting'), sample]
+        sensors.arm_reader = reader
+        result = sensors.arm_safety()
+        self.assertTrue(result['left_arm']['available'])
+        self.assertEqual(2, reader.snapshot.call_count)
 
 
 class JointOwnerTests(unittest.TestCase):

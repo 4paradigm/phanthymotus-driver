@@ -121,6 +121,23 @@ retried power-off and reported that the self-check passed.
 The bridge failure is a factory-side service crash; it is recorded here
 because it affected the test result, not as a teach-card fix.
 
+## Changes after the tested image
+
+The robot runs above used `release.261229.47697db`. Later commits on this
+branch:
+
+- `639928fa` removed the unsupported factory mode from the teach card
+  interface.
+- `1d28133a` removed the dead factory playback and internal lead-through
+  paths, removed a playback-runner no-op, and updated tests and documentation.
+- The current branch also changes arm-safety polling to one persistent
+  actuator-state subscription and removes the now-unused lead-through exit
+  exemption from the workflow gate.
+
+The board follow/play/home runners themselves were not changed after
+`47697db`. A rebuilt head image still needs at least one follow + play + home
+cycle before the card is enabled.
+
 ## Factory lead-through attempt
 
 The card previously offered `mode=lead_through`. An attempt to start the
@@ -150,9 +167,9 @@ driver; the factory lead-through code was then removed from the teach card.
 - The teach path writes the vendor command buffer directly and bypasses the
   factory planner. The next factory workflow can see a stale planner state.
 - The safety-monitor test was added for a slow `check_safety()` read: the
-  recorder must end `incomplete` rather than continue. The real-robot
-  timing budget still needs measurement, including overlap with the estop
-  card.
+  recorder must end `incomplete` rather than continue. The shared arm-safety
+  subscription removes the previous per-poll WebSocket/lock overlap with the
+  estop card; the real-robot timing budget still needs measurement.
 - The card remains default-off in the image and is absent from
   `driver.yaml`; enabling it requires both the config flag and the manifest
   entry.

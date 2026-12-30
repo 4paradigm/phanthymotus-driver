@@ -94,7 +94,8 @@ class AdapterTests(unittest.TestCase):
             rpc.call.side_effect = call
             factory = Mock()
             if failure:
-                factory.arm_safety.side_effect = RuntimeError('arm_feedback_unavailable')
+                factory.arm_safety.side_effect = RuntimeError(
+                    failure if isinstance(failure, str) else 'arm_feedback_unavailable')
             else:
                 factory.arm_safety.return_value = normal if arms is None else arms
             return NativeBackend(Mock(), rpc, factory).call('estop.latest', {})
@@ -127,6 +128,11 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNone(missing['estop'])
         self.assertIn('left_arm', missing['unknown_sources'])
         self.assertIn('right_arm', missing['unknown_sources'])
+
+        busy = run(failure='motor_query_busy')
+        self.assertFalse(busy['coverage_complete'])
+        self.assertIsNone(busy['estop'])
+        self.assertIn('left_arm', busy['unknown_sources'])
 
     def test_changing_odom_without_timestamp_is_not_suppressed(self):
         worker = MappingWorker({"chassis.odometry": {

@@ -11,8 +11,6 @@ TERMINAL = ('succeeded', 'failed', 'stopped')
 # WorkflowState in protocol/firmware-0.10.json. An interrupted workflow waits to
 # be restored, so it has not ended.
 STATES = TERMINAL + ('pending', 'running', 'pausing', 'paused', 'restoring', 'resuming', 'stopping', 'interrupted')
-# The tasks that make an arm hold itself again after it was led by hand.
-LEAD_THROUGH_EXITS = ('lead_through_stop_left_arm', 'lead_through_stop_right_arm')
 
 
 class NativeSkills:
@@ -57,13 +55,9 @@ class NativeSkills:
             with self.lock:
                 if ident in self.jobs:
                     raise ValueError('invalid_or_duplicate_action_id')
-                # An arm must not be left giving way because the outcome of some
-                # other task was lost. Its exit only waits for a submission in
-                # progress; assert_factory_idle below still has to find the
-                # factory scheduler empty. Everything else stays gated.
-                leaving = kind == 'Motion' and instruction.get('actionId') in LEAD_THROUGH_EXITS
-                if any(j['state'] == 'starting' if leaving else j['state'] not in TERMINAL
-                       for j in self.jobs.values()):
+                # An unknown start outcome keeps motion gated until the driver
+                # container is restarted.
+                if any(j['state'] not in TERMINAL for j in self.jobs.values()):
                     raise RuntimeError(
                         'workflow_active_or_outcome_unknown; an unknown start outcome keeps'
                         ' motion gated until the driver container is restarted')
