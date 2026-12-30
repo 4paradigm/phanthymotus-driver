@@ -133,6 +133,7 @@ class RobotReader:
         self.gripper_pending = {}
         self._pose_servo = None
         self._pose_feedback_leases = set()
+        self._teach_feedback_leases = {}
         self._joint_poll_wake = None  # Create on the reader's running loop.
 
     @contextmanager
@@ -153,9 +154,28 @@ class RobotReader:
             if self._joint_poll_wake is not None:
                 self._joint_poll_wake.set()
 
+    @contextmanager
+    def teach_feedback(self, interval_seconds=POSE_JOINT_POLL_SECONDS):
+        """Read-only temporary polling cadence lease for teach recording and playback."""
+        lease = object()
+        self._teach_feedback_leases[lease] = float(interval_seconds)
+        if self._joint_poll_wake is not None:
+            self._joint_poll_wake.set()
+        try:
+            yield
+        finally:
+            self._teach_feedback_leases.pop(lease, None)
+            if self._joint_poll_wake is not None:
+                self._joint_poll_wake.set()
+
     def joint_poll_interval(self):
         normal = self.settings['poll_interval_seconds']
-        return min(normal, POSE_JOINT_POLL_SECONDS) if self._pose_feedback_leases else normal
+        candidates = [normal]
+        if self._pose_feedback_leases:
+            candidates.append(POSE_JOINT_POLL_SECONDS)
+        if self._teach_feedback_leases:
+            candidates.extend(self._teach_feedback_leases.values())
+        return min(candidates)
 
     async def _wait_for_joint_poll(self, started):
         if self._joint_poll_wake is None:
