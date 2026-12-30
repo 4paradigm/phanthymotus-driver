@@ -1,5 +1,5 @@
 # ROS Humble image, Python 3.10, manylinux arm64 and amd64.
-# Only yaml.safe_load is needed by vendor_runtime. Use base python3-yaml (import checked at build).
+# Only yaml.safe_load is needed by vendor_runtime. Build checks system PyYAML version and boolean parsing.
 # Verify Digest streaming, per-device TLS and SNI before upgrading.
 --require-hashes
 --only-binary=:all:

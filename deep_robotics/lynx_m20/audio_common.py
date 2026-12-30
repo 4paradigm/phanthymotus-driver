@@ -11,10 +11,10 @@ from uuid import uuid4
 from common.snapshot_archive import CompletionGate, acp_notify
 
 FORMAT = "audio/pcm-16k"
-MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
 FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
 WIRE_BYTES = FRAME_BYTES // 4
 SYNC_WAIT = 1.5
+ACTIVE = ("starting", "running", "reconnecting")
 
 
 class AudioConfigError(ValueError):
@@ -30,35 +30,30 @@ def public_error(exc):
     return str(exc) if isinstance(exc, (AudioConfigError, AudioDeviceError)) else type(exc).__name__
 
 
-def _audio_options(section, prefix, *keys):
-    # Keep opt-in independent of other optional payloads. Only override the
-    # allowed fields, never a credential path, TLS policy or volume limit.
-    if not isinstance(section, dict):
-        return None
-    options = dict(section)
-    for key in keys:
-        value = os.environ.get(f"M20_{prefix.upper()}_{key.upper()}")
-        if value is None:
-            continue
-        value = value.strip()
-        if key in ("exclusive", "enabled"):
-            options[key] = value.lower() == "true"  # A blank permission always disables.
-        elif value:
-            options[key] = value
-    return options
+def _permission(section, prefix, key):
+    value = os.getenv(f"M20_{prefix.upper()}_{key.upper()}")
+    return section.get(key) is True if value is None else value.strip().lower() == "true"
 
 
 def card_enabled(config, name):
-    cfg = _audio_options(config.get(name, {}), name, "enabled")
-    return bool(cfg) and cfg.get("enabled") is True
+    section = config.get(name, {})
+    return isinstance(section, dict) and _permission(section, name, "enabled")
 
 
 def device_config(config):
     audio = config.get("audio")
     if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
         return None
-    return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host",
-                          "tls_server_name", "baseline_sha256")
+    section = audio.get("hikvision")
+    if not isinstance(section, dict):
+        return None
+    options = dict(section, exclusive=_permission(section, "audio", "exclusive"))
+    # A blank permission disables access. Blank addresses and hashes inherit config.
+    for key in ("host", "tls_server_name", "baseline_sha256"):
+        value = os.getenv(f"M20_AUDIO_{key.upper()}", "").strip()
+        if value:
+            options[key] = value
+    return options
 
 
 def device_host(cfg):
@@ -112,11 +107,7 @@ class AudioActionId(str):
 class AudioActions:
     """Keep fast transitions synchronous. Hand slow device operations to Core ACP."""
 
-    PREFIX = ""
-
     def __init__(self, audio, direction):
-        if not self.PREFIX:
-            raise TypeError("audio card requires a tool prefix")
         self.audio = audio
         self.error = None
         self.config_error = None if audio is not None else "audio transport unavailable; check Driver dependencies"
@@ -127,9 +118,14 @@ class AudioActions:
         self._gate = CompletionGate()
         self._last_completion = None
 
-    def _shutdown(self):
+    def stop(self):
+        # Driver shutdown cancels both directions. MCP stop cancels just this card.
         if self.audio is not None:
             self.audio.shutdown()
+        if self.config_error:
+            return {"state": "idle"}
+        with self.lock:
+            return self._stop()
 
     def start(self):
         # Re-enable admission only. No device operation until explicit start.
@@ -144,6 +140,7 @@ class AudioActions:
         if self.config_error:
             # This card cannot have acquired a stream. Keep info diagnostic.
             return {"state": "idle"} if action == "stop" else {"state": "error", "error": self.config_error}
+        cancel = self._start_cancel
         with self._start_intent_lock:
             if action in ("info", self.PREFIX) or (action == "stop" and "stop" in self._pending):
                 result = self._info()
@@ -158,14 +155,13 @@ class AudioActions:
                 return {"state": "error", "error": "audio transition in progress"}
             if action == "start":
                 # The handler may already hold the bundle when stop_all runs.
-                self._start_cancel.clear()
+                cancel.clear()
                 if self.audio.driver_stopped.is_set():
                     return {"state": "error", "error": "Driver is stopping"}
             else:
-                self._start_cancel.set()
+                cancel.set()
                 if "start" not in self._pending:
                     self.audio.request_cleanup_retry()
-            cancel = self._start_cancel
             self._pending.add(action)
 
         done = threading.Event()
@@ -182,7 +178,7 @@ class AudioActions:
                     error = _callback_error()
                 with self.lock:
                     if action == "stop":
-                        result.update(self.stop(cancel_pending=False))
+                        result.update(self._stop())
                     elif cancel.is_set():
                         result.update(self._info())
                     elif error:

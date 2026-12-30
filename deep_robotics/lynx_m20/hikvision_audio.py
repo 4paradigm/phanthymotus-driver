@@ -1,7 +1,4 @@
-"""Opt-in HIKMICRO full-duplex transport.
-
-One session per device/channel. Construction does no I/O.
-"""
+"""HIKMICRO channel 1 transport. Construction does no I/O."""
 
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
@@ -95,7 +92,7 @@ def _fields(root):
 
 
 def _matches_profile(root, expected):
-    return _name(root) == "TwoWayAudioChannel" and expected.items() <= _fields(root).items()
+    return _name(root) == "TwoWayAudioChannel" and len(root) == len(expected) and _fields(root) == expected
 
 
 def mode_fields(original, capabilities, key, mode):
@@ -111,8 +108,7 @@ class HikvisionTransport:
         self.config = dict(config)
         self.profiles = dict(profiles)
         self.original = None
-        self._profile_unchanged = False
-        self._restore_written = False
+        self._temporary = None
         self.control = None
         self.opened = False
         self.cleanup_failures = []
@@ -185,7 +181,7 @@ class HikvisionTransport:
             check_cancelled()
             raw, root = self._xml("GET", CHANNEL)
             original = _fields(root)
-            if (_name(root) != "TwoWayAudioChannel" or original.get("enabled") != "false"
+            if (not _matches_profile(root, original) or original.get("enabled") != "false"
                     or original.get("audioCompressionType") != "G.711ulaw"):
                 raise AudioConfigError("unexpected audio configuration or busy channel")
             # A crash can leave the temporary profile on an idle channel.
@@ -193,7 +189,7 @@ class HikvisionTransport:
             modes = original.get("audioInputType"), original.get("audioOutputType")
             if "baseline_sha256" in self.config:
                 digest = hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
-                if not all(modes) or len(original) != len(root) or digest != self.config["baseline_sha256"]:
+                if not all(modes) or digest != self.config["baseline_sha256"]:
                     raise AudioConfigError("approved channel baseline mismatch")
             elif modes != ("LineIn", "LineOut"):
                 raise AudioConfigError("unconfirmed channel baseline; check previous session")
@@ -201,13 +197,11 @@ class HikvisionTransport:
             _, caps = self._xml("GET", CHANNEL + "/capabilities")
             # Prepare only registered directions, once, before either stream.
             capabilities = {_name(n): n.attrib for n in caps.iter()}
-            target = {}
-            for profile in self.profiles.values():
-                target.update(profile(original, capabilities))
+            target = {k: v for profile in self.profiles.values() for k, v in profile(original, capabilities).items()}
             check_cancelled()
             self.original = raw
-            self._profile_unchanged = target.items() <= original.items()
-            if not self._profile_unchanged:
+            self._temporary = None if target.items() <= original.items() else original | target
+            if self._temporary is not None:
                 if root.tag.startswith("{"):
                     # Keep the camera's default namespace local to this outgoing XML.
                     ns = root.tag.split("}", 1)[0] + "}"
@@ -220,7 +214,7 @@ class HikvisionTransport:
                 self._xml("PUT", CHANNEL, ET.tostring(root, encoding="utf-8", xml_declaration=True))
                 check_cancelled()
                 _, check = self._xml("GET", CHANNEL)
-                if not _matches_profile(check, original | target):
+                if not _matches_profile(check, self._temporary):
                     raise AudioDeviceError("temporary audio configuration readback mismatch")
             check_cancelled()
             # The device may apply the open even if its response is lost.
@@ -236,15 +230,27 @@ class HikvisionTransport:
                                        "rollback unconfirmed") from cleanup_error
             raise
 
+    def _restore(self):
+        # A PUT may have succeeded despite a lost response. Never overwrite a
+        # profile we do not own, including on rollback of a failed open.
+        expected = _fields(ET.fromstring(self.original))
+        _, current = self._xml("GET", CHANNEL, timeout=CLEANUP_TIMEOUT)
+        if _matches_profile(current, expected):
+            return
+        if self._temporary is None or not _matches_profile(current, self._temporary):
+            raise AudioDeviceError("unexpected profile during audio restore")
+        self._xml("PUT", CHANNEL, self.original, timeout=CLEANUP_TIMEOUT)
+        _, current = self._xml("GET", CHANNEL, timeout=CLEANUP_TIMEOUT)
+        if not _matches_profile(current, expected):
+            raise AudioDeviceError("audio configuration restoration not verified")
+
     def close(self):
-        """Do not discard the original configuration unless readback confirms it."""
+        """Retain the snapshot until both close and independent readback succeed."""
         if self.control is None:
             if not self.opened and self.original is None:
-                self.cleanup_failures = []
                 return
             self.control = self.session()
         failures = []
-        changed = self.opened or self.original is not None
         if self.opened:
             try:
                 self._xml("PUT", CHANNEL + "/close", b"", timeout=CLEANUP_TIMEOUT)
@@ -253,15 +259,7 @@ class HikvisionTransport:
                 failures.append("close")
         if self.original is not None:
             try:
-                # A lost readback must not replay an acknowledged profile write.
-                if not self._profile_unchanged and not self._restore_written:
-                    self._xml("PUT", CHANNEL, self.original, timeout=CLEANUP_TIMEOUT)
-                    self._restore_written = True
-                _, current = self._xml("GET", CHANNEL, timeout=CLEANUP_TIMEOUT)
-                self._restore_written = False
-                if not _matches_profile(current, _fields(ET.fromstring(self.original))):
-                    raise AudioDeviceError("audio configuration restoration not verified")
-                self.original = None
+                self._restore()
             except Exception:
                 failures.append("restore")
         self.cleanup_failures = failures
@@ -271,5 +269,6 @@ class HikvisionTransport:
         if failures:
             print("[m20-audio] unconfirmed operations: " + ", ".join(failures), flush=True)
             raise AudioDeviceError("audio cleanup unconfirmed: " + ", ".join(failures))
-        if changed:
+        if self.original is not None:
+            self.original = self._temporary = None
             print("[m20-audio] channel 1 released, original profile verified", flush=True)
