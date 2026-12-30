@@ -21,9 +21,8 @@ MAX_QUEUE_AGE = MAX_QUEUE_FRAMES * 0.02  # One queue of 20 ms frames.
 
 def playback_profile(settings):
     volume = settings.get("speaker_volume", 50)
-    value = os.environ.get("M20_AUDIO_SPEAKER_VOLUME")
-    if value is not None:
-        value = value.strip()
+    value = os.environ.get("M20_AUDIO_SPEAKER_VOLUME", "").strip()
+    if value:
         volume = int(value) if value.isascii() and value.isdecimal() and len(value) <= 2 else None
     if type(volume) is not int or not 0 <= volume <= 70:
         raise AudioConfigError("speaker_volume (M20_AUDIO_SPEAKER_VOLUME) must be an integer from 0 to 70")

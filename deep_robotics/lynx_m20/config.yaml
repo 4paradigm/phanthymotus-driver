@@ -43,7 +43,8 @@ topics:
 audio:
   backend: "hikvision"
   hikvision:
-    # Device identity alone never enables a card or grants exclusive access.
+    # Keep disabled until acceptance/hikvision-audio.md is signed off for this image.
+    # Only an approved supervised trial may enable audio before sign-off.
     host: null
     scheme: "https"
     # Set the approved device identity via M20_AUDIO_TLS_SERVER_NAME.

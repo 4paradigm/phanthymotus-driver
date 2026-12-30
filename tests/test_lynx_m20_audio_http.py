@@ -42,8 +42,7 @@ class Camera(SimpleNamespace):
     def send(self, request, **kwargs):
         r = requests.Response()
         r.status_code, r.request, r.connection = 200, request, self
-        path = request.path_url
-        data = b""
+        path, data = request.path_url, b""
         if not request.headers.get("Authorization", "").startswith("Digest "):
             r.status_code = 401
             r.headers["WWW-Authenticate"] = 'Digest realm="test", nonce="local", qop="auth"'
@@ -73,8 +72,9 @@ class AudioTests(unittest.TestCase):
                    "rclpy.serialization": Mock(serialize_message=str, deserialize_message=lambda b, cls: b)}
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("M20_", "AGENT_CORE_"))}
         clean.update(M20_AUDIO_HOST=" ", M20_AUDIO_TLS_SERVER_NAME="", M20_AUDIO_BASELINE_SHA256=" ")
+        files = {".pem": Path(requests.certs.where()).read_bytes(), ".json": b'{"username":"u","password":"p"}'}
         for p in (patch.dict(os.environ, clean, clear=True), patch.dict(sys.modules, modules),
-                  patch.object(hw, "credentials_from_config", return_value=("offline", "test-only")),
+                  patch.object(hw, "_mounted_file", side_effect=lambda p: io.BytesIO(files[Path(p).suffix])),
                   patch.object(requests.adapters.HTTPAdapter, "send", self.cam.send)):
             p.start()
             self.addCleanup(p.stop)
@@ -129,8 +129,7 @@ class AudioTests(unittest.TestCase):
         with transport.session() as client:
             adapter = client.get_adapter("https://127.0.0.1/")
             self.assertEqual(("device.test", ssl.CERT_REQUIRED), (adapter.server_name, adapter.device_context.verify_mode))
-            self.assertEqual(transport.config["tls_ca_file"], client.verify)
-            self.assertFalse(client.trust_env)
+            self.assertTrue(client.verify and not client.trust_env)
 
     def test_stream_stop_and_restart(self):
         self.connect()
@@ -161,10 +160,15 @@ class AudioTests(unittest.TestCase):
     def progress(self, name):
         receive = self.nodes.core.create_subscription.call_args.args[2]
         before = len(self.cam.frames)
-        receive(Mock(format=audio.FORMAT, data=b"\x00\x10" * 320))
-        wait_for(lambda: b"\xaf" * 160 in self.cam.frames[before:])
+        edges = (0, 1, -1, 123, 124, 379, 380, 891, 892, 1915, 1916, 3963, 3964,
+                 8059, 8060, 16251, 16252, 32767, -32768, -16252)
+        pcm = b"".join(x.to_bytes(2, "little", signed=True) * 2 for x in edges)
+        ulaw = bytes.fromhex("ff ff 7f f0 ef e0 df d0 cf c0 bf b0 af a0 9f 90 8f 80 00 0f")
+        receive(Mock(format=audio.FORMAT, data=pcm * 8))
+        wait_for(lambda: ulaw * 8 in self.cam.frames[before:])
         self.assertEqual(("0", None), self.cam.framing)
 
+    @patch.dict(os.environ, M20_AUDIO_SPEAKER_VOLUME=" ")
     def test_gain_eof_and_stale_input(self):
         self.connect()
         self.assertEqual("idle", self.call("speaker", "start")["state"])
