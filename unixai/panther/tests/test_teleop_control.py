@@ -1582,6 +1582,9 @@ class TestPantherTeleopControl(unittest.TestCase):
         dev = PantherDevice.__new__(PantherDevice)
         dev._arm_lock = threading.RLock()
         dev._arm_active = None
+        dev._lift_active = None
+        dev._gripper_pending = {}
+        dev._get = mock.Mock(return_value=(None, None))
         dev._teleop_active = False
         dev._teleop_grippers_owned = False
         dev._joint_limits = _default_live_limits()
@@ -1601,6 +1604,7 @@ class TestPantherTeleopControl(unittest.TestCase):
         dev.teleop_release()
         dev.teleop_prepare(live=True, enable_gripper=False)
         self.assertEqual(dev.gripper({"action": "close", "side": "right"})["state"], "commanded")
+        self.assertIn("right", dev._gripper_pending)
         dev.teleop_set_gripper_enabled(True)
         dev._publish_gripper_position.reset_mock()
         for action in ("set", "open", "close"):
@@ -1732,6 +1736,7 @@ class TestPantherTeleopControl(unittest.TestCase):
         dev = PantherDevice.__new__(PantherDevice)
         dev._arm_lock = threading.Lock()
         dev._arm_active = None
+        dev._lift_active = None
         dev._teleop_active = False
         dev._joint_limits = _default_live_limits()
         dev._model_joint_limits = _default_live_limits()

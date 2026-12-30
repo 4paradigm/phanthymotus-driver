@@ -213,6 +213,40 @@ This follow-up adds no Docker packages, mounts or card declarations.
 - Production image has not been rebuilt or deployed; Dockerfile includes the
   added message services and Nav2/TF runtime dependencies for the next build.
 
+## Lift and collision observations
+
+- **Machine:** Beijing 3F UniX AI Panther Pro (`10.100.129.74`). Times below are UTC+8.
+- **Scope:** PR #816. These observations span multiple test builds. Canvas
+  `commanded` records publication; measured heights come from joint feedback.
+
+| Date and time | Source | Observation |
+| --- | --- | --- |
+| 2026-12-16 16:00:25 | Canvas | The driver accepted a 0.64 m lift target. |
+| 2026-12-16 16:01:00 | Canvas | A lift request returned `gripper feedback not settled (right); wait before lifting`. |
+| 2026-12-16 18:25:50 | ROS snapshot and offline replay | Lift 0.620 m; left/right gripper readings 0.926/0.034; left arm la3/la5 approximately −90°/+90°. The model reported left finger/base overlap of 6.0 mm (lf03) and 9.9 mm (lf13), with no floor violation. These are box overlaps, not measured penetration. |
+| 2026-12-18 13:26:08 | Driver log inspection and ROS feedback | After the operator requested 0.72 m from 0.62 m, the lift still reported 0.62 m and zero velocity. The controller parameters read 0.10 m minimum and 0.65 m maximum. |
+
+### Threshold basis and operator observations
+
+- **Lift settling:** A six-second `/lifting_controller/joint_states` capture
+  contained 316 readings at 0.600 m and 279 at 0.601 m, all with zero reported
+  speed. The operator confirmed a 0.5 mm margin above the 1 mm resting span.
+  The driver uses a 1.5 mm span over 0.5 s. The operator observed startup within
+  3 s; this determines when settling can start if no motion has been seen.
+- **Grippers:** The driver uses a 0.5 s settling window, a position tolerance
+  of 0.002 and a velocity tolerance of 0.005 in normalized controller units.
+  These are configured thresholds. In a seven-second capture, 379 of 699 left
+  and 334 of 698 right readings were out of range (`-32.767`).
+- **Travel and floor:** The operator confirmed that the machine reached 0.10 m
+  in a separate motion test and verified the `base_link` floor reference of
+  z = 0.0 m after ground contact with the earlier −0.047 m estimate. The 5 mm
+  link-pair clearance is a separate configured margin. The low-height run and
+  floor check have no recorded exact timestamp or image tag.
+- **Deployment:** The `1813bab0-step50mm-min100mm` local patch and later
+  `release.261222.6ccc863` were checked for a 0.10–0.65 m command range,
+  50 mm maximum sample spacing and MCP registration. These deployment checks
+  did not command motion.
+
 ## Head gestures and shared head arbitration — 2026-12-21
 
 - **Machine**: Beijing 3F UniX AI Panther Pro (`10.100.129.74`).
