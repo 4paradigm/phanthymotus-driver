@@ -46,9 +46,13 @@ def rig(tmp_path, monkeypatch):
         "topics": {"nav_cmd": "/NAV_CMD"},
     }
     n._motion_condition = threading.Condition()
+    n.chassis_command_lock = threading.Lock()
+    n.sleep_state_known = True
+    n.sleep_interlock = False
     n._motion_shutdown = False
     n._motion_command = None
     n._publish_nav_cmd = Mock()
+    n.publish_motion_event = Mock()
     n.lock = threading.Lock()
     n.native = device.BasicServerClient({})
     basic = dict(ControlUsageMode=1, ControlDirection=0, HES=0)
@@ -141,3 +145,14 @@ def test_missing_direction(rig):
     with pytest.raises(ValueError):
         c.dispatch("play", dict(name="test", dry_run=False, confirm=True))
     c.nodes._publish_nav_cmd.assert_not_called()
+
+
+def test_hibernation_blocks_live_teach_admission(rig):
+    c, _, _ = rig
+    n = c.nodes
+    n.sleep_interlock = True
+    n.refresh_sleep_interlock = Mock(return_value=False)
+    with pytest.raises(RuntimeError, match="sleep_not_cleared"):
+        c.dispatch("play", dict(name="test", dry_run=False, confirm=True))
+    assert n._motion_command is None
+    n._publish_nav_cmd.assert_not_called()

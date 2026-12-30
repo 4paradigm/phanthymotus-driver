@@ -124,7 +124,7 @@ class BaseTeach:
         with n.native._state_lock:
             items = n.native.latest["1002:6"]["PatrolDevice"]["Items"]
             basic = items.get("BasicStatus", items)
-            age = now - n.native.basic_received
+            age = now - n.native._received_at.get("1002:6", float("-inf"))
         if now - min(received, mt) > 0.25 or age > 1.5:
             raise ValueError("stale_feedback")
         data = motion["data"]
