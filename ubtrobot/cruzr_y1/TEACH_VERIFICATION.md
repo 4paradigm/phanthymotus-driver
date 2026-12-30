@@ -1,8 +1,8 @@
 # Teach card real-machine verification
 
-Test date: 2026-12-29  
+Test dates: 2026-12-29 (`47697db`), 2026-12-30 (`b7dbe32`)
 Robot: Cruzr Y1  
-Driver image: `release.261229.47697db` (teach default-off)  
+Driver images: `release.261229.47697db`, `release.261230.b7dbe32` (teach default-off)
 Runtime for these tests: teach explicitly re-enabled in `/work/config.yaml` and `/work/driver.yaml`  
 Motion path: board-side follow / playback / home (`/dev/shm/shm_buffer_mc_*_arm_joint_command`)
 
@@ -19,6 +19,7 @@ Verified on the robot:
 - board-side `home`, including `already_home` skipping
 - parked-chassis safety gate
 - power-off self-check while the teach card is enabled
+- head-image follow, playback, and home with held-arm reporting
 
 Not verified:
 
@@ -38,11 +39,36 @@ noted.
 | `card-left-fullrange-1` | left | 4339 | 216.904 s | 20 Hz | `stopped_by_user` |
 | `card-right-follow-1` | right | 1385 | 69.204 s | 20 Hz | `stopped_by_user` |
 | `card-both-follow-1` | both | 1257 | 62.803 s | 20 Hz | `stopped_by_user` |
+| `head-left-follow-1` | left | 1779 | 88.905 s | 20 Hz | `stopped_by_user` |
 | `card-left-homefix-2` | left | 46 | 2.252 s | 19.98 Hz | incomplete: `torque_prediction_stale` |
 | `1` | left | 2028 | 101.352 s | 20 Hz | incomplete: `card_stopped` |
 
 The two incomplete records are retained as negative evidence; they were not
 used for playback.
+
+## Head image verification (2026-12-30)
+
+Image `release.261230.b7dbe32` was deployed with teach default-off and the
+runtime was then explicitly enabled. The `/work` hashes for `teach.py`,
+`board_play.py`, `factory_ros.py` and `native_skills.py` matched branch head
+`c1219b5f`.
+
+- `card-both-follow-1` playback at `1x`: completed, 73.178 s, result
+  `played`. During playback `info` reported
+  `held = {'left': 'playing', 'right': 'playing'}`; after it finished
+  `held = {}`. The following `home` reported left `0.0°`, right `0.001°`.
+- `head-left-follow-1`: recorded 1779 points over 88.905 s at 20 Hz,
+  `max_gap_ms=83`, `stopped_by_user`. Inspect returned `state=completed` and
+  the file passed the normal checks. The follow session ran with the estop
+  card polling; no `motor_query_busy`, `safety_monitor`,
+  `safety_feedback_expired` or `estop_or_fault` error appeared in the driver
+  log. `home` returned left `0.004°`, right `0.0°`.
+- `head-left-follow-1` playback at `1x`: completed, 103.052 s, result
+  `played`. During playback `held = {'left': 'playing'}`; after it finished
+  `held = {}`. The following `home` returned left `0.002°`, right `0.0°`.
+
+The card was left test-enabled after the run; the image itself remains
+default-off.
 
 ## Follow and home
 
@@ -123,7 +149,7 @@ because it affected the test result, not as a teach-card fix.
 
 ## Changes after the tested image
 
-The robot runs above used `release.261229.47697db`. Later commits on this
+The 2026-12-29 runs used `release.261229.47697db`. Later commits on this
 branch:
 
 - `639928fa` removed the unsupported factory mode from the teach card
@@ -135,8 +161,8 @@ branch:
   exemption from the workflow gate.
 
 The board follow/play/home runners themselves were not changed after
-`47697db`. A rebuilt head image still needs at least one follow + play + home
-cycle before the card is enabled.
+`47697db`. The 2026-12-30 run above repeated those paths at the current head
+code (`b7dbe32` image).
 
 ## Factory lead-through attempt
 
