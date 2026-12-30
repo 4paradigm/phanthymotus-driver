@@ -70,7 +70,9 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 验证状态
 
-音频默认关闭。2026-12-30 在 M20 Pro 做过单卡验收。[扬声器 `release.261230.ff0df0b`](https://github.com/4paradigm/phanthymotus-driver/pull/929#issuecomment-8206266123) 两次上传均以 HTTP 200 结束，首次写入 64 帧，最长排队 90 ms，现场确认低音量双提示音正常，重启后无旧帧。每次停止都独立核对过通道 1 的 8 项原配置，均已恢复。证据仅对应记录中的镜像。部署其他版本前核对该版本的验收记录。
+音频默认关闭。当前提交的实测数据以 PR 里与该提交对应的官方 ARM64 镜像、现场回执和恢复读数为准。[扬声器 #929](https://github.com/4paradigm/phanthymotus-driver/pull/929) 核对写入帧数、现场听感、末次 HTTP 应答、停止后缓冲和音量回读。
+
+**此前版本的验收记录（2026-12-30）**  [`release.261230.b3ac2d6`](https://github.com/4paradigm/phanthymotus-driver/pull/929#issuecomment-8206971018) 连续写入 175 帧，现场确认两声提示正常，静默重启无旧帧，两轮 HTTP 200。播放队列最长等待 163 ms，限值 800 ms。独立的 DDS 进程队列只允许 200 ms，负载高时应另查 `bridge_queue_dropped`，不能用播放排队时间推算 DDS 余量。每轮停止后均独立核对通道 1 的 8 个原始字段。后续修改须对新镜像重新验收，不能沿用这些数字。
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 

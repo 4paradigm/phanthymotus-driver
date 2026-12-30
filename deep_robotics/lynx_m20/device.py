@@ -1129,7 +1129,7 @@ class M20ProNavigationPlugin:
 def _register_audio(plugins, nodes, config):
     if not nodes.is_pro:
         return
-    from deep_robotics.lynx_m20.audio_common import card_enabled, device_config
+    from deep_robotics.lynx_m20.audio_common import AudioConfigError, card_enabled, device_config
 
     speaker = card_enabled(config, "speaker")
     if not speaker:
@@ -1137,21 +1137,26 @@ def _register_audio(plugins, nodes, config):
     from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
 
     settings = device_config(config)
+    problem = "invalid audio.backend or audio.hikvision settings" if settings is None else None
     audio = None
     if settings is not None:
         try:
             from deep_robotics.lynx_m20.audio_session import AudioSession
             from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
+            from deep_robotics.lynx_m20.hikvision_playback import playback_profile
 
-            transport = HikvisionTransport(settings, capture=False, playback=True)
+            profiles = {"tx": playback_profile(settings)}
+            transport = HikvisionTransport(settings, profiles)
             audio = AudioSession(transport)
+        except AudioConfigError as exc:
+            problem = str(exc)
         except Exception as exc:
             # Keep enabled cards discoverable even if their transport cannot load.
             logging.getLogger(__name__).warning("Audio backend unavailable (%s)", type(exc).__name__)
 
     playback = HikvisionSpeakerPlugin(nodes, audio)
-    if settings is None:
-        playback.config_error = "invalid audio.backend or audio.hikvision settings"
+    if problem:
+        playback.config_error = problem
     if audio is not None:
         try:
             nodes.core.prepare_audio_input()

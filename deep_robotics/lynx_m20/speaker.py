@@ -1,7 +1,7 @@
 """Opt-in HIKMICRO playback from the isolated Core audio subscription."""
 
 from common.vendor_runtime import action_schema, tool
-from deep_robotics.lynx_m20.audio_common import AudioActions, valid_audio_topic, public_error, FORMAT, MESSAGE_TYPE
+from deep_robotics.lynx_m20.audio_common import AudioActions, public_error, FORMAT, MESSAGE_TYPE
 
 # The older Core file player uses a different label for the same byte layout.
 _PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
@@ -13,10 +13,16 @@ class HikvisionSpeakerPlugin(AudioActions):
     PREFIX = "speaker"
 
     def __init__(self, nodes, audio):
-        super().__init__(audio)
+        super().__init__(audio, "tx")
         self.nodes = nodes
+        self._volume = 100
+        self._output = self._new_output() if audio is not None else None
         self.subscription = self.topic = None
         self.dropped = self._generation = self._bridge_drop_start = 0
+
+    def _new_output(self):
+        from deep_robotics.lynx_m20.hikvision_playback import Playback
+        return Playback(lambda: self._volume)
 
     def get_tool(self):
         schema = action_schema({
@@ -58,12 +64,12 @@ class HikvisionSpeakerPlugin(AudioActions):
             return super().dispatch("info", args)
         if self.config_error or action not in ("get_volume", "set_volume"):
             return super().dispatch(action, args)
-        if action == "get_volume":
-            return {"state": "ready", "volume": self.audio.get_volume()}
-        try:
-            return {"state": "ready", "volume": self.audio.set_volume(args.get("volume"))}
-        except ValueError as exc:
-            return {"state": "error", "error": str(exc)}
+        if action == "set_volume":
+            value = args.get("volume")
+            if type(value) is not int or not 0 <= value <= 100:
+                return {"state": "error", "error": "volume must be an integer from 0 to 100"}
+            self._volume = value
+        return {"state": "ready", "volume": self._volume}
 
     def _bridge_drops(self):
         count = getattr(getattr(self.nodes, "core", None), "audio_in_dropped", None)
@@ -74,8 +80,8 @@ class HikvisionSpeakerPlugin(AudioActions):
 
     def _info(self):
         result = self.audio.info("tx")
-        return {**result, "input_topic": self.topic, "frames_written": result["frames"],
-                "volume": self.audio.get_volume(),
+        return {**result, **self._output.info(), "input_topic": self.topic, "frames_written": result["frames"],
+                "volume": self._volume,
                 "chunks_rejected": self.dropped,
                 "bridge_queue_dropped": max(0, self._bridge_drops() - self._bridge_drop_start),
                 "last_error": self.error or result["last_error"],
@@ -84,6 +90,8 @@ class HikvisionSpeakerPlugin(AudioActions):
                 if self.topic else []}
 
     def _open(self, topic, cancelled=None):
+        from deep_robotics.lynx_m20.domain_bridge import valid_audio_topic
+
         if not valid_audio_topic(topic):
             return {"state": "error", "error": "valid absolute input_topic required"}
         current = self._info()
@@ -97,6 +105,7 @@ class HikvisionSpeakerPlugin(AudioActions):
         self.topic, self.dropped, self.error = topic, 0, None
         self._bridge_drop_start = self._bridge_drops()
         generation = self._generation
+        output = self._output = self._new_output()
 
         def receive(msg):
             if generation != self._generation:
@@ -107,7 +116,7 @@ class HikvisionSpeakerPlugin(AudioActions):
                 return
             if msg.format == FORMAT and data == AUDIO_EOF_MAGIC:
                 return
-            self.audio.offer(data)
+            output.offer(data)
 
         def failed():
             with self.lock:
@@ -118,7 +127,7 @@ class HikvisionSpeakerPlugin(AudioActions):
             from audio_msgs.msg import AudioChunk
             # Make the bounded playback queue available before DDS can deliver
             # the upstream's initial TTS burst inside subscription setup.
-            state = self.audio.start("tx", cancelled=cancelled, on_failure=failed)["state"]
+            state = self.audio.start("tx", output.run, cancelled=cancelled, on_failure=failed)["state"]
             if state not in ("starting", "running", "reconnecting") or (cancelled and cancelled.is_set()):
                 return self.stop(cancel_pending=False)
             self.subscription = self.nodes.core.create_subscription(AudioChunk, topic, receive, 10)

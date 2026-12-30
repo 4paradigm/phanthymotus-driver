@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import re
 import signal
 import threading
 import time
@@ -12,6 +13,10 @@ from types import SimpleNamespace
 
 # Estimate: two 100 ms TTS chunks. Verify queue age on the deployed Core.
 AUDIO_IPC_MAX_AGE_MS = 200
+
+
+def valid_audio_topic(topic):
+    return isinstance(topic, str) and re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic) is not None
 
 
 def enqueue_sample(pending, sample, *, latest_only):
@@ -131,7 +136,6 @@ class CoreBridge:
         independently and never accepts a message class or robot command via IPC.
         """
         from audio_msgs.msg import AudioChunk
-        from deep_robotics.lynx_m20.audio_common import valid_audio_topic
         if (msg_type is not AudioChunk or not valid_audio_topic(topic)
                 or not callable(callback) or not 1 <= int(depth) <= 32):
             raise ValueError("invalid Core audio subscription")
