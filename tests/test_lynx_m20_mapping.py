@@ -116,12 +116,14 @@ def test_bad_query_reply_does_not_refresh_real_report():
     before = nodes.native.report(1002,6)
     nodes.native._remember(report(6, {"ErrorCode":57347}))
     assert nodes.native.report(1002,6) == before
+    assert nodes.native.read_report("1002:6", since=0, max_age=3)["PatrolDevice"]["Items"] == {"ErrorCode":57347}
     nodes.native._report_received_at["1002:6"] -= 4
     with pytest.raises(ValueError):
         begin(card)
     b.begin.assert_not_called()
     nodes.native.close()
     assert nodes.native.report(1002,6) == (None,None)
+    assert nodes.native.read_report("1002:6", since=0, max_age=3) is None
 
 
 def test_confirmation_and_external_mapping():
