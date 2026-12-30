@@ -28,6 +28,85 @@ plugins:
 录制回放 `teleop_control.play` 会接管双臂并先移向录制起点，每次须确认移动路径、回放空间和双臂接管，并显式传 `confirm: true`。卡面默认不勾选确认。
 无机器人时可使用独立预览入口；配对、录制及验收步骤见 [遥操与示教说明](kuavo_teleop/README.md)。
 
+`teleop_control.play` 和 `kuavo5w_teaching` 共用回放器逻辑。显式取消或控制权被撤销时停止发送轨迹，等待录制中的长间隔时也会检查控制权。普通取消由 ACP 回报 `cancelled`，发布失败或反馈异常回报 `error`。若全局暂停已回报终态，回放线程不会重复回报。
+
+## 双臂预设动作 arm_gesture
+
+`arm_gesture` 直接使用 Kuavo 的双臂关节接口，无需 PICO、遥操卡、示教卡或录制文件。启用 `arm` 时本卡默认开启，可用 `plugins.arm_gesture.enabled: false` 关闭。构造、`start` 和 `info` 均不发送运动指令。
+
+卡面只显示以下七个动作。`side` 默认 Right，可选 Left 或 Both。敬礼使用单独的 `salute_side`，可选 Right 或 Left。接口参数仍使用小写的 `right`、`left`、`both`。复位始终作用于双臂。
+
+| 卡面选项 | 接口动作 | 效果 |
+| --- | --- | --- |
+| Salute | `salute` | 单臂敬礼，大臂接近水平，屈肘把手收向头侧 |
+| Welcome | `welcome` | 挥手迎宾，摆动时肩和腕保持固定，由肘部带动小臂左右摆动 |
+| Raise arm | `raise` | 举手 |
+| Shake hands | `shake_hands` | 向前伸臂，在空中模拟握手 |
+| High five | `high_five` | 在空中做击掌姿势 |
+| Arms out (hold) | `arms_out` | 侧平举后保持，放下双臂需另行确认并执行 Reset |
+| Reset | `reset` | 双臂复位，14 个关节均以零角为目标，与 `arm.zero` 一致 |
+
+前五个动作结束后回到本次起始实测姿态。`speed` 限制关节插值速度峰值，范围 0.2–0.8 rad/s，默认 0.3。`cycles` 仅用于挥手和握手，取 1–5 的整数，默认 2。
+
+1. 先用 `info` 核对控制状态与关节反馈，选择动作和手臂。确认机器人稳定，双臂往返路径和周围空间畅通。敬礼时还要检查手臂前伸和靠近头部的空间。**本卡只控制手臂关节，无手指动作和接触力控制。握手、击掌仅作隔空演示，请勿与人或物接触。**
+2. 每次执行都须显式确认 `confirm`，接口只接受布尔值 `true`，复位也需要确认。执行时驱动可能自动恢复控制并切换到 BaseArm。单臂动作也独占双臂通道，不能同时执行 `arm` 动作、遥操或示教回放。
+3. 用受理返回的 `action_id` 核对 ACP 终态和现场实测动作。正常停止本卡调用 `stop`，取消后续轨迹并在控制及反馈有效时发送实测姿态保持指令。`on_interrupt_motion` 和 `on_interrupt_all` 均调用 `stop` 并传 `whole_body: true`，请求全身软件暂停。停止发送命令不能证明机器人已物理静止。
+
+预设角度由本驱动 `resource/kuavo5w_model.urdf` 的轴向和正运动学推导，数值见 `arm_gesture.py`。执行前要求实时手臂链几何与参考模型一致，并取实时控制器、实时 URDF 和参考 URDF 的限位交集。单臂动作保留另一臂的起始实测角，首帧前起点变化超过 0.035 rad 会拒绝继续。动作从当前实测姿态直接插值到动作目标，收势直接返回本次起始姿态，不经过固定准备姿态或恢复姿态。挥手和握手只保留动作本身需要的摆动。驱动按 60 Hz 做五次插值，整套动作的起点和终点速度、加速度均为零。挥手和握手相邻的肘部摆动在换向处速度过零，进出两段的规划角加速度相同。驱动通过 `/kuavo_arm_traj` 同步下发位置和解析导出的关节速度并检查反馈。位置内部用 rad，速度用 rad/s，按厂商 `ArmTrajReceiver` 的 ROS 接收格式转换为度和度每秒。停止、反馈等待超出采样间隔预算和到达端点时清零速度前馈。驱动按实际经过时间推进轨迹，每帧最多推进 25 毫秒。正常发送耗时计入当前周期。一次发送用掉半个周期或更久时，从发送完成重新计时，不补发积压帧。速度前馈也随轨迹减速和时钟推进上限缩放，不因调度延迟保持原来的前馈速度。默认速度 0.3 rad/s 下，正常 60 Hz 时每帧关节步长不超过 0.005 rad，调度延迟时也不超过 0.0075 rad。摆动极值之间不等待到位或插入停留，每帧仍核验控制状态、模型、关节限位和目标跟踪误差。展示和最终姿态的停留时间不会带入下一段轨迹。发送延迟后不连续补发。
+
+动作完成后，`info.last_result` 的 `velocity_feedforward` 表示轨迹帧已带关节速度，`feedback_wait_frames` 与 `rate_limited_frames` 分别记录等待反馈和减速帧数，`repeated_feedback_frames` 是等待中因样本未更新的帧数，`max_send_ms` 记录单次发送最大耗时。`frames_sent` 是下发帧数，`max_frame_gap_ms` 是连续运动内相邻两帧发送完成时间的最大间隔（毫秒），包含摆动换向处，不包含展示和最终姿态的到位等待与停留。该间隔只反映驱动发送节奏，实际关节跟随情况需在真机上核对。
+
+展示姿态和最终目标须收到下发后的新关节样本，最大关节误差须在 0.035 rad 以内，且稳定至少 0.2 秒。摆动极值作为连续轨迹目标，不逐点停车验收到位。完成回执的 `completion_basis` 为 `measured_arm_display_and_final_targets`，`verified_waypoints` 列出已实测验收的目标。单姿态等待预算为 5 秒加停留时间，整次动作上限 105 秒。本卡使用独立的手臂保护预算，每个候选目标相对实测关节的最大领先量不超过 0.12 rad（约 6.9°）。接近领先预算时先连续降低轨迹推进速度，避免在全速和停止之间反复切换。若发帧时关节样本尚未更新，驱动在运动锁外短暂等待新样本并重新校验。峰值速度下采样间隔预算为 25 毫秒，速度较低时最多约 41.7 毫秒。上一帧最大关节速度乘以该预算不能超过一次允许的最大位移，单帧仍只推进最多 25 毫秒的轨迹。届时仍无更新、超过领先预算或可用跟踪速率低于 5% 时冻结轨迹进度，清零速度前馈，最多等待 1 秒。恢复后不追赶已暂停的时间，位置和速度使用同一推进比例，每帧最多恢复全速的 1/6，超时则终止本次动作。已下发目标与实测关节的最大误差超过 0.20 rad（约 11.5°）时直接中断，展示和最终到位阶段使用相同中断阈值。失效后保持运动锁定，不因反馈恢复而自行重启。参数可在 `info.tracking_policy` 查看。这些值是收紧的软件保护预算，尚未经过手势真机标定，不作为已测得的硬件安全限值。驱动没有做全路径碰撞检测，七个动作的现场验收记录见[手势真机验收表](GESTURE_ACCEPTANCE.md)。
+
+Dockerfile 复制新增的 `arm_gesture.py`。没有新增 apt/pip 依赖或基础镜像，源码体积变化和实际压缩镜像增量以构建结果为准。
+
+## 头部动作 head_gesture
+
+`head_gesture`、`head` 和 `head_servo` 共用头部通道。执行手势时会暂停 `head_servo`，手势结束后需要显式 `resume` 才能恢复已连接的导航输入。若 `head` 正在执行动作，手势会返回忙碌。本卡在新安装和未写本卡项的持久配置中均默认开启，显式设置 `plugins.head_gesture.enabled: false` 仍会关闭本卡。注册仍依赖 `head`，关闭 `head` 也会关闭本卡。构造和启动卡片均不发运动指令，`info` 可查看实测角度、当前头部占用者和控制状态。默认开启仅用于发现卡片，两张手势卡每次运动均须显式传布尔值 `confirm: true`，默认值为 `false`，头部归中也需要确认。缺少确认或传字符串 `"true"` 均在接管控制、恢复使能及发送指令前拒绝。执行动作可能自动恢复控制并切到 BaseArm，请先确认工作空间和控制权。视觉导航可能依赖头部跟随，导航时请勿插入头部动作。
+
+卡面动作选项为英文 `Nod`、`Shake head`、`Scan`、`Reset`，不显示本卡取消或全身软件暂停选项。生命周期 `stop` 保持本卡停止能力，两个全身中断钩子调用 `stop` 并传 `whole_body: true`。旧画布的 `cancel` 和 `stop_move` 调用继续兼容。
+
+卡面参数参考 [Panther #914](https://github.com/4paradigm/phanthymotus-driver/pull/914) 的动作参数和 [Q5 #901](https://github.com/4paradigm/phanthymotus-driver/pull/901) 的下拉标题。点头、摇头和扫视默认各做 2 次，`cycles` 可选 1–3。每次动作以正前方为中心，起始偏差超过 1° 时先平滑归中。
+
+| 动作 | 参数与效果 |
+| --- | --- |
+| 点头 `nod` | `nod_amplitude_deg` 向下 5–25°，默认 22°，每次点头后回正 |
+| 摇头 `shake` | `shake_amplitude_deg` 单侧 5–25°，默认 25°，左右交替后回正 |
+| 左右扫视 `scan` | `scan_amplitude_deg` 单侧 5–25°，默认 25°。每侧到位后停留 `scan_hold_s` 秒，范围 0.2–1，默认 0.8 |
+| 归中 `reset` | 回到偏航、俯仰均为 0° 的位置 |
+
+默认幅度只在请求未指定该参数时生效。旧画布已经保存的幅度会保留，清空幅度输入框可使用新默认值。
+
+四个头部动作使用固定的分轴速度上限，卡面没有速度选择。旧画布保留的 `speed` 值不会改变轨迹。偏航（摇头、扫视）指令峰值上限为 96°/s，俯仰（点头）为 40°/s。摇头和扫视各转动段的名义时间约为此前 48°/s 版本的一半，扫视到位后的停留时间保持原值。独立 Reset 和动作前归中继续使用此前 48°/s 的偏航规划及 230.4°/s² 的偏航加速度，两轴同步到达。按余弦插值，偏航限制 ±30°、俯仰 ±25°。卡面俯仰正值向上，控制器正值向下。
+
+驱动每 10 毫秒采样一次，正常单帧偏航不超过 0.96°、俯仰不超过 0.40°。遇到调度延迟或低频反馈时，按实际间隔采样，最多计入 40 毫秒。单帧角度增量独立于速度上限，仍为偏航不超过 0.96°、俯仰不超过 0.80°。低频反馈和调度延迟时会放慢轨迹推进，避免加速后的单步位移变大。短行程按分轴名义加速度上限延长，避免把完整速度用于小角度修正。上述速度和加速度约束规划曲线，发送耗时波动和反馈限速会改变实际发帧节奏。仅看规划轨迹，从中心到单侧 25° 约 0.41 秒，从中心向下点头 22° 约 0.87 秒。实际耗时还包括反馈限速、到位确认和扫视停留。
+
+插值时，同一条头部反馈最多推进一帧。样本未更新时先在本帧的 40 毫秒预算内等候新反馈。当领先量从 5° 接近 6.5° 时连续降低每帧允许的角度变化，已足够慢的收尾段可按原计划推进。若反馈样本未更新、候选目标与实测姿态的最大轴差超过 6.5°，或剩余推进速率低于 5%，驱动等待新反馈满足条件后再下发该帧，最多等待 2.5 秒。已下发目标与实测姿态的最大轴差超过 8°、反馈过期或等待超时时，本次动作报错并请求全身软件暂停。
+
+受理返回的 `cycles` 表示本次请求次数。完成结果和 `info.last_result` 中的 `cycles`、`completed_cycles` 分别表示请求次数和已经实测确认的完整次数，独立 Reset 两者均为 0。摇头和扫视每到达一组左右峰值计为一次，点头每下点后回中计为一次。最终回中也通过校验且次数相符后才回报完成。中途保护停止时，状态为错误，已完成次数会保留在 `info.last_result`，不会把部分执行当作全部完成。
+
+头部 `info.last_result` 和 ACP 结果中的 `frames_sent`、`max_frame_gap_ms`、`max_send_ms`、`feedback_wait_frames`、`repeated_feedback_frames`、`rate_limited_frames` 可区分正常发送、处理延迟、反馈重复与反馈限速，最大帧间隔不包含到位等待和停留。
+
+运动返回 `action_id` 后，通过 ACP 回报终态。命令始终围绕绝对零位，不放大角度补偿误差。开始归中后保留一次实测姿态作为本次动作的固定基准，未触发开始归中时使用动作起始实测姿态。每个峰值和最终回程都须有新鲜反馈，两轴绝对误差均不超过 5°。峰值还要求动作轴从上一经确认的实测端点沿本段指令方向完成至少 60% 的指令位移。换向以相邻两个端点间的位移核验，避免把同一归中残差重复叠加到反方向峰值。保持轴仍受绝对误差和跟踪保护约束，相对固定归中基准的漂移也不得超过幅度的 40% 且最多 5°。回中时，动作轴相对本次固定归中基准的偏移不超过幅度的 40% 且最多 5°。归中基准在整次动作中保持不变。40% 是软件验收策略，尚未经硬件标定。冻结反馈或运动方向错误仍会拒绝，不能只凭指令已发出判断完成。
+
+绝对误差不超过 1° 时按正常到位处理，最终需稳定 0.3 秒。中途峰值的近似到位须稳定 0.2 秒，最终归中和开始归中的近似到位仍须稳定 1 秒。固定归中基准和两轴绝对残差检查持续生效。开始归中和独立 `reset` 沿用 `head.move_pos/zero` 的 5° 近似上限。`approximate` 和 `max_waypoint_error_deg` 始终报告原始绝对误差，`center_measured_deg` 给出本次基准，`max_relative_error_deg` 给出峰值位移不足量或回中基准偏移的最大值，单位为度。带残差的基准不会被当作绝对零位，也不会改写指令。
+
+阈值依据及验证边界见下表。
+
+| 参数 | 依据与限制 |
+| --- | --- |
+| 5° 近似上限 | 来自既有头部卡的软件策略，不是测得的固定偏移。[历史现场记录](ROBOT_INSPECTION.md#用户多目标头部反馈复核2026-11-19) 有约 3.4–3.9°、随接近方向反号的残差；[SDK 记录](SDK_ANALYSIS.md) 另有请求 5°、实际只移动 1.464° 的样本 |
+| 40% 相对误差 | 软件设计选择，用于核验实际峰值与回程，未由真机统计拟合 |
+| 6.5° 候选目标领先上限、8° 跟踪中断阈值、2.5 秒等待预算 | 软件保护参数，尚未完成 Kuavo 跟踪时延、速度或负载标定 |
+| 偏航 96°/s、俯仰 40°/s | 偏航规划速度在 48°/s 版本基础上加倍。俯仰沿用原值。此处发送位置目标，单步、反馈领先量和跟踪中断约束仍生效，尚未标定硬件实际速度 |
+| 偏航 921.6°/s²、俯仰 230.4°/s² | 偏航按名义时间减半调整规划加速度，俯仰沿用原值。只约束规划曲线，不表示实测加速度或硬件极限 |
+
+用户后续日志两次报告归中目标最大轴误差 1.95°，没有逐轴轨迹，不能据此推断固定偏移或跟踪时延。卡面 5°–25° 的范围只约束请求，现有记录不足以保证最小幅度一定可达。小动作实际响应不足、未按要求回程或反馈过期时会报错并请求暂停；不会为了完成动作放宽门槛。`info.gesture_validation.hardware_validated` 当前为 `false`。固定偏差和冻结反馈等模拟回归验证软件判定逻辑，真机运动验收仍待完成。
+
+合并前仍需补齐本提交固定速度上的 `nod`、`shake`、`scan`、`reset` 和动作中停止的真机记录。[验收记录表](GESTURE_ACCEPTANCE.md) 当前各项均为未执行，不能用旧版 `head.move_pos` 或离线测试代替新运动路径的验证。
+
+停止本卡或调用兼容的 `cancel` 接口会取消当前手势，并在反馈和控制有效时发送一次实测姿态保持指令。不会自动归中，也不能据此确认物理静止。语言模型发起的普通调用可能排队。运动中断钩子通过 `stop(whole_body=true)` 请求全身软件暂停，兼容接口 `stop_move` 具有相同作用。中断正在进行的控制恢复、反馈失效、跟踪异常或发送失败也可能触发全身暂停。软件暂停不能代替硬件急停。
+
 ## 接入架构
 
 机器人侧已确认只有 `/opt/ros/noetic`。本驱动采用两个独立运行环境：
@@ -281,7 +360,7 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 需要取消时，明确调用 `cancel`，或用 `stop` 停用本卡。
 本卡将 `cancel` 绑定到自定义钩子 `on_interrupt_vision_capture`，使取消可绕过等待，
 并与关节录制的 `on_interrupt_recording` 分开。后台录像的终态由驱动通过 ACP 回报。
-`arm`、`leg`、`head`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
+`arm`、`arm_gesture`、`leg`、`head`、`head_gesture`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
 与 `vision_capture` 分离，取消录像时保留这些运动卡在 Agent Core 中的在途动作。
 验收时可让主代理开始长录像，期间查询 `info`，再明确要求取消录像。
 核对同一 `action_id` 收到 `cancelled`，`info.active_recording` 清空，`list` 没有新增半成品。
@@ -386,8 +465,10 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `base_servo` | `pause`、`resume`、`config`（`speed_preset` / `dry_run`）；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
 | `head_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/head_velocity` → `/cmd_head_vel`（默认开启供 `navi` 头部跟随，未连线 `start` 前不订阅也不发控） |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
+| `arm_gesture` | `salute`、`welcome`、`raise`、`shake_hands`、`high_five`、`arms_out`、`reset`、`start/stop/info` | 复用 `/kuavo_arm_traj` 和双臂实测关节反馈 |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
+| `head_gesture` | `nod`、`shake`、`scan`、`reset`、`cancel`、`stop_move`、`start/stop/info` | 复用 `head` 的绝对角度话题及实测关节反馈 |
 | `vision_capture` | `capture_photo`、`record_video`、`cancel`、`list`、`delete`、`info`、`start`、`stop` | 读取 `camera_head`、`camera_left`、`camera_right` 已接收的 JPEG |
 | `controlled_spatial` | 建图、保存、打点、载图、按坐标/语义点导航、`stop_nav` | 原生 Leju 导航服务 + JaTen 地图 API |
 | `speaker` | `start`、`stop`、`info`、`set_volume`、`get_volume` | ROS2 `AudioChunk` → 独立rosbridge → 自有底盘PCM播放服务 |
@@ -673,8 +754,8 @@ python3 -c "import hashlib,rospy; print(hashlib.sha256(rospy.get_param('/humanoi
 | `controlled_spatial.navigate_*` | 厂商MoveToTarget → 原生路径规划/跟踪 → `nav_mpc_path_track` | BaseArm、底盘AUTO；上位机速度输出关闭 | 独占base；目标已确认且任务正常时可并行arm/head/leg；不与遥控器/其它底盘动作同时控制 |
 | `controlled_spatial.start_mapping` | 厂商Cartographer；遥控采图走G12 → 上位机MPC | 全身保持BaseArm；建图切换后确认底盘AUTO及上位机速度输出开启 | 建图转换期间占用base；采图时只选一个底盘输入，遥控器与自动速度流不要同时发令 |
 | `controlled_spatial.stop_mapping/load_map` | 厂商地图服务 | 只在底盘停稳后切换底盘MANUAL，结束恢复AUTO；不改全身BaseArm | 地图转换独占base；未确认的转换不能被新底盘运动覆盖 |
-| `arm` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立 |
-| `head` | `/robot_head_motion_data` → 厂商头部控制 | BaseArm；不修改底盘速度开关 | 独占head，与base/arms/leg独立 |
+| `arm`、`arm_gesture` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立 |
+| `head`、`head_gesture` | `/robot_head_motion_data` → 厂商头部控制 | BaseArm；不修改底盘速度开关 | 独占head，与base/arms/leg独立 |
 | `leg` | 下肢关节轨迹/躯干位姿 → 厂商MPC/WBC | BaseArm；不修改底盘速度开关 | 独占lower_body，包含腰；与base/arms/head独立 |
 | `speaker` | PCM流 → 底盘播放服务 → 扬声器 | 不参与运动模式 | 可与执行/传感器卡并行 |
 | `joints/model/imu/loco_state/battery/laser_scan/camera_*` | ROS反馈、模型及独立图像/点云转发 | 不参与运动模式 | 不占运动通道，不改变控制权 |
@@ -944,7 +1025,7 @@ IMU301帧、位置展示和标准odom各300帧且全部有效，电池/雷达点
 
 2026-11-19 有人旁站验证：低速 `move_relative(x=0.2,y=0.2,yaw=90)`；原比例控制停在约0.072m/2.35°残差，末段积分修正后约13.1s完成ACP，完成时原始里程计残差约0.0182m/0.987°，测试后软件暂停。仅覆盖本次姿态/地面/速度；建图修复已在真机以只读原始里程计停稳探针验证，未创建或切换地图。
 
-近似完成是驱动的任务结束策略，不代表厂商精度保证；仅应用于`base_drive.move_relative`与`head.move_pos/zero`，不改变`controlled_spatial`的原生任务/地图到达确认，也不改变arm/leg的测量收敛要求。
+近似完成是驱动的任务结束策略，不代表厂商精度保证；应用于`base_drive.move_relative`、`head.move_pos/zero`及`head_gesture`，不改变`controlled_spatial`的原生任务/地图到达确认，也不改变arm/leg的测量收敛要求。
 
 重启恢复：`controlled_spatial.info`在四类导航反馈尚未齐备时返回`loading`及`feedback_status.missing`，保留后台启动结果，不将一次状态读取超时当作启动失败；实际导航仍严格要求新鲜完整反馈。底盘speaker进程每2s核对自身start/stop/status的ROS注册，启动宽限10s、连续三次缺失/无法验证即退出，由systemd自动重启并重新注册；处理控制板ROS Master重启而底盘进程仍存活的情况，不重放音频start或PCM。
 

@@ -490,14 +490,42 @@ class DriverContractTests(unittest.TestCase):
                 self.assertEqual(actions, set(schema['x-workbench']['actions']))
                 self.assertLessEqual(set(schema['x-action-params']), actions)
             else:
-                self.assertEqual(actions - ({"start", "stop", "info"} if name in ("base_servo", "head_servo") else set()),
-                                 set(schema["x-action-params"]))
+                lifecycle_only = {"base_servo": {"start", "stop", "info"},
+                                  "head_servo": {"start", "stop", "info"},
+                                  "arm_gesture": {"stop"}, "head_gesture": {"stop"}}
+                self.assertEqual(actions - lifecycle_only.get(name, set()), set(schema["x-action-params"]))
             self.assertTrue(all(set(a["params"]) <= set(schema["properties"])
                                 for a in schema["x-action-params"].values()))
             if not tool.get('topic_in'):
                 self.assertIn("x-completion", schema)
             self.assertIn("x-resource", schema)
         self.assertNotIn("waist", tools)
+
+    def test_arm_gesture_canvas_presets_and_interrupt_bindings(self):
+        schema = next(tool['inputSchema'] for tool in self.bundle.get_all_tools()
+                      if tool['name'] == 'arm_gesture')
+        fields = schema['properties']
+        presets = {'salute': 'Salute', 'welcome': 'Welcome', 'raise': 'Raise arm',
+                   'shake_hands': 'Shake hands', 'high_five': 'High five',
+                   'arms_out': 'Arms out (hold)', 'reset': 'Reset'}
+        self.assertEqual(fields['action']['enum'], ['start', 'info', *presets, 'stop'])
+        titles = {item['const']: item['title'] for item in fields['action']['oneOf']}
+        self.assertEqual({key: titles[key] for key in presets}, presets)
+        self.assertNotIn('gesture', fields)
+        for field, sides in (('side', ['right', 'left', 'both']), ('salute_side', ['right', 'left'])):
+            self.assertEqual(fields[field]['enum'], sides)
+            self.assertEqual(fields[field]['default'], 'right')
+            labels = {item['const']: item['title'] for item in fields[field]['oneOf']}
+            self.assertEqual(labels, {side: side.title() for side in sides})
+        actions = schema['x-action-params']
+        self.assertEqual(set(schema['x-completion']['actions']), set(presets))
+        for action in presets:
+            self.assertIn('confirm', actions[action]['required'])
+            self.assertNotIn('whole_body', actions[action]['params'])
+        self.assertEqual(fields['whole_body']['type'], 'boolean')
+        self.assertNotIn('stop', actions)
+        for hook in ('on_interrupt_motion', 'on_interrupt_all'):
+            self.assertEqual(schema['x-hooks'][hook], {'action': 'stop', 'params': {'whole_body': True}})
 
     def test_actuator_info_preserves_diagnostics_without_public_control_cards(self):
         self.bundle.startup_checks.status = {'state': 'ready'}

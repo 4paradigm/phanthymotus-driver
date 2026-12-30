@@ -788,6 +788,103 @@ class RecordingTest(unittest.TestCase):
             self.assertEqual(player.status()['status'], 'completed')
 
 
+class PlaybackLeaseTest(unittest.TestCase):
+    """Exercise the real pause, lease and ACP paths with the driver's offline ROS fixture."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('kuavo_fixture', DRIVER / 'tests/test_driver.py')
+        fixtures = importlib.util.module_from_spec(spec)
+        with patch.object(sys, 'path', sys.path.copy()):
+            spec.loader.exec_module(fixtures)
+        cls.driver_tests = fixtures.DriverContractTests
+
+    def setUp(self):
+        import tempfile
+        from kuavo_teleop.teach import Player
+        self.driver_tests.setUp(self)
+        self.addCleanup(self.callback_patch.stop)
+        self.addCleanup(self.bundle.close)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.player = Player(self.bundle, folder.name, tool_name='kuavo5w_teaching', await_response=True)
+        self.addCleanup(self.player.stop)
+
+    def start_playback(self, start, end, gap_s=0):
+        from kuavo_teleop.teach import Recorder
+        clock = VirtualClock()
+        rec = Recorder(self.player.directory, clock=clock)
+        rec.start()
+        rec.append([start] * 14, [0., 0.])
+        clock.now += gap_s * 1_000_000_000
+        rec.append([end] * 14, [0., 0.])
+        self.aid = self.player.play(rec.stop()['file'])['action_id']
+        self.player.response_sent(self.aid)
+
+    def assert_terminal(self, expected, published):
+        from kuavo_teleop.teach import ARM_TOPIC
+        self.player._thread.join(1)
+        self.assertFalse(self.player._thread.is_alive(), 'playback did not exit promptly')
+        self.bundle.tracker._callbacks.join()
+        status = self.player.status()
+        self.assertFalse(status['playing'])
+        self.assertEqual(status['action_id'], self.aid)
+        self.assertEqual(status['status'], expected, status)
+        self.assertEqual([event[:3] for event in self.callbacks], [(self.aid, 'kuavo5w_teaching', expected)])
+        self.assertFalse(self.bundle.tracker._active)
+        self.assertEqual(status['published'], published)
+        self.assertEqual(sum(topic == ARM_TOPIC for topic, _, _ in self.ros.published), published)
+        if expected == 'cancelled':
+            self.assertIsNone(status['error'])
+            self.assertFalse(self.bundle.state.motion_send_uncertain)
+
+    def test_pause_during_long_gap_exits_without_waiting_for_the_next_frame(self):
+        waiting = threading.Event()
+
+        def sleep(seconds):
+            waiting.set()
+            time.sleep(seconds)
+
+        with patch('kuavo_teleop.teach.time', wraps=time) as replay_clock:
+            replay_clock.sleep.side_effect = sleep
+            self.start_playback(.005, .01, gap_s=30)
+            self.assertTrue(waiting.wait(1), self.player.status())
+            self.assertEqual(self.bundle.pause('operator_pause')['state'], 'paused')
+            self.assert_terminal('cancelled', 1)
+        self.assertEqual(self.callbacks[0][3]['reason'], 'operator_pause')
+
+    def test_cancel_all_just_before_approach_publish_does_not_turn_into_an_error(self):
+        send = self.player._send_checked
+
+        def interrupt(arms):
+            self.bundle.tracker.cancel_all('operator_pause')
+            send(arms)
+
+        with patch.object(self.player, '_send_checked', side_effect=interrupt):
+            self.start_playback(.005, .01)
+            self.assert_terminal('cancelled', 0)
+
+    def test_losing_a_private_lease_mid_interpolation_cancels_the_public_action(self):
+        send = self.player._send_checked
+
+        def interrupt(arms):
+            if self.player.status()['published'] == 1:
+                self.bundle.tracker.cancel('base', 'base_lease_lost')
+            send(arms)
+
+        with patch.object(self.player, '_send_checked', side_effect=interrupt):
+            self.start_playback(0., .015)
+            self.assert_terminal('cancelled', 1)
+
+    def test_interrupted_ros_write_is_an_error_not_a_lease_cancellation(self):
+        with patch.object(self.ros, 'publish', side_effect=InterruptedError('write outcome unknown')):
+            self.start_playback(0., .005)
+            self.assert_terminal('error', 0)
+        self.assertIn('write outcome unknown', self.player.status()['error'])
+        self.assertTrue(self.bundle.state.motion_send_uncertain)
+        self.assertTrue(self.bundle.state.motion_blocked)
+
+
 class TeachingCardTest(unittest.TestCase):
     def test_stop_during_preparation_cancels_before_playback(self):
         import tempfile
@@ -1571,7 +1668,7 @@ class PluginTest(unittest.TestCase):
         collaborators = ("KuavoSensors", "StartupChecks", "Peripherals", "Speaker", "Microphones",
                          "RobotState", "ActionTracker", "BaseDrivePlugin", "ArmPlugin",
                          "LowerBodyPlugin", "HeadPlugin", "ControlledSpatialPlugin", "SpatialMap", "BaseServo",
-                         "HeadServo", "BootRemote", "ChassisCoordinator")
+                         "HeadGesturePlugin", "ArmGesturePlugin", "HeadServo", "BootRemote", "ChassisCoordinator")
         namespace = {name: Inert for name in collaborators}
         namespace['UpperVelocityBridge'] = type('InertVelocityBridge', (Inert,), {
             'request_return': lambda self, *args: None,
@@ -1777,6 +1874,8 @@ runpy.run_module('kuavo_teleop.preview', run_name='__main__')
 
 class FakeTracker:
     def __init__(self):
+        from common.snapshot_archive import CompletionGate
+        self.responses = CompletionGate()
         self.lock = threading.RLock()
         self.active = set()
         self.finished = []
@@ -1787,6 +1886,11 @@ class FakeTracker:
         self.active.add((channel, self.next_aid))
         self.last_channel = channel
         return (self.next_aid, False)
+
+    def admit(self, channel, action_id):
+        if not self.current(channel, action_id):
+            raise InterruptedError('motion stopped before admission')
+        self.responses.open(action_id)
 
     def current(self, channel, aid):
         return (channel, aid) in self.active

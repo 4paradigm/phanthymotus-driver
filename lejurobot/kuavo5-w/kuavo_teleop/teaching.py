@@ -36,15 +36,18 @@ class KuavoTeachingAdapter:
     checks = (("feedback", "本体反馈"), ("model", "运行时模型"),
               ("control", "控制状态"), ("transport", "PICO 通道"))
 
-    def __init__(self, bundle, recorder, control=None):
+    def __init__(self, bundle, recorder, control=None, *, tool_name="kuavo5w_teaching"):
         # `control` is the teleop card this adapter drives, injected by the
         # bundle. None means it was not loaded: every motion path then refuses
         # and `info` reports the dependency instead of guessing.
         self.bundle, self.recorder, self.control = bundle, recorder, control
-        self.player = Player(bundle, recorder.directory, tool_name="kuavo5w_teaching",
+        self.player = Player(bundle, recorder.directory, tool_name=tool_name,
                              await_response=True)
-        self.preview = None
-        self.epoch = 0
+        # Keep cancellation independent of the request lock: play can wait for
+        # recording reads or BaseArm services while stop invalidates its token.
+        self._cancellation_lock = threading.Lock()
+        self._preview = None
+        self._epoch = 0
         self._lock = threading.RLock()
 
     def _call(self, action, **args):
@@ -127,10 +130,7 @@ class KuavoTeachingAdapter:
         raise ValueError(result.get("error") or "complete_recording_required")
 
     def stop(self):
-        with self._lock:
-            self.epoch += 1
-            self.preview = None
-        playback = self.player.stop()
+        playback = self.cancel_playback()
         if self.control:
             self._call("stop")
         return {"state": "idle", "busy": False,
@@ -138,8 +138,36 @@ class KuavoTeachingAdapter:
                 "physical_stop_confirmed": False}
 
     def execution_context(self):
-        return [self.epoch, self.control._generation if self.control else None,
-                self.bundle.ros1.connection]
+        with self._cancellation_lock:
+            return [self._epoch, self.control._generation if self.control else None,
+                    self.bundle.ros1.connection]
+
+    def cancel_playback(self):
+        """Invalidate pending previews/preparation without waiting on play's lock."""
+        with self._cancellation_lock:
+            self._epoch += 1
+            self._preview = None
+        return self.player.stop()
+
+    def _check_cancellation(self, epoch):
+        with self._cancellation_lock:
+            if self._epoch != epoch:
+                raise ValueError('playback_cancelled_before_start')
+
+    def _store_preview(self, epoch, preview):
+        with self._cancellation_lock:
+            if self._epoch != epoch:
+                raise ValueError('playback_cancelled_before_start')
+            self._preview = preview
+
+    def _consume_preview(self, epoch, ident, signature):
+        with self._cancellation_lock:
+            if self._epoch != epoch:
+                raise ValueError('playback_cancelled_before_start')
+            preview = self._preview
+            if not preview or preview[0] != ident or preview[1] <= time.monotonic() or preview[2] != signature:
+                raise ValueError('teaching_preview_mismatch_or_expired')
+            self._preview = None
 
     def _path(self, filename):
         return recording_path(self.recorder.directory, filename)
@@ -218,6 +246,7 @@ class KuavoTeachingAdapter:
 
     def play(self, filename, args):
         speed = validate_speed_scale(args.get('speed_scale', 1.))
+        request_epoch = self.execution_context()[0]
         with self._lock:
             control = self._require_live_control()
             if self.info()["busy"]:
@@ -229,23 +258,27 @@ class KuavoTeachingAdapter:
             check_playback_duration(frames, speed)
             checked_playback_frames(self.bundle.sensors, frames)
             context = self.execution_context()
+            self._check_cancellation(request_epoch)
             signature = (args.get('_preview_scope'), filename, recording["sha256"], context, speed)
             if not args.get("execute"):
                 ident = uuid4().hex
-                self.preview = (ident, time.monotonic()+60, signature)
+                self._store_preview(request_epoch, (ident, time.monotonic()+60, signature))
                 return {"preview_id": ident, "executed": False,
                         "requested_speed_scale": speed, "speed_scale": speed,
                         "duration_seconds": recording["duration_seconds"], "binding": recording["binding"],
                         "binding_label": self.title, "description": self.presentation["trial_hint"]}
             if not args.get("preview_id") or args.get("workspace_clear") is not True or args.get("take_control") is not True:
                 raise ValueError("user_confirmation_required")
-            preview = self.preview
-            if not preview or preview[0] != args["preview_id"] or preview[1] <= time.monotonic() or preview[2] != signature:
-                raise ValueError("teaching_preview_mismatch_or_expired")
+            self._consume_preview(request_epoch, args['preview_id'], signature)
             executor = control._executor
-            self.preview = None
+
+            def prepare():
+                self._check_cancellation(request_epoch)
+                executor.prepare()
+                self._check_cancellation(request_epoch)
+
             self._call("stop")
-            result = self.player.play(filename, speed=speed, recording_data=data, prepare=executor.prepare)
+            result = self.player.play(filename, speed=speed, recording_data=data, prepare=prepare)
             return dict(result, state="running")
 
     def wait(self, action_id):

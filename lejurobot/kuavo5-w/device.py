@@ -18,6 +18,9 @@ from collections import deque
 from uuid import uuid4
 
 from std_msgs.msg import String
+from common.snapshot_archive import CompletionGate
+import head_gesture as gestures
+import arm_gesture as arm_gestures
 from kuavo_sensors import KuavoSensors, SENSOR_CARDS
 from peripherals import Peripherals, CARDS as PERIPHERAL_CARDS
 from speaker import Speaker
@@ -383,6 +386,7 @@ class ActionTracker:
         self.lock = threading.RLock()
         self._active = {}
         self._no_completion = set()
+        self.responses = CompletionGate()
         self._closed = False
         self._callbacks = queue.Queue()
         self.on_completed = None
@@ -395,6 +399,10 @@ class ActionTracker:
             try:
                 if item is None:
                     return
+                # Also order a fast cancellation (including cancel_all) behind
+                # an opted-in action's MCP reply. Other IDs pass immediately.
+                if not self.responses.wait(item[0], 5):
+                    print(f'[ACP] response timeout for {item[0]}', flush=True)
                 _acp_complete(*item)
             except Exception as exc:
                 print(f"[ACP] callback worker failed: {_safe_log(str(exc))}", flush=True)
@@ -414,6 +422,14 @@ class ActionTracker:
     def current(self, channel, action_id):
         active = self._active.get(channel)
         return active is not None and active[0] == action_id
+
+    def admit(self, channel, action_id):
+        """Turn a private reservation into an action after its worker starts."""
+        with self.lock:
+            if not self.current(channel, action_id):
+                raise InterruptedError('motion stopped before admission')
+            self.responses.open(action_id)
+            self._no_completion.remove(action_id)
 
     def finish(self, channel, action_id, tool, status, result):
         with self.lock:
@@ -571,11 +587,16 @@ class _KuavoPlugin:
             candidate, measured = self.bundle.sensors.resolve_joint_target(card, updates)
             target[:] = candidate
             return measured
+        def publish():
+            if card == 'arm':
+                self.bundle.arm_position(target)
+            else:
+                self.ros1.publish(topic, 'sensor_msgs/JointState', {
+                    'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
+                    'name': [f'joint{i}' for i in range(1, size + 1)],
+                    'position': [math.degrees(v) for v in target], 'velocity': [], 'effort': []})
         return self._async_reach('arm_reach_time' if card == 'arm' else 'leg_reach_time',
-            lambda: self.ros1.publish(topic, 'sensor_msgs/JointState', {
-                'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
-                'name': [f'joint{i}' for i in range(1, size + 1)],
-                'position': [math.degrees(v) for v in target], 'velocity': [], 'effort': []}),
+            publish,
             joint_target=(offset, target), joint_card=card, preflight=validate)
 
     def _async_reach(self, key, publish, allowed_modes=None, joint_target=None, joint_card=None, preflight=None,
@@ -1024,6 +1045,455 @@ class ArmPlugin(_KuavoPlugin):
         raise ValueError(f"unknown action: {action}")
 
 
+def _wait_gesture_frame(cancelled, sensors, due, stamp, sampled_at, sample_budget):
+    if cancelled.wait(max(0., due - time.monotonic())):
+        return False
+    # A callback can arrive just after the timer fires. Give it only the
+    # remaining part of the existing bounded frame, outside the motion lock.
+    if sampled_at is not None:
+        sensors.wait_for_joint_update(stamp, sampled_at + sample_budget - time.monotonic())
+    return not cancelled.is_set()
+
+
+def _gesture_frame_origin(sampled_at, finished, period):
+    # A slow send must not leave the next publish only a fraction of a
+    # millisecond away. Keep ordinary serialization inside the period.
+    return finished if finished - sampled_at >= period / 2 else sampled_at
+
+
+class _AcceptedArmGesture(str):
+    response_mark = 'kuavo_arm_gesture'
+
+
+class ArmGesturePlugin(_KuavoPlugin):
+    """Kuavo model-bound presets on the existing arm channel and wire format."""
+    PREFIX, CHANNEL = 'arm_gesture', 'arms'
+    # Match the arm playback interpolator on /kuavo_arm_traj.
+    PERIOD = 1. / 60
+    # Allow half a tick of scheduler jitter in the trajectory clock. Longer
+    # stalls stretch the motion instead of advancing through the missed time.
+    MAX_ADVANCE_S = 1.5 * PERIOD
+    # At reduced speed allow one more tick for a slower feedback stream.
+    # Never advance more than MAX_ADVANCE_S of trajectory per sample.
+    MAX_SAMPLE_INTERVAL_S = MAX_ADVANCE_S + PERIOD
+    SETTLE_PERIOD = PERIOD
+    SETTLE_TIMEOUT = 5.
+    RUN_TIMEOUT = 105.
+    CONVERGENCE_RAD = .035  # Same endpoint policy as arm.set/zero.
+    # Gesture-specific software budgets pending hardware commissioning.
+    # Pause trajectory progress before the abort limit, including on a stall.
+    MAX_COMMAND_LEAD_RAD = .12
+    TRACKING_LIMIT_RAD = .20
+    LEAD_WAIT_TIMEOUT_S = 1.
+    MIN_PROGRESS_SCALE = .05  # Treat a near-stalled trajectory as a bounded wait.
+    RECOVERY_STEP = 1. / 6  # At least six frames from hold to full phase rate.
+    MOTIONS = arm_gestures.ACTIONS
+    LABELS = ('Salute', 'Welcome', 'Raise arm', 'Shake hands', 'High five', 'Arms out (hold)', 'Reset')
+
+    def __init__(self, bundle):
+        super().__init__(bundle)
+        self._admitting = threading.Lock()
+        self._cancel_epoch = 0
+        self._done = None
+        self._generation = None
+        self._model_sha = None
+        self._motion = None
+        self._last_result = None
+
+    def tool(self):
+        fields = {
+            'side': {'type': 'string', 'title': 'Side', 'enum': ['right', 'left', 'both'], 'default': 'right',
+                     'oneOf': [{'const': 'right', 'title': 'Right'}, {'const': 'left', 'title': 'Left'},
+                               {'const': 'both', 'title': 'Both'}]},
+            'salute_side': {'type': 'string', 'title': 'Salute side', 'enum': ['right', 'left'], 'default': 'right',
+                            'oneOf': [{'const': 'right', 'title': 'Right'}, {'const': 'left', 'title': 'Left'}]},
+            'cycles': {'type': 'integer', 'title': '次数', 'minimum': 1, 'maximum': 5,
+                       'default': arm_gestures.DEFAULT_CYCLES},
+            'speed': {'type': 'number', 'title': '关节峰值速度（rad/s）',
+                      'minimum': arm_gestures.SPEED_MIN, 'maximum': arm_gestures.SPEED_MAX,
+                      'default': arm_gestures.DEFAULT_SPEED},
+            'confirm': {'type': 'boolean', 'title': '确认执行', 'default': False,
+                        'description': '确认本次动作及回程空间畅通后填 true。握手和击掌仅作隔空演示。'},
+            'whole_body': {'type': 'boolean', 'default': False,
+                           'description': '默认只停止本卡。全身中断时传 true，同时请求暂停其他运动。'},
+        }
+        actions = {'start': ([], '检查连接，不发送运动指令'),
+                   'info': ([], '查看状态与最近结果')}
+        for action, label in zip(self.MOTIONS, self.LABELS):
+            params = ['salute_side'] if action == 'salute' else [] if action == 'reset' else ['side']
+            if action in ('welcome', 'shake_hands'):
+                params.append('cycles')
+            actions[action] = (params + ['speed', 'confirm'], label)
+        actions['stop'] = (['whole_body'], '停止本卡并保持实测姿态')
+        tool = self.schema('Kuavo 5-W 双臂预设动作，按本机模型计算，直接使用 arm 位置接口，无需示教或 PICO。',
+            fields, actions, ['arm_l', 'arm_r'], self.MOTIONS, stop='stop',
+            required={action: ['confirm'] for action in self.MOTIONS})
+        tool['multiInstance'] = False
+        schema = tool['inputSchema']
+        schema['additionalProperties'] = False
+        schema['x-is-dangerous'] = True
+        schema['properties']['action']['oneOf'] = [{'const': key, 'title': spec[1]} for key, spec in actions.items()]
+        # Agent Core matches interrupt bindings by tool/action, ignoring params.
+        # Keep the local lifecycle stop out of the LLM's split tools so it
+        # cannot be mistaken for a whole-body interrupt.
+        del schema['x-action-params']['stop']
+        schema['x-hooks'] = {hook: {'action': 'stop', 'params': {'whole_body': True}}
+                             for hook in ('on_interrupt_motion', 'on_interrupt_all')}
+        return tool
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, _AcceptedArmGesture):
+            self.tracker.responses.release(action_id)
+
+    def playing(self):
+        with self.tracker.lock:
+            owner = self.tracker._active.get(self.CHANNEL)
+            return bool(owner and owner[1] == self.PREFIX)
+
+    def _frame_count(self, origin, target, speed):
+        distance = max(abs(a-b) for a, b in zip(origin, target))
+        return max(1, math.ceil(distance * arm_gestures.PEAK_INTERPOLATION_RATE / (speed * self.PERIOD)))
+
+    def _plan(self, action, args):
+        snapshot = self.bundle.sensors.teleop_snapshot()
+        plan = arm_gestures.plan(action, args, snapshot=snapshot,
+                                 bounds=self.bundle.sensors.joint_bounds('arm'))
+        previous = snapshot['q'][4:18]
+        plan['start_positions_rad'] = list(previous)
+        # Only display and final targets stop for measured convergence.
+        budget = self.SETTLE_TIMEOUT
+        for point in plan['waypoints']:
+            budget += self._frame_count(previous, point['positions_rad'], plan['speed']) * self.PERIOD
+            if point['hold_s'] or point is plan['waypoints'][-1]:
+                budget += self.SETTLE_PERIOD + point['hold_s']
+            previous = point['positions_rad']
+        if budget > self.RUN_TIMEOUT:
+            raise ValueError('gesture path exceeds time budget; reduce cycles or use a nearer starting posture')
+        plan['timeout_s'] = round(budget, 3)
+        return plan
+
+    def dispatch(self, action, args):
+        if action == 'stop':
+            whole_body = args.get('whole_body', False)
+            if type(whole_body) is not bool:
+                return {'state': 'error', 'error': 'whole_body_must_be_boolean'}
+            return self.bundle.pause('stopped_by_request') if whole_body else self.stop()
+        if action == 'info':
+            with self.tracker.lock:
+                status = {'state': 'executing' if self.playing() else 'ready',
+                          'gesture': self._motion if self.playing() else None,
+                          'gestures': list(self.MOTIONS), 'last_result': self._last_result,
+                          'hardware_validated': False, 'collision_checked': False,
+                          'tracking_policy': {'max_command_lead_rad': self.MAX_COMMAND_LEAD_RAD,
+                                              'tracking_abort_rad': self.TRACKING_LIMIT_RAD,
+                                              'lead_wait_timeout_s': self.LEAD_WAIT_TIMEOUT_S,
+                                              'hardware_validated': False},
+                          'control_ownership': self.bundle.control_ownership()}
+                try:
+                    status['measured_joint_positions_rad'] = self.bundle.sensors.joint_positions()[0][4:18]
+                except (RuntimeError, ValueError, ConnectionError) as exc:
+                    status['feedback_error'] = _safe_log(str(exc))
+                return status
+        if action == 'start':
+            return super().dispatch(action, args)
+        if action not in self.MOTIONS:
+            return {'state': 'error', 'error': 'unknown arm gesture action'}
+        self._request_context.epoch = self._cancel_epoch
+        if not self._admitting.acquire(blocking=False):
+            return {'state': 'error', 'error': 'arm gesture preparation is busy'}
+        try:
+            return super().dispatch(action, args)
+        finally:
+            self._admitting.release()
+
+    def _dispatch(self, action, args):
+        if args.get('confirm') is not True:
+            return {'state': 'error', 'error': 'explicit_gesture_confirmation_required',
+                    'message': '请先确认本次动作及回程空间畅通，CONFIRM 须为布尔值 true。'}
+        allowed = {'speed', 'confirm', 'instance_id', '_trace_id', '_tool_name'}
+        if action == 'salute':
+            allowed.add('salute_side')
+        elif action != 'reset':
+            allowed.add('side')
+        if action in ('welcome', 'shake_hands'):
+            allowed.add('cycles')
+        if args.keys() - allowed:
+            raise ValueError('parameter_not_applicable_to_arm_gesture')
+        selection = dict(args)
+        selection.pop('confirm')
+        plan = self._plan(action, selection)
+        if self._request_context.epoch != self._cancel_epoch:
+            raise InterruptedError('arm gesture cancelled during validation')
+
+        current = [None]
+        def validate():
+            if self._request_context.epoch != self._cancel_epoch:
+                raise InterruptedError('arm gesture cancelled during preparation')
+            # Preparation can wait for enable/mode services. Rebuild against the
+            # current start, model and limits immediately before admission.
+            current[0] = self._plan(action, selection)
+
+        def begin():
+            self._generation = self.ros1.connection[1]
+            self._model_sha = current[0]['runtime_urdf_sha256']
+            self._motion = action
+            self._done = self.tracker._active[self.CHANNEL][2]
+            self._last_result = None
+
+        aid, cancelled, generation, issued, preparation = self.bundle.start_motion(
+            self.CHANNEL, self.PREFIX, self.ALLOWED_MODES, begin, validate,
+            request_epoch=self._request_context.stop_epoch, notify=False)
+        with self.tracker.lock:
+            if cancelled.is_set():
+                raise InterruptedError('arm gesture cancelled before admission')
+            try:
+                threading.Thread(target=self._run, name='kuavo-arm-gesture', daemon=True,
+                    args=(aid, cancelled, generation, issued, current[0])).start()
+                self.tracker.admit(self.CHANNEL, aid)
+            except Exception:
+                self.tracker.cancel(self.CHANNEL, 'worker start failed', status='error')
+                raise
+        return {'state': 'executing', 'action_id': _AcceptedArmGesture(aid),
+                'gesture': action, 'speed': plan['speed'], 'control_preparation': preparation,
+                'expected_duration_s': current[0]['timeout_s'],
+                'hardware_validated': False, 'collision_checked': False}
+
+    def _checked(self, generation, model_sha):
+        self.state.require_motion(self.ALLOWED_MODES)
+        if self.ros1.connection != (True, generation):
+            raise ConnectionError('connection changed during arm gesture')
+        snapshot = self.bundle.sensors.teleop_snapshot()
+        if snapshot['model_sha256'] != model_sha:
+            raise RuntimeError('arm gesture model changed')
+        return snapshot
+
+    def _send(self, target, velocity=None):
+        self.bundle.sensors.validate_joint_target('arm', target)
+        if velocity is not None:
+            velocity = _vector(velocity, 14, 'arm gesture velocity')
+            if max(map(abs, velocity)) > arm_gestures.SPEED_MAX + 1e-9:
+                raise ValueError('arm gesture velocity exceeds software limit')
+        try:
+            if velocity is None:
+                self.bundle.arm_position(target)
+            else:
+                self.bundle.arm_position(target, velocity_rad_s=velocity)
+        except Exception:
+            self.state.motion_blocked = self.state.motion_send_uncertain = True
+            raise
+
+    def stop(self):
+        if not self._admitting.locked() and (self._done is None or self._done.is_set()):
+            return {'state': 'idle'}
+        with self.tracker.lock:
+            self._cancel_epoch += 1
+            pending = self.bundle._transition
+            active = self.tracker._active.get(self.CHANNEL)
+            if active and active[1] == self.PREFIX:
+                try:
+                    measured = self._checked(self._generation, self._model_sha)['q'][4:18]
+                    self._send(measured)
+                except Exception as exc:
+                    reason = _safe_log(str(exc))
+                    # Latch before dropping the publish lock. A transient
+                    # feedback recovery must not resume an interrupted stream.
+                    active[2].set()
+                    self.state.motion_blocked = True
+                    self._last_result = {'status': 'error', 'gesture': self._motion, 'reason': reason}
+                else:
+                    self._last_result = {'status': 'cancelled', 'gesture': self._motion,
+                                         'hold_sent': True, 'physical_stop_confirmed': False}
+                    self.tracker.cancel(self.CHANNEL, 'arm_gesture_cancelled')
+                    return {'state': 'idle', 'hold_sent': True, 'physical_stop_confirmed': False}
+            elif not pending or pending.get('tool') != self.PREFIX:
+                return {'state': 'idle'}
+        if active and active[1] == self.PREFIX:
+            self.bundle.pause(reason, status='error', expected=(self.CHANNEL, active[0]))
+            return {'state': 'error', 'error': reason, 'physical_stop_confirmed': False}
+        result = self.bundle.pause('arm_gesture_preparation_cancelled', expected_transition=pending)
+        return result if result.get('error') else {'state': 'idle'}
+
+    def _run(self, aid, cancelled, generation, issued, plan):
+        model_sha = plan['runtime_urdf_sha256']
+        worst = 0.
+        sent = None
+        frames_sent = 0
+        max_frame_gap = 0.
+        verified_waypoints = []
+        after_hold = True
+        next_frame_at = time.monotonic() + self.PERIOD
+        sampled_at = None
+        capture_ns = None
+        waiting_since = None
+        velocity_active = False
+        sample_budget = self.MAX_ADVANCE_S
+        feedback_wait_frames = 0
+        repeated_samples = 0
+        rate_limited_frames = 0
+        max_send_ms = 0.
+        try:
+            with self.tracker.lock:
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                    return
+                measured = self._checked(generation, model_sha)['q'][4:18]
+                command = list(plan['start_positions_rad'])
+                if max(abs(a-b) for a, b in zip(measured, command)) > self.CONVERGENCE_RAD:
+                    raise RuntimeError('arm gesture starting posture changed before first frame')
+            points = plan['waypoints']
+            origins = [command] + [p['positions_rad'] for p in points[:-1]]
+            durations = [self._frame_count(a, p['positions_rad'], plan['speed']) * self.PERIOD
+                         for a, p in zip(origins, points)]
+            turns = arm_gestures.turnaround_accelerations(points, durations)
+            previous_scale = 1.
+            for point, duration, turn in zip(points, durations, turns):
+                target = point['positions_rad']
+                origin = list(command)
+                elapsed = 0.
+                while elapsed < duration:
+                    if not _wait_gesture_frame(cancelled, self.bundle.sensors, next_frame_at,
+                                               capture_ns, sampled_at, sample_budget):
+                        return
+                    with self.tracker.lock:
+                        if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                            return
+                        sample = self._checked(generation, model_sha)
+                        error = max(abs(a-b) for a, b in zip(sample['q'][4:18], command))
+                        if sent is None and error > self.CONVERGENCE_RAD:
+                            raise RuntimeError('arm gesture starting posture changed before first frame')
+                        if error > self.TRACKING_LIMIT_RAD:
+                            raise RuntimeError(f'arm gesture tracking error {error:.4f} rad exceeds software limit')
+                        now = time.monotonic()
+                        if now-issued > self.RUN_TIMEOUT:
+                            raise TimeoutError('arm gesture time budget exceeded')
+                        # Sample by elapsed time, excluding the previous
+                        # waypoint's settle/hold from both motion and metrics.
+                        dt = self.PERIOD if elapsed == 0. or waiting_since is not None else now - sampled_at
+                        # Slow down immediately. On recovery, use the same
+                        # limited phase rate for both position and velocity.
+                        lead_scale = max(0., (self.MAX_COMMAND_LEAD_RAD - error) / self.CONVERGENCE_RAD)
+                        clock_scale = min(1., self.MAX_ADVANCE_S / dt)
+                        rate_scale = min(clock_scale * min(1., lead_scale), previous_scale + self.RECOVERY_STEP)
+                        candidate_elapsed = min(duration, elapsed + dt * rate_scale)
+                        if math.isclose(candidate_elapsed, duration):
+                            candidate_elapsed = duration
+                            candidate = list(target)
+                        else:
+                            ratio = arm_gestures.motion_ratio(candidate_elapsed/duration, *turn)
+                            candidate = [a+(b-a)*ratio for a, b in zip(origin, target)]
+                        lead = max(abs(a-b) for a, b in zip(sample['q'][4:18], candidate))
+                        repeated = capture_ns is not None and sample['capture_ns'] <= capture_ns
+                        if repeated or lead > self.MAX_COMMAND_LEAD_RAD or lead_scale < self.MIN_PROGRESS_SCALE:
+                            feedback_wait_frames += 1
+                            repeated_samples += int(repeated)
+                            previous_scale = 0.
+                            if waiting_since is None:
+                                waiting_since = now
+                            if now - waiting_since > self.LEAD_WAIT_TIMEOUT_S:
+                                raise TimeoutError(f'arm gesture feedback did not catch up: lead_rad={lead:.4f}')
+                            if velocity_active:
+                                # An empty wire velocity means zero to the
+                                # native receiver. Never leave feedforward
+                                # active while trajectory progress is frozen.
+                                send_started = time.monotonic()
+                                self._send(command)
+                                held_at = time.monotonic()
+                                max_send_ms = max(max_send_ms, (held_at - send_started) * 1000)
+                                max_frame_gap = max(max_frame_gap, held_at - sent)
+                                sent = held_at
+                                frames_sent += 1
+                                velocity_active = False
+                            next_frame_at = max(now, time.monotonic()) + self.PERIOD
+                            continue
+                        waiting_since = None
+                        previous_scale = rate_scale
+                        elapsed = candidate_elapsed
+                        command = candidate
+                        if rate_scale < 1.:
+                            rate_limited_frames += 1
+                        rate = arm_gestures.motion_rate(elapsed / duration, *turn) * rate_scale / duration
+                        velocity = [(b-a) * rate for a, b in zip(origin, target)]
+                        send_started = time.monotonic()
+                        self._send(command, velocity)
+                        completed_at = time.monotonic()
+                        peak_velocity = max(map(abs, velocity))
+                        velocity_active = peak_velocity > 0.
+                        # Limit the requested wait so velocity * interval
+                        # cannot exceed one bounded step. At peak speed the
+                        # deadline stays at 25 ms; slow streams need not
+                        # alternate zero and nonzero velocity on every tick.
+                        sample_budget = self.MAX_SAMPLE_INTERVAL_S
+                        if velocity_active:
+                            sample_budget = min(sample_budget, self.MAX_ADVANCE_S * plan['speed'] / peak_velocity)
+                        max_send_ms = max(max_send_ms, (completed_at - send_started) * 1000)
+                        sampled_at = _gesture_frame_origin(now, completed_at, self.PERIOD)
+                        capture_ns = sample['capture_ns']
+                        next_frame_at = sampled_at + self.PERIOD
+                        if sent is not None and not after_hold:
+                            max_frame_gap = max(max_frame_gap, completed_at - sent)
+                        sent = completed_at
+                        frames_sent += 1
+                        after_hold = False
+                if point['hold_s'] or point is plan['waypoints'][-1]:
+                    error = self._settle(aid, cancelled, generation, model_sha, target, sent, point['hold_s'], issued)
+                    if error is None:
+                        return
+                    worst = max(worst, error)
+                    verified_waypoints.append(point['label'])
+                    after_hold = True
+                    next_frame_at = max(next_frame_at, time.monotonic())
+            with self.tracker.lock:
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                    return
+                result = {'status': 'completed', 'gesture': plan['action'],
+                          'completion_basis': 'measured_arm_display_and_final_targets',
+                          'verified_waypoints': verified_waypoints, 'max_waypoint_error_rad': worst,
+                          'frames_sent': frames_sent, 'max_frame_gap_ms': round(max_frame_gap * 1000, 2),
+                          'repeated_feedback_frames': repeated_samples,
+                          'feedback_wait_frames': feedback_wait_frames, 'rate_limited_frames': rate_limited_frames,
+                          'max_send_ms': round(max_send_ms, 3), 'velocity_feedforward': True,
+                          'holding_target': plan['action'] == 'arms_out',
+                          'hardware_validated': False, 'collision_checked': False}
+                self._last_result = result
+                self.tracker.finish(self.CHANNEL, aid, self.PREFIX, 'completed', result)
+        except Exception as exc:
+            with self.tracker.lock:
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                    return
+                reason = _safe_log(str(exc))
+                self._last_result = {'status': 'error', 'gesture': plan['action'], 'reason': reason,
+                                     'frames_sent': frames_sent, 'feedback_wait_frames': feedback_wait_frames,
+                                     'repeated_feedback_frames': repeated_samples,
+                                     'rate_limited_frames': rate_limited_frames,
+                                     'max_frame_gap_ms': round(max_frame_gap * 1000, 2),
+                                     'max_send_ms': round(max_send_ms, 3), 'velocity_feedforward': True}
+            self.bundle.pause(reason, status='error', expected=(self.CHANNEL, aid))
+
+    def _settle(self, aid, cancelled, generation, model_sha, target, sent, hold, issued):
+        since = previous = None
+        while not cancelled.wait(self.SETTLE_PERIOD):
+            with self.tracker.lock:
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                    return
+                sample = self._checked(generation, model_sha)
+                now = time.monotonic()
+                error = max(abs(a-b) for a, b in zip(sample['q'][4:18], target))
+                if error > self.TRACKING_LIMIT_RAD:
+                    raise RuntimeError(f'arm gesture tracking error {error:.4f} rad exceeds software limit')
+                if now-sent > self.SETTLE_TIMEOUT+hold or now-issued > self.RUN_TIMEOUT:
+                    raise TimeoutError(f'arm gesture waypoint did not converge: error_rad={error:.4f}')
+                if sample['captured_at'] <= sent or (previous is not None and sample['capture_ns'] <= previous):
+                    continue
+                previous = sample['capture_ns']
+                if error > self.CONVERGENCE_RAD:
+                    since = None
+                    continue
+                if since is None:
+                    since = (sample['capture_ns'], sample['captured_at'])
+                if (sample['capture_ns']-since[0] >= hold*1e9
+                        and sample['captured_at']-since[1] >= hold):
+                    return error
+
+
 class LowerBodyPlugin(_KuavoPlugin):
     CHANNEL, ALLOWED_MODES = "lower_body", (3,)
     FIELDS = {'knee_deg': (0, '膝关节knee_joint'), 'leg_deg': (1, '腿关节leg_joint'),
@@ -1104,6 +1574,13 @@ class LowerBodyPlugin(_KuavoPlugin):
         raise ValueError(f"unknown action: {action}")
 
 
+def _head_target(values):
+    if len(values) != len(HEAD_LIMITS_DEG):
+        raise ValueError('expected head yaw and pitch')
+    return [_number(value, field, low, high)
+            for value, (field, low, high) in zip(values, HEAD_LIMITS_DEG)]
+
+
 class HeadPlugin(_KuavoPlugin):
     PREFIX, CHANNEL = "head", "head"
 
@@ -1129,15 +1606,13 @@ class HeadPlugin(_KuavoPlugin):
             current = [math.degrees(v) for v in measured[0][18:20]]
             for i, value in updates.items():
                 current[i] = value
-            target_deg[:] = [_number(value, field, low, high)
-                             for value, (field, low, high) in zip(current, HEAD_LIMITS_DEG)]
+            target_deg[:] = _head_target(current)
             return measured
         def publish():
             # Cancel residual velocity integration before the SDK's absolute
             # head command. Both topics are implemented by ControlDataManager.
             self.bundle.zero_head()
-            self.ros1.publish('/robot_head_motion_data', 'kuavo_msgs/robotHeadMotionData',
-                              {'joint_data': target_deg})
+            self.bundle.head_position(target_deg)
         aid, cancelled, generation, issued, preparation = self.bundle.start_motion(
             self.CHANNEL, self.PREFIX, self.ALLOWED_MODES, publish,
             validate, request_epoch=self._request_context.stop_epoch)
@@ -1192,12 +1667,383 @@ class HeadPlugin(_KuavoPlugin):
                 'expected_duration_s': 2., 'timeout_s': 8., 'control_preparation': preparation, **result}
 
 
+class HeadGesturePlugin(_KuavoPlugin):
+    PREFIX, CHANNEL = 'head_gesture', 'head'
+
+    def __init__(self, bundle):
+        super().__init__(bundle)
+        self._admitting = threading.Lock()
+        self._done = None
+        self._cancel_epoch = 0
+        self._gesture = self._generation = None
+        self._cycles = 0
+        self._last_result = None
+
+    def tool(self):
+        fields = {**gestures.FIELDS,
+                  'confirm': {'type': 'boolean', 'default': False,
+                              'description': '确认本次动作空间畅通后填 true，归中同样需要确认。'},
+                  'whole_body': {'type': 'boolean', 'default': False}}
+        tool = self.schema('Kuavo 5-W 头部动作。固定速度，点头、摇头和左右扫视后归中，与 head 共用头部控制权。',
+                           fields, gestures.ACTIONS, self.CHANNEL, gestures.MOTIONS, stop='stop',
+                           required={action: ['confirm'] for action in gestures.MOTIONS})
+        schema = tool['inputSchema']
+        schema['additionalProperties'] = False
+        schema['x-is-dangerous'] = True
+        for action in gestures.MOTIONS:
+            schema['x-action-params'][action]['params'] = [*gestures.ACTIONS[action][0], 'confirm']
+        schema['properties']['action']['oneOf'] = [
+            {'const': key, 'title': title} for key, (_, title) in gestures.ACTIONS.items()]
+        # Lifecycle stop stays out of the split LLM tools, matching arm_gesture.
+        del schema['x-action-params']['stop']
+        schema['x-hooks'] = {hook: {'action': 'stop', 'params': {'whole_body': True}}
+                             for hook in ('on_interrupt_motion', 'on_interrupt_all')}
+        tool['multiInstance'] = False
+        return tool
+
+    def _sample(self):
+        q, captured, stamp = self.bundle.sensors.joint_positions()
+        return _head_target([math.degrees(v) for v in q[18:20]]), captured, stamp
+
+    def dispatch(self, action, args):
+        if action == 'stop':
+            whole_body = args.get('whole_body', False)
+            if type(whole_body) is not bool:
+                return {'state': 'error', 'error': 'whole_body_must_be_boolean'}
+            return self.bundle.pause('stopped_by_request') if whole_body else self.stop()
+        if action == 'cancel':  # Legacy direct callers; absent from the card.
+            return self.stop()
+        if action in ('start', 'stop_move'):
+            return super().dispatch(action, args)
+        if action == 'info':
+            with self.tracker.lock:
+                owner = self.tracker._active.get(self.CHANNEL)
+                active = owner and owner[1] == self.PREFIX
+                status = {'state': 'executing' if active else 'ready',
+                          'motion_enabled': self.state.motion_enabled,
+                          'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
+                          'pitch_peak_speed_deg_s': gestures.PITCH_SPEED_DEG_S,
+                          'head_owner': owner[1] if owner else None,
+                          'gesture': self._gesture if active else None,
+                          'cycles': self._cycles,
+                          'last_result': self._last_result,
+                          'limits_deg': {name: [lo, hi] for name, lo, hi in HEAD_LIMITS_DEG},
+                          'gesture_validation': {
+                              'hardware_validated': False,
+                              'absolute_residual_limit_deg': gestures.RESIDUAL_LIMIT_DEG,
+                              'relative_error_fraction': gestures.RELATIVE_ERROR_FRACTION,
+                              'command_lead_limit_deg': gestures.MAX_COMMAND_LEAD_DEG,
+                              'tracking_abort_deg': gestures.MAX_TRACKING_DEG,
+                              'peak_stable_s': gestures.PEAK_STABLE_S,
+                              'settle_timeout_s': gestures.SETTLE_TIMEOUT},
+                          'control_ownership': self.bundle.control_ownership()}
+                try:
+                    (yaw, pitch), _, _ = self._sample()
+                    status['measured_deg'] = {'yaw': yaw, 'pitch': -pitch}
+                except (RuntimeError, ValueError, ConnectionError) as exc:
+                    status.update(state='error', error=_safe_log(str(exc)))
+                return status
+        if action not in gestures.MOTIONS:
+            return {'state': 'error', 'error': 'unknown head gesture action'}
+        self._request_context.epoch = self._cancel_epoch
+        if not self._admitting.acquire(blocking=False):
+            return {'state': 'error', 'error': 'head gesture preparation is busy'}
+        try:
+            return super().dispatch(action, args)
+        finally:
+            self._admitting.release()
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, gestures.AcceptedGesture):
+            self.tracker.responses.release(action_id)
+
+    def _dispatch(self, action, args):
+        if args.get('confirm') is not True:
+            return {'state': 'error', 'error': 'explicit_head_gesture_confirmation_required',
+                    'message': '请先确认本次动作空间畅通，CONFIRM 须为布尔值 true。'}
+        points = gestures.plan(action, {key: value for key, value in args.items() if key != 'confirm'})
+        cycles = 0 if action == 'reset' else args.get('cycles', gestures.FIELDS['cycles']['default'])
+        for target, _ in points:
+            _head_target(target)
+        # Same explicit takeover as head.move_pos, after checking the form
+        # and measured pose. Do not automatically resume a navigation stream.
+        self._sample()
+        self.bundle.head_servo.preempt()
+
+        def validate():
+            # Re-read the start after any controller preparation. A local stop
+            # also invalidates a request still waiting for chassis startup.
+            nonlocal start
+            if self._request_context.epoch != self._cancel_epoch:
+                raise InterruptedError('head gesture cancelled during preparation')
+            start, _, _ = self._sample()
+
+        def begin():
+            # Called after tracker.begin while the shared motion lock is held.
+            self.bundle.zero_head()
+            self._generation = self.ros1.connection[1]
+            self._gesture = action
+            self._cycles = cycles
+            self._last_result = None
+            self._done = self.tracker._active[self.CHANNEL][2]
+
+        start = None
+        aid, cancelled, generation, issued, preparation = self.bundle.start_motion(
+            self.CHANNEL, self.PREFIX, self.ALLOWED_MODES, begin, validate,
+            request_epoch=self._request_context.stop_epoch, notify=False)
+        if action != 'reset' and gestures.distance(start, gestures.HOME) > 1.:
+            points.insert(0, (gestures.HOME, 0.))
+        # A synchronous refusal (including thread startup failure) must not
+        # emit ACP for an ID the caller never received.
+        with self.tracker.lock:
+            if cancelled.is_set():
+                raise InterruptedError('head gesture cancelled before admission')
+            try:
+                threading.Thread(target=self._run, name='kuavo-head-gesture', daemon=True,
+                                 args=(aid, cancelled, generation, issued, action, start, points, cycles)).start()
+                self.tracker.admit(self.CHANNEL, aid)
+            except Exception:
+                self.tracker.cancel(self.CHANNEL, 'worker start failed', status='error')
+                raise
+        return {'state': 'executing', 'action_id': gestures.AcceptedGesture(aid), 'gesture': action,
+                'cycles': cycles,
+                'speed': 'fixed', 'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
+                'pitch_peak_speed_deg_s': gestures.PITCH_SPEED_DEG_S,
+                'control_preparation': preparation}
+
+    def _checked_pose(self, generation):
+        self.state.require_motion(self.ALLOWED_MODES)
+        if self.ros1.connection != (True, generation):
+            raise ConnectionError('connection changed during head gesture')
+        return self._sample()
+
+    def _send(self, pose):
+        try:
+            self.bundle.head_position(_head_target(pose))
+        except Exception:
+            self.state.motion_blocked = self.state.motion_send_uncertain = True
+            raise
+
+    def stop(self):
+        # Idle lifecycle calls must not wait behind another card's publish.
+        if not self._admitting.locked() and (self._done is None or self._done.is_set()):
+            return {'state': 'idle'}
+        with self.tracker.lock:
+            self._cancel_epoch += 1
+            pending = self.bundle._transition
+            active = self.tracker._active.get(self.CHANNEL)
+            if active and active[1] == self.PREFIX:
+                try:
+                    measured, _, _ = self._checked_pose(self._generation)
+                    self._send(measured)
+                except Exception as exc:
+                    reason = _safe_log(str(exc))
+                    # Stop the worker before dropping the publication lock.
+                    # The global pause below may have to wait for other IO.
+                    active[2].set()
+                    self.state.motion_blocked = True
+                else:
+                    self.tracker.cancel(self.CHANNEL, 'head_gesture_cancelled')
+                    return {'state': 'idle', 'hold_sent': True, 'physical_stop_confirmed': False}
+            elif not pending or pending.get('tool') != self.PREFIX:
+                return {'state': 'idle'}
+        # Only interrupt this card's own in-flight resume. Never wait for a
+        # service under tracker.lock or pause a successor that won the race.
+        if active and active[1] == self.PREFIX:
+            self.bundle.pause(reason, status='error', expected=(self.CHANNEL, active[0]))
+            return {'state': 'error', 'error': reason, 'physical_stop_confirmed': False}
+        result = self.bundle.pause('gesture_preparation_cancelled', expected_transition=pending)
+        return result if result.get('error') else {'state': 'idle'}
+
+    def _run(self, aid, cancelled, generation, issued, action, command, points, cycles):
+        worst = relative_worst = 0.
+        center = command
+        previous_measured = command
+        axis = 1 if action == 'nod' else 0
+        deadline = issued + gestures.RUN_TIMEOUT
+        stamp = None
+        sampled_at = None
+        sent_at = None
+        next_frame_at = time.monotonic() + gestures.PERIOD
+        after_hold = True
+        metrics = {'frames_sent': 0, 'max_frame_gap_ms': 0., 'max_send_ms': 0.,
+                   'feedback_wait_frames': 0, 'repeated_feedback_frames': 0, 'rate_limited_frames': 0,
+                   'cycles': cycles, 'completed_cycles': 0}
+        try:
+            for index, (target, hold) in enumerate(points):
+                amplitude = max(gestures.distance(command, gestures.HOME),
+                                gestures.distance(target, gestures.HOME))
+                origin = command
+                fast_yaw = action in ('shake', 'scan') and not (index == 0 and target == gestures.HOME)
+                duration = gestures.segment_duration(origin, target, fast_yaw=fast_yaw)
+                step_time = gestures.max_step_time(origin, target, duration)
+                elapsed = 0.
+                waiting_since = None
+                while elapsed < duration:
+                    if not _wait_gesture_frame(cancelled, self.bundle.sensors, next_frame_at,
+                                               stamp, sampled_at, gestures.MAX_ADVANCE_S):
+                        return
+                    with self.tracker.lock:
+                        if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                            return
+                        measured, _, current = self._checked_pose(generation)
+                        now = time.monotonic()
+                        error = gestures.tracking_error(measured, command)
+                        if now > deadline:
+                            raise TimeoutError('head gesture time budget exceeded')
+                        advance = (gestures.PERIOD if elapsed == 0. or waiting_since is not None
+                                   else min(now - sampled_at, gestures.MAX_ADVANCE_S))
+                        margin = gestures.MAX_COMMAND_LEAD_DEG - gestures.RESIDUAL_LIMIT_DEG
+                        rate_scale = min(1., max(0., (gestures.MAX_COMMAND_LEAD_DEG - error) / margin))
+                        candidate_elapsed = gestures.paced_elapsed(elapsed, duration, advance, rate_scale, step_time)
+                        if math.isclose(candidate_elapsed, duration):
+                            candidate_elapsed = duration
+                        frame = gestures.interpolate(origin, target, candidate_elapsed, duration)
+                        lead = gestures.distance(measured, frame)
+                        repeated = stamp is not None and current <= stamp
+                        if repeated or lead > gestures.MAX_COMMAND_LEAD_DEG or rate_scale < .05:
+                            metrics['feedback_wait_frames'] += 1
+                            metrics['repeated_feedback_frames'] += int(repeated)
+                            if waiting_since is None:
+                                waiting_since = now
+                            if now - waiting_since > gestures.SETTLE_TIMEOUT:
+                                raise TimeoutError(f'head gesture feedback did not catch up: lead_deg={lead:.2f}, '
+                                                   f'measured_deg={measured}, next_deg={frame}')
+                            next_frame_at = now + gestures.PERIOD
+                            continue
+                        waiting_since = None
+                        if candidate_elapsed < min(duration, elapsed + advance):
+                            metrics['rate_limited_frames'] += 1
+                        send_started = time.monotonic()
+                        self._send(frame)
+                        finished = time.monotonic()
+                        metrics['frames_sent'] += 1
+                        metrics['max_send_ms'] = max(metrics['max_send_ms'], (finished - send_started) * 1000)
+                        if sent_at is not None and not after_hold:
+                            metrics['max_frame_gap_ms'] = max(metrics['max_frame_gap_ms'], (finished - sent_at) * 1000)
+                        after_hold = False
+                        sampled_at = _gesture_frame_origin(now, finished, gestures.PERIOD)
+                        # Do not shorten the next interval after variable
+                        # feedback checks or transport serialization.
+                        next_frame_at = finished + gestures.PERIOD
+                        elapsed, command, stamp = candidate_elapsed, frame, current
+                        sent_at = finished
+                # Every peak and return still needs measured arrival. A final
+                # home sample alone cannot confirm a head gesture.
+                final = index == len(points) - 1
+                centering = index == 0 and target == gestures.HOME
+                relative_tolerance = min(gestures.RESIDUAL_LIMIT_DEG,
+                                         gestures.RELATIVE_ERROR_FRACTION * amplitude)
+                result = self._settle(aid, cancelled, generation, deadline, stamp, target, hold,
+                    final, None if centering else center, relative_tolerance, axis, previous_measured, origin)
+                if result is None:
+                    return
+                measured, error, relative_error, stamp = result
+                if centering:
+                    center = measured
+                elif ((action == 'nod' and target == gestures.HOME)
+                      or (action in ('shake', 'scan') and target[0] < 0.)):
+                    metrics['completed_cycles'] += 1
+                previous_measured = measured
+                worst = max(worst, error)
+                relative_worst = max(relative_worst, relative_error)
+                after_hold = True
+                next_frame_at = max(next_frame_at, time.monotonic())
+            with self.tracker.lock:
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                    return
+                if metrics['completed_cycles'] != cycles:
+                    raise RuntimeError('head gesture ended before completing the requested cycles')
+                result = {
+                    'status': 'completed', 'gesture': action, 'completion_basis': 'measured_head_gesture',
+                    'measured_convergence': worst <= 1., 'approximate': worst > 1.,
+                    'max_waypoint_error_deg': round(worst, 4),
+                    'max_relative_error_deg': round(relative_worst, 4),
+                    'center_measured_deg': {'yaw': center[0], 'pitch': -center[1]},
+                    'measured_deg': {'yaw': measured[0], 'pitch': -measured[1]},
+                    **{key: round(value, 3) if isinstance(value, float) else value for key, value in metrics.items()}}
+                self._last_result = result
+                self.tracker.finish(self.CHANNEL, aid, self.PREFIX, 'completed', result)
+        except Exception as exc:
+            reason = _safe_log(str(exc))
+            with self.tracker.lock:
+                if not self.tracker.current(self.CHANNEL, aid):
+                    return
+                self._last_result = {'status': 'error', 'gesture': action, 'reason': reason, **metrics}
+            self.bundle.pause(reason, status='error', expected=(self.CHANNEL, aid))
+
+    def _settle(self, aid, cancelled, generation, deadline, stamp, target, hold, final, center,
+                relative_tolerance, axis, motion_origin, command_origin):
+        sent = time.monotonic()
+        exact = _StableFeedback(.3)
+        # Keep the full residual observation at home/reset. Interior peaks
+        # verify absolute arrival and motion from the last measured endpoint.
+        plateau = _StableFeedback(1. if final or center is None else gestures.PEAK_STABLE_S)
+        held_tolerance = relative_tolerance
+        delta = target[axis] - command_origin[axis]
+        peak = center is not None and target[axis] != 0.
+        if peak:
+            relative_tolerance = gestures.RELATIVE_ERROR_FRACTION * abs(delta)
+        reached = None
+        while not cancelled.wait(.02):
+            with self.tracker.lock:
+                if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
+                    return
+                measured, captured, current = self._checked_pose(generation)
+                now = time.monotonic()
+                error = gestures.tracking_error(measured, target)
+                if now > deadline:
+                    raise TimeoutError('head gesture time budget exceeded')
+                if center is None:
+                    relative_error = 0.
+                elif peak:
+                    # A direction-dependent position residual must not be
+                    # added twice by comparing both peaks with one offset.
+                    # Verify signed motion from the last measured endpoint.
+                    progress = math.copysign(1., delta) * (measured[axis] - motion_origin[axis])
+                    relative_error = max(0., abs(delta) - progress)
+                else:
+                    relative_error = abs(measured[axis] - center[axis])
+                held_error = 0. if center is None else abs(measured[1-axis] - center[1-axis])
+                relative_ok = center is None or (relative_error <= relative_tolerance
+                                                and held_error <= held_tolerance)
+                if now - sent > gestures.SETTLE_TIMEOUT + hold:
+                    raise TimeoutError(f'head gesture missed target {target}, measured_deg={measured}, '
+                        f'error_deg={error:.2f}, relative_error_deg={relative_error:.2f}, '
+                        f'relative_tolerance_deg={relative_tolerance:.2f}, held_error_deg={held_error:.2f}')
+                if current <= stamp or captured < sent:
+                    continue
+                stamp = current
+                if error > 1. or not relative_ok:
+                    exact.reset()
+                if error > gestures.RESIDUAL_LIMIT_DEG or not relative_ok:
+                    plateau.reset()
+                close = relative_ok and error <= 1. and (not final or exact.update(measured, current / 1e9, now))
+                near = (relative_ok and error <= gestures.RESIDUAL_LIMIT_DEG
+                        and plateau.update(measured, current / 1e9, now))
+                if not (close or near):
+                    reached = None
+                    continue
+                if reached is None:
+                    reached = (captured, now)
+                if min(captured - reached[0], now - reached[1]) >= hold:
+                    return measured, error, relative_error, stamp
+
+
 class KuavoBundle:
     def __init__(self, config, namespace, ros1, ros2_node, media_factory=None):
         motion_enabled = config.get("motion_enabled", True)
         if type(motion_enabled) is not bool:
             raise ValueError("motion_enabled must be a YAML boolean")
         plugins_cfg = config.get('plugins', {})
+        gesture_cfg = plugins_cfg.get('head_gesture', {})
+        gesture_enabled = gesture_cfg.get('enabled', True) if isinstance(gesture_cfg, dict) else None
+        if type(gesture_enabled) is not bool:
+            raise ValueError('plugins.head_gesture.enabled must be a YAML boolean')
+        arm_gesture_cfg = plugins_cfg.get('arm_gesture', {})
+        arm_gesture_enabled = arm_gesture_cfg.get('enabled', True) if isinstance(arm_gesture_cfg, dict) else None
+        if type(arm_gesture_enabled) is not bool:
+            raise ValueError('plugins.arm_gesture.enabled must be a YAML boolean')
         capture_config = plugins_cfg.get('vision_capture', {})
         capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
         if type(capture_enabled) is not bool:
@@ -1303,6 +2149,17 @@ class KuavoBundle:
         if self._teaching_loaded:
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
+        # Discover gestures by default when dependencies are loaded; explicit disable wins.
+        if 'head' in self._enabled and gesture_enabled:
+            self.plugins.append(HeadGesturePlugin(self))
+            self._enabled.add('head_gesture')
+        else:
+            self._enabled.discard('head_gesture')
+        if 'arm' in self._enabled and arm_gesture_enabled:
+            self.plugins.append(ArmGesturePlugin(self))
+            self._enabled.add('arm_gesture')
+        else:
+            self._enabled.discard('arm_gesture')
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
         # Existing configurations keep their RGB allowlist. Exposing capture
         # does not start a sensor or record anything at boot. Unlike teleop,
@@ -1322,6 +2179,19 @@ class KuavoBundle:
 
     def zero_head(self):
         self.ros1.publish("/cmd_head_vel", "kuavo_msgs/robotHeadMotionData", {"joint_data": [0.0, 0.0]})
+
+    def head_position(self, target_deg):
+        self.ros1.publish('/robot_head_motion_data', 'kuavo_msgs/robotHeadMotionData',
+                          {'joint_data': target_deg})
+
+    def arm_position(self, target_rad, velocity_rad_s=None):
+        """Native ROS receiver uses degrees and degrees/s in JointState."""
+        velocity = ([] if velocity_rad_s is None else
+                    [math.degrees(v) for v in _vector(velocity_rad_s, 14, 'arm velocity')])
+        self.ros1.publish('/kuavo_arm_traj', 'sensor_msgs/JointState', {
+            'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
+            'name': [f'joint{i}' for i in range(1, 15)],
+            'position': [math.degrees(v) for v in target_rad], 'velocity': velocity, 'effort': []})
 
     def _new_transition(self, action):
         # Caller holds tracker.lock. A stop may supersede any older transition.
@@ -1710,7 +2580,7 @@ class KuavoBundle:
                     'observed_source_age_s': time.monotonic()-source_at if source is not None else None,
                     'active_resources': owners,
                     'base_exclusive': ['base_drive', 'base_servo', 'controlled_spatial', 'remote_control'],
-                    'head_exclusive': ['head', 'head_servo'],
+                    'head_exclusive': ['head', 'head_servo', 'head_gesture'],
                     'transition': transition['action'] if transition is not None else None,
                     'transition_owner': transition.get('tool', 'shared_control') if transition else None,
                     'transition_age_s': max(0., time.monotonic() - transition['started_at'])
@@ -1942,7 +2812,7 @@ class KuavoBundle:
             return None
         if self._closing:
             return {"state": "error", "error": "driver is shutting down"}
-        if name in ('base_drive', 'base_servo', 'controlled_spatial', 'arm', 'leg', 'head', 'head_servo') and action not in (
+        if name in ('base_drive', 'base_servo', 'controlled_spatial', 'arm', 'leg', 'head', 'head_servo', 'head_gesture') and action not in (
                 'start', 'info', 'get_pose', 'get_height', 'list_maps', 'list_tags', 'tag_place', 'untag_place'):
             # Cancellation is an Event/flag only; lifecycle-only head/arm/leg
             # attachment must not wait behind a motor-control transition lock.

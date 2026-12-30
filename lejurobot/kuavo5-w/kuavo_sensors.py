@@ -101,6 +101,7 @@ class KuavoSensors:
     def __init__(self, config, namespace, ros1, node):
         self.ros1 = ros1
         self._lock = threading.RLock()
+        self._joint_updated = threading.Condition(self._lock)
         self._closed = threading.Event()
         self._generation = -1
         self._profile = None
@@ -694,6 +695,7 @@ class KuavoSensors:
         self._joint_captured_at = now - max(0, age)
         self._seen['joints'] = now
         self._errors.pop('joints', None)
+        self._joint_updated.notify_all()
 
     def _on_raw(self, message, source, generation):
         if not self._session()[0]:
@@ -940,6 +942,15 @@ class KuavoSensors:
             return {'q': q, 'captured_at': captured_at, 'capture_ns': capture_ns,
                     'urdf': self._urdf, 'joint_names': list(self._names),
                     'model_sha256': self._model_sha256}
+
+    def wait_for_joint_update(self, previous_ns, timeout):
+        """Wait out short arrival jitter. Callers must still validate the new sample."""
+        if previous_ns is None or timeout <= 0.:
+            return
+        with self._joint_updated:
+            self._joint_updated.wait_for(
+                lambda: self._joint_capture_ns != previous_ns or 'joints' not in self._data,
+                timeout=timeout)
 
     def joint_positions(self):
         self.require_profile()

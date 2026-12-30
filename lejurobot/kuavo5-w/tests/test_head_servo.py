@@ -135,6 +135,24 @@ class HeadServoTests(unittest.TestCase):
         # Resume while head is active must be rejected.
         self.assertEqual(self.call('head_servo', 'resume')['state'], 'error')
 
+    def test_valid_gesture_pauses_servo_until_explicit_resume(self):
+        self.start()
+        self.ros.raw()
+        self.send()
+        self.assertTrue(wait_until(lambda: self.servo._applied == 1))
+        invalid = self.call('head_gesture', 'nod', cycles=0, confirm=True)
+        self.assertEqual(invalid['state'], 'error')
+        self.assertIn('cycles', invalid['error'])
+        self.assertEqual(self.call('head_servo', 'info')['state'], 'running')
+        gesture = self.call('head_gesture', 'nod', confirm=True)
+        self.assertEqual(gesture['state'], 'executing', gesture)
+        self.bundle.action_response_sent(gesture['action_id'])
+        self.assertEqual(self.call('head_servo', 'info')['state'], 'paused')
+        self.assertEqual(self.call('head_servo', 'resume')['state'], 'error')
+        self.assertEqual(self.call('head_gesture', 'cancel')['state'], 'idle')
+        self.assertEqual(self.call('head_servo', 'info')['state'], 'paused')
+        self.assertEqual(self.call('head_servo', 'resume')['state'], 'running')
+
     def test_dry_run_mode_never_publishes_to_ros1(self):
         dry = HeadServo(self.bundle, self.node, {'dry_run': True})
         self.bundle.head_servo = dry
