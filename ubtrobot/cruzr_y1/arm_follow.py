@@ -63,10 +63,10 @@ class Settings:
     hold_push_nm: float = 50.0
     resume_push_nm: float = 20.0
     max_gap_s: float = 0.1        # between joint readings
-    # The same session reached 2.74 deg between torque answers (shoulder roll) and 2.28 deg
-    # (shoulder pitch), and its oldest torque answer was 0.78 s. Keep the guards just above
-    # those measured maxima.
-    max_moved_since_prediction: tuple = (3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0)
+    # Across 119.5 s and 184 s sessions the largest movement between torque answers was 3.84 deg
+    # (elbow yaw); 3.0 deg caused 99 waiting cycles on the second run. 4.5 deg leaves a margin,
+    # while the wrist guards stay at 3.0 deg.
+    max_moved_since_prediction: tuple = (4.5, 4.5, 4.5, 4.5, 4.5, 3.0, 3.0)
     max_prediction_age_s: float = 1.0
     # A firm grip turns the loop into a swing: on the robot the shoulder and elbow shook at 4 Hz
     # while the forearm was being twisted. Each time a push reverses soon after it last did, that
