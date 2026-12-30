@@ -26,7 +26,9 @@ _PLAN_MOTION_REPLY = struct.Struct("<5Ii")
 PART_IDS = {"body": 0, "left": 1, "right": 2}
 #: Joint count per part. joint_controller and inex_sdk_worker both read this.
 PART_AXES = {"body": 4, "left": 7, "right": 7}
-_PLAN_SLOTS = {"body": 0, "left": 2, "right": 3}
+# PlanStatus includes the head. Keep it out of the command-side PART_IDS.
+HEAD_MOTION_PART = 3
+_PLAN_SLOTS = {"body": 0, "head": 1, "left": 2, "right": 3}
 
 
 @dataclass(frozen=True)
@@ -47,7 +49,7 @@ class PlanFeedback:
 
 def decode_plan_feedback(raw, side):
     """Decode one part from plan/status; waypoint_total is not a resume flag."""
-    part_id = InexSdkRpc.part_id(side)
+    part_id = HEAD_MOTION_PART if side == "head" else InexSdkRpc.part_id(side)
     if len(raw) != _PLAN_SIZE:
         raise InexRpcError(f"plan/status: expected {_PLAN_SIZE} bytes, got {len(raw)}")
     sequence, active = _PLAN_HEADER.unpack_from(raw)
@@ -59,6 +61,14 @@ def decode_plan_feedback(raw, side):
     ):
         raise InexRpcError(f"plan/status: invalid {side} feedback")
     return PlanFeedback(sequence, active, mode, state, fault, index, total)
+
+
+def decode_plan_motion_reply(raw):
+    """Decode one exact PlanMotionRep frame. The caller checks acceptance."""
+    try:
+        return _PLAN_MOTION_REPLY.unpack(raw)
+    except (TypeError, struct.error) as exc:
+        raise InexRpcError("Invalid native PlanMotionRep frame") from exc
 
 
 class InexSdkRpc:

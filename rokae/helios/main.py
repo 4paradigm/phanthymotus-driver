@@ -30,6 +30,28 @@ from .waist import HeliosWaist
 from .audio import HeliosMic, HeliosSpeaker
 from .charger import ChargerReader
 from .home import HomeCard
+from .head import HeliosHead
+
+
+def stop_plugins(bundle, head):
+    # Start the head join immediately without delaying cancellation of the
+    # other actuators. Keep their original reverse order on the main thread.
+    worker, _ = head.begin_shutdown()
+    if worker is None:
+        bundle.stop_all()
+        return
+    joiner = threading.Thread(target=DriverBundle([head]).stop_all, name="helios-head-shutdown")
+    try:
+        joiner.start()
+    except RuntimeError:
+        # Cancellation has already started. Preserve normal teardown if
+        # the process cannot allocate another thread.
+        bundle.stop_all()
+        return
+    try:
+        DriverBundle(plugin for plugin in bundle.plugins if plugin is not head).stop_all()
+    finally:
+        joiner.join()
 
 
 def main():
@@ -51,6 +73,7 @@ def main():
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL") or config["state_url"])
     relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
+    head = HeliosHead(config, motion_gate=motion_gate)
     estop = HeliosEstop(config, namespace, ros2)
     # Auto-charge: AGVInfo charging telemetry is internal to the home card
     # (home.status.charger), read from the chassis stream battery/loco_state share.
@@ -69,6 +92,7 @@ def main():
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                relative_move,
                base_drive,
+               head,
                HeliosJointMove(config, controller=arm_control),
                # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),
@@ -113,7 +137,7 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        bundle.stop_all()
+        stop_plugins(bundle, head)
         if charger is not None:
             charger.stop()
         depth_card.join()

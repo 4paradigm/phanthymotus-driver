@@ -67,8 +67,8 @@ COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera
 COPY __init__.py main.py device.py model.py feedback.py battery.py estop.py camera.py camera_capture.py vision_capture.py audio.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
 COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py relative_move.py relative_move_worker.py chassis_move.py base_drive_worker.py /driver/rokae/helios/
 COPY depth.py orbbec.py /driver/rokae/helios/
-COPY imu.py imu_orbbec.py imu_orientation.py joint_move.py joint_controller.py /driver/rokae/helios/
-COPY inex_sdk_rpc.py inex_sdk_worker.py waist.py /driver/rokae/helios/
+COPY imu.py imu_orbbec.py imu_orientation.py joint_move.py joint_controller.py head.py /driver/rokae/helios/
+COPY inex_session.py inex_sdk_rpc.py inex_sdk_worker.py waist.py /driver/rokae/helios/
 COPY home.py home_store.py home_vmr_client.py home_vmr_worker.py dock_vision.py dock_track.py charger.py /driver/rokae/helios/
 COPY arm_teach.py teach_inex.py teach_store.py trajectory_teach.py trajectory_data.py teach_servo.py teach_tracking.py /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
