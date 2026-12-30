@@ -3881,6 +3881,14 @@ class JointPlanPlugin:
             )
         )
 
+    def _planner_refused(self, feedback: dict) -> bool:
+        return self._state_type is not None and feedback.get("status") in (
+            self._state_type.EXITING, self._state_type.STATUS_DISABLED,
+        )
+
+    def _valid_idle(self, feedback: dict) -> bool:
+        return feedback["status"] == self._state_type.IDLE and 0 <= feedback["progress"] <= 1
+
     def waist_progress(self, request_id: int, *, cancelled_at=None, timeout_at=None) -> tuple[bool, str, float]:
         """Read terminal state, error and progress from the same planner sample."""
         with self._state_lock:
@@ -3890,15 +3898,21 @@ class JointPlanPlugin:
             # instead means a competing plan, even if the number matches.
             cancel_echo = latest == self._waist_cancel_id and latest not in self._executing_requests
             error = "plan superseded" if latest > request_id and not cancel_echo else ""
+            refused = self._failed_plan_id == latest or (cancel_echo and self._failed_plan_id == request_id)
+            if refused and not error:
+                error = "planner disabled or exiting"
             if feedback.get("request_id") != latest:
                 return False, error, 0.0
             progress = feedback["progress"]
-            if self._failed_plan_id == latest or (cancel_echo and self._failed_plan_id == request_id):
+            if refused:
                 # Preserve a refusal even if IDLE follows before the observer runs.
-                terminal = feedback["status"] in (
-                    self._state_type.STATUS_DISABLED, self._state_type.EXITING, self._state_type.IDLE,
+                # A rejected cancel or competing request says nothing about
+                # whether the original trajectory stopped.
+                terminal = self._valid_idle(feedback) or (
+                    latest == request_id and request_id not in self._executing_requests
+                    and self._planner_refused(feedback)
                 )
-                return terminal, error or "planner disabled or exiting", progress
+                return terminal, error, progress
             if cancel_echo and request_id in self._executing_requests:
                 return feedback["status"] == self._state_type.IDLE, "", progress
             if (not error and cancelled_at is not None and timeout_at is not None
@@ -3915,18 +3929,28 @@ class JointPlanPlugin:
         feedback = self._latest_plan_feedback
         if latest and feedback.get("request_id") != latest:
             return "joint planner has not confirmed idle"
-        if not latest:
+        continuous_idle = (
+            self._reset_idle_since is not None
+            and self._reset_idle_at - self._reset_idle_since >= self._RESET_IDLE_S
+            and time.monotonic() - self._reset_idle_at <= self._RESET_MAX_GAP_S
+        )
+        if self._planner_refused(feedback):
+            # A refused request may never get its own IDLE. Only a fresh run
+            # of idle echoes after that terminal state can admit another move.
+            if continuous_idle:
+                return ""
+            reason = "EXITING" if feedback["status"] == self._state_type.EXITING else "STATUS_DISABLED"
+            return f"planner request {latest} ended with {reason}, waiting for idle feedback"
+        if latest == self._failed_plan_id:
+            idle = self._valid_idle(feedback)
+        elif not latest or latest == self._released_waist_id:
             idle = feedback.get("status", self._state_type.IDLE) == self._state_type.IDLE
-        elif latest in (self._failed_plan_id, self._released_waist_id):
-            idle = feedback["status"] == self._state_type.IDLE
         else:
             idle = self.request_is_quiescent(latest, feedback)
         if self._last_state.get("request_id", latest) < latest or self._reset_busy_id is not None:
             if not idle:
                 return "planner id regressed, previous plan has not confirmed idle"
-            if (self._reset_idle_since is None
-                    or self._reset_idle_at - self._reset_idle_since < self._RESET_IDLE_S
-                    or time.monotonic() - self._reset_idle_at > self._RESET_MAX_GAP_S):
+            if not continuous_idle:
                 return "planner id regressed, waiting for continuous idle feedback"
         return "" if idle else "joint planner has not confirmed idle"
 
@@ -4151,7 +4175,16 @@ class JointPlanPlugin:
         # mark for active moves and cancels, even after sustained lower IDLEs.
         rid = feedback["request_id"]
         if rid >= self._latest_plan_id:
-            if rid != self._latest_plan_feedback.get("request_id"):
+            previous = self._latest_plan_feedback
+            if self._planner_refused(feedback):
+                self._failed_plan_id = rid
+                # A rejected request cannot supersede a different executing plan.
+                if rid != previous.get("request_id") and previous.get("status") == self._state_type.EXECUTING:
+                    self._reset_busy_id = previous["request_id"]
+            elif rid != previous.get("request_id"):
+                self._reset_busy_id = None
+            elif self._last_state is previous and self._planner_refused(previous) and self._valid_idle(feedback):
+                # Matching IDLE directly after refusal, with no intervening rollback.
                 self._reset_busy_id = None
             self._latest_plan_id = rid
             self._latest_plan_feedback = feedback
@@ -4164,8 +4197,7 @@ class JointPlanPlugin:
             return
         if feedback["status"] == self._state_type.EXECUTING:
             self._reset_busy_id = max(rid, self._reset_busy_id or 0)
-        if (feedback["status"] != self._state_type.IDLE or rid < (self._reset_busy_id or 0)
-                or not 0 <= feedback["progress"] <= 1):
+        if not self._valid_idle(feedback) or rid < (self._reset_busy_id or 0):
             self._reset_idle_since = None
             return
         now = time.monotonic()
@@ -4188,9 +4220,6 @@ class JointPlanPlugin:
             self._request_id = max(self._request_id, int(msg.request_id))
             self._track_waist_idle(payload)
             if self._state_type is not None:
-                if (payload["request_id"] == self._latest_plan_id
-                        and payload["status"] in (self._state_type.STATUS_DISABLED, self._state_type.EXITING)):
-                    self._failed_plan_id = payload["request_id"]
                 zero_idle = payload["status"] == self._state_type.IDLE and payload["progress"] == 0
                 if not zero_idle or self._last_state.get("request_id") != payload["request_id"]:
                     self._zero_idle_times.clear()

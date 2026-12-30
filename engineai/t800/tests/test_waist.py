@@ -1074,6 +1074,81 @@ class WaistTests(unittest.TestCase):
         self.settle(10)
         self.assertEqual([r[1] for r in self.reports], ["completed"])
 
+    def test_rejected_other_plan_needs_fresh_idle_before_waist_can_move(self):
+        for action, status, reason in (
+            ("head_pose", Feedback.EXITING, "EXITING"),
+            ("reset", Feedback.STATUS_DISABLED, "STATUS_DISABLED"),
+        ):
+            with self.subTest(action=action):
+                self.refresh_state()
+                rid = self.plan.dispatch(action, {})["request_id"]
+                self.plan._on_state(Feedback(rid, status, 0))
+                self.assertIsNone(self.plan.head_status()["owner"])
+                blocked = self.call("status")["blocked"]
+                self.assertIn(f"request {rid}", blocked)
+                self.assertIn(reason, blocked)
+                self.plan._on_state(Feedback(0, Feedback.IDLE, 0))
+                self.assertEqual(self.call("center", confirm=True)["error"], blocked)
+                self.lower_idle()
+                self.assertFalse(self.call("info")["blocked"])
+                self.done.clear()
+                move = self.begin()
+                self.assertEqual(move["request_id"], rid + 1)
+                self.plan._on_state(Feedback(move["request_id"], Feedback.IDLE, 1))
+                self.settle(10)
+        self.assertEqual([r[1] for r in self.reports], ["completed", "completed"])
+
+    def test_rejection_recovery_expires_and_is_rechecked_before_publication(self):
+        self.plan._on_state(Feedback(93, Feedback.EXITING, 0))
+        self.lower_idle(1)
+        self.assertFalse(self.plan.waist_blocker())
+        time.sleep(0.25)
+        self.assertIn("EXITING", self.plan.waist_blocker())
+        self.lower_idle(1)
+        self.card.pause_streams = lambda *_: self.plan._on_state(Feedback(93, Feedback.STATUS_DISABLED, 0))
+        self.assertIn("STATUS_DISABLED", self.call("center", confirm=True)["error"])
+        self.assertIsNone(self.plan.head_status()["owner"])
+        self.assertFalse(self.plan._publisher.messages)
+        self.plan._on_state(Feedback(93, Feedback.EXECUTING, 0.2))
+        self.lower_idle(1)
+        self.assertIn("error", self.call("center", confirm=True))
+        self.plan._on_state(Feedback(93, Feedback.IDLE, 1))
+        self.assertFalse(self.plan.waist_blocker())
+
+    def test_rejected_request_does_not_erase_a_different_executing_plan(self):
+        self.plan._on_state(Feedback(7, Feedback.EXECUTING, 0.3))
+        self.plan._on_state(Feedback(8, Feedback.EXITING, 0))
+        self.lower_idle(6)
+        self.assertIn("EXITING", self.plan.waist_blocker())
+        self.lower_idle(7)
+        self.assertFalse(self.plan.waist_blocker())
+
+    def test_rejected_cancel_or_competing_plan_cannot_confirm_stop(self):
+        for offset in (1, 2):
+            with self.subTest(offset=offset):
+                self.refresh_state()
+                self.call("start")
+                self.done.clear()
+                rid = self.begin()["request_id"]
+                self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.3))
+                self.call("stop")
+                with self.card.admission_lock:
+                    self.plan._on_state(Feedback(rid + offset, Feedback.EXITING, 0))
+                    self.plan._on_state(Feedback(0, Feedback.IDLE, 0))
+                    idle, error, _ = self.plan.waist_progress(rid)
+                    self.assertFalse(idle)
+                    self.assertIn("disabled" if offset == 1 else "superseded", error)
+                    self.plan._on_state(Feedback(rid + offset, Feedback.EXITING, 0))
+                for _ in range(10):
+                    self.sample(2)
+                    time.sleep(0.01)
+                self.assertTrue(self.done.wait(1))
+                self.assertFalse(self.reports[-1][2]["settled"])
+                self.assertEqual(self.plan.head_status()["owner"], "waist")
+                self.plan._on_state(Feedback(rid + offset, Feedback.IDLE, 1))
+                self.settle(2)
+        self.assertEqual([r[1] for r in self.reports], ["error", "error"])
+
     def test_lower_idle_must_be_continuous_fresh_and_rechecked_at_publication(self):
         self.plan._on_state(Feedback(93, Feedback.IDLE, 1))
         self.lower_idle(1)
