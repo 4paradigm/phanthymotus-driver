@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from test_g1_arm_servo import G1, servo, setup_card, skeleton
+from test_g1_arm_servo import G1, servo, setup_card, skeleton, start_and_confirm
 from arm_ik import control
 from arm_ik.paths import MARGIN, READY, Plan, request
 from common import lifecycle
@@ -50,6 +50,7 @@ def test_tool_binding_and_one_writer():
     assert (speed["minimum"], speed["default"], speed["maximum"]) == (.5, 1, 2)
     assert set(schema["x-completion"]["actions"]) == {"draw", "follow_path"}
     assert schema["properties"]["action"]["enum"][0] == "get_pose"
+    assert schema["properties"]["right"]["enum"][0] == "square"
     for args in ({"input_topic": ""}, {"input_topics": [""]}, {"input_topics": False},
                  {"input_topic": "/ik", "input_topics": [card.joints_topic]},
                  {"input_topics": [card.joints_topic, "/ik"]}):
@@ -92,15 +93,25 @@ def test_connected_joints_require_fresh_agreeing_observation():
     assert not card.dispatch("get_pose", {})["ok"]  # previous generation
 
 
-def test_canvas_submits_hidden_fields_but_cannot_change_binding_or_mode():
+@pytest.mark.parametrize("extra", [{}, {"instance_id": "arm-card"}])
+def test_canvas_submits_hidden_fields_but_cannot_change_binding_or_mode(extra):
     card, _ = card_at()
     card.dispatch("start", {})
-    fields = dict(instance_id="arm-card", _tool_name="arm_servo", left="circle", right="square",
-                  size_cm=8, origin="current", points_cm=json.dumps(PATH), input_topic="/ik", preview=True)
+    fields = dict(_tool_name="arm_servo", left="circle", right="square", size_cm=8,
+                  origin="current", points_cm=json.dumps(PATH), input_topic="/ik", preview=True, **extra)
     for action in ("draw", "follow_path"):
         assert card.dispatch(action, fields)["status"] == "preview"
         assert not card.dispatch(action, dict(fields, enable_motion=True))["ok"]
     assert card.dry and not card.topic and not card.frames
+
+
+def test_agent_cannot_submit_other_action_fields_with_canvas_instance_id():
+    card, _ = card_at()
+    card.dispatch("start", {})
+    args = dict(_tool_name="arm_servo", instance_id="card-1", _trace_id="trace", points_cm=PATH)
+    result = card.dispatch("draw", args)
+    assert not result["ok"] and "unexpected" in result["error"]
+    assert not card.frames and not card.motion.job
 
 
 def test_idle_feedback_failure_requires_operator_resume():
@@ -406,7 +417,7 @@ def live(monkeypatch):
     sdk.publish_servo_position.side_effect = write
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    assert card.dispatch("start", {})["owns_arms"]
+    assert start_and_confirm(card, topic="")["owns_arms"]
     assert sdk.weight == 1
     writes.clear()
     notified = threading.Event()
@@ -421,7 +432,7 @@ def live(monkeypatch):
 def test_delayed_ros_copy_does_not_abort_native_playback(live, monkeypatch, lost_at, total):
     card, writes, notify, done = live
     card.dispatch("stop", {})
-    assert card.dispatch("start", {"input_topic": card.joints_topic})["owns_arms"]
+    assert start_and_confirm(card, card.joints_topic)["owns_arms"]
     writes.clear()
     # Recreate the three observed interruption points. Use a stationary
     # target so the test isolates feedback routing from trajectory geometry.
@@ -454,7 +465,7 @@ def test_delayed_ros_copy_does_not_abort_native_playback(live, monkeypatch, lost
 def test_native_freshness_and_live_disagreement_still_pause(live, fault):
     card, writes, notify, done = live
     card.dispatch("stop", {})
-    card.dispatch("start", {"input_topic": card.joints_topic})
+    assert start_and_confirm(card, card.joints_topic)["owns_arms"]
     writes.clear()
     now = time.time_ns() // 1_000_000
     card.motion.skeleton = (now, READY.copy())
@@ -505,7 +516,11 @@ def test_frame_587_timing_and_validation(live, monkeypatch, delay_at):
     clock.monotonic.side_effect = lambda: now[0]
     clock.monotonic_ns.side_effect = lambda: int(now[0]*1e9)
     clock.time.side_effect = time.time
-    clock.time_ns.side_effect = time.time_ns
+    # Derive both message stamps and the sink's wall clock from the
+    # simulated timeline. Host scheduling must not expire simulated frames.
+    epoch = time.time_ns() - int(now[0] * 1e9)
+    clock.time_ns.side_effect = lambda: epoch + int(now[0] * 1e9)
+    monkeypatch.setattr("common.control.sink._wall_ms", lambda: clock.time_ns() // 1_000_000)
     monkeypatch.setattr(servo, "time", clock)
     monkeypatch.setattr(control, "time", clock)
     original = card.low_state.snapshot.side_effect
@@ -640,6 +655,45 @@ def test_fault_latches_pause_and_never_reports_success(live, fault):
         card.channel.publish_servo_position.side_effect = lambda q, weight: setattr(card.channel, "weight", weight) or True
 
 
+def test_canvas_gear_replay_manual_confirm_draw_stop_and_restart(live):
+    card, writes, notify, done = live
+    card.dispatch("stop", {})
+    writes.clear()
+    guard = servo.ArmOwnership(card, None, [])
+    tool = card.get_tool()
+    # The actual actuator form sends every hidden select and no instance_id.
+    selects = {k: prop["enum"][0] for k, prop in tool["inputSchema"]["properties"].items()
+               if "enum" in prop and k != "action"}
+
+    def click(action, **args):
+        # Agent Core applies the stored shared gear before every canvas click.
+        guard.dispatch(card, "config", {"enable_motion": True})
+        return guard.dispatch(card, action, {**selects, "_tool_name": "arm_servo", **args})
+
+    for _ in range(2):
+        assert guard.dispatch(card, "config", {"enable_motion": True})["dry_run"]
+        assert guard.dispatch(card, "start", {"instance_id": "card-id"})["dry_run"]
+        assert click("get_pose")["enable_motion"] and not writes
+        assert not click("draw")["ok"] and not writes
+        assert click("draw", preview=True, laps=1)["status"] == "preview"
+        assert not writes and not guard.busy()
+        assert click("confirm_takeover")["owns_arms"] and guard.busy()
+        assert card.get_tool()["description"] == tool["description"]
+        assert not click("get_pose")["dry_run"] and writes
+        writes.clear()
+        assert click("draw", preview=True, laps=1)["status"] == "preview"
+        assert not writes
+        result = click("follow_path", points_cm=json.dumps(PATH))
+        assert result["status"] == "accepted" and not result["dry_run"]
+        card.motion.response_sent(result["action_id"])
+        assert done.wait(6) and notify.call_args.args[1] == "completed"
+        assert len(writes) == result["frames"]
+        done.clear()
+        assert guard.dispatch(card, "stop", {})["state"] == "idle"
+        assert not guard.busy() and card.dry
+        writes.clear()
+
+
 def test_bad_live_config_disables_only_arm_servo(monkeypatch, capsys):
     import sys
     tree = ast.parse((G1 / "main.py").read_text(encoding="utf-8"))
@@ -691,6 +745,9 @@ def test_bundle_http_gates_and_dry_run(monkeypatch):
 
     with patch.object(servo, "ArmSdkChannel") as hardware:
         assert post({"action": "start", "instance_id": "abc"})["standalone"]
+        for args in ({"action": "confirm_takeover"}, {"action": "config", "enable_motion": True}):
+            assert post(args, origin=True)["code"] == -32600
+            assert post(args, "192.0.2.1")["code"] == -32600
         draw = post(dict(action="draw", left="circle", right="custom", right_outline=DIAMOND,
                          left_size_cm=20, right_size_cm=30, speed_scale=1.2, laps=2, preview=True))
         assert draw["status"] == "preview" and draw["laps"] == 2

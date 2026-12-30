@@ -35,8 +35,16 @@ def start(card):
     return card.dispatch("start", {"input_topics": ["/ik"]})
 
 
+def start_and_confirm(card, topic="/ik"):
+    assert card.dispatch("config", {"enable_motion": True})["dry_run"]
+    args = {"input_topic": topic} if topic else {}
+    result = card.dispatch("start", args)
+    assert result["dry_run"] and result["enable_motion"] and not result["owns_arms"]
+    return card.dispatch("confirm_takeover", {})
+
+
 def command(card, **changes):
-    now = int(time.time()*1000)
+    now = max(int(time.time()*1000), (card.live_floor or 0) + 1)
     msg = dict(schema="motus.control/1", mode="joint_position", seq=1, source="actucore:ik",
                priority=50, dof=len(card.ids), values=[0.] * len(card.ids),
                stamp_ms=now, obs_stamp_ms=now, ttl_ms=66)
@@ -93,7 +101,7 @@ def test_live_writer_and_watchdog(monkeypatch):
     factory = Mock(return_value=sdk)
     monkeypatch.setattr(servo, "ArmSdkChannel", factory)
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    assert start(card)["state"] == "running"
+    assert start_and_confirm(card)["owns_arms"]
     assert card.occupies_arms()
     assert factory.call_args.kwargs["grippers"] is False
     assert sdk.publish_servo_position.call_args.args[0][0] == .2
@@ -191,11 +199,12 @@ def test_takeover_interrupt_returns_weight(monkeypatch):
     sdk.publish_servo_position.side_effect = write
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    result = start(card)
+    result = start_and_confirm(card)
     assert result["state"] == "error" and "interrupted" in result["message"]
     assert sdk.weight == 0.
     sdk.close.assert_called_once()
-    card._subscribe.assert_not_called()
+    assert card._subscribe.call_count == 1  # only the dry subscription
+    assert card.paused and card.dry and not card.occupies_arms()
 
 
 def test_model_publisher_and_cleanup(monkeypatch):
@@ -221,7 +230,7 @@ def test_waist_and_arm_servo_exclude_each_other():
 
     card, _ = setup_card(dry_run=False)
     waist = WaistPlugin(None, None, lambda: {"available": True}, None, servos=[card])
-    for action in ("start", "resume"):
+    for action in ("start", "resume", "confirm_takeover"):
         assert waist.conflicts(card.get_tool(), action, {})
     for action in ("pause", "stop", "info"):
         assert not waist.conflicts(card.get_tool(), action, {})
@@ -259,7 +268,7 @@ def test_live_first_step_still_checks_tracking(monkeypatch):
     sdk.publish_servo_position.return_value = True
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    assert start(card)["state"] == "running"
+    assert start_and_confirm(card)["owns_arms"]
     sdk.weight = 1.
     card.receive(command(card, values=[.03] + [0.]*9), card.generation)
     assert sdk.publish_servo_position.call_args.args[0][0] == pytest.approx(.01)
@@ -295,10 +304,10 @@ def test_reject_801_before_open_and_during_motion(mode, monkeypatch):
         return dict(fsm_id=801, fsm_mode=mode, ts=time.time())
 
     card.get_fsm = invalid
-    assert start(card)["state"] == "error"
+    assert start_and_confirm(card)["state"] == "error"
     factory.assert_not_called()
     card.get_fsm = ok
-    assert start(card)["state"] == "running"
+    assert card.dispatch("confirm_takeover", {})["owns_arms"]
     card.get_fsm = invalid
     card.receive(command(card), card.generation)
     assert card.paused and not card.frames
@@ -310,7 +319,7 @@ def test_shutdown_always_cleans_resources(monkeypatch, caplog):
     sdk = Mock(weight=0.)
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    assert start(card)["state"] == "running"
+    assert start_and_confirm(card)["owns_arms"]
     sdk.weight = 1.
     sdk.publish_servo_position.return_value = False
     card.stop()
@@ -350,10 +359,12 @@ def test_live_ownership_both_directions(peer_name, monkeypatch):
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
     args = {"input_topic": "/ik"}
     peer.occupies_arms.return_value = True
-    assert "error" in guard.dispatch(card, "start", args)
+    guard.dispatch(card, "config", {"enable_motion": True})
+    assert guard.dispatch(card, "start", args)["dry_run"]
+    assert "error" in guard.dispatch(card, "confirm_takeover", {})
     assert not guard.busy()
     peer.occupies_arms.side_effect = lambda: not guard.busy()
-    assert guard.dispatch(card, "start", args)["state"] == "running"
+    assert guard.dispatch(card, "confirm_takeover", {})["owns_arms"]
     guard.dispatch(card, "pause", {})
     assert guard.busy()
     action = "execute" if peer_name == "arm" else "start"
@@ -421,50 +432,46 @@ def test_skeleton_preserves_names_order_and_unmapped_slots():
     assert "name" not in rows[0]
 
 
-def test_gear_is_manual_and_start_ignores_saved_live_settings():
-    card, _ = setup_card()
+@pytest.mark.parametrize("legacy_dry", [True, False])
+def test_only_manual_confirmation_can_take_over(monkeypatch, legacy_dry):
+    card, motors = setup_card(dry_run=legacy_dry)
     tool = card.get_tool()
     fields = tool["configSchema"]["properties"]
     assert list(fields) == ["enable_motion"] and fields["enable_motion"]["default"] is False
-    assert "config" not in tool["inputSchema"]["x-action-params"]
-    assert "config" in tool["inputSchema"]["properties"]["action"]["enum"]
-    with patch.object(servo, "ArmSdkChannel") as sdk:
-        live = dict(enable_motion=True)
-        assert card.dispatch("config", live)["dry_run"]
-        assert card.dispatch("start", dict(input_topic="/ik", **live))["dry_run"]
-        assert card.dispatch("config", live)["state"] == "error"
-        for args in ({"dry_run": False}, dict(enable_motion=1),
-                     dict(dry_run="false", confirm=True)):
-            assert card.dispatch("config", args)["state"] == "error"
-        sdk.assert_not_called()
-
-
-def test_gear_switch_ownership_slew_and_revert(monkeypatch):
-    card, motors = setup_card()
-    peer = Mock(PREFIX="arm")
-    guard = servo.ArmOwnership(card, peer, [card])
+    schema = tool["inputSchema"]
+    assert {"config", "confirm_takeover"}.isdisjoint(schema["x-action-params"])
+    action = schema["properties"]["action"]
+    assert action["enum"][-1] == "confirm_takeover"
+    assert [item["const"] for item in action["oneOf"]] == action["enum"]
+    assert "接管" in action["oneOf"][-1]["title"]
     sdk = Mock(weight=0.)
     def write(q, weight):
         sdk.weight = weight
         return True
     sdk.publish_servo_position.side_effect = write
-    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    factory = Mock(return_value=sdk)
+    monkeypatch.setattr(servo, "ArmSdkChannel", factory)
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    live = dict(enable_motion=True)
-    start(card)
+    guard = servo.ArmOwnership(card, None, [])
+    yes = {"enable_motion": True}
+    for invalid in ({"dry_run": False}, {"enable_motion": 1}, {"enable_motion": "true"}):
+        assert card.dispatch("config", invalid)["state"] == "error"
+    assert card.dispatch("config", yes)["dry_run"]
+    assert guard.dispatch(card, "confirm_takeover", {})["state"] == "error"
+    assert start(card)["dry_run"]
     old = card.generation
-    assert card.dispatch("config", {"enable_motion": False})["dry_run"]
-    peer.occupies_arms.return_value = True
-    assert "error" in guard.dispatch(card, "config", live)
-    sdk.open.assert_not_called()
-    peer.occupies_arms.return_value = False
-    assert guard.dispatch(card, "config", live)["state"] == "error"
-    sdk.open.assert_not_called()
-    card.dispatch("config", {"enable_motion": False})
+    for _ in range(2):
+        assert guard.dispatch(card, "config", yes)["dry_run"]
+    for invalid in (yes, {"_trace_id": "agent"}, {"concurrent": False}):
+        assert guard.dispatch(card, "confirm_takeover", invalid)["state"] == "error"
+    factory.assert_not_called()
     motors[15].q = .2
-    result = guard.dispatch(card, "config", live)
+    result = guard.dispatch(card, "confirm_takeover", {})
     assert result["state"] == "running" and result["owns_arms"] and not result["dry_run"]
     assert guard.busy() and sdk.weight == 1.
+    assert guard.dispatch(card, "config", yes)["owns_arms"]
+    assert guard.dispatch(card, "confirm_takeover", {})["state"] == "error"
+    factory.assert_called_once()
     card.receive(command(card), old)
     assert card.frames == 0
     card.receive(command(card, obs_stamp_ms=card.live_floor), card.generation)
@@ -475,25 +482,24 @@ def test_gear_switch_ownership_slew_and_revert(monkeypatch):
     result = guard.dispatch(card, "config", {"enable_motion": False})
     assert result["dry_run"] and result["state"] == "running" and not guard.busy()
     assert sdk.weight == 0.
-    assert guard.dispatch(card, "config", live)["state"] == "error"
-    card.last_input_ns -= 300_000_000
-    assert guard.dispatch(card, "config", live)["state"] == "error"
-    card.dispatch("config", {"enable_motion": False})
-    guard.dispatch(card, "config", live)
-    assert card.occupies_arms()
+    assert guard.dispatch(card, "confirm_takeover", {})["state"] == "error"
+    assert guard.dispatch(card, "config", yes)["state"] == "error"
     assert card.dispatch("stop", {})["dry_run"]
     assert start(card)["dry_run"]
-    assert guard.dispatch(card, "config", live)["state"] == "error"
-    assert not guard.busy()
+    assert guard.dispatch(card, "confirm_takeover", {})["state"] == "error"
+    factory.assert_called_once()
 
 
-def test_gear_rejects_801_and_restores_running_dry():
+def test_confirmation_rejects_recent_ik_input_and_restores_dry_run_after_failed_fsm():
     card, _ = setup_card()
+    card.dispatch("config", {"enable_motion": True})
     start(card)
-    card.dispatch("config", {"enable_motion": False})
+    card.receive(command(card), card.generation)
+    assert "stream" in card.dispatch("confirm_takeover", {})["message"]
+    card.last_input_ns -= 300_000_000
     card.get_fsm = lambda: dict(fsm_id=801, ts=time.time())
     with patch.object(servo, "ArmSdkChannel") as sdk:
-        result = card.dispatch("config", dict(enable_motion=True))
+        result = card.dispatch("confirm_takeover", {})
         assert result["state"] == "error" and "FSM" in result["message"]
         sdk.assert_not_called()
     assert card.dry and not card.paused and card.topic == "/ik"
@@ -506,9 +512,7 @@ def test_teleop_cannot_claim_during_handback_or_after_failed_release(monkeypatch
     sdk = Mock(weight=1.)
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    start(card)
-    card.dispatch("config", {"enable_motion": False})
-    assert guard.dispatch(card, "config", {"enable_motion": True})["owns_arms"]
+    assert start_and_confirm(card)["owns_arms"]
     entered, proceed = threading.Event(), threading.Event()
 
     def blocked_write(*args, **kwargs):
@@ -536,9 +540,7 @@ def test_failed_switch_to_dry_retains_channel_until_stop_retry(monkeypatch):
     sdk = Mock(weight=1.)
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    start(card)
-    card.dispatch("config", {"enable_motion": False})
-    assert card.dispatch("config", dict(enable_motion=True))["owns_arms"]
+    assert start_and_confirm(card)["owns_arms"]
     sdk.publish_servo_position.return_value = False
     assert card.dispatch("config", dict(enable_motion=False))["state"] == "error"
     assert card.occupies_arms() and not card.dry
@@ -549,35 +551,30 @@ def test_failed_switch_to_dry_retains_channel_until_stop_retry(monkeypatch):
 
 def test_enable_motion_never_clears_pause_or_fault():
     card, motors = setup_card()
+    card.dispatch("config", {"enable_motion": True})
     start(card)
     with patch.object(servo, "ArmSdkChannel") as sdk:
         card.dispatch("pause", {})
-        assert card.dispatch("config", {"enable_motion": True})["state"] == "error"
+        assert card.dispatch("confirm_takeover", {})["state"] == "error"
         assert card.paused and card.dry
         card.dispatch("resume", {})
         motors[15].q = float("nan")
         card.tick()
-        assert card.dispatch("config", {"enable_motion": True})["state"] == "error"
+        assert card.dispatch("confirm_takeover", {})["state"] == "error"
         assert card.paused and card.dry
         sdk.assert_not_called()
 
 
-def test_live_profile_default_and_saved_no(monkeypatch):
+def test_no_gear_or_start_parameter_cannot_grant_permission():
     card, _ = setup_card(dry_run=False)
-    assert card.get_tool()["configSchema"]["properties"]["enable_motion"]["default"] is True
-    sdk = Mock(weight=0.)
-    factory = Mock(return_value=sdk)
-    monkeypatch.setattr(servo, "ArmSdkChannel", factory)
-    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
-    assert card.dispatch("config", {"enable_motion": False})["dry_run"]
-    assert start(card)["dry_run"]
-    card.dispatch("stop", {})
-    assert start(card)["dry_run"]
-    card.dispatch("stop", {})
-    assert not card.dispatch("config", {"enable_motion": True})["dry_run"]
-    assert card.dispatch("start", {"input_topic": "/ik", "enable_motion": False})["dry_run"]
-    factory.assert_not_called()
-    card.dispatch("stop", {})
-    card.dispatch("config", {"enable_motion": True})
-    assert start(card)["owns_arms"]
-    factory.assert_called_once()
+    with patch.object(servo, "ArmSdkChannel") as sdk:
+        assert start(card)["dry_run"]
+        assert card.dispatch("confirm_takeover", {})["state"] == "error"
+        card.dispatch("stop", {})
+        for gear, param in ((False, True), (True, False)):
+            card.dispatch("config", {"enable_motion": gear})
+            result = card.dispatch("start", {"enable_motion": param})
+            assert result["dry_run"] and not result["enable_motion"]
+            assert card.dispatch("confirm_takeover", {})["state"] == "error"
+            card.dispatch("stop", {})
+        sdk.assert_not_called()

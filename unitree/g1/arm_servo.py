@@ -45,8 +45,7 @@ class ArmOwnership:
 
     def dispatch(self, plugin, action, args):
         if plugin is self.card:
-            claiming = (action in ("start", "resume")
-                        or (action == "config" and args.get("enable_motion") is True))
+            claiming = action in ("start", "resume", "confirm_takeover")
         elif any(plugin is peer for peer in self.peers):
             claiming = action in ("start", "resume", "execute", "release", "finish")
         else:
@@ -54,20 +53,16 @@ class ArmOwnership:
         if not claiming:
             return plugin.dispatch(action, args)
         if not self.claim.acquire(blocking=False):
-            if plugin is self.card and action == "config":
-                self.card.enable_armed.clear()
             return {"error": "arm takeover in progress"}
         try:
             if plugin is self.card:
                 # Reserve before inspecting the stream under its own lock. Its
                 # claim path only reads the event, avoiding a lock inversion.
                 self.reserved.set()
-                if action != "config" and self.card.dry:
+                if action != "confirm_takeover" and self.card.dry:
                     return plugin.dispatch(action, args)
                 for peer in self.peers:
                     if peer.occupies_arms():
-                        if action == "config":
-                            self.card.enable_armed.clear()
                         return {"error": f"{peer.PREFIX} owns arms, release it first"}
             elif self.busy():
                 return {"error": "arm_servo owns arms, stop it first"}
@@ -115,12 +110,11 @@ class G1ArmServo:
 
     def __init__(self, cfg, namespace, executor, low_state, get_fsm):
         self.model = cfg.get("model", "g1_23")
-        self.dry = cfg.get("dry_run", True)
-        if self.model not in MODELS or type(self.dry) is not bool:
+        if self.model not in MODELS or type(cfg.get("dry_run", True)) is not bool:
             raise ValueError("Expected g1_23 or g1_29 and boolean dry_run")
-        self.default_dry = self.dry
-        self.pending_dry = False
-        self.enable_armed = threading.Event()
+        # Even a legacy live profile must not claim arms on project restart.
+        self.dry = True
+        self.enable_motion = False
         self.ids, self.xml, self.raw = model_descriptor(self.model, f"/{namespace}/arm_servo/urdf")
         self.desc = parse_descriptor(self.raw)
         self.executor, self.low_state, self.get_fsm = executor, low_state, get_fsm
@@ -158,18 +152,19 @@ class G1ArmServo:
             # Persistent gear settings are never accepted as start parameters.
             # Keep config out of the functions expanded for decision_core.
             "configSchema": {"type": "object", "properties": {
-                "enable_motion": {"type": "boolean", "default": not self.default_dry,
+                "enable_motion": {"type": "boolean", "default": False,
                                   "title": "真机运动使能",
-                                  "description": "默认 No 空跑。项目启动后，现场确认安全和急停，先保存 No 再保存 Yes 接管双臂。停止后需重新确认。"},
+                                  "description": "默认 No 空跑。启动前保存 Yes，启动后在卡片选择「确认接管双臂」并执行。每次启动都要重新确认。"},
             }},
-            "description": f"G1 {self.model} 双臂关节位置，先左后右，弧度。dry_run={self.dry}",
+            "description": f"G1 {self.model} 双臂关节位置，先左后右，弧度。以实时查询的 dry_run 和 owns_arms 为准",
             "topic_in": [{"format": "control/joint", "desc": f"外部关节流 {len(self.ids)} joints, rad"}],
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {"action": {"type": "string", "enum": ["info", "start", "pause", "resume", "stop", "config"]},
                                "input_topic": {"type": "string"}},
                 "x-is-dangerous": True, "x-resource": ["arm_l", "arm_r"],
-                # start/stop/config belong to the project and operator, never decision_core.
+                # Only x-action-params entries become decision_core tools.
+                # Lifecycle, config and operator takeover must stay out.
                 "x-action-params": {"info": {"params": [], "description": "查看运行模式和接管状态"},
                                     "pause": {"params": [], "description": "暂停双臂"},
                                     "resume": {"params": [], "description": "恢复双臂"}},
@@ -179,6 +174,14 @@ class G1ArmServo:
 
         if self.motion:
             add_tools(tool)
+        # The canvas renders action.enum, including actions hidden from the
+        # agent. Keep confirmation last so it cannot be the initial selection.
+        actions = tool["inputSchema"]["properties"]["action"]
+        actions["enum"].append("confirm_takeover")
+        actions["oneOf"] = [
+            {"const": name, "title": "确认接管双臂（真机）" if name == "confirm_takeover" else name}
+            for name in actions["enum"]
+        ]
         for name, field in tool["configSchema"]["properties"].items():
             tool["inputSchema"]["properties"][name] = {
                 k: v for k, v in field.items() if k != "default"}
@@ -329,38 +332,36 @@ class G1ArmServo:
         self.releasing = False
 
     def _configure(self, args):
-        live = args.get("enable_motion")
-        if type(live) is not bool:
+        enabled = args.get("enable_motion")
+        if type(enabled) is not bool:
             raise ValueError("set enable_motion to a boolean in the canvas gear")
-        if not self.active:
-            if live and self.default_dry:
-                # Agent Core replays saved gear settings before start.
-                # A persisted Yes is never an instruction to claim the arms.
-                return
-            self.pending_dry = not live
-            self.dry = not live
-            return
-        if not live:
-            self.pending_dry = True
-            self.enable_armed.set()
-        if live == (not self.dry):
-            return
-        if live and self.default_dry:
-            if not self.enable_armed.is_set():
-                raise ValueError("save No then Yes in this running session to enable motion")
-            # Failed claims must not be retried by a later config replay.
-            self.enable_armed.clear()
-        if live and self.motion and self.motion.job:
-            raise ValueError("wait for the standalone job to finish")
-        if live:
-            if self.get_fsm is None:
-                raise ValueError("live arm_servo requires loco FSM feedback")
-            if self.paused or self.interrupt.is_set():
-                raise ValueError("resolve pause or fault in dry run before enabling motion")
-            if (self.last_input_ns is not None and
-                    time.monotonic_ns() - self.last_input_ns < WATCHDOG_MS * 1_000_000):
-                raise ValueError("wait for the IK stream to stop before enabling motion")
+        # Agent Core replays the saved gear before start AND manual calls.
+        # Yes only permits confirmation for a session started with that gear.
+        if self.active and enabled and not self.enable_motion:
+            raise ValueError("save Yes before starting intelligent control")
+        self.enable_motion = enabled
+        if not enabled and not self.dry:
+            self._switch_mode(False)
 
+    def _confirm_takeover(self, args):
+        if "_trace_id" in args or "concurrent" in args or "enable_motion" in args:
+            raise ValueError("operator confirmation required on the arm_servo card")
+        if not self.active or not self.enable_motion:
+            raise ValueError("save Yes before starting intelligent control, then confirm on the card")
+        if not self.dry:
+            raise ValueError("arms already under control")
+        if self.motion and self.motion.job:
+            raise ValueError("wait for the standalone job to finish")
+        if self.get_fsm is None:
+            raise ValueError("live arm_servo requires loco FSM feedback")
+        if self.paused or self.interrupt.is_set():
+            raise ValueError("resolve pause or fault in dry run before enabling motion")
+        if (self.last_input_ns is not None and
+                time.monotonic_ns() - self.last_input_ns < WATCHDOG_MS * 1_000_000):
+            raise ValueError("wait for the IK stream to stop before enabling motion")
+        self._switch_mode(True)
+
+    def _switch_mode(self, live):
         # Fence callbacks from the old subscription and never reuse a simulated
         # target as the physical ramp baseline. A failed release remains retryable.
         topic, local = self.topic, self.local
@@ -382,7 +383,6 @@ class G1ArmServo:
             self._listen(topic)
         except Exception:
             self._release()
-            self.pending_dry = True
             self.topic, self.paused, self.dry = topic, True, True
             self.local = local
             self.live_floor = None
@@ -393,8 +393,7 @@ class G1ArmServo:
                 except Exception:
                     log.exception("arm_servo could not restore dry run, remaining paused")
             raise
-        self.pending_dry = not live
-        log.warning("arm_servo mode switched enable_motion=%s", live)
+        log.warning("arm_servo mode switched dry_run=%s owns_arms=%s", self.dry, self.channel is not None)
 
     def _takeover(self):
         self.sdk_busy.set()
@@ -425,16 +424,17 @@ class G1ArmServo:
                     raise RuntimeError("handback incomplete, retry stop")
                 if action == "config":
                     self._configure(args)
+                elif action == "confirm_takeover":
+                    self._confirm_takeover(args)
                 elif action == "start":
                     if self.active or self.channel is not None:
                         raise RuntimeError("stop existing session first")
-                    # A saved No must take precedence over any site override.
-                    # Never promote dry to live from a start parameter.
+                    # A start parameter alone can never grant permission.
                     if "enable_motion" in args:
                         if type(args["enable_motion"]) is not bool:
                             raise ValueError("enable_motion must be boolean")
                         if not args["enable_motion"]:
-                            self.pending_dry = self.dry = True
+                            self.enable_motion = False
                     topics = args.get("input_topics", [])
                     if isinstance(topics, dict):
                         topics = list(topics.values())
@@ -448,14 +448,12 @@ class G1ArmServo:
                             or (not topic and (topics or "input_topic" in args))
                             or self.node is None or (not self.motion and topic in ("", self.joints_topic))):
                         raise ValueError("start ROS and connect a single valid input or use standalone G1-23")
-                    self.enable_armed.clear()
+                    self.dry = True
                     self.interrupt.clear()
                     self.last = self._feedback()
                     self.frames = 0
                     self.live_floor = self.last_input_ns = None
                     try:
-                        if not self.dry:
-                            self._takeover()
                         self._listen(topic)
                         log.warning("arm_servo started dry_run=%s standalone=%s", self.dry, self.local)
                     except Exception:
@@ -477,8 +475,8 @@ class G1ArmServo:
                 elif action == "stop":
                     active = self.active or self.channel is not None
                     self._release()
-                    self.enable_armed.clear()
-                    self.dry = self.default_dry or self.pending_dry
+                    self.enable_motion = False
+                    self.dry = True
                     if active:
                         log.warning("arm_servo stopped, arms released")
                 elif action not in ("pause", "info"):
@@ -489,7 +487,7 @@ class G1ArmServo:
                 return dict(state="error", message=self.error)
             state = "paused" if self.paused else self.watchdog_state or ("running" if self.active else "idle")
             job = self.motion.job if self.motion else None
-            return dict(state=state, enable_motion=not self.dry,
+            return dict(state=state, enable_motion=self.enable_motion,
                         standalone=self.local, active_action_id=job.ident if job else None,
                         sent_frames=job.sent if job else None,
                         input=self.topic, owns_arms=self.channel is not None, dry_run=self.dry, model=self.model, accepted_frames=self.frames,
@@ -548,6 +546,8 @@ class G1ArmServo:
         with self.lock:
             try:
                 self._release()
+                self.enable_motion = False
+                self.dry = True
             except Exception:
                 log.exception("arm_servo shutdown handback failed, verify robot before reuse")
                 if self.channel is not None:

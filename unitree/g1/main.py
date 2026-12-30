@@ -454,8 +454,6 @@ class G1DeviceBundle:
                     if guarded:
                         error = waist_card.enter_peer(tool_name)
                         if error:
-                            if tool_name == "arm_servo" and action == "config":
-                                p.enable_armed.clear()
                             return {"error": error}
                     try:
                         if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
@@ -573,7 +571,7 @@ def make_handler():
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
                     arm_motion = name == 'arm_servo' and args.get('action') in (
-                        'start', 'config', 'resume', 'draw', 'follow_path')
+                        'start', 'config', 'confirm_takeover', 'resume', 'draw', 'follow_path')
                     if arm_motion or name in ('motion_control', 'teleop_control', 'g1_teaching', 'motion_speed_control'):
                         import ipaddress
                         if self.headers.get('Origin') or not ipaddress.ip_address(self.client_address[0]).is_loopback:

@@ -35,13 +35,16 @@ def _point_schema(rows, cols, low, high, description):
 def add_tools(tool):
     tool["description"] += (
         "。G1-23 独立 IK，双臂同时画图用一次 draw，其他连续动作一次 follow_path，禁止拆成单臂调用。"
+        "执行前用 get_pose 核对模式。空跑与预览不能报告为真机已运动。"
         "失败时报告原始原因，不自动恢复、重试或切换模式。")
     tool["topic_in"].append({"format": "sensor/skeleton", "desc": "可选，本机 joints。与外部 control/joint 二选一"})
     schema = tool["inputSchema"]
     size = {"type": "number", "minimum": SIZE_CM[0], "maximum": SIZE_CM[1]}
     schema["properties"].update({
         "left": {"type": "string", "enum": list(SHAPES), "default": "circle", "description": "左手图形"},
-        "right": {"type": "string", "enum": list(SHAPES), "default": "square", "description": "右手图形"},
+        # The canvas selects the first option even if a default is declared.
+        "right": {"type": "string", "enum": ["square"] + [s for s in SHAPES if s != "square"],
+                  "default": "square", "description": "右手图形"},
         "left_outline": _point_schema((3, 16), 2, 0, 1, "仅左手选 custom 时填，按顺序给出轮廓顶点 [向内,向上]"),
         "right_outline": _point_schema((3, 16), 2, 0, 1, "仅右手选 custom 时填，按顺序给出轮廓顶点 [向内,向上]"),
         "size_cm": {**size, "default": 8,
@@ -178,7 +181,7 @@ class LocalMotion:
                     q, obs, _ = self._read()
                     tips = self.planner.pose(q, obs)
                     wrists = self.planner.pose(q, obs, wrists=True)
-                    return dict(ok=True, standalone=card.local, dry_run=card.dry,
+                    return dict(ok=True, standalone=card.local, dry_run=card.dry, enable_motion=card.enable_motion,
                                 owns_arms=card.channel is not None, paused=card.paused, last_error=card.error,
                                 frame="torso_link", tracking_point="rubber_hand_center_of_mass",
                                 position_m=dict(zip(PARTS, tips.tolist())),
@@ -190,6 +193,8 @@ class LocalMotion:
                 if self.job:
                     raise ValueError("arms busy, wait for completion")
                 spec = request(action, args)
+                if card.enable_motion and card.dry and not args.get("preview"):
+                    raise ValueError("waiting for manual takeover on arm_servo, preview only")
                 q, obs, _ = self._read()
                 if card.topic:
                     q = self.skeleton[1].copy()

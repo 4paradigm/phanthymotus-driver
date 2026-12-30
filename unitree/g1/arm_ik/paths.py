@@ -185,10 +185,9 @@ def request(action, args):
             "follow_path": {"points_cm", "origin"}}
     unexpected = set(args) - keys[action] - {
         "laps", "speed_scale", "preview", "_tool_name", "_trace_id", "instance_id", "concurrent"}
-    if args.get("instance_id"):
-        # The canvas submits hidden fields too, including the first option
-        # in every select. Only read inputs for the selected action. A form
-        # cannot override the topic bound at start or any gear setting.
+    if "_trace_id" not in args and (args.get("instance_id") or args.get("_tool_name") == "arm_servo"):
+        # Actuator clicks may omit instance_id and include hidden selects.
+        # Ignore fields for other actions without changing bindings or gear.
         unexpected -= keys["draw"] | keys["follow_path"] | {"input_topic"}
     if unexpected or type(args.get("preview", False)) is not bool:
         raise ValueError("unexpected arguments or non-boolean preview")
