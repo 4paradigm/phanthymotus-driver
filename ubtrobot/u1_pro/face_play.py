@@ -74,7 +74,7 @@ DEFAULT_EFFECT_FALLBACKS: dict[str, tuple[str, ...]] = {
 #   documented ~10 s manual-priority window.
 # - `DEFAULT_ERROR_HOLD_SEC = 3.0`: policy estimate covering one error
 #   head-shake before resuming normal speaking/idle transitions.
-# - `DEFAULT_SPEECH_END_GRACE_SEC = 0.4` & `DEFAULT_SPEAKING_BEAT_PAUSE_SEC = 1.2`:
+# - `DEFAULT_SPEECH_END_GRACE_SEC = 0.4` & `DEFAULT_SPEAKING_BEAT_PAUSE_SEC = 0.3`:
 #   policy pacing estimates (bridging inter-sentence TTS gaps and spacing
 #   consecutive keepalive beats on the physical servos).
 DEFAULT_COOLDOWN_SEC = 2.5

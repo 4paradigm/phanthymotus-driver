@@ -2445,7 +2445,7 @@ class FacePlayPlugin:
         "on_kws_wakeup": ("唤醒神态", "触发唤醒词时自动播放的表情或头部动作（off 为不触发）"),
         "on_hearing": ("聆听神态", "检测到用户开口说话时自动触发的神态（默认歪头 tilt，思考/说话期间自动抑制）"),
         "on_thinking": ("思考神态", "Agent 开始思考回合时自动触发的神态（默认思考 thinking）"),
-        "on_speaking": ("说话神态", "语音播报开始时自动触发的神态（默认开心 happy，长句可自动续播）"),
+        "on_speaking": ("说话神态", "语音播报开始时自动触发的神态（默认微笑 smile，长句自动衔接大笑/微笑）"),
         "on_error": ("异常神态", "Agent 请求异常或报错播报时自动触发的神态（默认摇头 shake）"),
         "on_idle": ("收尾神态", "长句播报或无语音回合结束时自动触发的收尾动作（默认开心 happy）"),
     }
@@ -2687,7 +2687,7 @@ class FacePlayPlugin:
             for hook in u1_face_play.HOOKS
         }
         tool_desc = (
-            "U1 Pro 对话神态编排与情绪演出（面部表情 + 头部动作联动）：x-hooks 在聆听(歪头)/思考/说话(开心+长句自动续播点头微笑)/异常(摇头)/收尾(点头)自动驱动基础神态；"
+            "U1 Pro 对话神态编排与情绪演出（面部表情 + 头部动作联动）：x-hooks 在聆听(歪头)/思考/说话(微笑+长句自动续播大笑/微笑)/异常(摇头)/收尾(开心)自动驱动基础神态；"
             "对话回复时建议主动与感知 tts.speak 同轮调用 play 演出更醒目的面部+头部组合神态"
             "（welcome/agree/inspired/cheerful/amazed/apologize/puzzled/farewell）。"
         )
