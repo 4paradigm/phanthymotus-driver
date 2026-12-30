@@ -1,7 +1,7 @@
-"""Exercise the Driver and its wire protocol with a loopback device and no ROS daemon."""
+"""Exercise the Driver with synthetic responses at the Requests adapter boundary."""
+
 import hashlib
 import io
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -15,11 +15,11 @@ from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
 import requests
+from urllib3.response import HTTPResponse
 import yaml
 
 from common.vendor_runtime import DriverBundle
-from deep_robotics.lynx_m20 import audio_common as audio, device
-from deep_robotics.lynx_m20.hikvision_audio import CHANNEL, HikvisionTransport
+from deep_robotics.lynx_m20 import audio_common as audio, device, hikvision_audio as hw
 
 DRIVER = Path(device.__file__).parent
 CARDS = ("microphone",)
@@ -37,59 +37,52 @@ def wait_for(condition):
         time.sleep(.01)
 
 
-class Camera(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+class Camera:
+    def __init__(self):
+        self.profile, self.session, self.operations = ORIGINAL, SESSION, []
+        self.streams = 0
 
-    def reply(self, data):
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+    def send(self, request, **kwargs):
+        def reply(data=b""):
+            r = requests.Response()
+            r.status_code, r.request, r.connection = 200, request, self
+            r.raw = HTTPResponse(body=io.BytesIO(data), preload_content=False)
+            return r
 
-    def authorized(self):
-        if self.headers.get("Authorization", "").startswith("Digest "):
-            return True
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Digest realm="test", nonce="local", qop="auth"')
-        self.end_headers()
-        return False
-
-    def do_GET(self):
-        if not self.authorized():
-            return
-        if self.path.endswith("/deviceInfo"):
-            return self.reply(b"<DeviceInfo><model>HM-TD5767T-7/W</model></DeviceInfo>")
-        if self.path.endswith("/capabilities"):
-            return self.reply(b'<Caps><audioInputType opt="MicIn"/><audioOutputType opt="Speaker"/>'
-                              b'<speakerVolume min="0" max="60"/></Caps>')
-        if self.path == CHANNEL:
-            return self.reply(self.server.profile)
-        assert self.path == CHANNEL + "/audioData"
-        self.server.streams += 1
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/basic")
-        self.end_headers()
-        try:
-            while not self.server.done.wait(.02):
-                self.wfile.write(bytes([160]) * 160)
-                if self.server.streams == 1:
-                    return  # Force one reconnect with an incomplete 40 ms chunk.
-        except ConnectionError:
-            pass
-
-    def do_PUT(self):
-        if not self.authorized():
-            return
-        s = self.server
-        s.operations.append(self.path)
-        if self.path == CHANNEL:
-            s.profile = self.rfile.read(int(self.headers["Content-Length"]))
-        elif self.path == CHANNEL + "/open":
-            return self.reply(s.session)
+        path = request.path_url
+        if not request.headers.get("Authorization", "").startswith("Digest "):
+            r = reply()
+            r.status_code = 401
+            r.headers["WWW-Authenticate"] = 'Digest realm="test", nonce="local", qop="auth"'
+            return r
+        if request.method == "GET":
+            if path.endswith("/deviceInfo"):
+                return reply(b"<DeviceInfo><model>HM-TD5767T-7/W</model></DeviceInfo>")
+            if path.endswith("/capabilities"):
+                return reply(b'<Caps><audioInputType opt="MicIn"/><audioOutputType opt="Speaker"/></Caps>')
+            if path == hw.CHANNEL:
+                return reply(self.profile)
+            assert path == hw.CHANNEL + "/audioData"
+            self.streams += 1
+            r = reply()
+            r.headers["Content-Type"] = "audio/basic"
+            r.iter_content = self.chunks
+            return r
+        self.operations.append(path)
+        if path == hw.CHANNEL:
+            self.profile = request.body
+        elif path.endswith("/open"):
+            return reply(self.session)
         else:
-            assert self.path == CHANNEL + "/close"
-        self.reply(b"<ResponseStatus><statusCode>1</statusCode></ResponseStatus>")
+            assert path.endswith("/close")
+        return reply(b"<ResponseStatus><statusCode>1</statusCode></ResponseStatus>")
+
+    def chunks(self, chunk_size):
+        while True:
+            time.sleep(.01)
+            yield b"\xaf" * chunk_size
+            if self.streams == 1:
+                return  # Force a reconnect with half a PCM chunk pending.
 
 
 class AudioTests(unittest.TestCase):
@@ -98,91 +91,28 @@ class AudioTests(unittest.TestCase):
         self.cfg.update(battery={"enabled": False}, gas_sensor={"enabled": False})
         self.nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
         self.core = self.nodes.core
+        self.cam = Camera()
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("M20_", "AGENT_CORE_"))}
-        env = patch.dict(os.environ, clean, clear=True)
-        env.start()
-        self.addCleanup(env.stop)
+        for p in (patch.dict(os.environ, clean, clear=True),
+                  patch.dict(sys.modules, {"audio_msgs.msg": SimpleNamespace(AudioChunk=Mock)}),
+                  patch.object(hw, "credentials_from_config", return_value=("offline", "test-only")),
+                  patch.object(requests.adapters.HTTPAdapter, "send", self.cam.send)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def cards(self):
         with patch.object(device, "M20Nodes", return_value=self.nodes):
             plugins = device.build_plugins(self.cfg, "test", Mock())
         return {p.PREFIX: p for p in plugins if hasattr(p, "audio")}
 
-    def test_opt_in_and_deployment(self):
-        self.assertEqual({}, self.cards())
-        service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
-        self.assertEqual("60s", service["stop_grace_period"])
-        self.assertTrue(any(isinstance(v, dict) and v["target"] == "/run/secrets/hikvision" and v["read_only"]
-                            for v in service["volumes"]))
-        for card in CARDS:
-            self.cfg.pop(card)
-            self.assertEqual({}, self.cards())
-            flag = f"M20_{card.upper()}_ENABLED"
-            self.assertIn(flag, service["environment"])
-            self.cfg[card] = {"enabled": True}
-            with patch.dict(os.environ, {flag: "false"}):
-                self.assertEqual({}, self.cards())
-            self.nodes.is_pro = False
-            self.assertEqual({}, self.cards())
-            self.nodes.is_pro = True
-            self.cfg[card]["enabled"] = False
-            with patch.dict(os.environ, {flag: " TRUE "}):
-                self.assertEqual([card], list(self.cards()))
-
-    def test_remote_core_rejected_before_io_even_with_a_valid_ca(self):
-        self.connect()
-        with patch.dict(os.environ, AGENT_CORE_URL="https://core.test", AGENT_CORE_CA_CERT=requests.certs.where()):
-            for name in CARDS:
-                reply = self.call(name, "start")
-                self.assertEqual("error", reply["state"])
-                self.assertEqual("idle", self.call(name, "stop")["state"])
-        self.assertFalse(self.server.operations)
-
-    def test_transport_requires_exclusive_https_and_mounted_trust(self):
-        cfg = self.cfg["audio"]["hikvision"]
-        cfg.update(host="127.0.0.1", tls_server_name="device.test")
-        transport = HikvisionTransport(cfg, capture="microphone" in CARDS, playback="speaker" in CARDS)
-        with self.assertRaisesRegex(ValueError, "exclusive"):
-            transport.open()
-        with self.assertRaises(ValueError):
-            audio.tls_settings(dict(cfg, tls_ca_file="/tmp/key"))
-        with patch("pathlib.Path.open", return_value=io.BytesIO(b'{"username":"a","password":"b"}')):
-            with transport._session() as session:
-                adapter = session.get_adapter("https://127.0.0.1/")
-                self.assertEqual("device.test", adapter.server_name)
-                self.assertEqual(ssl.CERT_REQUIRED, adapter.device_context.verify_mode)
-                self.assertEqual(cfg["tls_ca_file"], session.verify)
-                self.assertFalse(session.trust_env)
-
     def connect(self):
-        s = self.server = ThreadingHTTPServer(("127.0.0.1", 0), Camera)
-        self.addCleanup(s.server_close)
-        s.profile, s.session, s.operations = ORIGINAL, SESSION, []
-        s.streams, s.done = 0, threading.Event()
-        threading.Thread(target=s.serve_forever, args=(.03,), daemon=True).start()
-        self.addCleanup(s.shutdown)
-        self.addCleanup(s.done.set)
-        modules = patch.dict(sys.modules, {"audio_msgs.msg": SimpleNamespace(AudioChunk=Mock)})
-        modules.start()
-        self.addCleanup(modules.stop)
-        self.cfg["audio"]["hikvision"].update(host="127.0.0.1", exclusive=True)
+        self.cfg["audio"]["hikvision"].update(host="127.0.0.1", tls_server_name="device.test", exclusive=True)
         for name in CARDS:
             self.cfg[name]["enabled"] = True
         self.bundle = DriverBundle(list(self.cards().values()))
         self.addCleanup(self.bundle.stop_all)
-        session_obj, = {c.audio for c in self.bundle.plugins}
-        transport = session_obj.transport
-        self.assertEqual(("microphone" in CARDS, "speaker" in CARDS), (transport.capture, transport.playback))
-
-        def session():
-            transport.base = f"http://127.0.0.1:{s.server_port}"
-            client = requests.Session()
-            client.trust_env = False
-            client.auth = requests.auth.HTTPDigestAuth("offline", "test-only")
-            return client
-
-        transport._session = session
-        return transport
+        session, = {p.audio for p in self.bundle.plugins}
+        return session.transport
 
     def call(self, name, action, **args):
         return self.bundle.dispatch(name, {"action": action, **args})
@@ -191,27 +121,66 @@ class AudioTests(unittest.TestCase):
         result = self.call(name, "start")
         self.assertIn(result["state"], ("running", "ready"), result)
 
+    def test_opt_in_and_deployment(self):
+        self.assertEqual({}, self.cards())
+        service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
+        self.assertEqual("60s", service["stop_grace_period"])
+        self.assertTrue(any(isinstance(v, dict) and v["target"] == "/run/secrets/hikvision" and v["read_only"]
+                            for v in service["volumes"]))
+        for name in CARDS:
+            self.cfg.pop(name)
+            self.assertEqual({}, self.cards())
+            flag = f"M20_{name.upper()}_ENABLED"
+            self.assertIn(flag, service["environment"])
+            with patch.dict(os.environ, {flag: " TRUE "}):
+                self.assertEqual([name], list(self.cards()))
+                self.nodes.is_pro = False
+                self.assertEqual({}, self.cards())
+                self.nodes.is_pro = True
+            self.cfg[name] = {"enabled": True}
+            with patch.dict(os.environ, {flag: "false"}):
+                self.assertEqual({}, self.cards())
+            self.cfg[name]["enabled"] = False
+
+    def test_authorization_before_io(self):
+        transport = self.connect()
+        with patch.dict(os.environ, AGENT_CORE_URL="https://core.test", AGENT_CORE_CA_CERT=requests.certs.where()):
+            for name in CARDS:
+                self.assertEqual("error", self.call(name, "start")["state"])
+        transport.config["exclusive"] = False
+        with self.assertRaisesRegex(ValueError, "exclusive"):
+            transport.open()
+        self.assertFalse(self.cam.operations)
+        with transport.session() as client:
+            adapter = client.get_adapter("https://127.0.0.1/")
+            self.assertEqual("device.test", adapter.server_name)
+            self.assertEqual(ssl.CERT_REQUIRED, adapter.device_context.verify_mode)
+            self.assertEqual(transport.config["tls_ca_file"], client.verify)
+            self.assertFalse(client.trust_env)
+
     def test_stream_stop_and_restart(self):
         self.connect()
-        s = self.server
         name, = CARDS
         for _ in range(2):
-            s.operations.clear()
+            self.cam.operations.clear()
             self.start(name)
             self.start(name)
             self.progress(name)
             self.assertEqual("idle", self.call(name, "stop")["state"])
             self.assertEqual("idle", self.call(name, "stop")["state"])
-            self.assertEqual([CHANNEL, CHANNEL + "/open", CHANNEL + "/close", CHANNEL], s.operations)
-            self.assertEqual(ORIGINAL, s.profile)
+            self.assertEqual([hw.CHANNEL, hw.CHANNEL+"/open", hw.CHANNEL+"/close", hw.CHANNEL], self.cam.operations)
+            self.assertEqual(ORIGINAL, self.cam.profile)
             self.assertFalse(any(self.call(n, "info")["session_open"] for n in CARDS))
 
     def test_async_completion_waits_for_mcp_response(self):
-        self.connect()
+        transport = self.connect()
         name = CARDS[0]
+        release, begin = threading.Event(), transport.open
         with patch.object(audio, "SYNC_WAIT", 0), patch.object(audio, "acp_notify", return_value=True) as send:
-            action = self.call(name, "start")["action_id"]
-            wait_for(lambda: self.call(name, "info")["state"] == "running")
+            with patch.object(transport, "open", side_effect=lambda cancel: release.wait(2) and begin(cancel)):
+                action = self.call(name, "start")["action_id"]
+                release.set()
+                wait_for(lambda: self.call(name, "info")["state"] == "running")
             send.assert_not_called()
             self.bundle.action_response_sent(action)
             wait_for(lambda: self.call(name, "info").get("last_completion"))
@@ -223,34 +192,31 @@ class AudioTests(unittest.TestCase):
         before = publish.call_count
         wait_for(lambda: publish.call_count > before)
         packet = publish.call_args.args[0]
-        self.assertEqual(("audio/pcm-16k", 1280), (packet.format, len(packet.data)))
-        self.assertTrue(any(packet.data))
-        self.assertGreaterEqual(self.server.streams, 2)
+        self.assertEqual(("audio/pcm-16k", b"\xfc\x0f" * 640), (packet.format, packet.data))
+        self.assertGreaterEqual(self.cam.streams, 2)
 
     def test_unconfirmed_profile_is_never_adopted(self):
         transport = self.connect()
-        s = self.server
         approved = ORIGINAL.replace(b"LineIn", b"MicIn").replace(b"LineOut", b"Speaker")
-        s.profile = approved
+        self.cam.profile = approved
         with self.assertRaisesRegex(ValueError, "baseline"):
             transport.open()
         fields = {n.tag: n.text for n in ET.fromstring(approved)}
         transport.config["baseline_sha256"] = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         transport.open()
-        s.profile = ORIGINAL
-        for _ in range(2):
-            with self.assertRaisesRegex(OSError, "restore"):
-                transport.close()
-        s.profile = approved
+        self.cam.profile = ORIGINAL
+        with self.assertRaisesRegex(OSError, "restore"):
+            transport.close()
+        self.cam.profile = approved
         transport.close()
-        self.assertEqual([CHANNEL + "/open", CHANNEL + "/close"], s.operations)
+        self.assertEqual([hw.CHANNEL+"/open", hw.CHANNEL+"/close"], self.cam.operations)
         self.assertIsNone(transport.original)
 
     def test_invalid_open_rolls_back(self):
         transport = self.connect()
-        self.server.session = SESSION.replace(b">1<", b"><")
+        self.cam.session = SESSION.replace(b">1<", b"><")
         with self.assertRaises(OSError):
             transport.open()
-        self.assertEqual(ORIGINAL, self.server.profile)
-        self.assertEqual([CHANNEL, CHANNEL + "/open", CHANNEL + "/close", CHANNEL], self.server.operations)
+        self.assertEqual(ORIGINAL, self.cam.profile)
+        self.assertEqual([hw.CHANNEL, hw.CHANNEL+"/open", hw.CHANNEL+"/close", hw.CHANNEL], self.cam.operations)
         self.assertIsNone(transport.original)

@@ -7,7 +7,6 @@ from concurrent.futures import CancelledError
 import hashlib
 import json
 import ssl
-import time
 import xml.etree.ElementTree as ET
 
 import requests
@@ -16,7 +15,6 @@ from urllib3.util import Timeout
 
 from deep_robotics.lynx_m20.audio_common import (
     AudioConfigError, AudioDeviceError, device_host, public_error, tls_settings,
-    WIRE_BYTES,
 )
 from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
 
@@ -62,12 +60,18 @@ def _matches_profile(root, expected):
     return _name(root) == "TwoWayAudioChannel" and expected.items() <= _fields(root).items()
 
 
+def mode_fields(original, capabilities, key, mode):
+    if not original.get(key) or mode not in capabilities.get(key, {}).get("opt", "").split(","):
+        raise AudioConfigError("device does not advertise required audio mode")
+    return {key: mode}
+
+
 class HikvisionTransport:
     """Device-specific ISAPI. Credentials are provided only via mounted secret."""
 
-    def __init__(self, config, *, capture, playback):
+    def __init__(self, config, profiles):
         self.config = dict(config)
-        self.capture, self.playback = capture, playback
+        self.profiles = dict(profiles)
         self.original = None
         self._profile_unchanged = False
         self._restore_written = False
@@ -75,7 +79,7 @@ class HikvisionTransport:
         self.opened = False
         self.cleanup_failures = []
 
-    def _session(self):
+    def session(self):
         if not isinstance(self.config.get("credential_file", ""), str):
             raise AudioConfigError("invalid HIKMICRO credential file path")
         try:
@@ -91,13 +95,13 @@ class HikvisionTransport:
         session.mount(f"https://{host}/", DeviceTLSAdapter(name))
         return session
 
-    def _request(self, session, method, path, *, timeout=STREAM_TIMEOUT, **kwargs):
+    def request(self, session, method, path, *, timeout=STREAM_TIMEOUT, **kwargs):
         return session.request(method, self.base + path, timeout=timeout,
                                allow_redirects=False, **kwargs)
 
     def _xml(self, method, path, data=None):
         headers = {"Content-Type": "application/xml"} if data is not None else {}
-        with self._request(self.control, method, path, data=data, headers=headers,
+        with self.request(self.control, method, path, data=data, headers=headers,
                            timeout=CONTROL_TIMEOUT, stream=True) as response:
             if response.status_code != 200:
                 raise AudioDeviceError("ISAPI HTTP " + str(response.status_code))
@@ -122,20 +126,17 @@ class HikvisionTransport:
                 raise CancelledError
 
         check_cancelled()
-        if not (self.capture or self.playback):
+        if not self.profiles:
             raise AudioConfigError("no audio direction enabled")
         if self.config.get("exclusive") is not True:
             raise AudioConfigError("exclusive device audio access must be explicitly configured")
         host = device_host(self.config)
         if self.config.get("scheme", "https") != "https":
             raise AudioConfigError("HIKMICRO audio requires HTTPS")
-        volume = self.config.get("speaker_volume", 50)
-        if self.playback and (type(volume) is not int or not 0 <= volume <= 70):
-            raise AudioConfigError("speaker_volume (M20_AUDIO_SPEAKER_VOLUME) must be an integer from 0 to 70")
         self.base = f"https://{host}"
         if self.opened or self.original is not None:
             raise AudioDeviceError("previous audio configuration restoration unresolved")
-        self.control = self._session()
+        self.control = self.session()
         try:
             check_cancelled()
             _, device = self._xml("GET", "/ISAPI/System/deviceInfo")
@@ -159,27 +160,10 @@ class HikvisionTransport:
             check_cancelled()
             _, caps = self._xml("GET", CHANNEL + "/capabilities")
             # Prepare only registered directions, once, before either stream.
+            capabilities = {_name(n): n.attrib for n in caps.iter()}
             target = {}
-            if self.capture:
-                target["audioInputType"] = "MicIn"
-            if self.playback:
-                target["audioOutputType"] = "Speaker"
-            for key, value in target.items():
-                node = next((n for n in caps.iter() if _name(n) == key), None)
-                if node is None or value not in node.attrib.get("opt", "").split(","):
-                    raise AudioConfigError("device does not advertise required audio mode")
-            if self.playback:
-                if not original.get("speakerVolume"):
-                    raise AudioConfigError("missing original speaker volume")
-                limit = next((n for n in caps.iter() if _name(n) == "speakerVolume"), None)
-                if limit is not None:
-                    try:
-                        allowed = int(limit.get("min", 0)) <= volume <= int(limit.get("max", 70))
-                    except ValueError:
-                        raise AudioConfigError("invalid speaker volume limits") from None
-                    if not allowed:
-                        raise AudioConfigError("speaker volume outside device limits")
-                target["speakerVolume"] = str(volume)
+            for profile in self.profiles.values():
+                target.update(profile(original, capabilities))
             check_cancelled()
             self.original = raw
             self._profile_unchanged = target.items() <= original.items()
@@ -218,7 +202,7 @@ class HikvisionTransport:
             if not self.opened and self.original is None:
                 self.cleanup_failures = []
                 return
-            self.control = self._session()
+            self.control = self.session()
         failures = []
         changed = self.opened or self.original is not None
         if self.opened:
@@ -249,57 +233,3 @@ class HikvisionTransport:
             raise AudioDeviceError("audio cleanup unconfirmed: " + ", ".join(failures))
         if changed:
             print("[m20-audio] channel 1 released, original profile verified", flush=True)
-
-    def receive(self, stop, emit):
-        with self._session() as session:
-            with self._request(session, "GET", CHANNEL + "/audioData", stream=True) as response:
-                if response.status_code != 200 or not response.headers.get("Content-Type", "").lower().startswith(("audio/", "application/octet-stream")):
-                    raise AudioDeviceError("audio input rejected")
-                buffer = bytearray()
-                for chunk in response.iter_content(chunk_size=WIRE_BYTES):
-                    if stop.is_set():
-                        return
-                    buffer.extend(chunk)
-                    while len(buffer) >= WIRE_BYTES and not stop.is_set():
-                        emit(bytes(buffer[:WIRE_BYTES]))
-                        del buffer[:WIRE_BYTES]
-        if not stop.is_set():
-            raise AudioStreamEnded("audio input ended unexpectedly")
-
-    def transmit(self, stop, frame):
-        with self._session() as session:
-            # Obtain a Digest challenge before streaming the non-replayable body.
-            with self._request(session, "GET", CHANNEL, timeout=CONTROL_TIMEOUT) as response:
-                if response.status_code != 200:
-                    raise AudioDeviceError("audio output authentication rejected")
-            if stop.is_set():
-                return "cancelled_before_upload"
-
-            def frames():
-                deadline = time.monotonic()
-                while not stop.is_set():
-                    if stop.wait(max(0, deadline - time.monotonic())):
-                        break
-                    yield frame()
-                    deadline = max(deadline + .02, time.monotonic())
-            request = requests.Request("PUT", self.base + CHANNEL + "/audioData", data=frames(),
-                                       headers={"Content-Type": "application/octet-stream",
-                                                "Content-Length": "0"})
-            prepared = session.prepare_request(request)
-            # HM-TD5767T-7/W V5.5.141 build 250821 needs this nonstandard
-            # zero-length PUT header on a direct connection. Chunk delimiters
-            # become audible. Recheck the wire before upgrading Requests/urllib3.
-            prepared.headers.pop("Transfer-Encoding", None)
-            try:
-                with session.send(prepared, timeout=STREAM_TIMEOUT, allow_redirects=False, stream=True) as response:
-                    if response.status_code != 200:
-                        raise AudioDeviceError("audio output HTTP " + str(response.status_code))
-                    if not stop.is_set():
-                        raise AudioStreamEnded("audio output ended unexpectedly")
-            except (requests.ConnectionError, requests.Timeout):
-                if not stop.is_set():
-                    raise
-                # The real device has closed this streaming HTTP request without
-                # a final response. This is NOT proof that audio finished playing.
-                return "no_final_response_on_requested_stop"
-        return "http_200"

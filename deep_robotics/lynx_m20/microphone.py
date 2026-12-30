@@ -1,5 +1,6 @@
 """Opt-in HIKMICRO capture for the ordered Core PCM lane."""
 
+from functools import partial
 import threading
 import time
 
@@ -14,7 +15,7 @@ class HikvisionMicrophonePlugin(AudioActions):
     PREFIX = "microphone"
 
     def __init__(self, nodes, namespace, audio):
-        super().__init__(audio)
+        super().__init__(audio, "rx")
         self.nodes = nodes
         self._output = {"topic": f"/{namespace}/lynx_m20/microphone",
                         "format": FORMAT, "message_type": MESSAGE_TYPE}
@@ -83,6 +84,7 @@ class HikvisionMicrophonePlugin(AudioActions):
         self.error = None
         try:
             from audio_msgs.msg import AudioChunk
+            from deep_robotics.lynx_m20.hikvision_capture import capture
             if self.publisher is None:
                 return {"state": "error", "error": "capture publisher not initialized"}
             if current["state"] == "error":
@@ -121,7 +123,8 @@ class HikvisionMicrophonePlugin(AudioActions):
 
             if not self._set_publishing(True):
                 return {**self._info(), "state": "error"}
-            state = self.audio.start("rx", publish, cancelled=cancelled, on_failure=failed)["state"]
+            transfer = partial(capture, publish)
+            state = self.audio.start("rx", transfer, cancelled=cancelled, on_failure=failed)["state"]
             deadline = time.monotonic() + FIRST_CHUNK_TIMEOUT
             while state in ("starting", "running", "reconnecting"):
                 with self._counts_lock:

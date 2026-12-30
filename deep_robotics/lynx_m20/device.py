@@ -1142,8 +1142,10 @@ def _register_audio(plugins, nodes, namespace, config):
         try:
             from deep_robotics.lynx_m20.audio_session import AudioSession
             from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
+            from deep_robotics.lynx_m20.hikvision_capture import capture_profile
 
-            transport = HikvisionTransport(settings, capture=True, playback=False)
+            profiles = {"rx": capture_profile}
+            transport = HikvisionTransport(settings, profiles)
             audio = AudioSession(transport)
         except Exception as exc:
             # Keep enabled cards discoverable even if their transport cannot load.
