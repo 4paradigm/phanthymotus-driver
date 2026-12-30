@@ -59,14 +59,20 @@ class Settings:
     limit_margin: float = 3.0     # deg kept from the joint limits
     # Measured on the left arm on 2026-12-30 over 119.5 s / 5977 cycles: the operator reached
     # 44.1 Nm on the shoulder roll and 28.6 Nm on the shoulder pitch. Keeping the hold at 50 Nm
-    # above that measured peak, and resuming below 20 Nm, holds only a jam or a bad estimate.
+    # (measured peak plus 13%) above that peak, and resuming below 20 Nm, holds only a jam or a bad
+    # estimate. Once over 50 the target stops; it stays held while force remains in 20..50 and
+    # resumes only below 20.
     hold_push_nm: float = 50.0
     resume_push_nm: float = 20.0
     max_gap_s: float = 0.1        # between joint readings
-    # Across 119.5 s and 184 s sessions the largest movement between torque answers was 3.84 deg
-    # (elbow yaw); 3.0 deg caused 99 waiting cycles on the second run. 4.5 deg leaves a margin,
-    # while the wrist guards stay at 3.0 deg. A later run saw a 1.02 s prediction stall at rest;
-    # 1.5 s keeps that stall while remaining tighter than the earlier 2.0 s.
+    # The guard bounds how old the factory torque prediction may be. The observed stalls were
+    # 0.896 s in the three threshold sessions, 1.02 s when the old 1.0 s guard fired, and 1.394 s
+    # in a later completed session; 1.5 s covers the measured 1.394 s stall and is tighter than
+    # the earlier 2.0 s. While an answer is up to 1.5 s old, max_moved_since_prediction bounds the
+    # joint travel since that prediction (4.5 deg for the first five joints, 3.0 deg for the
+    # wrists; the observed movement was 3.84 deg). A prediction older than 1.5 s stops the follow.
+    # The movement guard was measured across 119.5 s and 184 s sessions; 3.0 deg caused 99 waiting
+    # cycles on the second run, while 4.5 deg leaves a margin.
     max_moved_since_prediction: tuple = (4.5, 4.5, 4.5, 4.5, 4.5, 3.0, 3.0)
     max_prediction_age_s: float = 1.5
     # A firm grip turns the loop into a swing: on the robot the shoulder and elbow shook at 4 Hz

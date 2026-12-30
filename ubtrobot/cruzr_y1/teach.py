@@ -29,6 +29,7 @@ from arm_follow import BiasTable, FOLLOW_JOINTS
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
+from common.teaching.store import atomic_json
 from wrist_coupling import wrist_coupling_ok
 
 NAME = 'teach'
@@ -76,6 +77,25 @@ class TrajectoryStore:
 
     def __init__(self, root):
         self.root = Path(root)
+        self._recovered = False
+
+    def recover(self):
+        """Mark a manifest left in the recording state by a driver restart as incomplete."""
+        if self._recovered:
+            return
+        self._recovered = True
+        if not self.root.exists():
+            return
+        for path in self.root.glob('*/trajectory.json'):
+            try:
+                if path.is_symlink():
+                    continue
+                record = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(record, dict) and record.get('state') == 'recording':
+                    record.update(state='incomplete', end_reason='driver_restarted_during_recording')
+                    atomic_json(path, record)
+            except (OSError, ValueError):
+                continue
 
     @staticmethod
     def check_name(name):
@@ -121,6 +141,7 @@ class TrajectoryStore:
                 os.close(fd)
 
     def load(self, name):
+        self.recover()
         path = self.folder(name) / 'trajectory.json'
         if path.is_symlink():
             raise TeachError('invalid_trajectory_file')
@@ -132,6 +153,7 @@ class TrajectoryStore:
         return record
 
     def list(self):
+        self.recover()
         found = []
         for path in sorted(self.root.glob('*/trajectory.json')) if self.root.exists() else ():
             try:
@@ -428,6 +450,7 @@ class TeachCard:
         self.latest = {}
         self.active = None
         self.owner = self.stopping = None
+        self.planner_dirty = False
         self.cancel = threading.Event()
         self.finished = threading.Event()
         self.finished.set()
@@ -605,8 +628,10 @@ class TeachCard:
                     for arm, why in list(self.held.items()):
                         if why in ('playing', 'homing', 'calibrating'):
                             self.held.pop(arm, None)
-                if self.stopping is None and not self.held:
-                    self._release()
+                release = self.stopping is None and not self.held
+            if release:
+                self._release()
+            with self.lock:
                 self.latest = {'action_id': ident, 'status': status, 'result': result, 'action': action}
                 self.finished.set()
         try:
@@ -674,6 +699,7 @@ class TeachCard:
                                      + str(event.get('reason') or 'eof')[:120])
             if ready is None:
                 raise TeachError('hand_guiding_not_ready')
+            self._mark_command_buffer_written()
         except TeachError:
             raise
         except board_follow.BoardFollowError as exc:
@@ -737,7 +763,7 @@ class TeachCard:
             self._end_following()
         with self.lock:
             for arm, why in list(self.held.items()):
-                if why in ('playing', 'homing'):
+                if why in ('playing', 'homing', 'calibrating'):
                     self.held.pop(arm, None)
 
     def _end_following(self):
@@ -777,11 +803,14 @@ class TeachCard:
                 self.held.pop(arm, None)
 
     def _release(self):
-        # Called under self.lock, after the worker and any cleanup are done.
-        # The joint subscription outlives the action: a failed stop needs
-        # feedback when it is tried again.
-        if self.owner is not None:
-            self.gate.mark_factory_planner_stale()
+        # Run without self.lock: the factory restart can take about a minute,
+        # and info/stop must remain answerable while it runs.
+        with self.lock:
+            owner = self.owner
+            if owner is None:
+                return
+            dirty = self.planner_dirty
+        if dirty:
             try:
                 self.resync_factory()
             except Exception as exc:
@@ -789,8 +818,17 @@ class TeachCard:
             else:
                 if not self.gate.clear_factory_planner_stale():
                     print('[teach] could not clear factory planner stale marker', flush=True)
-        self.gate.release(self.owner)
-        self.owner = self.recorder = self.playing = None
+        self.gate.release(owner)
+        with self.lock:
+            self.owner = self.recorder = self.playing = None
+            self.planner_dirty = False
+
+    def _mark_command_buffer_written(self):
+        """Remember that this session reached the point where the board writes targets."""
+        with self.lock:
+            if not self.planner_dirty:
+                self.gate.mark_factory_planner_stale()
+                self.planner_dirty = True
 
     def _subscribe_joints(self):
         with self.lock:
@@ -862,8 +900,7 @@ class TeachCard:
             outcome['physical_mode_confirmed'] = False
             if self.follow_telemetry is not None:
                 outcome['follow_telemetry'] = self.follow_telemetry
-            with self.lock:
-                self._release()
+            self._release()
             reply = {'state': 'idle', 'result': outcome}
         except Exception as exc:
             reply = {'state': 'error', 'error': str(exc)[:240], 'held': sorted(self.held)}
@@ -1016,6 +1053,7 @@ class TeachCard:
                 kind = event.get('event')
                 if kind == 'ready' and not ready:
                     ready = True
+                    self._mark_command_buffer_written()
                     finish_by = time.monotonic() + duration / share + PLAY_MARGIN_S
                 elif kind == 'ended':
                     ended = event
@@ -1082,6 +1120,8 @@ class TeachCard:
                 kind = event.get('event')
                 if kind == 'ready':
                     ready = True
+                    if event.get('arms'):
+                        self._mark_command_buffer_written()
                 elif kind == 'ended':
                     ended = event
                     break
@@ -1144,6 +1184,7 @@ class TeachCard:
                 kind = event.get('event')
                 if kind == 'ready':
                     ready = True
+                    self._mark_command_buffer_written()
                 elif kind == 'sample':
                     rows.append({'pitch_deg': event.get('pitch_deg'),
                                  'bias_nm': event.get('bias_nm')})
@@ -1171,7 +1212,7 @@ class TeachCard:
                 raise TeachError('bias_table_invalid')
             data.setdefault('version', 1)
             data['sides'][side] = table_rows
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+            atomic_json(path, data)
             return {'result': 'calibrated_bias', 'side': side, 'rows': len(table_rows),
                     'pitch_deg': [row['pitch_deg'] for row in table_rows]}
         finally:

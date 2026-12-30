@@ -9,16 +9,13 @@ ARG PYPI_MIRROR=https://pypi.org/simple/
 # The base image has gcc but no ssh. Download openssh-client and its
 # dependencies, then unpack the .deb files without running their maintainer
 # scripts: under the CI's arm64 QEMU, libc-bin's ldconfig trigger segfaults on
-# the arm64 binaries. Use a temporary source list so /etc/apt is never
-# rewritten. The base image's own mirror is used unless UBUNTU_MIRROR is
-# explicitly supplied. Move this to the base image once it ships ssh.
-ARG UBUNTU_MIRROR=
+# the arm64 binaries. Use a temporary copy of the base image's source list so
+# /etc/apt is never rewritten. These files are outside dpkg's database, so do not
+# later apt-install another openssh-client over them. Move this to the base
+# image once it ships ssh.
 RUN set -eu; \
     if ! command -v ssh >/dev/null 2>&1 || ! command -v ssh-keyscan >/dev/null 2>&1; then \
         cp /etc/apt/sources.list /tmp/ubuntu.sources.list; \
-        if [ -n "${UBUNTU_MIRROR}" ]; then \
-            sed -i "s#https*://mirrors[.]tencentyun[.]com/ubuntu-ports#${UBUNTU_MIRROR}#g" /tmp/ubuntu.sources.list; \
-        fi; \
         mkdir -p /tmp/apt-sources-empty /tmp/sshdebs; \
         apt-get -o Dir::Etc::sourcelist=/tmp/ubuntu.sources.list \
                 -o Dir::Etc::sourceparts=/tmp/apt-sources-empty update; \

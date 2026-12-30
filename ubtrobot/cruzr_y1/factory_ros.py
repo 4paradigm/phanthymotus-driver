@@ -258,6 +258,9 @@ class FactorySensors:
         no public enum, so a nonzero status or error code, a retained previous-frame
         error, or the documented ERROR control mode is treated as a fault, and
         only the documented EMERGENCY_STOP mode is treated as an arm e-stop.
+        On the healthy Y1 arms tested on 2026-12-30 the observed values were
+        status=0, error_code=0 and control_mode=2; any other status still fails
+        closed because the vendor enum is not published.
         A clean read does not by itself prove an e-stop was released; the
         system EStopControl source does that.
 

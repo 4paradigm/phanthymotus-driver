@@ -224,6 +224,12 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(self.store.exists('pick'))
         self.assertFalse(self.store.folder('pick').exists())
 
+    def test_a_recording_left_by_a_restart_is_marked_incomplete(self):
+        self.store.save({**self.record(), 'state': 'recording'})
+        record = TrajectoryStore(self.root.name).load('pick')
+        self.assertEqual('incomplete', record['state'])
+        self.assertEqual('driver_restarted_during_recording', record['end_reason'])
+
 
 class RecorderTests(unittest.TestCase):
     def setUp(self):
@@ -517,6 +523,37 @@ class TeachCardTests(unittest.TestCase):
         self.card.resync_factory = fail
         self.home(arms=['left'], skipped={'right': 'already_home'})
         self.assertFalse(self.gate.factory_planner_current())
+
+    def test_a_play_validation_failure_does_not_mark_the_planner_stale(self):
+        calls = []
+        self.card.resync_factory = lambda: calls.append(True)
+        self.store.save(self.take('mismatch', [[0.] * 7, [0.] * 7, [0.] * 7]))
+        reply = self.card.dispatch('play', {'name': 'mismatch', 'confirm_motion': True})
+        latest = self.wait_for(reply['action_id'])
+        self.assertEqual('error', latest['status'], latest)
+        self.assertIn('start_pose_mismatch', latest['result']['error'])
+        self.assertEqual([], calls)
+        self.assertTrue(self.gate.factory_planner_current())
+        self.assertIsNone(self.gate.owner)
+
+    def test_info_answers_while_the_factory_resync_runs(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.card.resync_factory = lambda: (entered.set(), release.wait(5))
+        self.card.home_factory = lambda urdf: FakeHome(URDF)
+        reply = self.card.dispatch('home', {'confirm_motion': True})
+        self.assertEqual('running', reply['state'])
+        self.assertTrue(entered.wait(3))
+        result = []
+        reader = threading.Thread(target=lambda: result.append(self.card.dispatch('info', {})))
+        reader.start()
+        reader.join(1)
+        self.assertFalse(reader.is_alive(), 'info blocked while the factory resync runs')
+        release.set()
+        reader.join(1)
+        latest = self.wait_for(reply['action_id'])
+        self.assertEqual('completed', latest['status'], latest)
+        self.assertIsNone(self.gate.owner)
 
     def test_board_playback_runs_and_lets_go_afterwards(self):
         holder = self.fake_board_play()

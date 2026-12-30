@@ -151,9 +151,18 @@ cycles; the guard was therefore set to 4.5° for the first five joints and
 The final guards are `hold_push_nm=50`, `resume_push_nm=20`,
 `max_prediction_age_s=1.5`, and `max_moved_since_prediction=(4.5,4.5,4.5,
 4.5,4.5,3.0,3.0)`. The hold/resume path was not triggered by these normal
-pushes; no jam or fault-injection case has been tested. The final recording
+pushes; the jam and fault-injection cases are recorded later. The final recording
 ended incomplete with `joint_feedback_duplicate_or_gap`; its telemetry was
 still captured, but the trajectory should not be used for playback.
+
+The 50 Nm hold is the measured 44.1 Nm peak plus 13%; while force is above
+20 Nm the target remains held, and it resumes only below 20 Nm. The 1.5 s
+prediction-age guard bounds the age of the factory torque answer. Observed
+stalls were 0.896 s in the threshold sessions, 1.02 s when the old 1.0 s guard
+fired, and 1.394 s in a later completed session. While the answer is up to
+1.5 s old, `max_moved_since_prediction` limits joint travel since that answer
+to 4.5° (first five joints) and 3.0° (wrists); the observed movement was
+3.84°.
 
 ## Prediction age and duplicate feedback (2026-12-30)
 
@@ -376,6 +385,10 @@ driver; the factory lead-through code was then removed from the teach card.
   peak was `44.1 Nm`; hold/resume was exercised on the robot at temporary
   20/8 Nm thresholds and the final 50/20 Nm path is covered by simulation.
   A physical jam at the final thresholds is still pending.
+- **Before enabling the card, record a physical jam at the shipped 50/20 Nm
+  thresholds.** The 20/8 Nm temporary-threshold jam exercised the sensor and
+  state-machine path, but it is not a substitute for that final-threshold
+  test.
 - Follow uses the measured shoulder-pitch bias table when one is present. The
   current left and right tables each have nine points measured at 7.5°
   intervals. Without a table, follow falls back to the initial rest bias and
