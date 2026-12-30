@@ -19,7 +19,7 @@
 - 彩色 JPEG 编码和校验需要运行环境安装 [requirements.txt](requirements.txt) 固定的 `Pillow==12.2.0`，深度转换使用 NumPy。Pillow 随 CRA 镜像安装，只使用机械臂时也会占用这部分空间。旧版 CRA 镜像可能缺少 Pillow。挂载厂商 SDK 不会补装 Python 依赖，联调前需核对容器内的版本和 JPEG 支持。
 - 机械臂已有的越疆 Python SDK 与相机的海康 RGB-D SDK 各自独立。仓库不分发海康二进制包。实机需核实支持本机型、系统和 Linux aarch64 的厂商发行包、授权、动态库、Python 版本以及运行账号的最小 USB 访问范围。
 - 适配器延迟导入厂商的 `Mv3dRgbdImport.Mv3dRgbdApi` 和 `Mv3dRgbdImport.Mv3dRgbdDefine`。按厂商提供的结构调用，参考 [RGB-D SDK 说明](https://www.v-club.com/home/article/1467)、[SDK 头文件](https://gitee.com/Hikrobot/Mv3dRgbdSDK/blob/master/Include/Mv3dRgbdApi.h) 和 [Python 调用示例](https://www.iotword.com/34784.html)。每次取帧后复制数据再请求下一帧。使用现有设备模式，不改相机参数。
-- 部署配置不自动挂载全部 USB，也不放开设备权限。`DOBOT_CONTROLLER_IP` 未设置时部署模板仍使用原 LAN2 默认地址。仅使用相机时可显式传空字符串，并确认平台没有恢复旧的关节连接参数。
+- 部署配置不自动挂载全部 USB，也不放开设备权限。基础服务中 `DOBOT_CONTROLLER_IP` 未设置或为空时，仍使用原 LAN2 默认地址。仅相机模式须使用下文的临时 Compose 覆盖文件，核对合并后的容器环境中控制器地址为空，并确认平台未恢复旧的关节连接参数。只在主机环境中留空无法禁用反馈。
 - 经验证的模式参数放在 [config.yaml](config.yaml) 的 `ext_camera` 节中，或由 `CONFIG_PATH` 指向的配置提供。四项默认均为 `null`。不同设备若标定或输出模式不同，不应共用同一份参数。
 
 ### Jetson 单相机联调检查

@@ -76,6 +76,11 @@ def _copied_names(dockerfile: Path) -> set:
     """Every bare source name a COPY names, plus the directories it copies whole."""
     names, whole_dirs = set(), set()
     for _line, src in _copied_sources(dockerfile):
+        if src == '*.py':
+            # A top-level Python glob ships sibling modules, not host scripts
+            # from deploy/ or any other subdirectory.
+            names.update(p.name for p in dockerfile.parent.glob('*.py') if p.is_file())
+            continue
         if any(ch in src for ch in '*?[') or '$' in src:
             continue
         if src.endswith('/'):
@@ -83,6 +88,16 @@ def _copied_names(dockerfile: Path) -> set:
         else:
             names.add(Path(src).name)
     return names | {d + '/' for d in whole_dirs}
+
+
+def test_python_copy_glob_only_covers_top_level_modules(tmp_path):
+    dockerfile = tmp_path / 'Dockerfile'
+    dockerfile.write_text('COPY *.py config.yaml /work/driver/\n')
+    (tmp_path / 'main.py').touch()
+    (tmp_path / 'camera.py').touch()
+    (tmp_path / 'deploy').mkdir()
+    (tmp_path / 'deploy' / 'host.py').touch()
+    assert _copied_names(dockerfile) == {'main.py', 'camera.py', 'config.yaml'}
 
 
 def _is_test_module(stem: str) -> bool:

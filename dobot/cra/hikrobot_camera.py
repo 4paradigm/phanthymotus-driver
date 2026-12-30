@@ -19,9 +19,12 @@ _ZERO_INVALID_FIRMWARE = "V2.5.1 250228 1488529"
 
 
 class CameraError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, close_error=None):
+        if close_error is not None:
+            message += f"。清理设备时也发生错误（{close_error}）"
         super().__init__(message)
         self.code = code
+        self.close_error = close_error
 
 
 @dataclass(frozen=True)
@@ -112,8 +115,17 @@ class HikrobotSDK:
             stream = _Stream(camera, defs, self.settings, entries[serial_number])
             _check(camera.MV3D_RGBD_Start(), "START")
             return stream
-        except Exception:
-            _check(camera.MV3D_RGBD_CloseDevice(), "CLOSE")
+        except Exception as startup:
+            try:
+                _check(camera.MV3D_RGBD_CloseDevice(), "CLOSE")
+            except Exception as cleanup:
+                # Retain the start diagnostic and flag the unconfirmed close separately.
+                if not isinstance(cleanup, CameraError):
+                    cleanup = CameraError("CLOSE_FAILED", f"SDK CLOSE 异常 ({type(cleanup).__name__})")
+                if isinstance(startup, CameraError):
+                    raise CameraError(startup.code, str(startup), close_error=cleanup) from startup
+                raise CameraError("OPEN_FAILED", f"相机启动异常 ({type(startup).__name__})",
+                                  close_error=cleanup) from startup
             raise
 
 

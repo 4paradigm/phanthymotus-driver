@@ -80,7 +80,7 @@ def vendor(monkeypatch):
     defs.MV3D_RGBD_E_ACCESS_DENIED = DENIED
     state = SimpleNamespace(
         devices=[(MODEL, b"A"), (MODEL, b"B")], calls=[], images=[], buffers=[],
-        open_rc=0, start_rc=0, fetch_rc=0, sequence=0, frame_flags=0,
+        open_rc=0, start_rc=0, close_rc=0, fetch_rc=0, sequence=0, frame_flags=0,
         zunit=1.0, param_type=defs.ParamType_Float, param_rc=0,
     )
 
@@ -135,7 +135,9 @@ def vendor(monkeypatch):
 
         def MV3D_RGBD_CloseDevice(self):
             state.calls.append("close")
-            return 0
+            if isinstance(state.close_rc, Exception):
+                raise state.close_rc
+            return state.close_rc
 
     api.Mv3dRgbd = Mv3dRgbd
     package.Mv3dRgbdApi = api
@@ -336,7 +338,28 @@ def test_usb_resource_failure_has_actionable_start_error(vendor):
     with pytest.raises(CameraError, match="0x80060005.*USB.*TransferWays=1") as error:
         HikrobotSDK(SETTINGS).open("A")
     assert error.value.code == "START_FAILED"
+    assert error.value.close_error is None
     assert vendor.calls[-1] == "close"
+
+
+@pytest.mark.parametrize("start,close,primary,secondary,detail", [
+    (0x80060005, OFFLINE, "START_FAILED", "DEVICE_OFFLINE", "0x8006000D"),
+    (OFFLINE, DENIED, "DEVICE_OFFLINE", "ACCESS_DENIED", "0x8006000E"),
+    (0x80060005, OSError(), "START_FAILED", "CLOSE_FAILED", "OSError"),
+])
+def test_failed_start_preserves_both_sdk_errors(vendor, start, close, primary, secondary, detail):
+    vendor.start_rc = ct.c_int32(start).value
+    vendor.close_rc = close
+    with pytest.raises(CameraError) as error:
+        HikrobotSDK(SETTINGS).open("A")
+    assert error.value.code == primary
+    assert error.value.close_error.code == secondary
+    message = str(error.value)
+    assert f"START 失败 (0x{start:08X})" in message
+    if primary == "START_FAILED":
+        assert "TransferWays=1" in message
+    assert "CLOSE" in message and detail in message
+    assert vendor.calls == [("open", b"A"), "start", "close"]
 
 
 def test_duplicate_channel_cannot_bypass_ambiguity_check_with_old_frame_number(vendor):

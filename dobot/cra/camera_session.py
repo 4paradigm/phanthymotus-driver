@@ -265,6 +265,10 @@ class CameraSession:
                 self._capture(stream)
             except Exception as exc:
                 error = camera_error(exc, "OPEN_FAILED" if stream is None else "READ_FAILED")
+                # A failed Start can also fail to release its partial handle.
+                # Surface the primary error but never reopen an unconfirmed handle.
+                if error.close_error:
+                    self.close_error = error.close_error
                 with self._lock:
                     # Discard queued work and any late result from this handle.
                     self._epoch += 1
@@ -285,7 +289,7 @@ class CameraSession:
                         for route in self._snapshot():
                             route.fail(self.close_error)
                         return
-            if self._stop.is_set():
+            if self._stop.is_set() or self.close_error:
                 return
             if self._failure.code not in ("DEVICE_OFFLINE", "READ_FAILED"):
                 return  # Explicit stop/start after fixing permissions, mode, etc.

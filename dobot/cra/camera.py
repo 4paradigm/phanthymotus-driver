@@ -247,10 +247,12 @@ class ExtCameraPlugin:
 
     def _stop(self, key):
         with self._lock:
+            if key and key not in self._generation:
+                return self._info(key)  # Idempotent stop of an unknown instance.
             keys = [key] if key else list(self._generation)
             retiring = []
             for name in keys:
-                self._generation[name] = self._generation.get(name, 0) + 1
+                self._generation[name] += 1
                 route = self._routes.pop(name, None)
                 if route:
                     route.cancel()

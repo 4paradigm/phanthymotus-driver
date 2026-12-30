@@ -1,9 +1,12 @@
-"""Host preflight and Compose fragment checks, without Docker, SDK code or USB."""
+"""Host preflight and Compose checks without a Docker daemon, SDK code or USB."""
 
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
+from textwrap import indent
 from types import SimpleNamespace
 
 import pytest
@@ -70,9 +73,39 @@ def test_usb_only_targets_exact_node_and_keeps_base_opt_in(host, capsys):
     assert service["environment"]["DOBOT_CONTROLLER_IP"] == ""
     assert [m["source"] for m in service["volumes"]] == [str(probe.LIBUSB.resolve())]
     base = yaml.safe_load(Path(probe.__file__).with_name("service.yml").read_text())["dobot-cra"]
+    assert "DOBOT_CONTROLLER_IP=${DOBOT_CONTROLLER_IP:-192.168.200.1}" in base["environment"]
     assert not base.get("devices") and not base.get("privileged")
     assert not base.get("device_cgroup_rules")
     assert all(not str(v).startswith("/dev") for v in base["volumes"])
+
+
+def test_compose_preserves_arm_defaults_and_only_camera_overlay_clears_ip(host, staged_sdk, tmp_path):
+    standalone = shutil.which("docker-compose")
+    compose = [standalone] if standalone else ["docker", "compose"]
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "DOCKER_CONFIG") if k in os.environ}
+    env["DOCKER_HOST"] = f"unix://{tmp_path}/no-daemon.sock"
+    if not shutil.which(compose[0]) or subprocess.run(
+        [*compose, "version"], cwd=tmp_path, env=env, capture_output=True, timeout=10
+    ).returncode:
+        pytest.skip("Compose CLI required for offline configuration resolution")
+
+    fragment = Path(probe.__file__).with_name("service.yml").read_text()
+    base = tmp_path / "base.yml"
+    base.write_text("services:\n" + indent(fragment.replace("__IMAGE__", "dobot:compose-test"), "  "))
+    overlay = json.dumps(probe.override(None, staged_sdk))
+
+    def resolve(*extra):
+        result = subprocess.run(
+            [*compose, "-p", "dobot-camera-test", "-f", str(base), *extra, "config"],
+            cwd=tmp_path, env=env, input=overlay, capture_output=True, text=True, check=True, timeout=10,
+        )
+        return yaml.safe_load(result.stdout)["services"]["dobot-cra"]["environment"]["DOBOT_CONTROLLER_IP"]
+
+    for address, expected in [(None, "192.168.200.1"), ("", "192.168.200.1"), ("192.0.2.10", "192.0.2.10")]:
+        if address is not None:
+            env["DOBOT_CONTROLLER_IP"] = address
+        assert resolve() == expected
+        assert resolve("-f", "-") == ""
 
 
 @pytest.mark.parametrize("field,value", [

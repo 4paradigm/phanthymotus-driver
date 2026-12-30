@@ -245,6 +245,23 @@ def test_id_validation(rig, key):
         rig.call("config", key)
 
 
+def test_stop_unknown_ids_is_idle_and_does_not_create_instance_state(rig):
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    plugin = rig.plugin
+    registries = (plugin._generation, plugin._configs, plugin._errors,
+                  plugin._retiring, plugin._routes, plugin._sessions)
+    before = [dict(registry) for registry in registries]
+    for i in range(100):
+        reply = rig.call("stop", f"removed-{i}")
+        assert reply["state"] == "idle" and reply["error_code"] is None
+        assert reply["active_instances"] == ["cam-a"]
+    assert before == list(registries)
+    assert not rig.sdk.streams[0].closed
+    rig.sdk.streams[0].send(rgb=RGB)
+    wait(lambda: rig.call()["fresh"])
+
+
 def test_reject_bad_channel_device_and_normalized_collisions(rig):
     for values in [{"channel": "infrared"}, {"channel": ["depth"]}, {"device_path": "/dev/video0"},
                    {"device_path": "hikrobot://unknown"}, {"device_path": False}]:
@@ -869,6 +886,19 @@ def test_tools_list_reaps_timed_out_session_and_allows_restart(rig):
     rig.sdk.streams[1].send(rgb=RGB)
     wait(lambda: rig.call()["fresh"])
     assert rig.sdk.opens == ["A-1", "A-1"] and not rig.pubs[0].data
+
+
+def test_failed_start_cleanup_prevents_automatic_retry_and_manual_reopen(rig):
+    rig.sdk.open_error = CameraError("DEVICE_OFFLINE", "start failed",
+                                     close_error=CameraError("CLOSE_FAILED", "close failed"))
+    rig.call("start")
+    wait(lambda: rig.call()["error_code"] == "DEVICE_OFFLINE")
+    worker = rig.plugin._sessions["A-1"].thread
+    worker.join(1)
+    assert not worker.is_alive()
+    assert rig.call("stop")["error_code"] == "CLOSE_FAILED"
+    assert rig.call("start", "peer")["error_code"] == "CLOSE_FAILED"
+    assert rig.sdk.opens == ["A-1"]
 
 
 def test_failed_close_blocks_background_scans_and_reopen_from_another_card(rig):
