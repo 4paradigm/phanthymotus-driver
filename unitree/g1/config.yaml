@@ -47,10 +47,16 @@ plugins:
       angle_jump_slack_deg: 10
   arm:
     enabled: true
+  # 转腰控制（与 servo 不同）：servo 收模型的连续关节流，start 之后每一帧都能动关节，
+  # 所以默认关闭；waist 每次 turn 是一个有界动作，每次都要 confirm=true，限速 0.6 rad/s，
+  # 自动交还（keep=true 除外），和同样默认开启、同样动双臂的 arm 手势卡同级；
+  # 加载后停用，要由人发 start（在画布开启智能控制时发出）。
+  waist:
+    enabled: true
   # 双臂 + 双夹爪的连续控制（motus.control/1，16 维）。给执行模型用。
   #
   # **默认关闭。** 它走 rt/arm_sdk 直接写关节指令，与内置控制器通过混合权重共存
-  # （无需调试模式），但它仍然是这个驱动里唯一直接驱动电机的东西。开之前读一遍
+  # （无需调试模式），但它仍然直接驱动电机。开之前读一遍
   # servo.py 的模块文档，尤其是交还渐出那一段。
   servo:
     enabled: false
