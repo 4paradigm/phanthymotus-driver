@@ -16,11 +16,11 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `base_servo`, `arm_control`, `gripper`, `lifting`, `head`, `head_gesture`, and `head_servo`.
+- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, `head_gesture`, and `head_servo`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
-- Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
+- Media: `vision_capture` takes JPEG photos, records MP4 clips with optional microphone audio, and lists or deletes saved files.
 
 The audio cards run in separate domain-42 processes and use the host PulseAudio
 server; they never open ALSA devices directly. `PANTHER_PULSE_SERVER=auto`
@@ -203,14 +203,32 @@ physical standstill. The vendor's own `cmd_vel_timeout` must be in `(0, 0.5]` s
 before real stream start; it provides the controller-side process-death backstop.
 No timeout parameter is changed by the card.
 
-`base_drive`, `controlled_spatial` Nav2 goals and `base_servo` share an explicit
-chassis gate. Stream start/resume refuses an existing call motion, pending
-stop or Nav2 goal. A new explicit `base_drive` motion or Nav2 goal pauses the
+`base_drive`, `loco_relative_move`, `controlled_spatial` Nav2 goals and `base_servo` share an explicit
+chassis gate. Stream start/resume refuses an existing call motion, relative move, pending
+stop or Nav2 goal. A new explicit `base_drive` motion, `loco_relative_move` or Nav2 goal pauses the
 stream first and refuses handover if zero output is unconfirmed. Once paused,
 old queued commands cannot resume the stream. A Nav2 cancellation retains
 ownership until its terminal result. This arbitration covers this driver's
 cards; external vendor/remote-control publishers remain separate authorities.
 
+## Closed-loop relative displacement: loco_relative_move
+
+`loco_relative_move` executes bounded omnidirectional relative translation
+(`x`, `y` in the starting body frame, combined planar distance `<= 5 m`) and
+relative heading alignment (`yaw_deg` in `[-180, 180]` deg) with speed tiers
+`slow`, `normal`, and `fast` capped at Panther's existing `base_drive` ceilings
+(`0.50 m/s` linear, `45 deg/s` angular).
+
+It reuses Panther's domain-0 `/odom` stream with unwrapped yaw, freshness checks,
+`_odom_segment` continuity, and pose-jump guards, running a 20 Hz proportional
+deceleration loop on `/cmd_vel` with settle verification, stall/timeout
+watchdogs, confirmed zero-velocity stop, interrupt hooks, and ACP completion
+callbacks. **Scope boundary & residual risks:** pure odometry local closed-loop
+control only; it does not perform LiDAR obstacle avoidance and does not enforce
+a sustained-overspeed latch on measured `/odom` twist (if an external vendor or
+remote-control authority drives the base simultaneously on `/cmd_vel`, the card
+relies on its jump/stall/timeout guards and operator stop rather than an
+overspeed abort).
 ## Continuous head velocity control: head_servo
 
 `head_servo` accepts a `control/head_velocity` (`motus.control/1`, 6-DOF `twist`)
@@ -413,8 +431,24 @@ then execute `vision_capture → capture_photo`. The card waits up to 3 seconds
 for a new frame and returns `file_path` and the ROS frame timestamp. The JPEG is
 saved under `/opt/phanthy-motus/data/vision_capture/panther/photos/` on the robot's
 existing persistent data mount. `record_video` takes `duration_s` (1–30 s,
-default 5 s) and reports a silent H.264 MP4 in the sibling `videos/` directory
-on completion. `stop` cancels an in-flight recording and discards its temporary
+default 5 s) and saves an H.264 MP4 in the sibling `videos/` directory.
+
+Recordings are silent by default. Pass `include_audio: true` to add microphone
+audio; this works even if the `mic` card has not been started on the canvas.
+`info` and `start` report `audio_available` (the mic plugin is enabled), so the
+caller can pick `include_audio` without guessing. An enabled `mic` supplies the
+configured PulseAudio source; each recording owns its own `parec` stream and
+never starts or stops the canvas mic. Disabling the mic plugin in configuration
+also disables audio capture for recordings.
+
+The initial reply reports `audio_requested`. The completion's `include_audio`
+reports whether the file contains an AAC track (mono, 16 kHz). `audio_status`
+is `disabled` when audio was not requested, `unavailable` if no usable samples arrive,
+`interrupted` for a partial track padded with silence, or `recorded`. A silent
+room can still produce a valid track. Audio is trimmed or padded relative to
+first JPEG receipt; `video_timing: nominal_10fps` is not hardware synchronization.
+
+`stop` cancels an in-flight recording and discards its temporary
 files. Both capture actions share the RGB source and leave its preview running.
 The `record_video` reply already carries the `filename` and `file_path` the
 video will be saved as, because a completed ACP result reaches the model
@@ -443,7 +477,7 @@ for these concrete runtime paths:
 | `ros-humble-rmw-cyclonedds-cpp` | Robot-facing domain 0 process | Required |
 | `ros-humble-rmw-fastrtps-cpp` | Agent Core domain 42 bridge process | Required |
 | `python3-numpy`, `python3-opencv` | RGB/depth conversion | Apt-only; no duplicate pip wheels |
-| `ffmpeg` | H.264 MP4 encoding for `vision_capture` | Runtime only |
+| `ffmpeg` | H.264 and AAC encoding for `vision_capture` | Runtime only |
 | `util-linux` | `nsenter` into the host namespaces for the lazy camera source | Required |
 | `systemd` | `systemctl`/`systemd-run` clients for the owned host transient unit | Required; the driver does not run systemd in the container |
 
