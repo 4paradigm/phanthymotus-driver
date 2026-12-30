@@ -16,6 +16,15 @@ class GestureRegistrationTests(unittest.TestCase):
             bundle = fixtures.driver.KuavoBundle(config, 'test', ros, fixtures.FakeNode())
             try:
                 names = {tool['name'] for tool in bundle.get_all_tools()}
+                for tool in bundle.get_all_tools():
+                    if tool['name'] not in ('head_gesture', 'arm_gesture'):
+                        continue
+                    schema = tool['inputSchema']
+                    for action in schema['x-completion']['actions']:
+                        self.assertEqual(schema['x-action-params'][action]['required'], ['confirm'])
+                        for confirm in ({}, {'confirm': False}, {'confirm': 'true'}, {'confirm': 1}):
+                            reply = bundle.dispatch(tool['name'], {'action': action, **confirm})
+                            self.assertIn('confirmation_required', reply['error'])
                 for card in ('head_gesture', 'arm_gesture'):
                     if card not in names:
                         self.assertIsNone(bundle.dispatch(card, {'action': 'start'}))

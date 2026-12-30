@@ -23,12 +23,24 @@ class HeadGestureTests(unittest.TestCase):
         self.addCleanup(self.callback_patch.stop)
 
     def start_motion(self, action, **params):
-        reply = self.call('head_gesture', action, **params)
+        reply = self.call('head_gesture', action, confirm=True, **params)
         self.assertEqual(reply['state'], 'executing', reply)
         self.assertEqual(marked_strings(reply), [reply['action_id']])
-        self.assertEqual((reply['speed'], reply['peak_speed_deg_s']), ('medium', 24.))
+        self.assertEqual((reply['speed'], reply['peak_speed_deg_s']), ('fixed', 24.))
         self.bundle.action_response_sent(reply['action_id'])
         return reply['action_id']
+
+    def test_every_motion_requires_boolean_confirmation_before_preparation(self):
+        self.ros.emit('/enable_control_state', False)
+        for action in gestures.MOTIONS:
+            for args in ({}, {'confirm': False}, {'confirm': 'true'}, {'confirm': 1}, {'confirm': None}):
+                with self.subTest(action=action, args=args):
+                    reply = self.call('head_gesture', action, **args)
+                    self.assertEqual(reply['error'], 'explicit_head_gesture_confirmation_required')
+        self.assertFalse(self.ros.published)
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.bundle.tracker._active)
+        self.assertFalse(self.callbacks)
 
     def targets(self):
         return [msg['joint_data'] for topic, _, msg in self.ros.published if topic == POSITION]
@@ -260,7 +272,7 @@ class HeadGestureTests(unittest.TestCase):
     def test_gesture_cannot_preempt_or_cancel_plain_head(self):
         plain = self.call('head', 'move_pos', yaw=4.)
         before = list(self.ros.published)
-        self.assertEqual(self.call('head_gesture', 'shake')['state'], 'error')
+        self.assertEqual(self.call('head_gesture', 'shake', confirm=True)['state'], 'error')
         for action in ('cancel', 'stop'):
             self.assertEqual(self.call('head_gesture', action)['state'], 'idle')
         self.assertTrue(self.bundle.tracker.current('head', plain['action_id']))
@@ -280,7 +292,7 @@ class HeadGestureTests(unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
 
     def test_stop_during_mcp_reply_holds_cancelled_acp_until_response_sent(self):
-        aid = self.call('head_gesture', 'shake')['action_id']
+        aid = self.call('head_gesture', 'shake', confirm=True)['action_id']
         try:
             self.assertEqual(self.call('head_gesture', 'stop')['state'], 'idle')
             self.assertFalse(wait_until(lambda: self.callbacks, timeout=.06))
@@ -383,6 +395,8 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual([item['title'] for item in fields['action']['oneOf']],
                          ['Start', 'Info', 'Nod', 'Shake head', 'Scan', 'Reset', 'Stop'])
         self.assertEqual(gestures.PEAK_SPEED_DEG_S, 24.)
+        self.assertIs(schema['x-is-dangerous'], True)
+        self.assertIs(fields['confirm']['default'], False)
         for action, default in [('nod', 22), ('shake', 25), ('scan', 25)]:
             field = fields[action + '_amplitude_deg']
             self.assertEqual((field['minimum'], field['default'], field['maximum']), (5, default, 25))
@@ -391,7 +405,9 @@ class HeadGestureTests(unittest.TestCase):
             expected = {'nod': ['cycles', 'nod_amplitude_deg'],
                         'shake': ['cycles', 'shake_amplitude_deg'],
                         'scan': ['cycles', 'scan_amplitude_deg', 'scan_hold_s']}
-            self.assertEqual(spec['params'], expected.get(name, []))
+            self.assertEqual(spec['params'], [*expected.get(name, []), 'confirm'] if name in gestures.MOTIONS else [])
+            if name in gestures.MOTIONS:
+                self.assertEqual(spec['required'], ['confirm'])
 
     def test_gesture_defaults_on_with_head_enabled_and_respects_explicit_disable(self):
         for plugins, expected in [
@@ -419,9 +435,9 @@ class HeadGestureTests(unittest.TestCase):
                              ('scan', {'scan_amplitude_deg': float('nan')}), ('nod', {'speed': 'fast'}),
                              ('scan', {'scan_hold_s': 1.1}), ('nod', {'yaw': 30})]:
             with self.subTest(action=action, args=args):
-                self.assertEqual(self.call('head_gesture', action, **args)['state'], 'error')
+                self.assertEqual(self.call('head_gesture', action, confirm=True, **args)['state'], 'error')
         self.measured(31., 0.)
-        self.assertEqual(self.call('head_gesture', 'reset')['state'], 'error')
+        self.assertEqual(self.call('head_gesture', 'reset', confirm=True)['state'], 'error')
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.ros.published)
 
@@ -434,7 +450,7 @@ class HeadGestureTests(unittest.TestCase):
             release.wait(2)
 
         with patch.object(self.bundle, '_wait_for_chassis_start', side_effect=wait):
-            t = threading.Thread(target=lambda: result.append(self.call('head_gesture', 'nod')))
+            t = threading.Thread(target=lambda: result.append(self.call('head_gesture', 'nod', confirm=True)))
             t.start()
             try:
                 self.assertTrue(entered.wait(1))
@@ -474,7 +490,7 @@ class HeadGestureTests(unittest.TestCase):
 
     def test_thread_start_failure_has_no_orphan_acp_or_head_lease(self):
         with patch.object(threading.Thread, 'start', side_effect=RuntimeError('worker unavailable')):
-            reply = self.call('head_gesture', 'nod')
+            reply = self.call('head_gesture', 'nod', confirm=True)
         self.assertEqual(reply['state'], 'error')
         self.assertNotIn('head', self.bundle.tracker._active)
         self.assertFalse(self.bundle.tracker._no_completion)
@@ -484,7 +500,7 @@ class HeadGestureTests(unittest.TestCase):
 
     def test_first_send_failure_blocks_motion_without_orphan_acp(self):
         with patch.object(self.bundle, 'zero_head', side_effect=ConnectionError('send failed')):
-            reply = self.call('head_gesture', 'nod')
+            reply = self.call('head_gesture', 'nod', confirm=True)
         self.assertEqual(reply['state'], 'error')
         self.assertTrue(self.bundle.state.motion_send_uncertain)
         self.assertTrue(self.bundle.state.motion_blocked)

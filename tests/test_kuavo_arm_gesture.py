@@ -82,7 +82,7 @@ class ArmGestureTests(unittest.TestCase):
         for value, target in zip(actual, expected):
             self.assertAlmostEqual(value, target)
 
-    def follow(self, action, start, *, speed=.8, timeout=12, **params):
+    def follow(self, action, start, *, speed=.8, timeout=12, feedback=None, **params):
         """Echo degree commands as fresh v63 joint samples through the ROS subscriber."""
         self.measured(start)
         aid = self.start(action, speed=speed, **params)
@@ -102,7 +102,7 @@ class ArmGestureTests(unittest.TestCase):
                 topic, _, command = self.ros.published[-1]
                 if topic == ARM_TOPIC:
                     target = [math.radians(v) for v in command['position']]
-            self.measured(target)
+            self.measured(feedback(target) if feedback else target)
             return False
 
         self.assertTrue(fixtures.wait_until(echo, timeout=timeout), self.call('info'))
@@ -493,6 +493,15 @@ class ArmGestureTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(results, [0.])
 
+    def test_settle_rejects_tracking_error_above_the_gesture_budget(self):
+        target, update, observed, done, results, errors = self.settle_worker(0.)
+        self.assertTrue(observed['stale'].wait(1))
+        update([target[0] + .21, *target[1:]], 'off_target')
+        self.assertTrue(done.wait(1))
+        self.assertFalse(results)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('tracking error', str(errors[0]))
+
     def test_final_endpoint_requires_continuous_stability_and_resets_after_a_deviation(self):
         target, update, observed, done, results, errors = self.settle_worker(.2)
         self.assertTrue(observed['stale'].wait(1))
@@ -646,8 +655,53 @@ class ArmGestureTests(unittest.TestCase):
         self.assertTrue(fixtures.wait_until(self.positions))
         result = self.assert_terminal(aid, 'error')
         self.assertIn('stale', result['reason'])
+        self.assertEqual(len(self.positions()), 1, 'a cached feedback sample cannot advance more arm frames')
         self.assertTrue(self.bundle.state.motion_blocked)
         self.assertFalse(self.bundle.state.motion_send_uncertain)
+
+    def test_stalled_fresh_feedback_cannot_accumulate_large_joint_error(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        with patch.object(plugin, 'LEAD_WAIT_TIMEOUT_S', .12):
+            aid = self.start('salute', speed=.8)
+
+            def echo_stalled():
+                self.measured(START)
+                return bool(self.callbacks)
+
+            self.assertTrue(fixtures.wait_until(echo_stalled, timeout=3.))
+        result = self.assert_terminal(aid, 'error')
+        self.assertIn('feedback did not catch up', result['reason'])
+        targets = self.positions()
+        self.assertTrue(targets)
+        for command in targets:
+            self.assertLessEqual(max(abs(a-b) for a, b in zip(START, command)), .12 + 1e-9)
+        count = len(targets)
+        self.measured(targets[-1])
+        self.assertFalse(fixtures.wait_until(lambda: len(self.positions()) != count, timeout=.1))
+        self.assertTrue(self.bundle.state.motion_blocked)
+
+    def test_large_tracking_error_aborts_before_another_frame(self):
+        publish = self.bundle.arm_position
+
+        def diverge(target):
+            publish(target)
+            self.measured([target[0] + .21, *target[1:]])
+
+        with patch.object(self.bundle, 'arm_position', side_effect=diverge):
+            aid = self.start('raise')
+            result = self.assert_terminal(aid, 'error')
+        self.assertIn('tracking error', result['reason'])
+        self.assertEqual(len(self.positions()), 1)
+        self.assertTrue(self.bundle.state.motion_blocked)
+
+    def test_feedback_lag_resumes_with_bounded_steps_after_catching_up(self):
+        began = time.monotonic()
+
+        def lag(target):
+            return START if time.monotonic() - began < .8 else target
+
+        self.follow('high_five', START, speed=.8, feedback=lag)
+        self.assertFalse(self.bundle.state.motion_blocked)
 
     def test_changed_runtime_model_aborts_before_another_arm_publish(self):
         aid = self.start('welcome')

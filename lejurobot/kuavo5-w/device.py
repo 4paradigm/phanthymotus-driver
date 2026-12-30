@@ -1061,9 +1061,11 @@ class ArmGesturePlugin(_KuavoPlugin):
     SETTLE_TIMEOUT = 5.
     RUN_TIMEOUT = 105.
     CONVERGENCE_RAD = .035  # Same endpoint policy as arm.set/zero.
-    # Same software tracking policy as the existing arm recording player.
-    # This remains an uncalibrated guard, not a measured hardware safety limit.
-    TRACKING_LIMIT_RAD = 1.
+    # Gesture-specific software budgets pending hardware commissioning.
+    # Pause trajectory progress before the abort limit, including on a stall.
+    MAX_COMMAND_LEAD_RAD = .12
+    TRACKING_LIMIT_RAD = .20
+    LEAD_WAIT_TIMEOUT_S = 1.
     MOTIONS = arm_gestures.ACTIONS
     LABELS = ('Salute', 'Welcome', 'Raise arm', 'Shake hands', 'High five', 'Arms out (hold)', 'Reset')
 
@@ -1161,6 +1163,10 @@ class ArmGesturePlugin(_KuavoPlugin):
                           'gesture': self._motion if self.playing() else None,
                           'gestures': list(self.MOTIONS), 'last_result': self._last_result,
                           'hardware_validated': False, 'collision_checked': False,
+                          'tracking_policy': {'max_command_lead_rad': self.MAX_COMMAND_LEAD_RAD,
+                                              'tracking_abort_rad': self.TRACKING_LIMIT_RAD,
+                                              'lead_wait_timeout_s': self.LEAD_WAIT_TIMEOUT_S,
+                                              'hardware_validated': False},
                           'control_ownership': self.bundle.control_ownership()}
                 try:
                     status['measured_joint_positions_rad'] = self.bundle.sensors.joint_positions()[0][4:18]
@@ -1289,6 +1295,8 @@ class ArmGesturePlugin(_KuavoPlugin):
         after_hold = True
         next_frame_at = time.monotonic() + self.PERIOD
         sampled_at = None
+        capture_ns = None
+        waiting_since = None
         try:
             with self.tracker.lock:
                 if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
@@ -1322,16 +1330,29 @@ class ArmGesturePlugin(_KuavoPlugin):
                         # waypoint's settle/hold from both motion and metrics.
                         first = elapsed == 0.
                         advance = self.PERIOD if first else min(now - sampled_at, self.MAX_ADVANCE_S)
-                        elapsed = min(duration, elapsed + advance)
-                        if math.isclose(elapsed, duration):
-                            elapsed = duration
-                            command = list(target)
+                        candidate_elapsed = min(duration, elapsed + advance)
+                        if math.isclose(candidate_elapsed, duration):
+                            candidate_elapsed = duration
+                            candidate = list(target)
                         else:
-                            ratio = arm_gestures.motion_ratio(elapsed/duration)
-                            command = [a+(b-a)*ratio for a, b in zip(origin, target)]
+                            ratio = arm_gestures.motion_ratio(candidate_elapsed/duration)
+                            candidate = [a+(b-a)*ratio for a, b in zip(origin, target)]
+                        lead = max(abs(a-b) for a, b in zip(sample['q'][4:18], candidate))
+                        if ((capture_ns is not None and sample['capture_ns'] <= capture_ns)
+                                or lead > self.MAX_COMMAND_LEAD_RAD):
+                            if waiting_since is None:
+                                waiting_since = now
+                            if now - waiting_since > self.LEAD_WAIT_TIMEOUT_S:
+                                raise TimeoutError(f'arm gesture feedback did not catch up: lead_rad={lead:.4f}')
+                            next_frame_at = now + self.PERIOD
+                            continue
+                        waiting_since = None
+                        elapsed = candidate_elapsed
+                        command = candidate
                         self._send(command)
                         completed_at = time.monotonic()
                         sampled_at = now
+                        capture_ns = sample['capture_ns']
                         # Include checking/serialization in the normal period.
                         # A transport overrun starts a new interval without a
                         # burst of overdue commands.
@@ -1580,11 +1601,18 @@ class HeadGesturePlugin(_KuavoPlugin):
         self._gesture = self._generation = None
 
     def tool(self):
-        fields = {**gestures.FIELDS, 'whole_body': {'type': 'boolean', 'default': False}}
+        fields = {**gestures.FIELDS,
+                  'confirm': {'type': 'boolean', 'default': False,
+                              'description': '确认本次动作空间畅通后填 true，归中同样需要确认。'},
+                  'whole_body': {'type': 'boolean', 'default': False}}
         tool = self.schema('Kuavo 5-W 头部动作。固定速度，点头、摇头和左右扫视后归中，与 head 共用头部控制权。',
-                           fields, gestures.ACTIONS, self.CHANNEL, gestures.MOTIONS, stop='stop')
+                           fields, gestures.ACTIONS, self.CHANNEL, gestures.MOTIONS, stop='stop',
+                           required={action: ['confirm'] for action in gestures.MOTIONS})
         schema = tool['inputSchema']
         schema['additionalProperties'] = False
+        schema['x-is-dangerous'] = True
+        for action in gestures.MOTIONS:
+            schema['x-action-params'][action]['params'] = [*gestures.ACTIONS[action][0], 'confirm']
         schema['properties']['action']['oneOf'] = [
             {'const': key, 'title': title} for key, (_, title) in gestures.ACTIONS.items()]
         # Lifecycle stop stays out of the split LLM tools, matching arm_gesture.
@@ -1648,7 +1676,10 @@ class HeadGesturePlugin(_KuavoPlugin):
             self.tracker.responses.release(action_id)
 
     def _dispatch(self, action, args):
-        points = gestures.plan(action, args)
+        if args.get('confirm') is not True:
+            return {'state': 'error', 'error': 'explicit_head_gesture_confirmation_required',
+                    'message': '请先确认本次动作空间畅通，CONFIRM 须为布尔值 true。'}
+        points = gestures.plan(action, {key: value for key, value in args.items() if key != 'confirm'})
         for target, _ in points:
             _head_target(target)
         # Same explicit takeover as head.move_pos, after checking the form
@@ -1690,7 +1721,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                 self.tracker.cancel(self.CHANNEL, 'worker start failed', status='error')
                 raise
         return {'state': 'executing', 'action_id': gestures.AcceptedGesture(aid), 'gesture': action,
-                'speed': 'medium', 'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
+                'speed': 'fixed', 'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
                 'control_preparation': preparation}
 
     def _checked_pose(self, generation):
