@@ -125,8 +125,12 @@ class HikvisionTransport:
         if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
             raise AudioConfigError("unsupported ISAPI XML declaration")
         root = ET.fromstring(raw)
-        status = _fields(root).get("statusCode")
-        if (method == "PUT" or status is not None) and status != "1":
+        fields = _fields(root)
+        # This firmware returns a session ID instead of ResponseStatus for /open.
+        if method == "PUT" and path == CHANNEL + "/open" and _name(root) == "TwoWayAudioSession":
+            if len(root) != 1 or not fields.get("sessionId"):
+                raise AudioDeviceError("invalid audio session response")
+        elif (method == "PUT" or "statusCode" in fields) and fields.get("statusCode") != "1":
             raise AudioDeviceError("ISAPI operation rejected")
         return raw, root
 
