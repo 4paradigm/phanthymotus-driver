@@ -3,6 +3,14 @@ ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
 velocity_command_timeout: 0.5
+heading_hold:
+  enabled: false
+  left_indices: null
+  right_indices: null
+  wheel_directions: null
+  wheel_radius_m: null
+  track_width_m: null
+  nav_yaw_scale: null
 ros:
   robot_domain_id: 0
   # null: the parent process opens no Core participant; domain_bridge.py

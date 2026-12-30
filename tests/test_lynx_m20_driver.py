@@ -84,6 +84,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes._motion_condition = threading.Condition(threading.Lock())
         nodes._motion_command = None
         nodes._motion_shutdown = False
+        nodes._chassis_requests = 0
         nodes.chassis_command_lock = threading.Lock()
         nodes.sleep_interlock = False
         nodes.sleep_state_known = True
@@ -416,8 +417,10 @@ class LynxM20ContractTests(unittest.TestCase):
                 nodes.close.assert_not_called()
 
     def test_charging_actions_have_distinct_names_and_keep_protocol(self):
+        from contextlib import nullcontext
         from unittest.mock import Mock
         nodes = Mock()
+        nodes.chassis_request.side_effect = lambda **_: nullcontext()
         nodes.run_motion.side_effect = lambda command, *args, **kwargs: command(*args)
         plugin = m20.M20ChargePlugin(nodes)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]

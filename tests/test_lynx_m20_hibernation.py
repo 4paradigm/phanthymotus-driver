@@ -53,6 +53,8 @@ class HibernateCardTests(unittest.TestCase):
         self.nodes.refresh_sleep_interlock.side_effect = lambda: device.M20Nodes.refresh_sleep_interlock(
             self.nodes,
         )
+        from contextlib import nullcontext
+        self.nodes.chassis_request.side_effect = lambda **_: nullcontext()
         self.nodes.motion_active.return_value = False
         self.nodes.motion_summary.side_effect = lambda: self.motion.copy()
         self.plugin = device.M20HibernatePlugin(self.nodes)
