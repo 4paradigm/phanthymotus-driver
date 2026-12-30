@@ -16,6 +16,7 @@ charging and navigation.
 | `loco_servo` | `control/velocity` (`motus.control/1`, twist) | bounded continuous velocity commands to the native S10 TCP controller; dry-run by default |
 | Odom | `/MOTION_INFO`, optional LIO and the existing body IMU feed | `state/odom` with measured body velocities, followed by a `data/json` motion snapshot |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
+| `sound_direction` | The same capture, with three or four verified microphone channels and per-device calibration | `/{namespace}/sound_direction`, `sensor/sound-direction` (`std_msgs/msg/String`), for ASR wake direction |
 | `speaker` | connected `audio/pcm-16k` input topic | plays TTS PCM on the AOS ALSA playback device, locally or over SSH |
 
 The microphone captures mono S16LE at 16 kHz in 32 ms frames and publishes
@@ -30,11 +31,11 @@ bound on this host (onboard deployment), otherwise it runs `arecord`/`aplay` on
 AOS over SSH (external Jetson deployment). The default AOS endpoint is
 `10.21.33.103`, with `user` and the configured S10 SSH password; override with
 `S10_AUDIO_SSH_HOST`, `S10_AUDIO_SSH_USER`, and `S10_AUDIO_SSH_PASSWORD`.
-Capture and playback both default to the verified AOS onboard codec
-`plughw:CARD=rockchipes8388,DEV=0` (ALSA card 0); the USB `Speaker` device is
-playback-only on this robot. These device settings are used in both local and
+Capture and playback default to the verified AOS onboard codec
+`plughw:CARD=rockchipes8388,DEV=0` (ALSA card 0). The USB `Speaker` device was
+playback-only on that unit. Other firmware/hardware may differ. These settings apply in local and
 SSH modes; override them independently when the AOS card names differ.
-On each mic start, the driver selects the ES8323 differential mic PGA inputs,
+On each default stereo mic start, the driver selects the ES8323 differential mic PGA inputs,
 enables `Main Mic`, and sets both capture-channel gains to +12 dB (ALSA step 4).
 It captures both hardware channels and publishes the stronger right channel as
 mono PCM; an AOS speech check measured roughly 3x the RMS on the right channel.
@@ -53,6 +54,142 @@ frames dropped during the current capture session.
 respective ALSA devices. Set `S10_AUDIO_MODE=local` or `ssh` to force a mode.
 Deployment maps `/dev/snd` for local operation; external operation transports
 PCM over SSH and does not use the Jetson's unrelated local sound card.
+
+### Sound direction (Pro only, opt-in native array)
+
+Leave stereo defaults unchanged until the unit is checked. A six-channel USB
+capture was reported on [another unit](https://github.com/4paradigm/phanthymotus-driver/pull/665).
+Neither the USB name nor the channel count establishes microphone layout.
+Run the following **on the audio host**, from this directory. The first
+command only inspects ALSA descriptors, capture status and service status.
+If the PCM is busy or its owner is unknown, stop here. Do not stop factory
+services or change the mixer. Use a separate approved recording session
+with consent. The examples below assume a verified device and channel set.
+
+```bash
+python3 tools/probe_sound_direction.py
+# Example only, after checking the native Capture descriptor and idle status.
+python3 tools/probe_sound_direction.py --record front.wav --device hw:CARD=Speaker,DEV=0 --channels 6 --seconds 4
+python3 tools/probe_sound_direction.py --analyze front.wav
+```
+
+Use an initial 1 s of background, followed by one speaker at a fixed
+distance. Repeat at right, back and left with separate WAV files. Compare
+levels, copies and delay changes across directions. Rule out reference and
+processed channels. Select three or four distinct synchronous microphones
+with reproducible delays that resolve both axes. A copy contributes no
+additional baseline. If two tracks match, exclude the duplicate and verify
+the remaining tracks in all four directions before calibration. Keep
+recordings private and outside the repository.
+
+```bash
+python3 tools/calibrate_sound_direction.py --device hw:CARD=Speaker,DEV=0 --mic-channels 1 2 3 4 \
+    --front front.wav --right right.wav --back back.wav --left left.wav \
+    --output sound_direction_calibration.json
+```
+
+For three verified microphones, pass only their three one-based numbers to
+`--mic-channels`. Keep the full native channel count for capture. The three-mic
+estimator checks all three pairs. The delay from the first to the third must
+match the sum of the two intermediate delays within half a sample, and the
+three peak polarities must be consistent. A negative peak alone does not
+identify a microphone or a direction. The offline analyzer reports the
+number of such peaks in `negative_peak_windows`.
+
+For a three-mic array with repeatable but asymmetric delays, append
+`--four-sectors` to the calibration command with three verified channel
+numbers. This opt-in mode fits four independent delay templates and replays
+the classifier on each recording. It rejects indistinguishable templates,
+inconsistent measurements and missing or conflicting replay events. Test
+the result on independent speech and silence before enabling it on the unit.
+For both calibration and verification, use a full phrase and leave about a
+second of quiet at the end. A very short sound may produce no decision.
+
+With `mode: four_sectors` in the calibration JSON, each fresh packet adds
+`direction_mode: four_sectors` and a `sector` of `front`, `left`, `back` or
+`right`. The numeric `angle_deg` is the sector center (0, 90, 180 or -90).
+Oblique sources can be rejected or mapped to a center. This mode learns
+768 ms of background at startup and after gaps. It weights phase evidence
+in rising frequency bands and checks all three pairs against the measured
+templates and the common-mode alternative. Standard confirmation requires two
+non-overlapping 384 ms votes for the same sector. The reported audio
+window covers both votes and any intervening gap, up to 1536 ms.
+The continuous estimator and its sensitivity setting remain the default
+for two-axis calibration files.
+
+For noisy three-microphone captures, try `--four-sectors --spatial-whitening`
+on the calibration tool. This opt-in profile sets `spatial_whitening` to
+`true` and replays the same detector used by the driver. It learns per-bin
+background covariance from the initial 768 ms, then compares whitened
+spectra in eight bands from 500 to 4500 Hz. Each bearing is tested at
+100%, 75% and 50% of the calibrated delays to allow for an elevated source
+above a roughly horizontal array. These are hypotheses about the delays,
+not measurements of elevation. A zero-delay model competes with every
+bearing. Phase-inverted zero-delay patterns also compete to reject
+synchronous interference. When the standard two votes are missing, this
+mode checks four consecutive non-overlapping 384 ms windows. At least
+three must independently favor the same sector. A changing signal level,
+multi-band support and separation from opposite and zero-delay patterns
+are required. The fallback reports a 1536 ms window and discards all
+contributing evidence after the event. Validate speech at microphone height
+and normal calling height, plus silence, before enabling a profile.
+
+The offline tools require NumPy for analysis and calibration. The calibration
+tool by default fits front/right delay signatures, then checks all four labels including
+the opposite directions. Use independent takes for acceptance. After approval,
+place the resulting JSON at the configured `sound_direction.calibration_path`
+(default `/opt/phanthy-motus/data/s10_pro/sound_direction_calibration.json`).
+Bind it to the same unit, firmware, native device, rate and channel ordering.
+Recalibrate after any change. There is no packaged calibration fallback.
+
+Set `S10_AUDIO_CAPTURE_DEVICE` to that exact native `hw:` device,
+`S10_AUDIO_CAPTURE_CHANNELS` to its verified channel count (4–8) and
+`S10_AUDIO_CAPTURE_CHANNEL` to the verified **zero-based** mono index
+(0 means CH1). Calibration channel numbers are **one-based**. The corresponding
+YAML keys are `audio.capture_device`, `capture_channels` and `capture_channel`.
+Deployment environment values take precedence. Array mode bypasses the
+board mixer and software channel conversion. Check mic level and ASR against
+the original setup before accepting a change. Playback is unchanged.
+
+The mic owns one 16 kHz S16_LE stream. It forwards 512-sample mono frames
+and offers interleaved frames to a bounded queue without waiting for analysis.
+In continuous mode the worker adapts Bumi's activity gate, GCC-PHAT and calibrated
+least-squares projection to selected channels. Two agreeing 64 ms blocks
+are circularly averaged. In normal mode with three mics, the gate also
+checks for a rise in at least four of nine frequency bands on two or more
+mics per band. This allows broadband sound to pass when a loud fan masks
+the change in total level. If a three-mic pair of 64 ms estimates is
+incomplete, the estimator can average cross spectra before PHAT in two
+independent 192 ms groups. Both must agree, each pair must have support
+in at least two constituent blocks, and the latest block must be active.
+The reported window covers the actual 128 ms or 384 ms used. The same
+three-pair delay checks still apply.
+Use `sound_direction.sensitivity: noisy` to disable the extra gate and
+require a stronger overall rise. A sudden directional noise can trigger
+the card before the rolling background estimate catches up. Test quiet
+intervals, fan speed changes, reflections and playback locally. The card
+does not separate sources or identify speakers.
+
+Connect mic to ASR's audio input and sound_direction to ASR's dedicated
+direction input. Keep the topic segment `sound_direction`. Use ASR keyword
+wake mode (`asr_kws`) and speak the wake word first. The public JSON carries
+`state=fresh`, `trigger=sound_activity`, `angle_deg` in (-180, 180] (front 0,
+left +90, right -90, back 180), `angle_convention=robot_front_0_left_positive_ccw`,
+`audio_window_start_us`, `audio_window_end_us` (exclusive) and `timestamp_ms`.
+The mono header and direction window share a first-sample Unix estimate
+anchored to pipe arrival and advanced by sample count. This is **not a hardware
+timestamp**. Check SSH jitter, drops and actual wake alignment. ASR matches
+the first 500 ms of the wake and reports `speaker_direction_state` and,
+on success, `speaker_direction`. Check the deployed ASR version and recreate
+saved cards if the direction port is absent.
+
+Silence or unreliable estimates emit `no_event`. A frame gap invalidates
+the window, inactivity expires after 2 s (`stale`), and missing calibration,
+missing array or mic failure yields `unavailable` with a reason. These states
+omit angles and repeat every 500 ms while monitoring. The sensor starts with
+the bundle. `info` includes the observation, and stopping direction monitoring
+leaves mic running. Restart the direction card after installing calibration.
+No motion or camera command is issued.
 
 `model` returns a mesh-free kinematic URDF used by the joint renderer. It has
 the 16 actuated joints and limits, but deliberately no STL dependency. A fixed

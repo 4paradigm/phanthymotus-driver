@@ -25,7 +25,6 @@ DEFAULT_PLAYBACK_DEVICE = "plughw:CARD=rockchipes8388,DEV=0"
 FRAME_BYTES = 1024  # 32 ms of mono PCM S16_LE at 16 kHz.
 FRAME_DURATION_NS = FRAME_BYTES * 1_000_000_000 // (16_000 * 2)
 CAPTURE_CHANNELS = 2
-CAPTURE_FRAME_BYTES = FRAME_BYTES * CAPTURE_CHANNELS
 MAX_AUDIO_FRAME_BYTES = 256 * 1024
 AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 MIC_BRIDGE_QUEUE_DEPTH = 4  # 128 ms at 32 ms per PCM frame.
@@ -37,9 +36,9 @@ def _pcm_card(device):
     return device if device == "default" or device.startswith(("plughw:", "hw:", "sysdefault:")) else f"plughw:{device}"
 
 
-def _capture_command(device):
+def _capture_command(device, channels=CAPTURE_CHANNELS):
     return ["arecord", "-q", "-D", _pcm_card(device), "-t", "raw",
-            "-f", "S16_LE", "-r", "16000", "-c", str(CAPTURE_CHANNELS)]
+            "-f", "S16_LE", "-r", "16000", "-c", str(channels)]
 
 
 def _right_channel_pcm(payload):
@@ -52,7 +51,11 @@ def _playback_command(device):
             "-f", "S16_LE", "-r", "16000", "-c", "1"]
 
 
-def _capture_launch_command(device):
+def _capture_launch_command(device, channels=CAPTURE_CHANNELS):
+    if channels != CAPTURE_CHANNELS:
+        # A native array must not be remixed by plughw or change the board mixer.
+        return _capture_command(device, channels) + [
+            "--nonblock", "--fatal-errors", "--period-size=512", "--buffer-size=2048"]
     route = (
         "set -e; "
         "amixer -c 0 cset name='Left Line Mux' MicL >/dev/null; "
@@ -82,8 +85,8 @@ def _is_local_address(address):
         return address in {"127.0.0.1", "0.0.0.0"}
 
 
-def _audio_launch(program, device, mode, host, user, password):
-    command = (_capture_launch_command(device) if program == "arecord"
+def _audio_launch(program, device, mode, host, user, password, channels=CAPTURE_CHANNELS):
+    command = (_capture_launch_command(device, channels) if program == "arecord"
                else _playback_command(device))
     if mode == "local":
         return command, None
@@ -148,6 +151,24 @@ class S10MicPlugin:
         self.topic = f"/{namespace}/mic/audio" if namespace else "/mic/audio"
         (self.mode, self.host, self.user, self.password,
          self.device, _) = _audio_transport(config)
+        audio = config.get("audio", {})
+        self.channels = 2
+        self.mono_index = 1
+        self.layout_error = None
+        try:
+            self.channels = int(os.environ.get("S10_AUDIO_CAPTURE_CHANNELS",
+                                               audio.get("capture_channels", 2)))
+            if self.channels != 2:
+                self.mono_index = int(os.environ.get("S10_AUDIO_CAPTURE_CHANNEL",
+                                                     audio.get("capture_channel", 0)))
+                if not (4 <= self.channels <= 8 and 0 <= self.mono_index < self.channels
+                        and self.device.startswith("hw:")):
+                    raise ValueError
+        except (ValueError, TypeError, OverflowError):
+            self.layout_error = "Expected stereo or native hw: array (4–8 channels, zero-based mono index)"
+        # Single producer, single consumer. Never wait for the direction worker.
+        self.array_frames = queue.Queue(maxsize=4)
+        self.capture_session = None
         self._publisher = None
         self._process = None
         self._reader = None
@@ -185,6 +206,8 @@ class S10MicPlugin:
 
     def _start_capture(self):
         with self._lock:
+            if self.layout_error:
+                return {"state": "error", "error": self.layout_error}
             if self._process is not None and self._process.poll() is None:
                 return {"state": "running", "topic_out": self.get_tool()["topic_out"]}
             if self.nodes is None:
@@ -199,7 +222,7 @@ class S10MicPlugin:
             self._bridge_dropped_at_start = self._bridge_drop_count()
             try:
                 command, env = _audio_launch("arecord", self.device, self.mode,
-                                             self.host, self.user, self.password)
+                                             self.host, self.user, self.password, self.channels)
                 self._process = subprocess.Popen(command, stdout=subprocess.PIPE,
                                                  stderr=subprocess.PIPE, bufsize=0, env=env)
             except (OSError, RuntimeError) as exc:
@@ -210,7 +233,8 @@ class S10MicPlugin:
                 self._last_error = error or f"arecord exited with {self._process.returncode}"
                 self._process = None
                 return {"state": "error", "error": self._last_error}
-            self._stop.clear()
+            self._stop = threading.Event()
+            self.capture_session = object()
             self._frames = 0
             with self._pcm_lock:
                 self._pcm_peak = 0
@@ -218,7 +242,8 @@ class S10MicPlugin:
                 self._pcm_nonzero_ratio = 0.0
                 self._pcm_window.clear()
             self._last_error = None
-            self._reader = threading.Thread(target=self._capture_loop, daemon=True,
+            self._reader = threading.Thread(target=self._capture_loop,
+                                            args=(self._process, self._stop, self.capture_session), daemon=True,
                                             name="s10-mic-capture")
             self._reader.start()
         return {"state": "running", "topic_out": self.get_tool()["topic_out"]}
@@ -229,14 +254,19 @@ class S10MicPlugin:
         except (AttributeError, TypeError, ValueError):
             return 0
 
-    def _capture_loop(self):
+    def _capture_loop(self, process=None, stop=None, session=None):
         from audio_msgs.msg import AudioChunk
 
-        process = self._process
+        process = process or self._process
+        stop = stop or self._stop
+        frame_bytes = FRAME_BYTES * self.channels
+        next_ns = 0
         buffer = bytearray()
         try:
-            while not self._stop.is_set() and process is not None:
-                chunk = process.stdout.read(CAPTURE_FRAME_BYTES)
+            while not stop.is_set() and process is not None:
+                chunk = process.stdout.read(frame_bytes)
+                if stop.is_set():
+                    break
                 if not chunk:
                     if process.poll() is not None:
                         details = process.stderr.read(2048).decode(errors="replace")
@@ -245,9 +275,14 @@ class S10MicPlugin:
                     time.sleep(0.005)
                     continue
                 buffer.extend(chunk)
-                while len(buffer) >= CAPTURE_FRAME_BYTES:
-                    payload = _right_channel_pcm(bytes(buffer[:CAPTURE_FRAME_BYTES]))
-                    del buffer[:CAPTURE_FRAME_BYTES]
+                while len(buffer) >= frame_bytes:
+                    raw = bytes(buffer[:frame_bytes])
+                    del buffer[:frame_bytes]
+                    if self.channels == 2:
+                        payload = _right_channel_pcm(raw)
+                    else:
+                        interleaved = struct.unpack(f"<{512 * self.channels}h", raw)
+                        payload = struct.pack("<512h", *interleaved[self.mono_index::self.channels])
                     samples = struct.unpack("<512h", payload)
                     peak = max(abs(sample) for sample in samples)
                     sample_squares = sum(sample * sample for sample in samples)
@@ -260,23 +295,36 @@ class S10MicPlugin:
                     message = AudioChunk()
                     # Raw arecord/SSH PCM has no timestamp. Approximate the
                     # first sample time when the complete frame arrives.
-                    capture_time = time.time() - FRAME_DURATION_NS / 1_000_000_000
-                    whole_seconds = int(capture_time)
-                    message.header.stamp.sec = whole_seconds
-                    message.header.stamp.nanosec = int(
-                        (capture_time - whole_seconds) * 1_000_000_000)
+                    first_ns = time.time_ns() - FRAME_DURATION_NS
+                    # Keep one sample timeline through small SSH/pipe arrival jitter.
+                    # A larger discontinuity breaks the direction window as well.
+                    if self.channels > 2 and abs(first_ns - next_ns) < 3 * FRAME_DURATION_NS:
+                        first_ns = next_ns
+                    next_ns = first_ns + FRAME_DURATION_NS
+                    message.header.stamp.sec, message.header.stamp.nanosec = divmod(
+                        first_ns, 1_000_000_000)
                     message.format = AUDIO_FORMAT
                     message.data = payload
-                    self._publisher.publish(message)
+                    accepted = self._publisher.publish(message)
+                    if self.channels > 2 and accepted is not False:
+                        try:
+                            self.array_frames.put_nowait((session, first_ns // 1000, raw))
+                        except queue.Full:
+                            pass  # Missing sample times reset the estimator.
                     self._frames += 1
         except (OSError, ValueError) as exc:
-            if not self._stop.is_set():
+            if not stop.is_set():
                 self._last_error = str(exc)
+        finally:
+            with self._lock:
+                if self.capture_session is session:
+                    self.capture_session = None
 
     def _stop_capture(self):
         with self._lock:
             process, self._process = self._process, None
             reader, self._reader = self._reader, None
+            self.capture_session = None
             self._stop.set()
         if process is not None:
             if process.poll() is None:
@@ -320,10 +368,11 @@ class S10MicPlugin:
                       "pcm_nonzero_ratio_window": round(window_nonzero, 4),
                       "pcm_window_ms": len(window) * FRAME_DURATION_NS // 1_000_000,
                       "capture_timestamp_trusted": False,
+                      "capture_channels": self.channels, "capture_channel": self.mono_index,
                       "topic_out": self.get_tool()["topic_out"], "mode": self.mode,
                       "audio_host": self.host if self.mode == "ssh" else None}
-            if self._last_error:
-                result["error"] = self._last_error
+            if self.layout_error or self._last_error:
+                result["error"] = self.layout_error or self._last_error
             return result
         return None
 

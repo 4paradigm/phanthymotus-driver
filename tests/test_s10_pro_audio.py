@@ -186,11 +186,15 @@ def test_build_plugins_registers_audio_cards_for_pro_only(monkeypatch):
     monkeypatch.setattr(device, "BasicServerClient", Native)
     pro = device.build_plugins({"model_variant": "pro"})
     standard = device.build_plugins({"model_variant": "standard"})
-    assert {type(plugin).__name__ for plugin in pro} >= {"S10MicPlugin", "S10SpeakerPlugin"}
+    audio_plugins = {"S10MicPlugin", "S10SpeakerPlugin", "S10SoundDirectionPlugin"}
+    assert {type(plugin).__name__ for plugin in pro} >= audio_plugins
+    by_name = {type(plugin).__name__: plugin for plugin in pro}
+    assert by_name["S10SoundDirectionPlugin"].mic is by_name["S10MicPlugin"]
     expected_prefixes = {
         "S10LocoServoPlugin": "loco_servo",
         "S10ControlledSpatialPlugin": "controlled_spatial",
         "S10MicPlugin": "mic",
+        "S10SoundDirectionPlugin": "sound_direction",
         "S10SpeakerPlugin": "speaker",
     }
     for plugin in pro:
@@ -198,7 +202,7 @@ def test_build_plugins_registers_audio_cards_for_pro_only(monkeypatch):
         if expected:
             assert plugin.PREFIX == expected
             assert plugin.get_tool()["name"] == expected
-    assert not {type(plugin).__name__ for plugin in standard} & {"S10MicPlugin", "S10SpeakerPlugin"}
+    assert not {type(plugin).__name__ for plugin in standard} & audio_plugins
 
 
 def test_speaker_discards_invalid_and_tts_eof_frames(monkeypatch):

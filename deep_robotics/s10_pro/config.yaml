@@ -80,7 +80,12 @@ audio:
   ssh_host: "10.21.33.103"
   ssh_user: user
   capture_device: default
+  capture_channels: 2  # Keep the onboard stereo path until a native array is verified.
+  capture_channel: 0   # Array mode only, zero-based mono output index.
   playback_device: default
+sound_direction:
+  calibration_path: /opt/phanthy-motus/data/s10_pro/sound_direction_calibration.json
+  sensitivity: normal  # normal or noisy
 controlled_spatial:
   # drmap lives on NOS, separate from AOS/basic_server. Auto uses local only
   # when this host is the NOS management host; otherwise it connects by SSH.
