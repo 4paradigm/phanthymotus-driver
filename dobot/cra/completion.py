@@ -15,22 +15,14 @@ else:
     from feedback import positive_number
 
 
-class MotionCompletion:
-    def __init__(self, control, config, notify=None, tool_name="joint_move"):
-        self.control = control
+class CompletionDelivery:
+    """Share the CRA callback contract without sharing motion/preparation logic."""
+
+    def __init__(self, tool_name, notify=None):
         self.tool_name = tool_name
-        settings = config.get("joint_move", {})
-        self.timeout = positive_number(settings.get("motion_timeout_s", 300), "joint_move.motion_timeout_s")
-        self.tolerance = positive_number(settings.get("target_tolerance_deg", 0.5), "joint_move.target_tolerance_deg")
-        self.poll_interval = 0.05
-        self._lock = threading.Lock()
-        self._active = None
         self._jobs = {}
-        self._last_target = None
         self.last_completion = None
         self._notify = notify
-        # Includes preparation, each bounded SDK request, and callback delivery.
-        self.contract_timeout = self.timeout + 8 * control.enable_timeout + 10 * control.receive_timeout + control.connect_timeout + 30
 
     @staticmethod
     def _callback_context():
@@ -38,6 +30,52 @@ class MotionCompletion:
         if not ca:
             raise RuntimeError("AGENT_CORE_CA_CERT is required for motion completion callbacks")
         return ssl.create_default_context(cafile=ca)
+
+    def _complete(self, action_id, status, result, context):
+        record = {"action_id": action_id, "status": status, "result": result, "callback": "sending"}
+        self.last_completion = record
+        for attempt in range(3):
+            try:
+                self._post_complete(action_id, status, result, context)
+                record["callback"] = "accepted"
+                return
+            except Exception as exc:
+                record["callback_error"] = str(exc)
+                if attempt < 2:
+                    time.sleep(0.2)
+        record["callback"] = "failed"
+        print(f"[dobot ACP] {action_id}: callback failed: {record['callback_error']}", flush=True)
+
+    def _post_complete(self, action_id, status, result, context):
+        if self._notify is not None:
+            self._notify(action_id, status, result)
+            return
+        if context is None:
+            raise RuntimeError("AGENT_CORE_CA_CERT is required for completion callbacks")
+        payload = {"action_id": action_id, "status": status, "result": result,
+                   "tool": self._jobs.get(action_id, {}).get("tool", self.tool_name), "ts": time.time()}
+        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+        request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
+                          headers={"Content-Type": "application/json"}, method="POST")
+        with urlopen(request, timeout=5, context=context) as response:
+            acknowledgement = json.load(response)
+        if acknowledgement.get("ok") is not True or acknowledgement.get("action_id") != action_id:
+            raise RuntimeError("Agent Core did not acknowledge this action_id")
+
+
+class MotionCompletion(CompletionDelivery):
+    def __init__(self, control, config, notify=None, tool_name="joint_move"):
+        self.control = control
+        super().__init__(tool_name, notify)
+        settings = config.get("joint_move", {})
+        self.timeout = positive_number(settings.get("motion_timeout_s", 300), "joint_move.motion_timeout_s")
+        self.tolerance = positive_number(settings.get("target_tolerance_deg", 0.5), "joint_move.target_tolerance_deg")
+        self.poll_interval = 0.05
+        self._lock = threading.Lock()
+        self._active = None
+        self._last_target = None
+        # Includes preparation, each bounded SDK request, and callback delivery.
+        self.contract_timeout = self.timeout + 8 * control.enable_timeout + 10 * control.receive_timeout + control.connect_timeout + 30
 
     def start(self, action, args, *, tool_name=None):
         if args.get("confirm_move") is not True:
@@ -55,7 +93,7 @@ class MotionCompletion:
         with self._lock:
             if self._active is not None and action not in ("pause", "stop_motion"):
                 raise RuntimeError("another joint_move action is active")
-            lease = self.control.ownership.acquire(self.tool_name)
+            lease = self.control.ownership.acquire(self.tool_name, stopping=action == "stop_motion")
             interrupting = self._active is not None
             if self._active is not None:
                 self._active["cancel"].set()
@@ -193,34 +231,3 @@ class MotionCompletion:
                 raise RuntimeError("motion ended before reaching the requested joint target")
             cancel.wait(self.poll_interval)
         raise TimeoutError("motion completion deadline exceeded")
-
-    def _complete(self, action_id, status, result, context):
-        record = {"action_id": action_id, "status": status, "result": result, "callback": "sending"}
-        self.last_completion = record
-        for attempt in range(3):
-            try:
-                self._post_complete(action_id, status, result, context)
-                record["callback"] = "accepted"
-                return
-            except Exception as exc:
-                record["callback_error"] = str(exc)
-                if attempt < 2:
-                    time.sleep(0.2)
-        record["callback"] = "failed"
-        print(f"[dobot ACP] {action_id}: callback failed: {record['callback_error']}", flush=True)
-
-    def _post_complete(self, action_id, status, result, context):
-        if self._notify is not None:
-            self._notify(action_id, status, result)
-            return
-        if context is None:
-            raise RuntimeError("AGENT_CORE_CA_CERT is required for completion callbacks")
-        payload = {"action_id": action_id, "status": status, "result": result,
-                   "tool": self._jobs.get(action_id, {}).get("tool", self.tool_name), "ts": time.time()}
-        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-        request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
-                          headers={"Content-Type": "application/json"}, method="POST")
-        with urlopen(request, timeout=5, context=context) as response:
-            acknowledgement = json.load(response)
-        if acknowledgement.get("ok") is not True or acknowledgement.get("action_id") != action_id:
-            raise RuntimeError("Agent Core did not acknowledge this action_id")

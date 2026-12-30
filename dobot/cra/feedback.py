@@ -40,6 +40,16 @@ def positive_number(value, name):
     return number
 
 
+def connection_properties():
+    """Keep the shared endpoint identical on every CRA configuration panel."""
+    return {
+        "controller_ip": {"type": "string", "description": "控制柜 IPv4 地址（LAN2 默认 192.168.200.1）",
+                          "scope": "shared", "x-sensitive": True},
+        "feedback_port": {"type": "integer", "enum": [30004, 30005, 30006], "default": 30004,
+                          "description": "反馈端口，30006 自动使用至少 3 秒超时", "scope": "shared"},
+    }
+
+
 def endpoint(address, port):
     address = str(address).strip()
     if address:

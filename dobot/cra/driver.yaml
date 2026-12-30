@@ -1,16 +1,17 @@
 id: dobot-cra-driver
-name: Dobot CRA Joints, Joint Move and Teach
+name: Dobot CRA Joints, Joint Move, Teach and Gripper
 category: driver
 hardware_provider: dobot
 hardware_model: cra
 image_name: dobot-cra
 port: 15746
 mcp_url: "http://localhost:15746/mcp"
-description: "CR3A joint feedback at 30 Hz, joint motion, drag recording and ServoJ trajectory playback through the official SDK"
+description: "CR3A joint feedback at 30 Hz, joint motion, drag recording, ServoJ trajectory playback and PGIA gripper control via the controller's RS-485 port using the official SDK"
 build_context_extras:
   - ../../common
 cards:
   - { name: joints, type: sensor }
   - { name: joint_move, type: actuator }
   - { name: teach, type: actuator }
+  - { name: gripper, type: actuator }
   - { name: model, type: resource }

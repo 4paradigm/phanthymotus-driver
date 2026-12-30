@@ -8,13 +8,17 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from urllib.request import Request, urlopen
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
 from common.vendor_runtime import DriverBundle, make_handler
-from dobot.cra.device import CARD_DESCRIPTIONS, DobotSensors
+from dobot.cra.device import CARD_DESCRIPTIONS, DobotSensors, build_plugins
 from dobot.cra.feedback import FeedbackClient, PacketStream, decode_packet, disconnect, endpoint
+from dobot.cra.gripper import GripperPlugin
+from dobot.cra.pgia import PGIA
 
 
 def packet(mode=4, brake=0, angle=90, robot_type=113):
@@ -612,14 +616,9 @@ def test_real_sdk_receive_path_is_receive_only():
         writer.close()
 
 
-def test_metadata_and_mcp_http_contract():
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    metadata = yaml.safe_load((root / "dobot/cra/driver.yaml").read_text())
-    plugin = DobotSensors({})
-    tools = plugin.get_tools()
-    assert {t["name"] for t in tools} == {t["name"] for t in metadata["cards"]}
+def test_dobot_sensors_tool_contract():
+    tools = DobotSensors({}).get_tools()
+    assert len(tools) == 4
     sensors = [t for t in tools if t["type"] == "sensor"]
     assert len(sensors) == 1 and sensors[0]["name"] == "joints"
     assert {t["name"] for t in tools} == {"joints", "joint_move", "teach", "model"}
@@ -628,7 +627,57 @@ def test_metadata_and_mcp_http_contract():
     assert all(t["topic_out"][0]["format"] == ("sensor/skeleton" if t["name"] == "joints" else "data/json") for t in sensors)
     assert tools[0]["topic_out"][1] == {"topic": "/dobot_cra/state/joint_angles", "format": "data/json"}
     assert tools[0]["configSchema"]["properties"]["controller_ip"]["x-sensitive"]
-    bundle = DriverBundle([plugin])
+
+
+def _assert_gripper_schema(card):
+    assert card["multiInstance"] is False
+    schema = card["inputSchema"]
+    fields = schema["properties"]
+    assert set(fields) == {"action", "position", "confirm_motion"}
+    assert fields["action"]["enum"] == ["set_position", "info"]
+    assert schema["x-action-params"]["set_position"]["params"] == ["position", "confirm_motion"]
+    position = fields["position"]
+    assert (position["type"], position["minimum"], position["maximum"]) == ("integer", 0, 1000)
+    assert fields["confirm_motion"]["type"] == "boolean"
+    assert fields["confirm_motion"].get("default") is not True
+    assert schema["x-is-dangerous"] is True
+    assert schema["x-resource"] == "arm"
+    assert schema["x-completion"]["actions"] == ["set_position"]
+    assert schema["x-completion"]["timeout"] > 0
+    config = card["configSchema"]
+    props = config["properties"]
+    assert set(props) == {"controller_ip", "feedback_port", "station", "baud", "format", "speed", "force"}
+    assert props["controller_ip"]["scope"] == props["feedback_port"]["scope"] == "shared"
+    assert props["controller_ip"]["x-sensitive"]
+    assert [props[key]["default"] for key in ("station", "baud", "format")] == [1, 115200, "8N1"]
+    for name, minimum in (("speed", 1), ("force", 20)):
+        field = config["properties"][name]
+        assert (field["type"], field["multipleOf"]) == ("number", 1)
+        assert (field["minimum"], field["maximum"]) == (minimum, 100)
+        assert field["scope"] == "tool"
+        assert name not in config.get("required", [])
+
+
+def test_metadata_and_mcp_http_contract(monkeypatch, capsys):
+    from dobot_sdk.core.connection import DobotConnection
+
+    root = Path(__file__).resolve().parents[1] / "dobot/cra"
+    metadata = yaml.safe_load((root / "driver.yaml").read_text())
+    config = yaml.safe_load((root / "config.yaml").read_text())
+    assert metadata["port"] == config["mcp_port"] == 15746
+    assert metadata["mcp_url"] == "http://localhost:15746/mcp"
+    assert not config.get("controller_ip")
+    for key in ("DOBOT_CONTROLLER_IP", "DOBOT_FEEDBACK_PORT", "DOBOT_MODEL_NAME"):
+        monkeypatch.delenv(key, raising=False)
+    connect = Mock(side_effect=AssertionError("unexpected robot connection"))
+    master_open = Mock(side_effect=AssertionError("unexpected Modbus master creation"))
+    monkeypatch.setattr(DobotConnection, "connect", connect)
+    monkeypatch.setattr(PGIA, "open", master_open)
+    bundle = DriverBundle(build_plugins(config, config["ros_namespace"], None))
+    plugin = next(p for p in bundle.plugins if isinstance(p, DobotSensors))
+    gripper = next(p for p in bundle.plugins if isinstance(p, GripperPlugin))
+    assert gripper.control is plugin.control
+    assert gripper.ownership is plugin.control.ownership
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "dobot-cra", metadata["id"]))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -643,8 +692,26 @@ def test_metadata_and_mcp_http_contract():
             return json.load(response)
 
     try:
+        bundle.start_all()
         assert rpc("initialize", {})["result"]["serverInfo"]["name"] == "dobot-cra"
-        assert len(rpc("tools/list", {})["result"]["tools"]) == 4
+        listed = rpc("tools/list", {})["result"]["tools"]
+        expected = {"joints": "sensor", "joint_move": "actuator", "teach": "actuator",
+                    "model": "resource", "gripper": "actuator"}
+        for cards in (metadata["cards"], bundle.get_all_tools(), listed):
+            # The length check prevents a duplicate name being hidden by a dict.
+            assert len(cards) == len(expected)
+            assert {card["name"]: card["type"] for card in cards} == expected
+        _assert_gripper_schema(next(card for card in listed if card["name"] == "gripper"))
+        teach = rpc("tools/call", {"name": "teach", "arguments": {"action": "info"}})
+        assert json.loads(teach["result"]["content"][0]["text"])["name"] == "teach"
+        info = rpc("tools/call", {"name": "gripper", "arguments": {"action": "info"}})
+        assert json.loads(info["result"]["content"][0]["text"])
+        saved = rpc("tools/call", {"name": "gripper", "arguments": {
+            "action": "config", "speed": 50, "force": 20,
+        }})
+        assert json.loads(saved["result"]["content"][0]["text"])["state"] == "configured"
+        model = rpc("tools/call", {"name": "model", "arguments": {}})
+        assert not json.loads(model["result"]["content"][0]["text"])["available"]
         result = rpc("tools/call", {"name": "joints", "arguments": {
             "action": "config", "controller_ip": "", "feedback_port": 30006,
         }})
@@ -688,4 +755,8 @@ def test_metadata_and_mcp_http_contract():
         server.shutdown()
         server.server_close()
         thread.join(2)
-        plugin.stop()
+        bundle.stop_all()
+    # DriverBundle logs lifecycle errors and continues with the other plugins.
+    assert "failed:" not in capsys.readouterr().out
+    connect.assert_not_called()
+    master_open.assert_not_called()

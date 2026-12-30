@@ -1,4 +1,4 @@
-"""Serialized Dashboard transport for the joint_move card.
+"""Shared, serialized Dashboard transport for motion, teaching and gripper.
 
 No connection, control takeover, enable, error clearing or motion on startup.
 Write requests are never replayed after a network error. Queued acknowledgements
@@ -11,6 +11,7 @@ import re
 import math
 import threading
 import time
+from contextlib import contextmanager
 
 from dobot_sdk.api.robot_control import RobotControl
 from dobot_sdk.api.motion import Motion, CoordinateType
@@ -43,9 +44,17 @@ class DashboardConnection(DobotConnection):
         with self._lock:
             if not self.is_connected or self._socket is None:
                 raise ConnectionError("Dashboard is not connected")
+            # A slow trickle of bytes must not renew the timeout indefinitely
+            # while the shared command channel is held.
+            deadline = time.monotonic() + self._receive_timeout
+            self._socket.settimeout(self._receive_timeout)
             self._socket.sendall((text.rstrip("\n") + "\n").encode("ascii"))
             data = bytearray()
             while b";" not in data:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Dashboard reply deadline exceeded")
+                self._socket.settimeout(remaining)
                 chunk = self._socket.recv(recv_size)
                 if not chunk:
                     raise ConnectionError("Dashboard closed before acknowledging the command")
@@ -60,16 +69,27 @@ class DashboardConnection(DobotConnection):
 
 
 class CommandRejected(RuntimeError):
-    pass
+    def __init__(self, command, code, reply):
+        self.code = code
+        super().__init__(f"{command} rejected with ErrorID={code}: {reply}")
 
 
-def parse_response(reply, command):
-    match = re.fullmatch(r"\s*(-?\d+),\{([^{}]*)\},([A-Za-z][A-Za-z0-9_]*)\(.*\);\s*", reply, re.S)
+def parse_response(reply, command, *, expected_args=None):
+    match = re.fullmatch(r"\s*(-?\d+),\{([^{}]*)\},([A-Za-z][A-Za-z0-9_]*)\((.*)\);\s*", reply, re.S)
     if match is None or match[3] != command:
         raise ValueError(f"invalid {command} acknowledgement: {reply!r}")
+    if expected_args is not None:
+        # Modbus scalar commands echo the index, address, value/type etc.
+        # A reply for a previous read of a different register is not evidence.
+        echoed = [field.strip() for field in match[4].split(",")]
+        if len(echoed) != len(expected_args) or any(
+            field != str(value) and not (isinstance(value, str) and field == f'"{value}"')
+            for field, value in zip(echoed, expected_args)
+        ):
+            raise ValueError(f"mismatched {command} acknowledgement")
     code = int(match[1])
     if code:
-        raise CommandRejected(f"{command} rejected with ErrorID={code}: {reply}")
+        raise CommandRejected(command, code, reply)
     return match[2].strip()
 
 
@@ -122,9 +142,41 @@ class RobotController:
             except Exception as exc:
                 self._update(last_cleanup_error=str(exc))
 
-    def close(self):
+    def close(self, *, require_idle=False):
         with self._command_lock:
+            if require_idle and self.ownership.owner is not None:
+                raise RuntimeError("stop the active arm operation before closing the shared command connection")
             self._close()
+
+    def reserve_gripper(self, configured_endpoint, *, verify=None):
+        # Reconfiguration and the lease check must be atomic. A saved tool
+        # configuration cannot follow another card to a different controller.
+        with self._command_lock:
+            if configured_endpoint != (self.feedback.address, self.feedback.port):
+                raise RuntimeError("controller changed, configure the gripper again")
+            return self.ownership.acquire("gripper", verify_gripper=verify)
+
+    @contextmanager
+    def gripper_channel(self, current):
+        """Serialize one SDK exchange. A Modbus index belongs to one TCP session."""
+        with self._command_lock:
+            if self.ownership.owner != "gripper":
+                raise RuntimeError("gripper requires exclusive arm ownership")
+            if current is not None and (current is not self._connection or self._address != self.feedback.address):
+                raise ConnectionError("gripper Dashboard session changed")
+            try:
+                if current is None:
+                    if not self.feedback.address:
+                        raise RuntimeError("controller IP is not configured")
+                    self._connect(self.feedback.address)
+                yield self._connection
+            except CommandRejected:
+                # A framed controller rejection still permits ModbusClose.
+                raise
+            except Exception:
+                # Never pass a possible delayed reply to the next arm command.
+                self._close()
+                raise
 
     def reconfigure(self, address, port):
         address, port = endpoint(address, port)

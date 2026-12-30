@@ -1,5 +1,5 @@
 mcp_port: 15746
-name: "Dobot CRA 关节读取、运动与示教"
+name: "Dobot CRA 关节读取、运动、示教与夹爪"
 ros_namespace: dobot_cra
 # Configure through DOBOT_CONTROLLER_IP or the joints card. No robot is
 # contacted until an address is supplied.
@@ -19,6 +19,10 @@ joint_move:
   enable_timeout_s: 5
   motion_timeout_s: 300
   target_tolerance_deg: 0.5
+# Cabinet RS-485 uses the shared Dashboard connection and its timeouts.
+gripper:
+  motion_timeout_s: 15
+  observation_s: 0.3
 teach:
   data_dir: data/dobot-teach
   max_recording_s: 500

@@ -1,0 +1,1020 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>夹爪控制 · DOBOT CR3A | 离线单卡</title>
+<style>
+/* Card styles adapted from 4paradigm/phanthymotus, agent-core/web/css/style.css (ba149759, Apache-2.0). */
+/* ── Reset & Base ─────────────────────────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  /* ── Warm parchment palette (Claude Code light inspired) ── */
+  --bg:          #F5F0E8;
+  --bg-card:     #FDFAF5;
+  --bg-input:    #EDE8DF;
+  --bg-hover:    #E8E2D8;
+  --border:      rgba(0,0,0,0.09);
+  --border-med:  rgba(0,0,0,0.15);
+
+  /* ── Accent: warm terracotta ── */
+  --accent:      #C4673A;
+  --accent-dim:  rgba(196,103,58,0.10);
+  --accent-glow: rgba(196,103,58,0.20);
+
+  /* ── Text ── */
+  --text:        #1C1917;
+  --text-muted:  #78716C;
+  --text-dim:    #A8A29E;
+
+  /* ── Status (light-mode variants) ── */
+  --green:       #2D7A3A;
+  --green-bg:    #DFF3E3;
+  --yellow:      #9A6A00;
+  --yellow-bg:   #FEF3CD;
+  --red:         #C0392B;
+  --red-bg:      #FDECEA;
+  --blue:        #1D5FA6;
+  --blue-bg:     #DBEAFE;
+
+  /* ── Flow diagram ── */
+  --purple:      #6D28D9;
+  --purple-bg:   #EDE9FE;
+  --purple-dim:  #DDD6FE;
+
+  /* ── Controller (emerald) ── */
+  --emerald:     #059669;
+  --emerald-bg:  #D1FAE5;
+  --emerald-dim: #A7F3D0;
+
+  /* ── Tool type colors ── */
+  --cyan:        #0891B2;
+  --orange:      #B45309;
+
+  /* ── Shape ── */
+  --radius:      10px;
+  --radius-sm:   6px;
+  --radius-xs:   4px;
+
+  /* ── Typography ── */
+  --font-mono:   'JetBrains Mono', 'SF Mono', 'Cascadia Code', monospace;
+  --font-ui:     'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* ── Layout ── */
+  --topbar-h:    52px;
+  --activity-h:  220px;
+  /* One ledge height, shared by the activity header and the sidebar header, so
+     the two panels line up and neither changes size when it opens or shuts.
+     Raised for touch in the coarse-pointer block. */
+  --ledge-h: 32px;
+  --sidebar-rail-w: 36px;
+
+  /* ── Shadows ── */
+  --shadow-sm:   0 1px 3px rgba(0,0,0,.08), 0 1px 2px rgba(0,0,0,.05);
+  --shadow-md:   0 4px 16px rgba(0,0,0,.10), 0 1px 4px rgba(0,0,0,.07);
+  --shadow-lg:   0 12px 40px rgba(0,0,0,.14), 0 4px 12px rgba(0,0,0,.08);
+}
+.sidebar-tool-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: background 0.12s, box-shadow 0.12s, border-color 0.12s;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+.sidebar-tool-card:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px rgba(196,103,58,.12);
+}
+.sidebar-tool-card:active { cursor: grabbing; }
+.sidebar-tool-card.dragging-source { opacity: 0.4; }
+
+/* Actuator tool */
+.sidebar-tool-card.type-actuator {
+  border-left: 3px solid #B45309;
+}
+.tool-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.tool-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.tool-card-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tool-card-info-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 14px;
+  cursor: pointer;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s, color 0.12s;
+}
+.tool-card-info-btn:hover {
+  background: var(--bg-input);
+  color: var(--text);
+}
+
+.tool-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tool-card-config-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 14px;
+  cursor: pointer;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s, color 0.12s;
+}
+.tool-card-config-btn:hover {
+  background: var(--bg-input);
+  color: var(--text);
+}
+.cap-type-badge {
+  font-size: 8px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.cap-type-badge.actuator  { background: rgba(217,119,6,0.10); color: #B45309; }
+.canvas-card.actuator  { border-top: 2.5px solid #B45309; }
+.canvas-card {
+  position: absolute;
+  width: 260px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  z-index: 10;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: box-shadow 0.15s;
+  overflow: visible;
+}
+.canvas-card *:not(input):not(select):not(textarea):not(.canvas-result-pre) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.canvas-card:hover { box-shadow: 0 4px 20px rgba(0,0,0,.13); }
+.canvas-card.dragging {
+  opacity: 0.88;
+  box-shadow: 0 16px 48px rgba(0,0,0,.2);
+  z-index: 100;
+}
+
+.canvas-card-body-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.canvas-card-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px 6px 10px;
+  cursor: grab;
+  border-bottom: 1px solid var(--border);
+}
+.canvas-card-header:active { cursor: grabbing; }
+
+.canvas-card-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.canvas-card-tool {
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.canvas-card-driver {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.canvas-card-close {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: 18px;
+  line-height: 1;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  transition: color 0.1s;
+}
+.canvas-card-close:hover { color: var(--red); }
+
+.canvas-card-info-btn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  color: var(--text-dim);
+  transition: color 0.1s;
+}
+.canvas-card-info-btn:hover { color: var(--accent); }
+.canvas-card-body {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Input fields from schema */
+.canvas-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.canvas-field-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: .4px;
+}
+.canvas-field-input {
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  padding: 4px 6px;
+  color: var(--text);
+  width: 100%;
+  outline: none;
+  user-select: text;
+}
+.canvas-field-input:focus {
+  border-color: var(--accent);
+}
+.canvas-field-help {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.canvas-card-footer {
+  padding: 0 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.canvas-exec-btn {
+  width: 100%;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: var(--font-ui);
+  transition: opacity 0.1s;
+}
+.canvas-exec-btn:hover { opacity: 0.88; }
+.canvas-exec-btn:disabled { opacity: 0.5; cursor: default; }
+.canvas-exec-btn.locked {
+  opacity: 0.35;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.canvas-result {
+  padding: 0 10px 10px;
+}
+.canvas-result-pre {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  background: var(--bg-input);
+  border-radius: var(--radius-xs);
+  padding: 6px 8px;
+  max-height: 120px;
+  overflow-y: auto;
+  word-break: break-all;
+  white-space: pre-wrap;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+.canvas-result-pre.error { color: var(--red); }
+/* The box is focusable so Ctrl/Cmd+A can be scoped to it; without a visible
+   focus ring, which key went where would be guesswork. */
+.canvas-result-pre:focus,
+.canvas-result-pre:focus-visible {
+  outline: 2px solid var(--accent, #c8714b);
+  outline-offset: 1px;
+}
+
+
+/* 本地评审界面。三个原卡字段独立于侧栏配置和右侧演示。 */
+body{background:var(--bg);font:14px var(--font-ui);color:var(--text);-webkit-font-smoothing:antialiased}
+[hidden]{display:none!important}
+button,select{cursor:pointer}button,input,select{font:inherit;color:inherit}button{border:0;background:none}
+button:disabled{opacity:.53;cursor:not-allowed}
+a{color:#99451a;text-underline-offset:3px}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+code,.num,pre{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.ic{display:block;width:17px;height:17px;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round;fill:none;flex:none}
+.flex,.between,.btn,.mini,.ctrl,.paper-title,.brand,.status{display:flex;align-items:center;gap:8px}.between{justify-content:space-between}
+.top{display:flex;align-items:center;gap:22px;min-height:64px;padding:10px 24px;background:var(--bg-card);border-bottom:1px solid var(--border-med);flex-wrap:wrap}
+.brand{gap:12px}.brand .ic{width:33px;height:33px;color:#b25420}
+h1{font-size:17px;letter-spacing:.02em}h2{font-size:15px;letter-spacing:.02em}h3{font-size:13px}
+.brand small{color:#75695f;font-weight:500;font-size:13px;padding-right:13px;border-right:1px solid var(--border-med)}
+.top .session{margin-left:auto}
+.muted{color:#736b63;font-size:12px;line-height:1.6}
+.badge{display:inline-flex;align-items:center;gap:6px;background:#faebd7;color:#8a481b;padding:4px 9px;font-size:12px;border-radius:5px;white-space:nowrap}
+.badge .ic{width:15px;height:15px}.dot{width:7px;height:7px;border-radius:50%;background:#328464}.idle .dot{background:#9e978e}
+.btn,.mini,.ctrl{font-size:13px;justify-content:center;border-radius:6px;font-weight:500;line-height:1.25}
+.btn{padding:9px 13px;border:1px solid var(--border-med);background:var(--bg-card)}.btn:hover,.ctrl:hover,.mini:hover{background:var(--bg-input)}
+.btn.solid{background:#b4562a;color:#fff;border-color:transparent}.btn.solid:hover{background:#a3441a}
+.ctrl{padding:6px}.mini{font-size:12px;padding:6px 8px}.mini .ic{width:14px;height:14px}
+.workspace{display:grid;grid-template-columns:clamp(210px,19vw,272px) minmax(320px,1fr) clamp(352px,30vw,430px);min-height:calc(100svh - 64px)}
+.library,.inspector{background:var(--bg-card);padding:24px 20px;min-width:0}
+.library{display:flex;flex-direction:column;gap:18px;border-right:1px solid var(--border)}
+.inspector{border-left:1px solid var(--border);padding-inline:clamp(16px,1.8vw,26px)}
+.paper-title{gap:8px}.paper-title .ic{color:#8d572f;width:18px;height:18px}
+.searchwrap{position:relative}.searchwrap input{padding-left:32px}.searchwrap .ic{position:absolute;left:10px;top:10px;color:#8b8177}
+.control{width:100%;border:1px solid var(--border-med);font-size:13px;background:#f7f3ec;border-radius:6px;min-height:37px;padding:7px 10px}
+.libname{cursor:grab;display:flex;align-items:center;gap:6px;flex:1;min-width:0;height:30px}
+#tool{padding:9px 9px 10px}.tool-card-name{font-size:13px}.tool-card-config-btn{color:#6f655b}
+#vendor{font-size:11px;color:#74675b;letter-spacing:.08em;margin-bottom:8px}
+#placed{color:#537562;font-size:11px;display:flex;gap:4px;align-items:center}#placed .ic{width:14px;height:14px}
+dl{display:grid;gap:11px;font-size:13px}dl>div{display:flex;align-items:baseline;justify-content:space-between;gap:12px}dt{color:#736b63}dd{text-align:right;font-weight:500;overflow-wrap:anywhere}
+.settings{border-top:1px solid var(--border);padding-top:18px}.settings dl{margin-top:14px}.settings dd{font-size:12px}.settings p{margin-top:12px}
+.site{margin-top:auto;padding-top:32px}.site h3{color:#935321;display:flex;gap:6px;margin:0 0 7px}.site p,.settings p{font-size:12px;color:#736b63;line-height:1.75}
+.stage{position:relative;display:flex;flex-direction:column;min-width:0;min-height:570px;background-color:var(--bg);background-image:radial-gradient(circle,#4c321725 1px,transparent 1px);background-size:24px 24px;background-position:center}
+.rail{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:16px 20px;color:#695f56;font-size:12px}
+.zoom{display:flex;align-items:center;gap:1px;padding:2px;background:var(--bg-card);box-shadow:var(--shadow-sm);border:1px solid var(--border);border-radius:7px}
+.zoom .mini{min-width:27px;padding:5px 6px}.zoom .num{width:50px}
+#board{flex:1;display:grid;place-items:center;padding:16px 0;position:relative}
+#board.over{background:#f8d0a646;outline:2px dashed #c4673a;outline-offset:-10px}
+#holder{width:260px;position:relative;z-index:1}#card{position:relative}.canvas-card-header{touch-action:none}
+.canvas-field-input[aria-invalid=true]{border-color:var(--red)}.canvas-field-help.invalid{color:var(--red);-webkit-line-clamp:3}
+.empty{display:grid;justify-items:center;gap:14px;color:#736356;border:1px dashed #c5b09d;background:#f9f5eeab;padding:40px 28px;border-radius:12px;text-align:center;font-size:13px}.empty>.ic{width:32px;height:32px}
+.guide{text-align:center;font-size:12px;line-height:1.75;color:#6b625a;padding:16px 18px 22px}.guide code{color:#8e431c;font-size:12px}
+.inspector>.between{margin-bottom:14px}.inspector .mini{color:#76513e;padding-inline:5px}
+.scene{margin:0;display:grid;grid-template-columns: .85fr 1.32fr .9fr 1.12fr;gap:1px;padding:3px;background:#ede7df;border-radius:7px}
+.scene button{font-size:12px;white-space:nowrap;padding:8px 1px;color:#655d54;border-radius:5px}
+.scene button[aria-pressed=true]{background:#fffefa;color:#a44516;box-shadow:0 1px 4px #472e1726;font-weight:600}
+.scene button:hover{color:#a44516}
+#extra{width:100%;margin-top:9px;font-size:12px;padding:6px 8px;min-height:32px}
+.figure{margin:14px 0 15px;position:relative;background:linear-gradient(180deg,#f3f0e9,#f8f5ef);border-radius:9px;overflow:hidden}
+.figure:before{content:"";inset:0;position:absolute;background:linear-gradient(#816d5811 1px,transparent 1px),linear-gradient(90deg,#816d5811 1px,transparent 1px);background-size:20px 20px;background-position:center;pointer-events:none}
+#machine{display:block;position:relative;width:100%;height:clamp(184px,28vh,250px)}
+#origin{position:absolute;left:10px;top:10px;font-size:11px;color:#74665b;z-index:1}.sign{position:absolute;right:10px;bottom:8px;color:#887b70;font-size:10px}
+#machine .arm{transition:transform .32s ease-out}
+#machine[data-state=empty] #block,#machine[data-state=unknown] #block,#machine[data-state=moving] #block{display:none}
+#machine[data-state=unknown] #mechanism{opacity:.42}
+#machine[data-state=drop] #block{transform:translate(45px,45px) rotate(16deg);transform-origin:180px 174px}
+#machine:not([data-state=drop]) #fall,#machine:not([data-state=moving]) #arrows{display:none}
+#block{transition:transform .4s ease-in}
+.status{font-size:18px;letter-spacing:.02em;line-height:1.4;gap:7px;font-weight:650}
+.status .ic{width:20px;height:20px;stroke-width:2}
+[data-tone=held] .status{color:#207052}[data-tone=error] .status{color:#af3727}[data-tone=blue] .status{color:#225f9b}[data-tone=warn] .status{color:#965314}
+#raw{font-size:11px;color:#6e645a}#desc{font-size:12px;line-height:1.65;color:#685f56;min-height:40px;margin:7px 0 12px}
+.telemetry{border-top:1px solid var(--border);padding-top:13px;gap:10px}.telemetry dt{display:flex;align-items:center;gap:9px}.telemetry code{font-size:11px;color:#887b70}.telemetry dd{font-size:13px;font-family:var(--font-mono)}
+#actions{border-top:1px solid var(--border);margin-top:16px;padding-top:12px;display:flex;gap:6px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+#actions .mini{padding:6px 1px}#cancel{color:#ad3727}#note{font-size:11.5px;line-height:1.65;color:#786e65;margin-top:7px}
+dialog{width:min(440px,calc(100% - 24px));margin:auto;max-height:92svh;color:var(--text);background:var(--bg-card);border:1px solid var(--border);border-radius:13px;box-shadow:var(--shadow-lg)}
+dialog::backdrop{background:#251b134d;backdrop-filter:blur(2px)}dialog header,dialog footer{padding:15px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px}
+dialog header{position:sticky;top:0;background:var(--bg-card);z-index:2}dialog footer{border-bottom:0;border-top:1px solid var(--border);justify-content:flex-end;flex-wrap:wrap}
+dialog section{padding:17px 20px;line-height:1.65;font-size:13px}
+dialog h3{margin-bottom:7px}dialog p+h3,dialog pre+h3{margin-top:19px}
+dialog pre{font-size:12px;white-space:pre-wrap;word-break:break-word;line-height:1.55;padding:12px;border-radius:6px;background:var(--bg-input);margin-top:8px}
+#config{width:min(478px,calc(100% - 24px))}fieldset{border:none;min-width:0}
+.fields{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:11px 12px}.fields label{display:grid;align-content:start;gap:5px;font-size:12px;font-weight:550;grid-column:span 6}.fields input,.fields select{min-width:0;font-weight:400}.fields label.half{grid-column:span 3}.fields label.third{grid-column:span 2}
+.fields .muted{font-weight:400;font-size:11px}
+#config hr,dialog hr{border:0;border-top:1px solid var(--border);margin:15px 0}
+.hint{font-size:12px;color:#844615;background:#f8ecd9;padding:10px 12px;line-height:1.65;border-radius:6px;margin-bottom:13px}.hint .btn{margin-top:8px;font-size:12px;padding:6px 8px}
+#cfgError{color:var(--red);margin-top:10px}#config [aria-invalid=true]{border-color:var(--red)}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:20;background:#362d27;color:#fffbf4;box-shadow:var(--shadow-md);padding:12px 20px;border-radius:8px;font-size:13px;text-align:center;width:max-content;max-width:92vw}
+#log{width:min(540px,calc(100% - 24px))}#logList{list-style:none;display:grid;gap:6px}#logList li{display:grid;grid-template-columns:76px 1fr;gap:6px;align-items:baseline}
+#logList time{font:11px var(--font-mono);color:#7b7267}.valid{color:#237557}
+@media(max-width:965px){
+.workspace{grid-template-columns:minmax(320px,1fr) minmax(340px,.91fr);grid-template-rows:auto 1fr}
+.library{grid-column:1/-1;display:grid;grid-template-columns:.75fr 1fr 1.15fr;align-items:center;padding:10px 14px;gap:12px;border-bottom:1px solid var(--border-med)}.library>.between,.site,#vendor,#placed,#caption,.settings h3,.settings p{display:none}
+.settings{border:0;padding:0}.settings dl{gap:6px;margin:0}.settings dl>div:last-child{display:none}
+#tool{padding:5px 9px}.top{gap:10px;padding:10px 14px}.brand small{display:none}.inspector{padding:16px}
+}
+@media(max-width:680px){
+.top{gap:9px;min-height:unset}.brand{gap:6px}h1{font-size:15px}.top .brand .ic{width:25px;height:25px}.top .session{margin:0;font-size:12px}.badge{font-size:11px;margin-left:auto}.top #manual{margin-left:auto}.top .btn{font-size:12px;padding:7px 9px}
+.workspace{display:flex;flex-direction:column}.library{grid-template-columns:minmax(82px,.85fr) minmax(162px,1fr);gap:7px;padding:9px}.settings{grid-column:1/-1}.settings dl{display:flex;justify-content:space-around;flex-wrap:wrap}.settings dt,.settings dd{font-size:11px}.settings dl>div{gap:6px}
+.stage{min-height:430px}.rail{padding:8px 13px}.guide{padding:10px 12px 14px}.inspector{border-top:1px solid var(--border-med);padding:18px 14px}.fields label.third{grid-column:span 3}.scene button{font-size:12px}.status{font-size:17px}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+@media(min-width:966px) and (max-height:780px){
+.library,.inspector{padding-top:17px;padding-bottom:16px}.figure{margin:12px 0}#machine{height:clamp(170px,26vh,200px)}
+#desc{min-height:32px;margin-bottom:9px}.telemetry{gap:9px}#actions{margin-top:12px;padding-top:9px}.guide{padding:12px 14px 16px}
+}
+@media(max-width:680px){.top .brand small{display:block;font-size:11px;padding-right:6px}.top h1{font-size:14px}.top .brand .ic{display:none}}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0" aria-hidden="true">
+<defs>
+<symbol id="grip" viewBox="0 0 32 32"><path d="M12 2h8v5h-8zM4 7h24v8H4zM7 15v11h4v-7M25 15v11h-4v-7M9 11h1m4 0h9"/><rect x="14" y="22" width="4" height="7" rx="1" fill="currentColor"/></symbol>
+<symbol id="chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></symbol>
+<symbol id="book" viewBox="0 0 24 24"><path d="M12 6C10 4 5 4 2 5v14c4-1 8-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14"/></symbol>
+<symbol id="gear" viewBox="0 0 24 24"><path d="m9.5 2-.6 2.6-2.1 1.2-2.5-.6-2.5 4.3 2 1.8v2.1l-2 1.7 2.5 4.2 2.5-.8 2.1 1.1.6 2.4h5l.6-2.4 2.1-1.1 2.5.8 2.5-4.2-2-1.7v-2.1l2-1.8-2.5-4.3-2.5.6-2.1-1.2-.6-2.6z"/><circle cx="12" cy="12" r="3.5"/></symbol>
+<symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+<symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
+<symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+<symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></symbol>
+<symbol id="warn" viewBox="0 0 24 24"><path d="M10.4 4a1.85 1.85 0 0 1 3.2 0l8 14a1.8 1.8 0 0 1-1.6 2.7H4A1.8 1.8 0 0 1 2.4 18zM12 9v5m0 3h.01"/></symbol>
+<symbol id="wave" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+<symbol id="list" viewBox="0 0 24 24"><path d="M7 4h12v16H5V4h2M9 8h6m-6 4h6m-6 4h3"/></symbol>
+</defs></svg>
+<header class="top">
+<div class="brand"><svg class="ic"><use href="#grip"/></svg><small>DOBOT CR3A</small><h1>夹爪控制</h1></div>
+<span class="badge"><svg class="ic"><use href="#chip"/></svg>模拟数据 · 未连接实机</span>
+<div class="flex session" id="session"><span class="dot"></span><span id="projectState">项目运行中</span><button class="btn" id="toggle">停止项目</button></div>
+<button class="ctrl" id="manual"><svg class="ic"><use href="#book"/></svg>设计说明</button>
+</header>
+<main class="workspace">
+<aside class="library" aria-label="工具库">
+ <div class="between"><h2 class="paper-title"><svg class="ic"><use href="#grid"/></svg>工具库</h2><span class="muted">1 个工具</span></div>
+ <div class="searchwrap"><svg class="ic"><use href="#search"/></svg><input id="searchBox" class="control" aria-label="搜索工具" type="search" placeholder="搜索工具"></div>
+ <div><h3 id="vendor">DOBOT CR3A</h3>
+ <div id="tool" class="sidebar-tool-card type-actuator" draggable="true">
+  <div class="tool-card-header">
+   <button class="libname" id="add" aria-label="加入画布" title="拖入画布或点击添加"><span class="cap-type-badge actuator">actuator</span><span class="tool-card-name">gripper</span></button>
+   <button class="tool-card-config-btn" id="gearBtn" aria-label="配置 gripper" title="配置"><svg class="ic"><use href="#gear"/></svg></button>
+  </div>
+  <div class="muted" id="caption">大寰 PGIA-140-80-W</div>
+  <span id="placed"></span>
+ </div><p class="muted" id="miss" hidden>没有匹配的工具</p></div>
+ <div class="settings"><h3>当前配置</h3><dl><div><dt>速度</dt><dd id="dispSpeed"></dd></div><div><dt>夹持力</dt><dd id="dispForce"></dd></div><div><dt>通信</dt><dd>控制柜 RS-485 模拟</dd></div></dl><p>停止模拟项目后，点工具齿轮修改。速度和夹持力留空时沿用设备设置。</p></div>
+ <div class="site"><h3><svg class="ic"><use href="#warn"/></svg>现场待核实</h3><p>控制柜 RS-485 端子、供电与接线、唯一主站、固件支持、通信参数及指尖方向均待实测。</p></div>
+</aside>
+<section class="stage" aria-label="单实例执行画布">
+ <div class="rail"><span id="counter">执行画布　1 / 1</span><div class="zoom"><button id="minus" class="mini" aria-label="缩小">−</button><button id="ratio" class="mini num" title="恢复原始大小">125%</button><button id="plus" class="mini" aria-label="放大">＋</button></div></div>
+ <div id="board">
+  <div id="holder">
+   <article id="card" class="canvas-card actuator" aria-label="gripper 单实例执行卡">
+    <div class="canvas-card-body-wrap">
+     <div class="canvas-card-header" id="handle">
+      <div class="canvas-card-info"><div class="canvas-card-tool" title="gripper"><span class="cap-type-badge actuator">actuator</span> gripper</div><div class="canvas-card-driver" title="Dobot CRA Joints, Joint Move and Teach">Dobot CRA Joints, Joint Move and Teach</div></div>
+      <button class="tool-card-info-btn canvas-card-info-btn" id="detailBtn" title="详情" aria-label="详情"><svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><use href="#info"/></svg></button>
+      <button class="canvas-card-close" id="remove" title="从画布移除" aria-label="从画布移除">✕</button>
+     </div>
+     <div class="canvas-card-body">
+      <div class="canvas-field"><label class="canvas-field-label" for="action">action *</label><select class="canvas-field-input" id="action" data-key="action"><option>set_position</option></select></div>
+      <div class="canvas-field"><label class="canvas-field-label" for="position">position</label><input class="canvas-field-input" id="position" data-key="position" type="number" min="0" max="1000" step="1" inputmode="numeric" required aria-describedby="posHelp" autocomplete="off"><div class="canvas-field-help" id="posHelp">夹爪驱动器目标位置 0～1000‰，仅限整数</div></div>
+      <div class="canvas-field"><label class="canvas-field-label" for="confirm">confirm_motion</label><input class="canvas-field-input" id="confirm" data-key="confirm_motion" type="text" required spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="confirmHelp"><div class="canvas-field-help" id="confirmHelp">每次运动请求都必须输入 true</div></div>
+     </div>
+     <div class="canvas-card-footer"><button class="canvas-exec-btn" id="run">▶ 执行</button></div>
+    </div>
+    <div id="receipt" class="canvas-result" aria-live="polite" hidden><pre tabindex="0" id="result" class="canvas-result-pre"></pre></div>
+   </article>
+  </div>
+  <div class="empty" id="empty" hidden><svg class="ic"><use href="#grid"/></svg>拖入 gripper 或点击添加<button class="btn" id="restore">添加夹爪卡</button></div>
+ </div>
+ <div class="guide" id="guide">试填位置 <code>500</code>，输入 <code>true</code> 后点击「执行」<br>仅在本页模拟，不会发送设备指令。</div>
+</section>
+<aside class="inspector" aria-label="卡外模拟器">
+ <div class="between"><h2 class="paper-title"><svg class="ic"><use href="#wave"/></svg>状态演示</h2><button class="mini" id="logBtn"><svg class="ic"><use href="#list"/></svg>执行记录</button></div>
+ <div class="scene" role="group" aria-label="状态示例"><button data-scene="move">运动中</button><button data-scene="empty">到位未夹物</button><button data-scene="held">已夹住</button><button data-scene="drop">物体掉落</button></div>
+ <select id="extra" class="control" aria-label="异常与拦截示例"><option value="">更多场景 · 异常与拦截</option>
+ <optgroup label="执行前拦截"><option value="noDevice">控制柜通信不可用</option><option value="notInit">未初始化</option><option value="initing">初始化中</option><option value="busy">示教占用</option><option value="preAlarm">执行前报警</option><option value="expired">执行前反馈过期</option><option value="callback">完成回调不可用</option></optgroup>
+ <optgroup label="执行期间异常"><option value="partial">速度写入失败</option><option value="alarm">设备报警</option><option value="stale">仅收到旧反馈</option><option value="offline">通信中断</option><option value="timeout">超时</option></optgroup></select>
+
+ <div class="figure"><span id="origin">示例快照</span>
+  <svg id="machine" viewBox="0 0 360 234" role="img" aria-label="夹持状态示意，不表示实际指尖间距">
+   <defs>
+    <linearGradient id="case" x2="0" y2="1"><stop stop-color="#555b5c"/><stop offset=".1" stop-color="#404547"/><stop offset=".65" stop-color="#292e30"/><stop offset="1" stop-color="#191f21"/></linearGradient>
+    <linearGradient id="shin" x2="0" y2="1"><stop stop-color="#919594"/><stop offset=".15" stop-color="#464c4e"/><stop offset=".55" stop-color="#252a2c"/><stop offset="1" stop-color="#0d1012"/></linearGradient>
+    <linearGradient id="steel"><stop stop-color="#777d7d"/><stop offset=".065" stop-color="#d9dedd"/><stop offset=".18" stop-color="#929797"/><stop offset=".55" stop-color="#f4f6f3"/><stop offset=".88" stop-color="#a1a8a9"/><stop offset="1" stop-color="#626967"/></linearGradient>
+    <linearGradient id="silver" x2=".3" y2="1"><stop stop-color="#f4f5f2"/><stop offset=".38" stop-color="#c0c7c9"/><stop offset="1" stop-color="#858e91"/></linearGradient>
+    <linearGradient id="copper"><stop stop-color="#bc4c11"/><stop offset=".2" stop-color="#ec7826"/><stop offset=".44" stop-color="#fd9846"/><stop offset=".8" stop-color="#e77620"/><stop offset="1" stop-color="#a13e0c"/></linearGradient>
+    <pattern id="ribs" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0 1h4" stroke="#b8b9ae" opacity=".5"/></pattern>
+    <radialGradient id="shade"><stop stop-color="#3a2c21" stop-opacity=".26"/><stop offset="1" stop-color="#6b5847" stop-opacity="0"/></radialGradient>
+    <g id="screw"><circle r="4.2" fill="#121618" stroke="#687073" stroke-width=".8"/><circle r="3" fill="#414647"/><path d="M-2 0l1-1.7h2L2 0 1 1.7h-2z" fill="#101314"/></g>
+    <g id="finger">
+     <rect x="104" y="101" width="46" height="22" rx="2" fill="url(#steel)" stroke="#444a4c"/>
+     <path d="M101 111h53v18h-53z" fill="url(#silver)" stroke="#626768"/>
+     <path d="M101 112h53" stroke="#fff" opacity=".8"/>
+     <path d="M111 129h34v11l8 6v41h-20l-22-28z" fill="url(#case)" stroke="#22272a"/>
+     <path d="M113 132v26l21 27h15" fill="none" stroke="#707678" stroke-width="1.1"/>
+     <path d="M121 132v23l15 21h6v-27l-7-6v-11z" fill="#181c1d" stroke="#555a5a"/>
+     <path d="M147 148h9v38h-9z" fill="#26292a"/><path d="M150 148h6v38h-6z" fill="url(#ribs)"/>
+     <use href="#screw" x="112" y="120"/><use href="#screw" x="143" y="120"/><use href="#screw" x="129" y="141"/><use href="#screw" x="139" y="171"/>
+    </g>
+   </defs>
+   <path d="M180 0v229M36 108h288" stroke="#7c786e" stroke-opacity=".32" stroke-dasharray="3 5"/>
+   <ellipse cx="180" cy="218" rx="91" ry="9" fill="url(#shade)"/>
+   <g id="mechanism">
+    <path d="M144 0v12h72V0" fill="url(#steel)"/><rect x="131" y="10" width="98" height="14" rx="2" fill="url(#shin)"/>
+    <path d="M131 17h98" stroke="#080b0e"/><path d="M131 19h98" stroke="#696e70"/>
+    <rect x="118" y="24" width="124" height="15" rx="3" fill="url(#steel)" stroke="#525559"/>
+    <path d="M111 30h138l7 6v12H104V36z" fill="url(#case)" stroke="#1b2021"/>
+    <path d="M79 53l8-8h186l8 8v42l-5 6H84l-5-6z" fill="url(#case)" stroke="#14191b"/>
+    <path d="M83 51h194M82 95h196" stroke="#747878" opacity=".7"/>
+    <path d="M104 51v43m152-43v43" stroke="#17191b" stroke-width="2"/>
+    <rect x="90" y="100" width="180" height="10" rx="2" fill="url(#shin)" stroke="#161a1e"/>
+    <path d="M94 104h172" stroke="#8f9799"/><path d="M97 107h166" stroke="#080809"/>
+    <g fill="#121619" stroke="#666b6c" stroke-width=".45"><rect x="116" y="59" width="127" height="28" rx="3"/></g>
+    <text x="180" y="76.5" fill="#e0e3e0" font-size="10.5" font-family="monospace" letter-spacing=".8" text-anchor="middle">PGIA-140-80-W</text>
+    <g><use href="#screw" x="92" y="60"/><use href="#screw" x="92" y="86"/><use href="#screw" x="268" y="60"/><use href="#screw" x="268" y="86"/></g>
+    <g class="arm" id="left"><use href="#finger"/></g>
+    <g transform="translate(360 0) scale(-1 1)"><g class="arm" id="right"><use href="#finger"/></g></g>
+    <g id="block"><path d="M156 150q24-6 48 0v33q-24 7-48 0z" fill="url(#copper)" stroke="#ad4a0b" stroke-width=".75"/><ellipse cx="180" cy="150" rx="23.8" ry="3.5" fill="#ffac63"/><path d="M157 178q23 6 46 0" fill="none" stroke="#b84b13"/><path d="M157 179q23 6 46 0" fill="none" stroke="#f7b67a"/></g>
+    <g id="fall" stroke="#b84a25" stroke-width="2" fill="none"><path d="M179 155v27m-7-7 7 7 7-7"/></g>
+    <g id="arrows" stroke="#376185" stroke-width="2" fill="none"><path d="M80 161h20m-6-6 6 6-6 6m186-6h-20m6-6-6 6 6 6"/></g>
+   </g>
+  </svg><span class="sign">状态示意 · 非比例</span>
+ </div>
+ <div id="summary" aria-live="polite"><div class="between"><h3 class="status"><svg class="ic"><use id="mark" href="#ok"/></svg><span id="statusLabel"></span></h3><code id="raw"></code></div><p id="desc"></p></div>
+ <dl class="telemetry">
+  <div><dt>目标设定 <code>0x0103</code></dt><dd id="target"></dd></div>
+  <div><dt>反馈位置 <code>0x0202</code></dt><dd id="actual"></dd></div>
+  <div><dt>初始化 <code>0x0200</code></dt><dd id="init"></dd></div>
+  <div><dt>报警码 <code>0x0205</code></dt><dd id="alarm"></dd></div>
+ </dl>
+ <div id="actions"><span class="muted" id="phase">仅预览 · 尚未执行</span><button class="mini" id="cancel" hidden>取消模拟任务</button><button class="mini" id="backToExample" hidden>返回示例</button></div>
+ <p id="note">切换场景可预览结果，并指定下次模拟反馈。此区仅用于评审，不属于主卡。</p>
+</aside>
+</main>
+<dialog id="config" aria-labelledby="cfgTitle">
+ <header><h2 id="cfgTitle">配置 gripper</h2><button class="ctrl" data-close aria-label="关闭配置"><svg class="ic"><use href="#close"/></svg></button></header>
+ <section>
+  <div id="locked" class="hint">运行时配置只读。停止模拟项目后才能编辑。<br><button id="stopEdit" class="btn">停止模拟项目并编辑</button></div>
+  <fieldset id="edits"><h3>运动设定</h3>
+  <div class="fields">
+   <label class="half">速度（%）<input class="control" id="speed" type="number" min="1" max="100" step="1" inputmode="numeric" placeholder="沿用设备设置"><span class="muted">1～100，整数</span></label>
+   <label class="half">夹持力（%）<input class="control" id="force" type="number" min="20" max="100" step="1" inputmode="numeric" placeholder="沿用设备设置"><span class="muted">20～100，整数</span></label>
+  </div>
+  <p class="muted">设定值适用于之后每次执行。留空不改写该项。保存配置不会触发运动。</p>
+  <hr><h3>控制柜连接 · 与关节卡共享</h3>
+  <div class="fields">
+   <label class="half">控制柜 IPv4 地址 *<input class="control" id="controller_ip" data-scope="shared" placeholder="192.0.2.1" autocomplete="off" spellcheck="false"><span class="muted">controller_ip · 示例地址</span></label>
+   <label class="half">反馈端口 *<select class="control" id="feedback_port" data-scope="shared"><option>30004</option><option>30005</option><option>30006</option></select><span class="muted">feedback_port</span></label>
+  </div>
+  <p class="muted">此页仅模拟共享配置。Jetson 通过 TCP 29999 发送指令，反馈端口用于接收机械臂状态。</p>
+  <hr><h3>控制柜 RS-485 · Modbus RTU</h3>
+  <div class="fields">
+   <label class="third">站号 *<input class="control" id="station" type="number" min="1" max="247" step="1"></label>
+   <label class="third">波特率 *<select class="control" id="baud"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></label>
+   <label class="third">串口格式 *<select class="control" id="format"><option>8N1</option><option>8E1</option><option>8O1</option></select></label>
+  </div></fieldset>
+  <div id="cfgError" role="alert" hidden></div>
+  <p class="muted" style="margin-top:12px">夹爪出厂参考为 1、115200、8N1。现场接线、供电和固件支持待核实。原型不会连接控制柜。</p>
+ </section><footer><button class="btn" data-close>取消</button><button class="btn solid" id="save">保存</button></footer>
+</dialog>
+<dialog id="detail" aria-labelledby="detailTitle"><header><h2 id="detailTitle">gripper</h2><button class="ctrl" data-close aria-label="关闭详情"><svg class="ic"><use href="#close"/></svg></button></header><section>
+<h3>描述</h3><p>越疆 CR3A · 大寰 PGIA-140-80-W。设置目标位置，范围 0～1000‰。夹持结果以夹持反馈为准。</p>
+<h3>驱动</h3><p>Dobot CRA Joints, Joint Move and Teach</p><h3>Input Schema · 设计草案</h3>
+<pre id="schema"></pre>
+</section></dialog>
+<dialog id="log" aria-labelledby="logTitle"><header><h2 id="logTitle">执行记录 · 模拟数据</h2><button class="ctrl" data-close aria-label="关闭记录"><svg class="ic"><use href="#close"/></svg></button></header><section>
+<p class="muted" id="before">尚无执行记录。切换示例不会生成任务。</p>
+<div id="logBody" hidden><h3 id="logId"></h3><ol id="logList"></ol><hr><h3>本次模拟请求与结果</h3><pre id="logJson"></pre></div>
+</section></dialog>
+<dialog id="about" aria-labelledby="aboutTitle"><header><h2 id="aboutTitle">设计说明 · 单实例执行卡</h2><button class="ctrl" data-close aria-label="关闭说明"><svg class="ic"><use href="#close"/></svg></button></header>
+<section>
+<h3>现有画布</h3><p>使用 RM75 的原卡样式和操作。搜索 gripper 并拖入画布，选择 set_position，填写位置和 true，点击执行。详情查看定义。此页已放入一张卡，点 × 移除后可以重新拖入。</p>
+<h3>越疆适配</h3><p>速度与夹持力由工具库齿轮配置。停止项目、修改并保存后，重新启动模拟项目。两项留空都沿用设备设置。位置 0 有效。每次执行都要重新确认。</p>
+<h3>建议新增</h3><p>确认自动清空、严格整数校验、任务期间锁定和终态回填均为原型增强。状态演示和执行记录是卡外验收工具，示意图不反映指尖标定。</p>
+<h3>三种不同结果</h3><p>状态 1 表示到位未夹物。状态 2 表示已夹住，实际位置可能与目标不同。状态 3 表示物体掉落，任务失败。通信失效时显示未知。</p>
+<h3>控制柜通信</h3><p>控制柜地址和反馈端口与关节卡共享。越疆控制柜作为唯一 Modbus RTU 主站，经 RS-485 读写夹爪。此页使用示例地址，仅在本地演示。</p>
+<h3>待实测</h3><p>核对控制柜端子、供电与接线、固件对单寄存器写入的支持、站号、串口格式、开合方向、指尖偏置与掉落监测时窗。模拟取消不表示物理停爪。刷新本页即清空模拟配置和记录。</p>
+</section></dialog>
+<div id="toast" role="status" hidden></div>
+<script>
+'use strict';
+// DOMAIN_START
+const keys=['speed','force','controller_ip','feedback_port','station','baud','format'];
+const defaultConfig={controller_ip:'192.0.2.1',feedback_port:30004,station:1,baud:115200,format:'8N1'};
+const LIMITS={position:[0,1000,'目标位置'],speed:[1,100,'速度'],force:[20,100,'夹持力'],feedback_port:[30004,30006,'反馈端口'],station:[1,247,'站号'],baud:[1,Number.MAX_SAFE_INTEGER,'波特率']};
+function numberIssue(key,n){
+ const [lo,hi,label]=LIMITS[key];
+ if(key==='baud'&&![9600,19200,38400,57600,115200].includes(n))return '支持 9600、19200、38400、57600 或 115200';
+ if(!Number.isSafeInteger(n)||n<lo||n>hi)return key==='baud'?'波特率须为正整数':label+'须为 '+lo+'～'+hi+' 的整数';
+ return '';
+}
+function inputValue(key,text,bad=false){
+ const s=String(text).trim();
+ if(!bad&&!s&&(key==='speed'||key==='force'))return {};
+ if(!bad&&!s)return {error:'请填写'+LIMITS[key][2]};
+ const value=(!bad&&/^[0-9]+$/.test(s))?Number(s):NaN;
+ return {value,error:numberIssue(key,value)};
+}
+function configIssue(c){
+ const extra=Object.keys(c).find(k=>!keys.includes(k));
+ if(extra!==undefined)return [extra,'配置含不支持的字段'];
+ const parts=typeof c.controller_ip==='string'?c.controller_ip.trim().split('.'):[];
+ if(parts.length!==4||parts.some(s=>!/^(0|[1-9]\d{0,2})$/.test(s)||Number(s)>255))return ['controller_ip','请填写有效的控制柜 IPv4 地址'];
+ for(const key of ['force','speed','feedback_port','station','baud']){
+  if(['speed','force'].includes(key)&&!Object.hasOwn(c,key))continue;
+  const error=numberIssue(key,c[key]);if(error)return [key,error];
+ }
+ if(!['8N1','8E1','8O1'].includes(c.format))return ['format','无效的模拟串口格式'];
+ return null;
+}
+const warnings={
+ noDevice:['控制柜通信不可用','无法通过控制柜读取夹爪状态，未写入。请核对控制柜连接和 RS-485 配置。'],
+ notInit:['未初始化','初始化反馈为 0。未发出动作，不自动回零。',0,0],
+ initing:['初始化中','初始化反馈为 2。等待初始化完成后再确认。',2,0],
+ busy:['示教占用','手臂控制权已被占用。拒绝本次请求，不排队。',1,0],
+ preAlarm:['执行前报警','保留报警原码，未下发动作。请先核查设备。',1,5],
+ expired:['反馈已过期','当前夹持状态未知。先确认通信和反馈时效。'],
+ callback:['完成回调不可用','完成通知条件未满足，未写入。',1,0]
+};
+const titles={ack:'等待反馈',move:'运动中',empty:'到位未夹物',held:'已夹住',drop:'物体掉落',alarm:'设备报警',stale:'反馈已过期',offline:'通信中断',timeout:'反馈超时',cancel:'任务已取消',partial:'速度设置失败',invalid:'未执行'};
+const reasons={empty:'target_reached_empty',held:'object_held',drop:'object_dropped',alarm:'device_alarm',stale:'stale_feedback',offline:'disconnected',timeout:'timeout',cancel:'interrupted',partial:'setting_failed'};
+const copy={
+ ack:'位置写入已应答，等待本次动作的新反馈。',
+ move:'夹爪正在运动，尚不能判断是否夹住。',
+ empty:'已到达目标位置，未检测到物体。位置任务已完成。',
+ held:'已检测到物体。夹住可以发生在到达目标位置之前。',
+ drop:'曾检测到夹持，随后物体掉落。本次任务失败。',
+ alarm:'检测到非零报警码。保留原码，夹持结果未知。',
+ stale:'只收到动作前的旧反馈，本次夹持结果未知。',
+ offline:'当前夹持状态未知。恢复通信后不会重放动作。',
+ timeout:'未收到可判定的终态，夹持状态未知。不自动重发。',
+ cancel:'已取消软件任务，不代表物理停爪。状态待核实。',
+ partial:'速度设置失败，未触发位置。已生效的设定不会自动回滚。',
+ invalid:'参数未通过校验，未触发动作。'
+};
+function sample(kind,target=null,actual=null,message=''){
+ const block=warnings[kind], code=({move:0,empty:1,held:2,drop:3})[kind]??null;
+ const known=code!==null;
+ const init=block?(block[2]??null):(known||['ack','alarm','partial'].includes(kind)?1:null);
+ const alarm=block?(block[3]??null):(kind==='alarm'?5:known||['ack','partial'].includes(kind)?0:null);
+ return {kind,title:block?.[0]||titles[kind],message:message||block?.[1]||copy[kind],
+  code,init,alarm,target,actual:known?actual:null};
+}
+function requestIssue(a,c){
+ if(!a||a.action!=='set_position')return '动作仅支持 set_position';
+ if(numberIssue('position',a.position))return numberIssue('position',a.position);
+ if(a.confirm_motion!==true)return '请为本次运动输入 true';
+ if(Object.keys(a).some(k=>!['position','action','confirm_motion'].includes(k)))return '存在额外的主卡字段';
+ return configIssue(c)?.[1]||'';
+}
+function contact(target){return target<=750?target+140:target-140}
+function start(a,c,scenario,id,occupied=false){
+ if(occupied)return null;
+ const known=Object.hasOwn(warnings,scenario)||['move','empty','held','drop','stale','alarm','offline','timeout','partial'].includes(scenario);
+ const err=requestIssue(a,c)||(!known?'未知模拟场景':'')||(scenario==='partial'&&!Object.hasOwn(c,'speed')?'本场景需先在工具齿轮填写速度':'');
+ const t={id:null,request:{...a},scenario,settings:{},writes:[],terminal:0,events:[],state:'rejected',snapshot:null};
+ if(err||Object.hasOwn(warnings,scenario)){
+  t.snapshot=err?sample('invalid',null,null,err):sample(scenario);
+  t.events.push(t.snapshot.message);return t;
+ }
+ t.id=id;t.state='running';t.events.push('通过预检，模拟占用 arm 和夹爪');
+ t.events.push('模拟控制柜 RS-485 主站 · 站号 '+c.station+' · '+c.baud+' · '+c.format);
+ const reg={force:'0x0101',speed:'0x0104',position:'0x0103'};
+ for(const key of ['force','speed']){
+  if(!Object.hasOwn(c,key)){t.events.push(LIMITS[key][2]+'沿用设备设置，跳过写入');continue}
+  t.settings[key]=c[key];
+  const ok=!(key==='speed'&&scenario==='partial');
+  t.writes.push({register:reg[key],value:c[key],ack:ok});
+  t.events.push(reg[key]+' '+LIMITS[key][2]+' '+c[key]+'%'+(ok?' 已确认':' 写入失败'));
+  if(!ok){
+   const prefix=Object.hasOwn(c,'force')?'已生效夹持力 '+c.force+'%。':'夹持力沿用设备设置。';
+   finish(t,sample('partial',null,null,prefix+'速度设置失败，未触发位置。'));return t;
+  }
+ }
+ t.writes.push({register:reg.position,value:a.position,ack:true});
+ t.events.push('0x0103 目标 '+a.position+'‰ 已应答，等待新反馈');
+ t.snapshot=sample('ack',a.position);return t;
+}
+function finish(t,s){
+ if(!t||t.state!=='running'||t.terminal!==0||!Object.hasOwn(reasons,s.kind))return false;
+ t.state=['empty','held'].includes(s.kind)?'completed':'failed';
+ t.snapshot=s;t.terminal++;t.reason=reasons[s.kind];t.events.push(s.title+' · 模拟终态一次，归还占用');return true;
+}
+function receive(t,frame){
+ if(!t||!frame||t.state!=='running'||frame.id!==t.id||frame.fresh!==true||!Number.isInteger(frame.alarm)||frame.alarm<0||frame.alarm>65535)return false;
+ const p=t.request.position;
+ if(frame.alarm!==0){const s=sample('alarm',p);s.alarm=frame.alarm;return finish(t,s)}
+ if(!Number.isInteger(frame.code)||frame.code<0||frame.code>3)return false;
+ if(frame.code===3)return finish(t,sample('drop',p,numberIssue('position',frame.actual)?null:frame.actual));
+ if(numberIssue('position',frame.actual))return false;
+ const s=sample(['move','empty','held','drop'][frame.code],p,frame.actual);
+ if(frame.code===1&&p!==frame.actual)return false;
+ if(frame.code===0||frame.code===2&&frame.observing===true){
+  t.snapshot=s;
+  if(frame.code===2){s.message='已检测到夹持，正在观察本次反馈，任务仍在进行。';t.events.push('0x0201 = 2 · 观察中，尚未提交终态')}
+  return true;
+ }
+ return finish(t,s);
+}
+function step(t,fraction){
+ if(!t||t.state!=='running')return;
+ const p=t.request.position,k=t.scenario;
+ if(k==='stale'){
+  if(!t.discarded){t.discarded=true;receive(t,{id:t.id,fresh:false,code:2,actual:640,alarm:0});t.events.push('丢弃早于本次位置指令的旧帧')}
+  if(fraction>=1)finish(t,sample('stale',p));return;
+ }
+ const end=['held','drop'].includes(k)?contact(p):p;
+ const initial=p<=750?Math.min(1000,p+340):p-340;
+ const emit=(code,actual,observing=false,alarm=0)=>receive(t,{id:t.id,fresh:true,code,actual,observing,alarm});
+ if(fraction<.12)return;
+ if(fraction<1){
+  if(k==='drop'&&fraction>.60){if(t.snapshot.code!==2)emit(2,end,true);return}
+  const w=Math.min(1,(fraction-.12)/(k==='drop' ? .48 : .88));
+  if(t.snapshot.code!==0)t.events.push('0x0201 = 0 · 收到本次运动反馈');
+  emit(0,Math.round(initial+(end-initial)*w));return;
+ }
+ if(k==='alarm')emit(null,null,false,5);
+ else if(['timeout','offline'].includes(k))finish(t,sample(k,p));
+ else if(k==='drop'){if(t.snapshot.code!==2)emit(2,end,true);emit(3,Math.round((end+p)/2))}
+ else emit(k==='held'?2:1,end);
+}
+// DOMAIN_END
+
+
+const $=id=>document.getElementById(id);
+const buttons=[...document.querySelectorAll('[data-scene]')];
+let config={...defaultConfig};
+let project=true,added=true,scenario='held',current=null,preview=true,seq=0,clock,toastId,times=[],startedAt;
+const busy=()=>current?.state==='running';
+const reading=n=>n==null?'未知':n+' ‰';
+const hex=n=>n==null?'未知':'0x'+n.toString(16).toUpperCase().padStart(4,'0');
+function notify(t){
+ $('toast').textContent=t;$('toast').hidden=false;clearTimeout(toastId);toastId=setTimeout(()=>$('toast').hidden=true,3100);
+}
+function example(){
+ if(Object.hasOwn(warnings,scenario)||scenario==='partial')return sample(scenario);
+ return sample(scenario,500,({move:765,empty:500,held:640,drop:570})[scenario]??null);
+}
+function draw(s){
+ const tone=s.kind==='held'?'held':s.code===1||s.code===0||s.kind==='ack'?'blue':s.kind==='cancel'||s.kind==='initing'||s.kind==='busy'?'warn':'error';
+ const icon=({held:'ok',blue:s.code===0?'wave':'info',error:'warn',warn:'info'})[tone];
+ $('summary').dataset.tone=tone;
+ $('mark').setAttribute('href','#'+icon);
+ $('statusLabel').textContent=s.title;$('raw').textContent='0x0201 = '+(s.code??'—');
+ $('desc').textContent=s.message;$('target').textContent=s.target===null?'—':reading(s.target);$('actual').textContent=reading(s.actual);
+ $('init').textContent=s.init===null?'未知':s.init+' · '+['未初始化','已完成','初始化中'][s.init];
+ $('alarm').textContent=hex(s.alarm)+(s.alarm===0?' · 无报警':'');
+ const state=['moving','empty','held','drop'][s.code]||'unknown';
+ $('machine').dataset.state=state;
+ const gap=s.code===2?0:s.code===0?22+Math.round(9*Math.sin((s.actual??0)/80)):s.code===1?14:24;
+ for(const k of ['left','right'])$(k).style.transform='translateX(-'+gap+'px)';
+ $('origin').textContent=preview?'示例快照':busy()?'本次模拟 · 运行中':current?.state==='rejected'?'拦截结果':'任务结束快照';
+ $('phase').textContent=preview?'示例预览 · 不触发动作':(current?.id||'模拟请求')+' · '+({running:'执行中',completed:'已完成',failed:'失败',rejected:'已拒绝'})[current.state];
+ $('note').textContent=preview?(scenario==='partial'?'请先在齿轮填写速度。可一并设夹持力，验证部分设置生效。':scenario==='move'?'本场景模拟较长的运动过程，最后到位未夹物。':'选择场景可预览并指定下次模拟反馈。此区仅用于评审，不属于主卡。'):busy()?'取消仅结束模拟任务，不代表物理停爪。':'此处保留任务快照，不持续监测。切换场景可预览下一次模拟。';
+ $('cancel').hidden=!busy();$('backToExample').hidden=preview||busy();
+ if(!preview&&current){
+  const short=current.state==='rejected'?'未执行 · 模拟请求':current.state+' · '+current.id;
+  const body=s.kind==='invalid'?s.message:s.title+'  |  '+(s.code===null?'夹持未知':'0x0201 = '+s.code);
+  $('receipt').hidden=false;$('result').classList.toggle('error',['failed','rejected'].includes(current.state));
+  $('result').textContent=[short,body,s.target===null?'位置未下发':'目标 '+s.target+'‰ · 反馈 '+reading(s.actual),'初始化 '+(s.init??'未知')+' · 报警 '+hex(s.alarm),...(s.kind==='partial'?[s.message]:[])].join('\n');
+ }
+}
+function select(next){
+ if(busy())return;
+
+ $('receipt').hidden=true;
+ scenario=next;preview=true;
+ buttons.forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.scene===next)));
+ $('extra').value=buttons.some(b=>b.dataset.scene===next)?'':next;
+ draw(example());
+}
+buttons.forEach(b=>b.onclick=()=>select(b.dataset.scene));
+$('extra').onchange=()=>select($('extra').value||'held');
+$('backToExample').onclick=()=>select(scenario);
+function sync(){
+ const busyNow=busy();
+ $('projectState').textContent=project?'项目运行中':'项目已停止';
+ $('session').classList.toggle('idle',!project);
+ $('toggle').textContent=project?'停止项目':'启动项目';$('toggle').disabled=busyNow;
+ $('toggle').classList.toggle('solid',!project);
+ $('run').classList.toggle('locked',!project);
+ $('run').disabled=!project||busyNow;$('run').textContent=busyNow?'执行中…':'▶ 执行';
+ for(const id of ['position','action','confirm','remove','gearBtn','extra'])$(id).disabled=busyNow;
+ buttons.forEach(b=>b.disabled=busyNow);
+ $('dispSpeed').textContent=config.speed===undefined?'沿用设备设置':config.speed+'%';
+ $('dispForce').textContent=config.force===undefined?'沿用设备设置':config.force+'%';
+ $('placed').innerHTML=added?'<svg class="ic"><use href="#ok"/></svg>已添加 · 单实例':'拖入画布或点击添加';
+ $('counter').textContent='执行画布　'+(added?1:0)+' / 1';
+ $('empty').hidden=added;$('holder').hidden=!added;
+ $('guide').innerHTML=!added?'在工具库搜索 <code>gripper</code>，点击或拖入画布。':!project?'项目已停止，可点击工具齿轮修改配置。<br>启动模拟项目后才能执行。':busyNow?'正在等待模拟反馈，同一时间只允许一个任务。<br>测试过程中未连接任何硬件。':'试填位置 <code>500</code>，输入 <code>true</code> 后点击「执行」<br>仅在本页模拟，不会发送设备指令。';
+}
+function toggle(){
+ if(busy())return;
+ project=!project;clearConfirm();resetOutput();sync();
+}
+$('toggle').onclick=toggle;
+const tips={position:['posHelp',$('posHelp').textContent],confirm:['confirmHelp',$('confirmHelp').textContent]};
+function issue(key,error=''){
+ const [help,tip]=tips[key];$(help).textContent=error||tip;$(help).classList.toggle('invalid',!!error);
+ $(key).setAttribute('aria-invalid',String(!!error));
+}
+function clearConfirm(){$('confirm').value='';issue('confirm')}
+function checkPos(){
+ const v=inputValue('position',$('position').value,$('position').validity.badInput);
+ issue('position',v.error);return v;
+}
+$('position').oninput=()=>{clearConfirm();if($('position').value||$('position').validity.badInput)checkPos();else issue('position')};
+$('confirm').oninput=()=>issue('confirm');
+function resetOutput(){$('receipt').hidden=true;select(scenario)}
+function updateLog(){
+ if(!current)return;
+ while(times.length<current.events.length)times.push('+'+((performance.now()-startedAt)/1000).toFixed(2)+' s');
+ if(!$('log').open)return;
+ $('before').hidden=true;$('logBody').hidden=false;$('logId').textContent=(current.id||'拦截记录')+' · 本轮模拟';
+ $('logList').replaceChildren(...current.events.map((event,i)=>{
+  const row=document.createElement('li'),stamp=document.createElement('time');stamp.textContent=times[i];row.append(stamp,document.createTextNode(event));return row;
+ }));
+ $('logJson').textContent=JSON.stringify({simulation:true,arguments:current.request,settings:current.settings,simulated_writes:current.writes,position_writes:current.writes.filter(x=>x.register==='0x0103').length,action_id:current.id,state:current.state,reason:current.reason,terminal_count:current.terminal,feedback:current.snapshot},null,2);
+}
+function updateTask(){
+ if(!busy()){clearInterval(clock);sync()}
+ draw(current.snapshot);updateLog();fit();
+}
+function reject(reason){
+ startedAt=performance.now();times=[];current={id:null,state:'rejected',request:null,events:[reason],writes:[],terminal:0,snapshot:sample('invalid',null,null,reason)};
+ preview=false;clearConfirm();updateTask();
+}
+$('run').onclick=()=>{
+ if(!added||!project||busy())return;
+ const pos=checkPos(),yes=$('confirm').value.trim()==='true';
+ if(pos.error||!yes){
+  reject(pos.error||'确认须输入小写 true');
+  if(!yes)issue('confirm','请为本次运动输入小写 true');
+  $(pos.error?'position':'confirm').focus();return;
+ }
+
+ const args={action:$('action').value,position:pos.value,confirm_motion:yes};
+ clearConfirm();preview=false;times=[];startedAt=performance.now();
+ current=start(args,config,scenario,'SIM-'+String(++seq).padStart(3,'0'));
+ sync();updateTask();
+ if(!busy())return;
+ const active=current;
+ const total=scenario==='move'?7600:scenario==='drop'?4600:3400;
+ clock=setInterval(()=>{
+  if(current!==active||!busy())return;
+  step(current,(performance.now()-startedAt)/total);updateTask();
+ },120);
+};
+$('cancel').onclick=()=>{
+ if(!busy())return;
+ finish(current,sample('cancel',current.request.position));updateTask();
+};
+$('logBtn').onclick=()=>{$('log').showModal();updateLog()};
+$('manual').onclick=()=>$('about').showModal();
+$('detailBtn').onclick=()=>$('detail').showModal();
+$('schema').textContent=JSON.stringify({type:'object',properties:{action:{type:'string',enum:['set_position','info']},position:{type:'integer',minimum:0,maximum:1000},confirm_motion:{type:'boolean'}},required:['action'],'x-action-params':{set_position:{params:['position','confirm_motion']},info:{params:[]}},'x-resource':'arm','x-is-dangerous':true,'x-completion':{actions:['set_position']}},null,2);
+document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
+function editing(){
+ $('edits').disabled=project;$('locked').hidden=!project;$('save').disabled=project;
+}
+function clearErrors(){
+ keys.forEach(k=>$(k).removeAttribute('aria-invalid'));$('cfgError').hidden=true;
+}
+$('gearBtn').onclick=()=>{
+ if(busy())return;
+ keys.forEach(k=>$(k).value=config[k]??'');
+ clearErrors();editing();$('config').showModal();
+};
+$('stopEdit').onclick=()=>{if(project)toggle();editing();$('speed').focus()};
+$('save').onclick=()=>{
+ if(project||busy())return;
+ clearErrors();
+ const draft={};
+ function problem(k,msg){
+  $('cfgError').textContent=msg;$('cfgError').hidden=false;$(k).setAttribute('aria-invalid','true');$(k).focus();
+ }
+ for(const k of keys){
+  const v=$(k).value.trim();
+  if(Object.hasOwn(LIMITS,k)){
+   const r=inputValue(k,v,$(k).validity.badInput);if(r.error){problem(k,r.error);return}
+   if(r.value!==undefined)draft[k]=r.value;
+  }else draft[k]=v;
+ }
+ const fail=configIssue(draft);if(fail){problem(...fail);return}
+ config=draft;clearConfirm();$('config').close();sync();notify('已保存到本页。启动模拟项目后生效。');
+};
+$('searchBox').oninput=()=>{
+ const ok='gripper 执行器 夹爪控制 大寰 pgia-140-80-w dobot cr3a 越疆 actuator'.includes($('searchBox').value.trim().toLowerCase());
+ $('miss').hidden=ok;$('tool').hidden=!ok;
+};
+let dx=0,dy=0,drag=null;
+function fit(){
+ const wrap=$('holder'),w=$('board');
+ if(!added)return;
+ const z=Number(wrap.style.zoom)||1;
+ const x=Math.max(0,(w.clientWidth-wrap.offsetWidth*z)/2-6);
+ const y=Math.max(0,(w.clientHeight-wrap.offsetHeight*z)/2-6);
+ dx=Math.max(-x,Math.min(x,dx));dy=Math.max(-y,Math.min(y,dy));
+ wrap.style.transform='translate('+dx/z+'px,'+dy/z+'px)';
+}
+function zoom(n){
+ const cap=Math.max(1,Math.min(1.75,Math.floor(($('board').clientWidth-16)/65)/4));
+ const z=Math.min(cap,Math.max(.75,n));
+ $('holder').style.zoom=z;$('ratio').textContent=Math.round(100*z)+'%';
+ $('minus').disabled=z<=.75;$('plus').disabled=z>=cap;
+ fit();
+}
+$('ratio').onclick=()=>{dx=dy=0;zoom(1)};
+$('minus').onclick=()=>zoom(Number($('holder').style.zoom)-.25);
+$('plus').onclick=()=>zoom(Number($('holder').style.zoom)+.25);
+$('handle').onpointerdown=e=>{
+ if(e.button!==0||e.target.closest('button'))return;
+ drag={x:e.clientX-dx,y:e.clientY-dy};$('handle').setPointerCapture(e.pointerId);
+};
+$('handle').onpointermove=e=>{if(drag){dx=e.clientX-drag.x;dy=e.clientY-drag.y;fit()}};
+$('handle').onpointerup=$('handle').onpointercancel=$('handle').onlostpointercapture=()=>drag=null;
+function place(e){
+ if(added){notify('gripper 是单实例，已在画布中。');return}
+ added=true;dx=dy=0;sync();resetOutput();
+ if(e){const r=$('board').getBoundingClientRect();dx=e.clientX-r.left-r.width/2;dy=e.clientY-r.top-r.height/2}
+ fit();$('position').focus();
+}
+$('add').onclick=$('restore').onclick=()=>place();
+$('remove').onclick=()=>{
+ if(busy())return;
+ added=false;$('position').value='';issue('position');clearConfirm();resetOutput();sync();
+};
+$('tool').ondragstart=e=>e.dataTransfer.setData('application/x-gripper','gripper');
+$('board').ondragover=e=>{if(e.dataTransfer.types.includes('application/x-gripper')){e.preventDefault();$('board').classList.add('over')}};
+$('board').ondragleave=()=>$('board').classList.remove('over');
+$('board').ondrop=e=>{e.preventDefault();$('board').classList.remove('over');if(e.dataTransfer.getData('application/x-gripper')==='gripper')place(e)};
+window.addEventListener('resize',()=>zoom(Number($('holder').style.zoom)));
+window.addEventListener('pageshow',clearConfirm);
+sync();select('held');zoom(1.25);
+</script>
+</body>
+</html>

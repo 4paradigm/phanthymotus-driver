@@ -199,7 +199,7 @@ class Teaching(MotionCompletion):
                 raise RuntimeError("another teach action is active")
             if action == "pause" and self._active is not None and self._active["action"] == "pause":
                 raise RuntimeError("a pause is already in progress")
-            lease = self.control.ownership.acquire("teach")
+            lease = self.control.ownership.acquire("teach", stopping=action == "stop_motion")
             self._held_lease = lease
             interrupted = self._active
             # A ServoJ stream is slowed to rest along its path; a move to the start is

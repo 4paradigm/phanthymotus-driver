@@ -1,7 +1,7 @@
-# Dobot CRA joints, joint_move and teach
+# Dobot CRA joints, joint_move, teach and gripper
 
-基于官方 V4 Python SDK 的 Jetson Docker 驱动。本版提供并列的 `joints`、`joint_move` 和 `teach`
-三张可见卡片，URDF 由后台 `model` 资源提供。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
+基于官方 V4 Python SDK 的 Jetson Docker 驱动，通过越疆控制柜 RS-485 控制大寰 PGIA-140-80-W。
+本版提供四张可见卡片和后台 `model` 资源。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
 
 ## 卡片
 
@@ -10,10 +10,22 @@
 | `joint_move` | actuator | 绝对/相对关节运动、停止、暂停及继续 |
 | `joints` | sensor | 六轴实际角度驱动的 CR3A 结构骨架、逐关节转角 JSON，以及共享连接配置 |
 | `teach` | actuator | 驱动控制的拖拽录制、按名称管理轨迹、到起点运动、ServoJ 流式回放及暂停/恢复 |
+| `gripper` | actuator | 单实例夹爪位置控制，区分到位未夹物、已夹住和物体掉落 |
 
 `model` 为渲染器内部读取的 resource，不是可见卡片。
 本版不注册 `safe_skin` 或 `safe_skin_control`，不发布安全皮肤 topic。
 升级后请移除画布中的旧安全皮肤卡片及连线；不会自动修改已有画布。
+
+## 夹爪
+
+Jetson 复用 TCP 29999 连接，控制柜通过柜体 485A / 485B 作为 Modbus RTU 主站读写夹爪。
+无需 USB 转接器、串口映射或额外服务。升级时删除旧工具配置中的 `path`，重新保存夹爪齿轮。
+默认不访问夹爪。只读核验可单独开启 `DOBOT_GRIPPER_READ_ENABLED=1`，保持运动关闭。
+需核实现场固件支持 `SetSingleHoldReg`。
+供电、接线、通信参数和方向待实测。详见[夹爪配置、操作与验收](docs/gripper/README.md)。
+
+夹爪与关节运动、示教互斥。夹爪中断只取消软件任务，不能保证物理停爪。
+启用只读或运动（`DOBOT_GRIPPER_MOTION_ENABLED=1`，含读取）时，整个 CRA 服务的 MCP 入口只接受本机连接并拒绝浏览器 Origin。
 
 ## 关节输出
 
@@ -46,8 +58,8 @@ JSON 输出示例（数值为示例）：
 
 ## 卡片介绍
 
-内部 `info` 只返回卡片介绍、参数 schema、配置 schema 和输入输出口定义。
-`joints` 通过输出口持续发布数据，不提供业务 action；joint_move 按需建立 Dashboard 命令连接。
+关节和示教的 `info` 返回卡片介绍、参数 schema、配置 schema 和输入输出口定义。夹爪还返回当前反馈和最近任务结果。
+`joints` 通过输出口持续发布数据。关节运动、示教和夹爪按需共用 Dashboard 命令连接。
 
 ## 固定直角结构
 
@@ -103,10 +115,10 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest tests/test_dobot_*.p
 
 ## PR 验收
 
-1. 可见卡片为 `joints`、`joint_move` 和 `teach`；`model` 保留为后台资源。
+1. 可见卡片为 `joints`、`joint_move`、`teach` 和 `gripper`，`model` 保留为后台资源。
 2. 骨架使用六轴实际角度，默认 30 Hz；JSON 的六个角度字段分别占一行。
 3. systemcontrol 不注册，joint_move 不提供独立使能或上电动作；运动前未使能时自动使能。
-4. 反馈失效时骨架为空、角度为 null；`info` 只返回卡片介绍。
+4. 反馈失效时骨架为空、角度为 null。夹爪反馈不可用时标记为未知。
 5. 本地模拟验证不操作真机，模型与实际机械臂的显示效果由现场验收。
 
 ## 关节运动
@@ -156,7 +168,8 @@ TLS 保持校验；停止在反馈或证书配置异常时仍可下发，但不�
 
 `teach` 与 `joint_move` 共用 Dashboard 连接、反馈服务和机械臂占用管理。
 录制、运动以及暂停的回放都保留机械臂占用；另一张卡不能插入新运动。
-任一卡片的暂停、继续、停止请求转交给当前占用者，并以实际调用卡片的名称发送 ACP 结果。
+这两张卡之间的暂停、继续、停止请求转交给当前机械臂任务，并以实际调用卡片的名称发送 ACP 结果。
+它们的 `stop_motion` 不会对夹爪生效。
 `info` 仅返回卡片说明，没有业务状态查询 action 或新增 sensor 输出。
 
 | action | 行为 |
@@ -282,6 +295,6 @@ J6 0→+3°→0 的跟随滞后约 92 ms，去滞后后 RMS 误差 0.027°，过
 
 早期版本录制目录中遗留的 `native.csv` 不再使用，delete_trajectory 时一并删除。不自动记录/回放 DO，也不改变工具负载设置。
 
-本次新增代码仅使用标准库，requirements.txt 与 SDK pin 不变。
+示教和夹爪通信使用标准库和既有 SDK。
 本地测试覆盖真实回环 TCP 的官方 SDK、1440 字节反馈、MCP HTTP、ACP、录制与 ServoJ 回放/暂停/继续/停止模拟；
 模拟器不代表控制器固件行为。
