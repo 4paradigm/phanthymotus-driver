@@ -1,0 +1,1698 @@
+<!doctype html>
+<html lang="zh-CN">
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  Canvas UI adapted from 4paradigm/phanthymotus at b17abd6a46c30943505675982cc3479631b6ce9f.
+  This standalone demonstration uses simulated devices, frames, state and storage.
+  See README.md for source files and scope.
+-->
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>外接相机 · DOBOT CR3A · 离线模拟</title>
+<style>
+/* 画布 sensor、配置、详情、预览样式 · phanthymotus b17abd6 */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+
+  --bg:          #F5F0E8;
+  --bg-card:     #FDFAF5;
+  --bg-input:    #EDE8DF;
+  --bg-hover:    #E8E2D8;
+  --border:      rgba(0,0,0,0.09);
+  --border-med:  rgba(0,0,0,0.15);
+
+  --accent:      #C4673A;
+  --accent-dim:  rgba(196,103,58,0.10);
+  --accent-glow: rgba(196,103,58,0.20);
+
+  --text:        #1C1917;
+  --text-muted:  #78716C;
+  --text-dim:    #A8A29E;
+
+  --green:       #2D7A3A;
+  --green-bg:    #DFF3E3;
+  --yellow:      #9A6A00;
+  --yellow-bg:   #FEF3CD;
+  --red:         #C0392B;
+  --red-bg:      #FDECEA;
+  --blue:        #1D5FA6;
+  --blue-bg:     #DBEAFE;
+
+  --purple:      #6D28D9;
+  --purple-bg:   #EDE9FE;
+  --purple-dim:  #DDD6FE;
+
+  --emerald:     #059669;
+  --emerald-bg:  #D1FAE5;
+  --emerald-dim: #A7F3D0;
+
+  --cyan:        #0891B2;
+  --orange:      #B45309;
+
+  --radius:      10px;
+  --radius-sm:   6px;
+  --radius-xs:   4px;
+
+  --font-mono:   'JetBrains Mono', 'SF Mono', 'Cascadia Code', monospace;
+  --font-ui:     'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+
+  --topbar-h:    52px;
+  --activity-h:  220px;
+
+  --ledge-h: 32px;
+  --sidebar-rail-w: 36px;
+
+  --shadow-sm:   0 1px 3px rgba(0,0,0,.08), 0 1px 2px rgba(0,0,0,.05);
+  --shadow-md:   0 4px 16px rgba(0,0,0,.10), 0 1px 4px rgba(0,0,0,.07);
+  --shadow-lg:   0 12px 40px rgba(0,0,0,.14), 0 4px 12px rgba(0,0,0,.08);
+}
+.tool-card-info-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 14px;
+  cursor: pointer;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s, color 0.12s;
+}
+.tool-card-info-btn:hover {
+  background: var(--bg-input);
+  color: var(--text);
+}
+.tool-config-label {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+  margin-top: 16px;
+  font-weight: 500;
+}
+.tool-config-label:first-child {
+  margin-top: 0;
+}
+
+.tool-config-desc {
+  margin: 0 0 4px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  background: var(--bg-subtle, rgba(127, 127, 127, 0.08));
+  border-radius: 6px;
+}
+
+.tool-config-desc + .tool-config-label {
+  margin-top: 14px;
+}
+.tool-config-help {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+.tool-config-input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 13px;
+  font-family: var(--font-mono);
+  transition: border-color 0.15s, box-shadow 0.15s;
+  -webkit-appearance: none;
+  appearance: none;
+  height: 40px;
+}
+.tool-config-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-dim);
+}
+.cap-type-badge {
+  font-size: 8px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.cap-type-badge.sensor    { background: rgba(6,182,212,0.10); color: #0891B2; }
+.tool-detail-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.5);
+  z-index: 9000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.tool-detail-modal-backdrop.hidden { display: none; }
+
+.tool-detail-modal {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  width: 400px;
+  max-width: 90vw;
+  max-height: 80vh;
+  overflow-y: auto;
+  box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+}
+
+.tool-detail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tool-detail-title {
+  font-size: 13px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+.tool-detail-close {
+  border: none;
+  background: transparent;
+  font-size: 18px;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 0 4px;
+}
+.tool-detail-close:hover { color: var(--text); }
+
+.tool-detail-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.detail-section { display: flex; flex-direction: column; gap: 4px; }
+.detail-label {
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-dim);
+}
+.detail-text { font-size: 12px; color: var(--text); line-height: 1.4; }
+.detail-fmt {
+  font-size: 10px;
+  color: var(--purple);
+  font-family: var(--font-mono);
+}
+.detail-topics {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.detail-topics li {
+  font-size: 11px;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.detail-topics code {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  background: var(--bg-input);
+  padding: 2px 5px;
+  border-radius: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.detail-schema {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  max-height: 200px;
+  overflow-y: auto;
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.canvas-card.sensor    { border-top: 2.5px solid #0891B2; }
+.canvas-view-btn {
+  width: 100%;
+  padding: 6px 10px;
+  background: rgba(6,182,212,0.08);
+  color: #0891B2;
+  border: 1px solid rgba(6,182,212,0.25);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.canvas-view-btn:hover { background: rgba(6,182,212,0.15); }
+.canvas-area {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(circle, rgba(0,0,0,0.12) 1px, transparent 1px);
+  background-size: 24px 24px;
+  cursor: grab;
+}
+.canvas-area:active {
+  cursor: grabbing;
+}
+
+.canvas-area.drag-over {
+  background-color: var(--accent-dim);
+}
+.canvas-top-control {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: flex;
+  align-items: center;
+}
+
+.canvas-main-btn {
+  position: relative;
+  padding: 12px 32px;
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  border-radius: 100px;
+  border: 1px solid rgba(0,0,0,0.06);
+  cursor: pointer;
+  font-family: var(--font-ui);
+  color: #fff;
+  background: linear-gradient(135deg, #2C2520 0%, #3D3028 100%);
+  box-shadow:
+    0 1px 2px rgba(0,0,0,0.08),
+    0 4px 12px rgba(44,37,32,0.25),
+    inset 0 1px 0 rgba(255,255,255,0.05);
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.canvas-main-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(135deg, rgba(196,103,58,0.12) 0%, rgba(217,119,87,0.08) 100%);
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+
+.canvas-main-btn:hover::before { opacity: 1; }
+.canvas-main-btn:hover {
+  transform: translateY(-1px);
+  box-shadow:
+    0 2px 4px rgba(0,0,0,0.10),
+    0 8px 24px rgba(44,37,32,0.32),
+    inset 0 1px 0 rgba(255,255,255,0.07);
+  animation: none;
+}
+
+.canvas-main-btn:active {
+  transform: translateY(0);
+  box-shadow:
+    0 1px 2px rgba(0,0,0,0.08),
+    0 2px 8px rgba(44,37,32,0.15);
+}
+
+.canvas-main-btn.running {
+  background: linear-gradient(135deg, var(--accent) 0%, #A0522D 100%);
+  box-shadow:
+    0 1px 2px rgba(0,0,0,0.08),
+    0 4px 12px rgba(196,103,58,0.30),
+    inset 0 1px 0 rgba(255,255,255,0.08);
+  animation: none;
+}
+.canvas-main-btn.running:hover {
+  box-shadow:
+    0 2px 4px rgba(0,0,0,0.10),
+    0 8px 24px rgba(196,103,58,0.40),
+    inset 0 1px 0 rgba(255,255,255,0.10);
+}
+.canvas-card {
+  position: absolute;
+  width: 260px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  z-index: 10;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: box-shadow 0.15s;
+  overflow: visible;
+}
+.canvas-card *:not(input):not(select):not(textarea):not(.canvas-result-pre) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.canvas-card:hover { box-shadow: 0 4px 20px rgba(0,0,0,.13); }
+.canvas-card.dragging {
+  opacity: 0.88;
+  box-shadow: 0 16px 48px rgba(0,0,0,.2);
+  z-index: 100;
+}
+
+.canvas-card-body-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.canvas-port-col {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  z-index: 20;
+  pointer-events: none;
+}
+.canvas-port-col.left  { left:  0; transform: translateX(-50%); }
+.canvas-port-col.right { right: 0; transform: translateX(50%); }
+.canvas-port-col.bottom {
+  left: 0;
+  right: 0;
+  top: auto;
+  bottom: 0;
+  flex-direction: row;
+  justify-content: center;
+  transform: translateY(50%);
+}
+.canvas-port-col:empty { display: none; }
+
+.canvas-port {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--bg-card);
+  border: 2px solid #C4CBD6;
+  cursor: crosshair;
+  position: relative;
+  transition: transform 0.15s, border-color 0.15s, background 0.15s, box-shadow 0.15s;
+  flex-shrink: 0;
+  pointer-events: all;
+  box-shadow: 0 1px 4px rgba(0,0,0,.12);
+  touch-action: none;
+}
+
+.canvas-port::before {
+  content: '';
+  position: absolute;
+  inset: -10px;
+  border-radius: 50%;
+  pointer-events: all;
+}
+.canvas-port::after {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: #C4CBD6;
+  transition: background 0.15s, transform 0.15s;
+}
+.canvas-port:hover {
+  transform: scale(1.25);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(99,102,241,.18), 0 2px 8px rgba(0,0,0,.15);
+}
+.canvas-port:hover::after { background: var(--accent); }
+.canvas-port.fmt-visual { border-color: #D97706; }
+.canvas-port.fmt-visual::after { background: #D97706; }
+.canvas-card-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px 6px 10px;
+  cursor: grab;
+  border-bottom: 1px solid var(--border);
+}
+.canvas-card-header:active { cursor: grabbing; }
+
+.canvas-card-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.canvas-card-tool {
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.canvas-card-driver {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.canvas-card-close {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: 18px;
+  line-height: 1;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  transition: color 0.1s;
+}
+.canvas-card-close:hover { color: var(--red); }
+
+.canvas-card-info-btn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  color: var(--text-dim);
+  transition: color 0.1s;
+}
+.canvas-card-info-btn:hover { color: var(--accent); }
+
+.canvas-card-instance-cfg-btn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  color: var(--text-dim);
+  transition: color 0.1s;
+}
+.canvas-card-instance-cfg-btn:hover { color: var(--accent); }
+.canvas-card-footer {
+  padding: 0 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.detail-panel {
+  width: 340px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--bg-card);
+  overflow: hidden;
+  box-shadow: -2px 0 12px rgba(0,0,0,.07);
+}
+
+.detail-header {
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.detail-title { font-size: 15px; font-weight: 700; font-family: var(--font-mono); color: var(--text); word-break: break-all; }
+.detail-subtitle { font-size: 11px; color: var(--text-muted); }
+.detail-close { font-size: 14px; }
+
+.detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,.6);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+.modal {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  width: 560px;
+  max-width: 95vw;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: var(--shadow-lg);
+}
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.modal-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -.01em;
+}
+.tab-panel {
+  display: none;
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 22px;
+}
+.tab-panel.active { display: block; }
+.modal-footer {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  padding: 14px 22px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+  background: var(--bg);
+}
+.btn-primary {
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: var(--radius-sm);
+  padding: 9px 22px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity .15s, box-shadow .15s;
+  font-family: var(--font-ui);
+  box-shadow: 0 2px 8px var(--accent-glow);
+}
+.btn-primary:hover { opacity: .88; box-shadow: 0 4px 14px var(--accent-glow); }
+.btn-primary:disabled { opacity: .4; cursor: default; box-shadow: none; }
+.btn-secondary {
+  background: var(--accent-dim);
+  color: var(--accent);
+  border: 1px solid rgba(217,119,87,0.3);
+  border-radius: var(--radius-sm);
+  padding: 7px 18px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s;
+  font-family: var(--font-ui);
+}
+.btn-secondary:hover { background: rgba(217,119,87,0.2); }
+.btn-icon {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 13px;
+  transition: color .15s, background .15s;
+  line-height: 1;
+}
+.btn-icon:hover { color: var(--text); background: var(--bg-hover); }
+#tool-config-overlay .modal {width:520px}
+#tool-config-overlay .tab-panel {padding:24px 28px 28px}
+@media(pointer:coarse),(max-width:768px){.btn-icon{min-width:44px;min-height:44px}}
+@media(max-width:768px){
+  .tool-detail-modal{width:90vw;max-width:90vw}
+  .canvas-card { width: 220px; font-size: 12px; }
+  .canvas-card-header { padding: 8px 10px; touch-action: none; }
+  .modal {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100%;
+    max-height: 100%;
+    border-radius: 0;
+    border: none;
+    box-shadow: none;
+    background: var(--bg);
+  }
+  .modal-header {
+    padding: 14px 16px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .modal-body { padding: 12px 16px; }
+  .modal-footer {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .modal-footer button { min-height: 48px; }
+}
+.hidden,[hidden]{display:none!important}
+body{color:var(--text);font:14px var(--font-ui);-webkit-font-smoothing:antialiased;background:#f6f4ef;min-height:100svh;display:flex;flex-direction:column}
+button:focus-visible,select:focus-visible{outline:2px solid #0987a3;outline-offset:2px}
+svg.ico{width:16px;height:16px;stroke:currentColor;stroke-width:1.75;fill:none;stroke-linejoin:round;stroke-linecap:round;flex:none}
+.top,.brand,.actions,.textbtn,.flag,.tabs,.tabs button,.bar,.fault,.split,.row,.legend,.statusline,.session,#add,.lane,footer,footer button,.recover,dialog button{display:flex;align-items:center;gap:9px}
+.top,.bar,.legend,.split,footer{justify-content:space-between}
+.top{background:var(--bg-card);border-bottom:1px solid var(--border);padding:13px clamp(16px,3.8vw,65px);min-height:64px}
+.mark{background:#b7592e;width:36px;height:36px;border-radius:10px;display:grid;place-items:center;color:#fff}.mark .ico{width:25px;height:25px}
+h1{font-size:20px;font-weight:650}.model{font-size:14px;letter-spacing:.03em;font-weight:500;color:#706d67;padding-left:15px;border-left:1px solid var(--border-med);margin-left:6px}
+.flag{padding:4px 10px;border:1px solid #ecd4b6;background:#fdf2e3;color:#905016;font-size:12px;font-weight:600;gap:6px;border-radius:20px}
+.actions{gap:15px}.textbtn,footer button,.lane,.recover,dialog button,#add,.tabs button{cursor:pointer;font:500 13px var(--font-ui);border:0;background:none;color:#554f48;border-radius:7px;padding:8px 10px;justify-content:center}
+.textbtn:hover,.lane:hover,.tabs button:hover,dialog button:hover{background:#eadfce70}
+.board{margin:auto;width:min(1136px,93%);padding:18px 0 21px;display:grid;gap:16px}
+.tabs,.fault,#add,.stage,.lab{background:var(--bg-card);border:1px solid #ded9cd;box-shadow:0 2px 4px #48301208;border-radius:10px}
+.tabs{padding:4px;gap:3px}.tabs button{min-height:32px;padding:0 15px}
+.tabs button[aria-pressed=true]{background:#f6e3d5;color:#9e401b;font-weight:600}
+.bar{flex-wrap:wrap}.small,.legend,.session{font-size:12px;color:#766e62}
+#add{background:var(--bg-card);min-height:39px;padding:6px 13px;cursor:grab}
+#add:hover{border-color:#bca68e}#add:active{cursor:grabbing}
+#add b{font:600 12px var(--font-mono)}
+.stage{height:clamp(396px,calc(100svh - 394px),540px);display:flex;overflow:hidden;border-radius:12px;box-shadow:var(--shadow-sm)}
+#work{min-width:0}.canvas-card{touch-action:none}
+#blank{position:absolute;top:53%;left:50%;transform:translate(-50%,-50%);width:90%;font-size:13px;color:#746a5f;text-align:center}
+.badge{position:absolute;display:flex;align-items:center;gap:8px;color:#736d65;pointer-events:none;font:11px var(--font-mono);white-space:nowrap}
+.badge b,.letter{font:600 12px var(--font-mono);display:inline-flex;width:20px;height:20px;justify-content:center;align-items:center;background:#e4ded4;color:#504d47;border-radius:5px}
+.active b,.active .letter{color:#116d80;background:#dceef2}
+#detail-body{position:relative;background:#000;color:#e2ded7;align-items:center;justify-content:center}
+#frame{display:block;width:100%;max-width:640px;max-height:100%;object-fit:contain}
+#fps,.stamp{position:absolute;top:6px;right:8px;font-size:11px;color:#fff;background:#0008;padding:2px 6px;border-radius:3px}
+.stamp{right:auto;left:8px;color:#ece5dc}.cover{text-align:center;width:100%;padding:0 24px;color:#e6a764;line-height:1.65;font-size:13px}
+.lab{border-radius:12px;overflow:hidden}.legend{padding:10px 17px;flex-wrap:wrap;gap:8px;border-bottom:1px solid var(--border)}
+.legend strong{font-size:13px;color:#433d38;display:inline-flex;align-items:center;gap:7px}.legend .row{gap:18px}
+.session{gap:8px}.session b{font:600 12px var(--font-mono);color:#36322d}
+.fault{padding:0 10px;font-size:12px;color:#524f48;background:#fffdfa;position:relative;min-height:32px;cursor:pointer;border-radius:7px}
+.fault select{opacity:0;position:absolute;inset:0;border:0;width:100%;height:100%;cursor:pointer}
+.fault:focus-within{outline:2px solid #3899ad}.fault.on{color:#a23f16;background:#fff1e5;border-color:#d69167}
+.statusline{display:grid;grid-template-columns:1.15fr 1.32fr 1fr 1fr .8fr 1fr 1.15fr 85px;font-size:12px;gap:10px;min-height:52px;padding:7px 17px;align-items:center}
+.statusline+.statusline{border-top:1px solid var(--border)}
+.statusline code,.session code{font-size:12px;font-family:var(--font-mono)}
+.statusline .row{gap:7px}.statusline .mono{font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.state{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#806f61;white-space:nowrap}.state::before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%}
+.state.ok{color:#277752}.state.warn{color:#ae501f}.state.err{color:#b33c2a}
+.lane,.recover{font-size:12px;gap:4px;padding:6px 7px;border:1px solid var(--border-med);white-space:nowrap}
+.lane .ico{width:13px;height:13px}.lane:disabled{opacity:.4;cursor:default}
+.note{color:#7a6f62;font-size:12px;line-height:1.65;padding:9px 17px;border-top:1px solid var(--border);background:#f9f6f0}
+.note.error{color:#934414;background:#fff1df}.recover{color:#8c3915;background:#fffcf9;border-color:#d8b398}.note .row{flex-wrap:wrap}
+footer{background:var(--bg-card);border-top:1px solid var(--border);padding:10px clamp(15px,3.8vw,65px);color:#716b64;font-size:12px;flex-wrap:wrap}
+footer .row{flex-wrap:wrap;gap:6px 13px}footer strong{color:#49453f}footer .mutedline{color:#beb5a8}footer button{color:#94502e;padding:4px 0;font-size:12px}
+dialog{margin:auto;border:1px solid #ded7ca;border-radius:14px;width:min(455px,94vw);background:var(--bg-card);color:var(--text);padding:0;box-shadow:var(--shadow-lg);max-height:92svh;overflow:auto}
+dialog::backdrop{background:#201e1999;backdrop-filter:blur(2px)}
+.dhead{border-bottom:1px solid var(--border);padding:13px 13px 13px 21px}.dhead h2{font-size:17px;font-weight:600}
+.dbody{padding:19px 21px}.dfoot{border-top:1px solid var(--border);justify-content:flex-end;padding:12px 21px}
+.guide h3{font-size:14px;margin:17px 0 5px}.guide h3:first-child{margin-top:0}.guide p,.hint{color:#665e55;font-size:13px;line-height:1.65}.hint{padding:12px;border-radius:8px;margin-top:16px;background:#f9ead7;color:#795222}
+.solid{background:var(--accent);color:#fff;padding-inline:14px}.solid:hover{background:#a9491e}
+.toast{position:fixed;bottom:62px;left:50%;transform:translateX(-50%);padding:11px 17px;background:#2c302d;color:#fff;max-width:90vw;width:max-content;box-shadow:var(--shadow-md);border-radius:9px;font-size:13px;z-index:500}
+@media(max-width:1040px){.statusline{grid-template-columns:1.15fr 1.2fr 1fr .95fr .82fr 1fr 1.1fr 82px;gap:5px;padding-inline:10px}.statusline .mono,.statusline code{font-size:11px}}
+@media(max-width:930px){.statusline{grid-template-columns:repeat(4,1fr);gap:9px;padding:12px 15px}.statusline .mono,.statusline code{font-size:12px}.lane{max-width:108px}.stage{height:410px}}
+@media(max-width:768px){
+ .board{width:94%;padding:12px 0;gap:12px}.stage{position:relative;height:413px}
+ .detail-panel{position:absolute;top:0;bottom:0;right:0;width:85%;max-width:360px;z-index:60;box-shadow:var(--shadow-lg)}
+ .bar{gap:10px;justify-content:space-between}.tabs{width:100%}.tabs button{padding:0 5px;flex:1}
+ .top{padding:10px 13px}.brand{display:grid;grid-template-columns:auto auto;gap:0 8px}.mark{grid-row:1/3}.model{display:block;margin:0;padding:0;border:none;font-size:11px}
+ h1{font-size:17px}.helptext{display:none}.actions{gap:3px}.legend{padding:10px 12px}.legend .row{flex-wrap:wrap;gap:8px 14px}
+ .statusline{grid-template-columns:repeat(4,1fr);font-size:11.5px;gap:8px 5px}
+ .statusline .mono,.statusline code{font-size:11.5px}.slot-id{display:none}
+ footer,footer .row{justify-content:center;gap:6px}
+}
+@media(max-width:540px){
+ .tabs button .ico{display:none}.tabs button{font-size:12px}.legend .row{display:contents}.legend .session{order:3;width:100%}
+ .statusline{grid-template-columns:1fr 1.4fr 1.1fr;gap:9px 5px;padding:11px}.statusline .row{gap:4px}.statusline .stamp-time{grid-column:span 2}
+ .statusline .lane{grid-column:3;grid-row:3}.note{flex-wrap:wrap;gap:6px;padding:10px 12px}.session{gap:6px}.hint{font-size:12px}
+}
+</style>
+</head>
+<body>
+<header class="top">
+ <div class="brand"><span class="mark" data-i="aperture"></span><h1>外接相机</h1><span class="model">DOBOT CR3A</span></div>
+ <div class="actions"><span class="flag"><span data-i="flask"></span>离线模拟</span><button class="textbtn" data-do="guide" aria-label="设计与验收"><span data-i="book"></span><span class="helptext">设计与验收</span></button></div>
+</header>
+
+<main class="board">
+ <div class="bar">
+  <div class="tabs" role="group" aria-label="载入模拟示例">
+   <button data-example="rgb"><span data-i="photo"></span>单路彩色</button>
+   <button data-example="depth"><span data-i="layers"></span>单路深度</button>
+   <button data-example="dual"><span data-i="dual"></span>双实例</button>
+   <button data-example="new"><span data-i="plus"></span>从零配置</button>
+  </div>
+  <button id="add" data-do="add" draggable="true" title="停止智能控制后，拖入或点击添加"><span data-i="plus"></span><b>ext_camera</b>拖入画布</button>
+ </div>
+ <section class="stage" aria-label="离线模拟画布">
+  <div class="canvas-area" id="work">
+   <div class="canvas-top-control"><button class="canvas-main-btn" id="canvas-project-toggle" data-do="run"></button></div>
+   <div id="blank" hidden>将 ext_camera 拖到这里，或点击上方“拖入画布”</div>
+   <div id="cards"></div>
+  </div>
+      <div class="detail-panel hidden" id="detail-panel">
+      <div class="detail-header">
+        <div class="detail-title-row">
+          <div class="detail-title" id="detail-title"></div>
+          <button aria-label="关闭预览" class="btn-icon detail-close" id="detail-close">✕</button>
+        </div>
+        <div class="detail-subtitle" id="detail-subtitle"></div>
+      </div>
+      <div class="detail-body" id="detail-body"></div>
+    </div>
+
+ </section>
+ <section class="lab" aria-label="模拟验收工具">
+  <div class="legend"><div class="row"><strong><span data-i="flask"></span>模拟验收</strong><div class="session" id="session"></div></div><label class="fault"><span data-i="alert"></span><span id="faultName">异常模拟</span><span data-i="down"></span>
+    <select id="fault" aria-label="异常模拟">
+     <option value="">清除异常</option>
+     <optgroup label="发现与访问"><option value="sdk">缺少 ARM64 SDK</option><option value="missing">未检测到设备</option><option value="access">权限不足</option><option value="busy">设备占用</option></optgroup>
+     <optgroup label="取流与共享"><option value="wait">等待首帧</option><option value="timeout">首帧超时</option><option value="stall">数据中断</option><option value="unplug">拔出已选相机</option><option value="conflict">双路模式冲突（双实例示例）</option></optgroup>
+    </select>
+   </label></div>
+  <div id="metrics"></div>
+  <div class="note split" id="note" role="status"></div>
+ </section>
+</main>
+<div class="modal-overlay hidden" role="dialog" aria-label="实例配置" id="tool-config-overlay">
+  <div class="modal">
+    <div class="modal-header">
+      <span class="modal-title" id="tool-config-title">配置工具</span>
+      <button class="btn-icon" id="tool-config-close">✕</button>
+    </div>
+    <div class="tab-panel active" id="tool-config-body" style="display:block"></div>
+    <div class="modal-footer">
+      <button class="btn-secondary" id="tool-config-cancel">取消</button>
+      <button class="btn-primary" id="tool-config-save">保存</button>
+    </div>
+  </div>
+</div>
+
+    <div class="tool-detail-modal-backdrop hidden" id="tool-detail-backdrop">
+      <div class="tool-detail-modal" role="dialog" aria-label="实例详情" id="tool-detail-modal">
+        <div class="tool-detail-header">
+          <span class="tool-detail-title" id="tool-detail-title"></span>
+          <button class="tool-detail-close" id="tool-detail-close">&times;</button>
+        </div>
+        <div class="tool-detail-body" id="tool-detail-body"></div>
+      </div>
+    </div>
+
+<footer><div class="row"><strong>USB 记录</strong><span>Jetson Orin NX</span><span class="mutedline">/</span><span>MV-DB02SNU</span><span class="mutedline">/</span><span>USB 已识别 · 480 Mb/s</span></div><button data-do="facts">ARM64 SDK 与实机取流待验证 <span data-i="right"></span></button></footer>
+<dialog id="modal" aria-labelledby="modalTitle"></dialog>
+<div class="toast" hidden role="status"></div>
+<script>
+'use strict';
+const $ = s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const glyphs={
+aperture:'<circle cx="12" cy="12" r="9.5"/><path d="m14.4 2.9-5.2 9m11.9-2.2H10.5m8.2 9-5.3-9.1m-3.8 11.5 5.2-9m-11.9 2.2h10.6M5.3 5.3l5.3 9.1"/>',
+flask:'<path d="M9 3h6m-5 0v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M8 14h8"/>',
+book:'<path d="M12 6c-3-2-6-2-10-1v15c3-1 7-1 10 1 3-2 7-2 10-1V5c-4-1-7-1-10 1v15"/>',
+photo:'<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="9" r="1.6"/><path d="m21 14-5-5L4 21"/>',
+layers:'<path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>',
+dual:'<rect x="2.5" y="4" width="8" height="16" rx="1.5"/><rect x="13.5" y="4" width="8" height="16" rx="1.5"/>',
+plus:'<path d="M5 12h14M12 5v14"/>',down:'<path d="m6 9 6 6 6-6"/>',right:'<path d="m9 6 6 6-6 6"/>',
+alert:'<path d="M3 18 10.5 4a1.65 1.65 0 0 1 3 0L21 18q1.3 2.5-1.7 2.5H4.7Q1.7 20.5 3 18Z"/><path d="M12 9v4m0 3v.2"/>',
+stop:'<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>',play:'<path d="M6 4 20 12 6 20z" fill="currentColor"/>',
+expand:'<path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/>',shrink:'<path d="M9 4v5H4m16 0h-5V4M4 15h5v5m6 0v-5h5"/>',
+x:'<path d="M5 5l14 14M19 5 5 19"/>',info:'<circle cx="12" cy="12" r="9.5"/><path d="M12 11v5M12 7.5v.1"/>',
+gear:'<path d="M9.5 2.5h5l.6 2.6 2 .9 2.3-1.1 2.4 4.2-2.1 1.7v2.4l2.1 1.7-2.4 4.2-2.3-1.1-2 .9-.6 2.6h-5l-.6-2.6-2-.9-2.3 1.1-2.4-4.2 2.1-1.7v-2.4L2.2 9.1l2.4-4.2L6.9 6l2-.9z"/><circle cx="12" cy="12" r="3.5"/>',
+copy:'<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/>',
+route:'<circle cx="5" cy="6" r="2.4"/><circle cx="19" cy="18" r="2.4"/><path d="M7.5 6H18a3 3 0 0 1 0 6H6a3 3 0 0 0 0 6h10.5"/>',
+compare:'<rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M12 2v20m-6-7 3-3m-3-3 .5-.5"/>',
+camera:'<path d="M4 7h3l2-3h6l2 3h3q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V9q0-2 2-2Z"/><circle cx="12" cy="13" r="4"/>',
+waves:'<circle cx="12" cy="12" r="1.7"/><path d="M8 8a5.7 5.7 0 0 0 0 8m8 0a5.7 5.7 0 0 0 0-8M5 5a10 10 0 0 0 0 14m14 0a10 10 0 0 0 0-14"/>',
+stack:'<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.5M7 17.5h.5"/>',
+clock:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
+lock:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/>'
+};
+const icon=k=>'<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">'+glyphs[k]+'</svg>';
+$$('[data-i]').forEach(s=>{if(s.classList.contains('mark')) s.innerHTML=icon(s.dataset.i);else s.outerHTML=icon(s.dataset.i)});
+// 离线工件场景。彩色与距离使用各自的模拟投影，不能用于配准。
+const PI=Math.PI, TAU=PI*2, frame=document.createElement('canvas'), output=frame.getContext('2d');
+frame.width=640;frame.height=480;
+const surface=(w,h)=>{let el=document.createElement('canvas');el.width=w;el.height=h;return el.getContext('2d',{willReadFrequently:true})};
+const gray=mm=>'rgb('+Math.round(mm/4)+' '+Math.round(mm/4)+' '+Math.round(mm/4)+')';
+function disc(c,x,y,r,fill,stroke,line=1){
+ c.beginPath();c.arc(x,y,r,0,TAU);if(fill){c.fillStyle=fill;c.fill()}if(stroke){c.lineWidth=line;c.strokeStyle=stroke;c.stroke()}
+}
+function gradient(g,colors){colors.forEach((color,i)=>g.addColorStop(i/(colors.length-1),color));return g}
+const metal=['#8698a4','#f9ffff','#8999a8','#435667','#b5c4cf','#fbffff','#9aa8b5','#475867','#8597a4'];
+const copper=['#c24708','#ff9834','#f57411','#cb4807','#ff9f36','#ffbe69','#f56e0a','#a93705','#c24708'];
+const paint=(c,x=0,y=0,angle=.2,scheme=metal)=>gradient(c.createConicGradient(angle,x,y),scheme);
+function poly(c,x,y,r,n,rot,fill,stroke){
+ c.beginPath();for(let i=0;i<n;i++){let a=rot+i*TAU/n;c.lineTo(x+r*Math.cos(a),y+r*Math.sin(a))}c.closePath();c.fillStyle=fill;c.fill();if(stroke){c.strokeStyle=stroke;c.lineWidth=1;c.stroke()}
+}
+function bolt(c,x,y,r){
+ disc(c,x,y+1,r+2,'#172530','#ffffff75');disc(c,x,y,r,paint(c,x,y,.8),'#354756');
+ disc(c,x,y,r*.78,null,'#2b363e95',.8);poly(c,x,y,r*.54,6,x,'#101c25','#eef5ff98')
+}
+function desk(dep){
+ const c=surface(780,580),g=c.createLinearGradient(35,30,700,520);
+ c.fillStyle=dep?gray(956):gradient(g,['#435665','#92a3a9','#647d8c','#344856']);c.fillRect(0,0,780,580);
+ c.save();c.translate(390,290);c.rotate(-.135);
+ for(let j=-5;j<6;j++){
+  const y=j*83-38;
+  if(!dep){
+   c.fillStyle='#e0f6ff99';c.fillRect(-460,y-2,920,1);
+   c.fillStyle='#263d49';c.fillRect(-460,y,920,8);
+   c.fillStyle='#162632';c.fillRect(-460,y,920,4);
+   c.fillStyle='#e4f5fa44';c.fillRect(-460,y+8,920,1.5);
+  }else{c.fillStyle=gray(996);c.fillRect(-460,y,920,8)}
+  for(let i=-5;i<=5;i++){
+   const x=i*83+7;
+   if(dep){disc(c,x,y+45,7,gray(0));continue}
+   disc(c,x,y+45,8,paint(c,x,y+45),'#0b1c268e');
+   disc(c,x,y+45,6.5,'#182a38');disc(c,x,y+44,5,'#09151c','#314755')
+  }
+ }
+ // Two fixture rails with mounting screws.
+ function rail(x,y,w,h){
+  if(!dep){
+   c.shadowColor='#07131ecc';c.shadowBlur=15;c.shadowOffsetY=10;
+   c.fillStyle='#0b2334';c.fillRect(x,y+7,w,h);c.shadowColor='transparent'
+  }
+  c.fillStyle=dep?gray(640):gradient(c.createLinearGradient(0,y,0,y+h),['#256491','#3182b0','#135882','#19466a']);c.fillRect(x,y,w,h);
+  if(!dep){
+   c.fillStyle='#a1d4f1';c.fillRect(x,y,w,2);c.fillStyle='#112d43';c.fillRect(x,y+h-6,w,4);
+   c.fillStyle='#091c2d9c';c.fillRect(x,y+11,w,3);
+  }
+  for(let j=16;j<w-8;j+=64) dep?disc(c,x+j,y+h*.6,10,gray(570)):bolt(c,x+j,y+h*.6,9)
+ }
+ rail(-414,166,376,68);rail(90,-221,360,62);
+ if(!dep){
+  c.fillStyle='#deebed';c.font='bold 13px Menlo, monospace';c.fillText('F–02',128,-180);
+  for(let i=0;i<18;i++){c.fillStyle='#ecf9ff96';c.fillRect(205+i*7,-168,1.5,i%5===0?-14:-7)}
+ }
+ c.save();c.translate(-270,-4);c.rotate(PI/2);rail(-253,0,384,33);c.restore();
+ if(!dep){
+  c.fillStyle='#e7f4f1ab';c.fillRect(190,125,60,3);c.fillRect(247,70,3,57);
+  c.fillRect(-235,-168,49,3);c.fillRect(-235,-168,3,50)
+ }
+ c.restore();
+ if(!dep){
+  let seed=303,rand=()=>((seed=(seed*16807)%2147483647)/2147483647);
+  const pixels=c.getImageData(0,0,780,580),arr=pixels.data;
+  for(let y=0;y<580;y++){
+   const stripe=rand()*6-3;
+   for(let x=0;x<780;x++){
+    const noise=rand()*14-7+stripe;
+    for(let k=0;k<3;k++)arr[(y*780+x)*4+k]+=noise
+   }
+  }
+  c.putImageData(pixels,0,0)
+ }
+ return c.canvas
+}
+function shape(r,t,a){
+ const p=new Path2D();
+ for(let i=0;i<t;i++)for(let [dx,dr] of [[-.5,-9],[-.32,-9],[-.25,-6],[-.15,7],[-.11,9],[.11,9],[.15,7],[.25,-6],[.32,-9]]){
+   const f=a+(i+dx)*TAU/t;p.lineTo(Math.cos(f)*(r+dr),Math.sin(f)*(r+dr))
+ }
+ p.closePath();return p
+}
+function gear(c,x,y,r,t,a,dep,orange){
+ c.save();c.translate(x,y);
+ const p=shape(r,t,a),base=orange?444:544,scheme=orange?copper:metal;
+ if(!dep){
+  c.save();c.translate(6,19);c.shadowBlur=17;c.shadowColor='#06121cec';c.fillStyle='#182630';c.fill(p);c.restore()
+ }
+ const side=dep?gray(base+95):paint(c,0,0,-.7,orange?['#702505','#c45713','#752708','#7e2913','#702505']:['#1b2835','#506772','#1d2e39','#687985','#1b2835']);
+ c.fillStyle=side;
+ for(let k=14;k>=1;k--){c.save();c.translate(k*.26,k);c.fill(p);c.restore()}
+ const shine=dep?gray(base):paint(c,0,0,.4,scheme);
+ c.fillStyle=shine;c.fill(p);if(!dep){c.strokeStyle='#fff3';c.lineWidth=2;c.stroke(p)}
+ disc(c,0,0,r-15,dep?gray(base+20):paint(c,0,0,-1.2,scheme),dep?null:'#20242270',1.5);
+ disc(c,0,0,r-19,dep?gray(base+52):paint(c,0,0,1.5,scheme),dep?null:'#ffffffbb');
+ if(!dep){
+  for(let j=18;j<r-21;j+=1.65){disc(c,0,0,j,null,j%2<1?'#ffffff35':'#23181122',.58)}
+ }
+ const n=orange?5:6,hr=orange?10.5:19.5;
+ for(let i=0;i<n;i++){
+  const f=a+TAU*i/n;const hx=(r*.59)*Math.cos(f),hy=(r*.59)*Math.sin(f);
+  if(dep){disc(c,hx,hy,hr+2,gray(807));disc(c,hx+1,hy+2,hr-2,gray(940));continue}
+  disc(c,hx,hy,hr+3,paint(c,hx,hy,1.5,scheme),'#171d205e');
+  disc(c,hx,hy,hr,gradient(c.createLinearGradient(hx,hy-hr,hx,hy+hr),['#0d1218','#1c2a35','#43596a']),'#f8fcff70');
+  disc(c,hx+1,hy+3,hr*.72,'#0d1c267d');
+  if(!orange){
+    const bx=(r*.72)*Math.cos(f+.36),by=(r*.72)*Math.sin(f+.36);bolt(c,bx,by,4.1)
+  }
+ }
+ const rr=orange?31:47;
+ disc(c,1,4,rr+2,dep?gray(base-25):'#20283a8c');
+ disc(c,0,0,rr,dep?gray(base-51):paint(c,0,0,-.8,scheme),dep?null:'#fafbffa9');
+ disc(c,0,0,rr-5,dep?gray(base-63):'#182832',dep?null:'#2b3846');
+ disc(c,0,0,rr-8,dep?gray(base-74):paint(c,0,0,.8),dep?null:'#fff');
+ disc(c,0,0,rr*.6,dep?gray(base-89):'#142632');
+ poly(c,0,-2,rr*.52,6,a,dep?gray(base-134):paint(c,0,0,.27),dep?null:'#c5d7df');
+ poly(c,0,-2,rr*.28,6,a,dep?gray(base-103):'#152632',dep?null:'#fff9');
+ c.rotate(a);c.fillStyle=dep?gray(base-1):orange?'#fff5df':'#0f455f';c.fillRect(r-25,-3,14,6);
+ c.restore()
+}
+const backgrounds=[desk(false),desk(true)],rgbContext=surface(640,480),depthContext=surface(1280,1024);
+function scene(dep,time,sn){
+ const c=dep?depthContext:rgbContext;
+ const theta=.255, a=time*.39+ (sn==='SIM-002'?2:0);
+ c.save();
+ if(dep){c.scale(1280/600,1024/480);c.translate(-12,4)}
+ c.translate(320+11*Math.sin(.95*time),240+5*Math.cos(1.12*time));c.rotate(-.028+.04*Math.sin(.51*time));c.translate(-320,-240);
+ c.drawImage(backgrounds[+dep],-70,-50);
+ c.translate(0,16);c.scale(1,.93);
+ gear(c,224,211,132,24,a+theta,dep,false);
+ gear(c,224+220*Math.cos(theta),211+220*Math.sin(theta),88,16,theta+PI/16-a*1.5,dep,true);
+ c.restore();
+ if(!dep){
+  const v=c.createRadialGradient(310,200,130,320,240,425);v.addColorStop(0,'#ffffff00');v.addColorStop(.99,'#06121b70');c.fillStyle=v;c.fillRect(0,0,640,480)
+ }
+ return c
+}
+// 将模拟源像素映射到画布协议。原图按毫米 / 4 编入灰度，仅用于生成测试样本。
+function mmValue(value,scale){
+ if(!Number.isFinite(scale)||scale<=0)throw Error('深度比例无效');
+ const n=value*scale;
+ return (!Number.isFinite(n)||n<1||n>65535)?0:Math.round(n)
+}
+function projectDepth(source,w,h,scale){
+ if(source.length!==w*h)throw Error('原始帧长度错误');
+ const k=Math.min(640/w,480/h),width=Math.round(w*k),height=Math.round(h*k);
+ const left=(640-width)>>1,top=(480-height)>>1,buf=new ArrayBuffer(640*480*2),view=new DataView(buf);
+ for(let y=0;y<height;y++){
+   const row=Math.floor((y+.5)*h/height)*w;
+   for(let x=0;x<width;x++){
+    const raw=source[row+Math.floor((x+.5)*w/width)];
+    view.setUint16(((top+y)*640+left+x)*2,mmValue(raw,scale),true)
+   }
+ }
+ return buf
+}
+function sampleDepth(t,sn){
+ const rgba=scene(true,t,sn).getImageData(0,0,1280,1024).data,raw=new Uint8Array(1280*1024);
+ for(let p=0;p<raw.length;p++)raw[p]=rgba[p*4];
+ return projectDepth(raw,1280,1024,4)
+}
+// 与本地画布 camera.js 的 0–1 m 颜色区间一致。0 是无效，黑底透出。
+const lut=(()=>{
+ const stops=[[0,94,20,16],[.30,168,33,15],[.60,220,90,20],[.80,232,116,30],[1.1,240,156,46]];
+ const table=[];
+ for(let d=0;d<=1020;d++){
+  const m=Math.floor(d*(.72*255/2000))/255/.72*2;
+  const j=stops.findIndex(row=>row[0]>=m)||1,lo=stops[j-1],hi=stops[j],f=(m-lo[0])/(hi[0]-lo[0]);
+  table.push([1,2,3].map(q=>Math.floor(lo[q]+(hi[q]-lo[q])*f)))
+ }
+ return table
+})();
+function drawDepth(buf){
+ if(buf.byteLength!==614400)throw Error('深度长度错误');
+ const image=output.createImageData(640,480),d=image.data,src=new DataView(buf);
+ for(let p=0;p<640*480;p++){
+  const mm=src.getUint16(p*2,true);if(!mm)continue;
+  const color=lut[mm];d[4*p]=color[0];d[4*p+1]=color[1];d[4*p+2]=color[2];d[4*p+3]=255
+ }
+ output.putImageData(image,0,0)
+}
+
+const modal=$('#modal');
+const DEVICES=['SIM-001','SIM-002'],channels={rgb:'彩色',depth:'深度'},hints={rgb:'image/jpeg',depth:'image/depth-zlib'};
+const pathOf=sn=>sn?'hikrobot://'+sn:'';
+const topic=(c,ch=c.ch)=>'/dobot_cra/ext_camera/'+c.id.replaceAll('-','_')+'/'+ch;
+const problems={
+ sdk:['缺少 SDK','已发现 USB 也无法直接取图。先核对海康 RGB-D SDK 的 Linux ARM64 支持和动态库。','模拟补齐依赖并重试'],
+ missing:['未检测到设备','检查供电、数据线和 USB 枚举。原绑定保持不变。','模拟接入并重试'],
+ access:['权限不足','核对驱动进程账号、厂商 udev 规则和容器设备映射。','模拟修复权限并重试'],
+ busy:['设备占用','请先退出正在独占这台相机的调试工具。','模拟释放设备并重试'],
+ wait:['等待首帧','启动已受理，尚未收到有效图像。此示例停在首帧到达前。','模拟首帧到达'],
+ timeout:['首帧超时','本次启动未收到有效帧。核对通道、SDK 模式和 USB 链路。','模拟修复并重试'],
+ stall:['数据中断','本通道已停止更新，旧帧已清除。检查取帧状态与 USB 带宽。','模拟恢复并重试'],
+ unplug:['设备离线','已保留绑定，只重连原序列号。','模拟接回原设备'],
+ conflict:['模式冲突','当前模拟模式不支持双路并发。正在采集的通道不受影响。停止已有通道可单独重试，也可以模拟切换到兼容模式。','模拟兼容模式并重试'],
+ encode:['帧解码失败','请使用支持 CompressionStream 和 createImageBitmap 的新版浏览器。','重试']
+};
+const cards=[],sessions=new Map;
+let running=false,selection='',visible=true,example='rgb',fault=null,toastTask,dragging=false,opened=0;
+const find=id=>cards.find(c=>c.key===id),chosen=()=>find(selection);
+function newCard(key,id,sn='',ch='rgb'){
+ if(typeof id!=='string'||!/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(id))throw Error('实例名无效');
+ if(cards.some(c=>c.id.replaceAll('-','_')===id.replaceAll('-','_')))throw Error('实例话题冲突');
+ if((sn&&!DEVICES.includes(sn))||!Object.hasOwn(channels,ch))throw Error('设备或通道不可用');
+ return {key,id,sn,ch,want:false,status:sn?'idle':'empty',count:0,last:0,history:[],route:null}
+}
+const label=s=>({live:'取流中',idle:'已停止',empty:'未配置',starting:'等待首帧'}[s]||problems[s]?.[0]);
+const lamp=s=>'<span class="state '+(s==='live'?'ok':s==='starting'||s==='wait'?'warn':problems[s]?'err':'')+'">'+label(s)+'</span>';
+const timeOf=v=>v?new Date(v).toTimeString().slice(0,8)+'.'+String(v%1000).padStart(3,'0'):'—';
+function pop(text){const el=$('.toast');el.textContent=text;el.hidden=false;clearTimeout(toastTask);toastTask=setTimeout(()=>el.hidden=true,3100)}
+function isOffline(sn){
+ if(!fault)return false;
+ return ['sdk','missing'].includes(fault.type)||(fault.type==='unplug'&&fault.sn===sn)
+}
+function faultAt(c){
+ if(!fault)return '';
+ const {type,sn,ch}=fault;
+ if(type==='missing'||type==='sdk')return type;
+ if(sn!==c.sn)return '';
+ if(type==='conflict')return c.key===fault.blocked&&cards.some(x=>x.key!==c.key&&x.want&&x.sn===sn&&x.ch!==c.ch)?type:'';
+ return ['wait','timeout','stall','encode'].includes(type)&&ch!==c.ch?'':type
+}
+function release(c){
+ const src=c.route;
+ if(!src)return;
+ c.route=null;src.readers.delete(c);
+ if(src.readers.size)return;
+ const session=sessions.get(c.sn);session.delete(c.ch);src.live=false;src.packet?.image?.close();src.packet=null;
+ if(!session.size)sessions.delete(c.sn)
+}
+function clearCounts(c){c.count=0;c.last=0;c.history=[]}
+function connect(c){
+ if(c.route)return;
+ if(!sessions.has(c.sn)){sessions.set(c.sn,new Map);opened++}
+ const inputs=sessions.get(c.sn);
+ if(!inputs.has(c.ch))inputs.set(c.ch,{readers:new Set,live:true,sn:c.sn,ch:c.ch,packet:null,busy:false});
+ c.route=inputs.get(c.ch);c.route.readers.add(c);
+ clearCounts(c);c.after=performance.now()+800;c.status='starting'
+}
+function sync(){
+ for(const c of cards){
+  if(c.want&&!c.sn){
+   c.sn=DEVICES.find(sn=>!isOffline(sn))||'';
+   if(c.sn)pop('首次未指定设备，按 RM75 默认规则绑定 '+c.sn+'。')
+  }
+  const failure=faultAt(c);
+  if(!c.sn||!c.want||failure){
+   release(c);
+   if(failure&&failure!=='stall'&&c.status!==failure)clearCounts(c);
+   c.status=failure&&(c.want||isOffline(c.sn))?failure:!c.sn?'empty':'idle';
+  }else connect(c)
+ }
+ render()
+}
+
+function run(value){
+ if(value&&!cards.length)return;
+ running=value;
+ for(const c of cards)c.want=value;
+ sync()
+}
+function loadDemo(type){
+ for(const c of cards)release(c);
+ cards.length=0;opened=0;fault=null;example=type;
+ cards.push(newCard('A',type==='depth'?'wrist-depth':type==='new'?'camera-a':'wrist-rgb',type==='new'?'':DEVICES[0],type==='depth'?'depth':'rgb'));
+ if(type==='dual')cards.push(newCard('B','wrist-depth',DEVICES[0],'depth'));
+ visible=type!=='new';selection=type==='dual'?'B':'A';run(type!=='new')
+}
+function simulate(type){
+ if(!cards.length)return;
+ if(type===''){fault=null;sync();return}
+ if(type==='conflict'){
+  if(cards.length!==2||!running||cards[0].sn!==cards[1].sn||cards[0].ch!=='rgb'||cards[1].ch!=='depth'||!cards.every(c=>c.want))loadDemo('dual');
+  selection='B'
+ }
+ if(!chosen()?.sn){
+  if(type==='missing'||type==='sdk'){fault={type};visible=true;sync();return}
+  pop('请先选择设备，再模拟此异常。');render();return
+ }
+ const c=chosen();visible=true;
+ fault={type,sn:c.sn,ch:c.ch,blocked:'B',next:Date.now()+2000,probes:0};
+ if(!running)run(true);else{c.want=true;sync()}
+}
+function retry(){
+ const was=fault?.type;fault=null;sync();pop(was==='unplug'?'已模拟接回原序列号，等待新帧。':'已清除模拟异常。')
+}
+function toggleOne(c){
+ if(!running||!c.sn)return;
+ c.want=!c.want;
+ if(fault?.type==='conflict'){
+  if(c.want)fault.blocked=c.key;
+  else if(c.key!==fault.blocked)pop('已停止 '+c.key+'，保留另一路。')
+ }
+ sync()
+}
+function showBox(title,body,buttons=''){
+ modal.innerHTML='<div class="dhead split"><h2 id="modalTitle">'+title+'</h2><button class="iconbtn close" data-do="dismiss" aria-label="关闭弹窗">'+icon('x')+'</button></div><div class="dbody">'+body+'</div>'+(buttons?'<div class="dfoot row">'+buttons+'</div>':'');
+ if(!modal.open)modal.showModal();
+ modal.scrollTop=0
+}
+function facts(){
+ showBox('USB 识别记录','<div class="guide"><h3>已核实</h3><p>Jetson Orin NX · Ubuntu 22.04.5 · aarch64。海康机器人 MV-DB02SNU 的 USB 标识为 <code>2bdf:0001</code>。当前协商速率 480 Mb/s，未发现普通视频节点。</p><h3>仍待实测</h3><p>未发现已安装的海康 RGB-D SDK。Linux ARM64 支持、驱动账号写权限、USB 3.0 链路、设备打开、首帧和双路共用均未验证。</p><p>近红外默认关闭。深度单位、无效码、彩深配准、时间戳来源及真实帧率以 SDK 与样机为准。</p><div class="hint amb">演示的 SIM 编号、齿轮工件、数值和恢复过程均为模拟。页面不会访问 USB 或相机。</div></div>','<button class="solid" data-do="dismiss">关闭</button>')
+}
+
+// 取自本地画布 b17abd6。只保留 sensor 单输出、实例选择框、详情和按钮事件。
+function _esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function _fmtColorClass(fmt) {
+  if (fmt.startsWith('audio')) return 'fmt-audio';
+  if (fmt.startsWith('data/json') || fmt.startsWith('text')) return 'fmt-json';
+  if (fmt.startsWith('image') || fmt.startsWith('video')) return 'fmt-visual';
+  return 'fmt-default';
+}
+
+function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTopicIn, topicOut: savedTopicOut, topicOutFrom }) {
+  const el = document.createElement('div');
+  el.dataset.cardId = id;
+  el.style.left = x + 'px';
+  el.style.top  = y + 'px';
+
+  const mcp     = _allMcps.find(m => m.id === mcpId);
+  const tools   = mcp?.tools || [];
+  const toolObj = tools.find(t => (typeof t === 'string' ? t : t.name) === toolName);
+  const schema  = typeof toolObj === 'object' ? toolObj.inputSchema : null;
+  const toolType = (typeof toolObj === 'object' ? toolObj.type : '') || '';
+  const configSchema = typeof toolObj === 'object' ? toolObj.configSchema : null;
+  const hasInstanceFields = configSchema && Object.values(configSchema.properties || {}).some(d => d.scope === 'instance');
+
+  const toolTopicIn  = typeof toolObj === 'object' ? toolObj.topic_in  : null;
+  const toolTopicOut = typeof toolObj === 'object' ? toolObj.topic_out : null;
+  const isBundleMcp = (mcp?.tools || []).length > 1;
+  const savedOutHasReal = savedTopicOut?.some(t => t.topic);
+  const staticOutHasReal = toolTopicOut?.some(t => t.topic);
+  const savedInHasReal = savedTopicIn?.some(t => t.topic);
+  const staticInHasReal = toolTopicIn?.some(t => t.topic);
+  const topicIn  = (savedInHasReal  ? savedTopicIn  : null) || (staticInHasReal  ? toolTopicIn  : null) || (savedTopicIn?.length  ? savedTopicIn  : null) || (toolTopicIn?.length  ? toolTopicIn  : (toolType || isBundleMcp ? [] : mcp?.topic_in  || []));
+  const topicOut = topicOutFrom !== undefined ? (savedTopicOut || []) : (savedOutHasReal ? savedTopicOut : null) || (staticOutHasReal ? toolTopicOut : null) || (savedTopicOut?.length ? savedTopicOut : null) || (toolTopicOut?.length ? toolTopicOut : (toolType || isBundleMcp ? [] : mcp?.topic_out || []));
+  const effectiveType = toolType || (topicIn.length && topicOut.length ? 'processor' : topicOut.length ? 'sensor' : topicIn.length ? 'actuator' : '');
+
+  el.className = `canvas-card${effectiveType ? ' ' + effectiveType : ''}`;
+
+  const typeBadge = effectiveType ? `<span class="cap-type-badge ${_esc(effectiveType)}">${_esc(effectiveType)}</span>` : '';
+
+  const inPortsHtml = topicIn.map((t, i) => {
+    const fmt = t.format || '';
+    const colorCls = _fmtColorClass(fmt);
+    return `<div class="canvas-port in ${colorCls}" data-dir="in" data-format="${_esc(fmt)}" data-topic="${_esc(t.topic || '')}" data-idx="${i}"></div>`;
+  }).join('');
+
+  const outPortsHtml = topicOut.map((t, i) => {
+    const fmt = t.format || '';
+    const colorCls = _fmtColorClass(fmt);
+    const staticAttr = t.topic ? `data-static-topic="${_esc(t.topic)}"` : '';
+    return `<div class="canvas-port out ${colorCls}" data-dir="out" data-format="${_esc(fmt)}" data-topic="${_esc(t.topic || '')}" ${staticAttr} data-idx="${i}"></div>`;
+  }).join('');
+
+    const sensorProps = schema?.properties || {};
+    const sensorRequired = schema?.required || [];
+    const _SENSOR_SYS_ACTIONS = new Set(['start', 'stop', 'info', 'config']);
+    const sensorActionDef = sensorProps.action;
+
+    const _actionVals = def => def?.enum || (def?.oneOf?.map(o => o.const).filter(v => v != null)) || [];
+    const hasSensorActions = _actionVals(sensorActionDef).some(a => !_SENSOR_SYS_ACTIONS.has(a));
+    const _projectRunning=running;
+
+    const sensorInstanceCfgBtn = hasInstanceFields
+      ? `<button class="canvas-card-instance-cfg-btn" title="实例配置"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-1.42 3.42 2 2 0 0 1-1.42-.58l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-3.42-1.42 2 2 0 0 1 .58-1.42l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 1.42-3.42 2 2 0 0 1 1.42.58l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1.08 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 3.42 1.42 2 2 0 0 1-.58 1.42l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1.08z"/></svg></button>`
+      : '';
+
+    let sensorFieldsHtml = '';
+
+    el.innerHTML = `
+      <div class="canvas-card-body-wrap">
+        <div class="canvas-card-header">
+          <div class="canvas-card-info">
+            <div class="canvas-card-tool" title="${_esc(toolName)}">${typeBadge} ${_esc(toolName)}</div>
+            <div class="canvas-card-driver" title="${_esc(driverName)}">${_esc(driverName)}</div>
+          </div>
+          ${sensorInstanceCfgBtn}
+          <button class="tool-card-info-btn canvas-card-info-btn" title="详情"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button>
+          <button class="canvas-card-close" title="从画布移除">✕</button>
+        </div>
+        ${sensorFieldsHtml ? `<div class="canvas-card-body">${sensorFieldsHtml}</div>` : ''}
+        <div class="canvas-card-footer" style="padding:8px 10px">
+          ${hasSensorActions ? `<button class="canvas-exec-btn${_projectRunning ? '' : ' locked'}">▶ 执行</button>` : ''}
+          ${hasSensorActions ? '<hr class="canvas-footer-divider">' : ''}
+          <button class="canvas-view-btn">📡 查看数据流</button>
+        </div>
+      </div>
+      <div class="canvas-port-col left">${inPortsHtml}</div>
+      <div class="canvas-port-col right">${outPortsHtml}</div>
+    `;
+
+    el.querySelector('.canvas-card-close').addEventListener('click', (e) => {
+      e.stopPropagation();
+      _removeCard(id);
+    });
+
+    el.querySelector('.canvas-card-info-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const liveMcp = _allMcps.find(m => m.id === mcpId);
+      if (liveMcp) {
+        const liveTopicIn  = _collectInTopics(id, el);
+        const liveCard = _cards.find(c => c.id === id);
+        const liveTopicOut = (liveCard?.topicOut?.length ? liveCard.topicOut : null)
+          || [...el.querySelectorAll('.canvas-port.out')].map(p => ({ topic: p.dataset.topic, format: p.dataset.format }));
+        _fetchInfoAndShow(liveMcp, toolObj || toolName, { topicIn: liveTopicIn, topicOut: liveTopicOut, instanceId: id });
+      }
+    });
+
+    const sensorInstanceCfgBtnEl = el.querySelector('.canvas-card-instance-cfg-btn');
+    if (sensorInstanceCfgBtnEl) {
+      sensorInstanceCfgBtnEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+
+        const liveMcp2 = _allMcps.find(m => m.id === mcpId);
+        const liveToolObj2 = (liveMcp2?.tools || []).find(t => (typeof t === 'string' ? t : t.name) === toolName);
+        const liveConfigSchema = typeof liveToolObj2 === 'object' ? liveToolObj2.configSchema : null;
+        openInstanceConfigModal(mcpId, toolName, id, liveConfigSchema || configSchema,
+          typeof liveToolObj2 === 'object' ? liveToolObj2.description : undefined);
+      });
+    }
+
+    el.querySelector('.canvas-view-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      _openTopicDetailFor(el, mcpId, topicOut);
+    });
+
+return el;}
+function showToolDetail(mcp, tool, opts = {}) { _showDetail(mcp, tool, opts); }
+
+function _showDetail(mcp, tool, opts = {}) {
+  const title = document.getElementById('tool-detail-title');
+  const body = document.getElementById('tool-detail-body');
+
+  const toolName = typeof tool === 'string' ? tool : tool.name;
+  title.textContent = toolName;
+
+  const topicInData  = opts.topicIn  || (typeof tool === 'object' ? tool.topic_in  : null) || [];
+  const topicOutData = opts.topicOut || (typeof tool === 'object' ? tool.topic_out : null) || [];
+  const schema       = typeof tool === 'object' && tool.inputSchema ? JSON.stringify(tool.inputSchema, null, 2) : null;
+  const description  = typeof tool === 'object' ? tool.description : null;
+
+  const topicIn  = topicInData.map(t => `<li><code title="${_esc(t.topic || '?')}">${_esc(t.topic || '?')}</code> <span class="detail-fmt">${_esc(t.format || '')}</span></li>`).join('');
+  const topicOut = topicOutData.map(t => `<li><code title="${_esc(t.topic || '?')}">${_esc(t.topic || '?')}</code> <span class="detail-fmt">${_esc(t.format || '')}</span></li>`).join('');
+
+  body.innerHTML = `
+    ${description ? `<div class="detail-section"><div class="detail-label">描述</div><div class="detail-text">${_esc(description)}</div></div>` : ''}
+    <div class="detail-section">
+      <div class="detail-label">驱动</div>
+      <div class="detail-text">${_esc(mcp.server_name || mcp.name || mcp.id)}</div>
+    </div>
+    ${topicIn ? `<div class="detail-section"><div class="detail-label">输入 Topics</div><ul class="detail-topics">${topicIn}</ul></div>` : ''}
+    ${topicOut ? `<div class="detail-section"><div class="detail-label">输出 Topics</div><ul class="detail-topics">${topicOut}</ul></div>` : ''}
+    ${schema ? `<div class="detail-section"><div class="detail-label">Input Schema</div><pre class="detail-schema">${_esc(schema)}</pre></div>` : ''}
+  `;
+
+  _backdrop.classList.remove('hidden');
+}
+
+function _hideDetail() {
+  _backdrop.classList.add('hidden');
+}
+
+function _fieldHelp(def) {
+  if (!def.title || !def.description) return null;
+  const help = document.createElement('p');
+  help.className = 'tool-config-help';
+  help.textContent = def.description;
+  return help;
+}
+
+async function openInstanceConfigModal(mcpId, toolName, instanceId, configSchema, description) {
+  if (isProjectRunning()) {
+    alert('请停止智能控制后修改');
+    return;
+  }
+  const overlay = document.getElementById('tool-config-overlay');
+  const titleEl = document.getElementById('tool-config-title');
+  const bodyEl  = document.getElementById('tool-config-body');
+  const saveBtn = document.getElementById('tool-config-save');
+
+  titleEl.textContent = `Instance Config: ${toolName}`;
+  bodyEl.innerHTML = '';
+
+  if (description) {
+    const note = document.createElement('p');
+    note.className = 'tool-config-desc';
+    note.textContent = description;
+    bodyEl.appendChild(note);
+  }
+
+  const props = (configSchema && configSchema.properties) || {};
+  const required = (configSchema && configSchema.required) || [];
+  const configKey = `${mcpId}:${toolName}:${instanceId}`;
+  const savedValues = _toolConfigs[configKey] || {};
+
+const sharedHost=null,sharedSaved={};
+  let hasFields = false;
+  for (const [key, def] of Object.entries(props)) {
+    const isShared = def.scope !== 'instance';
+    if (isShared && (!sharedHost || isToolScope(def))) continue;
+
+    const vals = isShared ? sharedSaved : savedValues;
+    hasFields = true;
+
+    const label = document.createElement('label');
+    label.className = 'tool-config-label';
+
+    label.textContent = `${def.title || def.description || key}${required.includes(key) && !def['x-required-when'] ? ' *' : ''}`;
+
+    let input;
+    if (def.oneOf && Array.isArray(def.oneOf)) {
+      input = document.createElement('select');
+      input.className = 'tool-config-input';
+      input.dataset.key = key;
+      input.id = key==='device_path'?'device':'channel';label.htmlFor=input.id;
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = `-- Select --`;
+      input.appendChild(placeholder);
+      for (const item of def.oneOf) {
+        const option = document.createElement('option');
+        option.value = item.const ?? '';
+        option.textContent = item.title || String(item.const);
+        if (String(vals[key]) === String(item.const)) option.selected = true;
+        input.appendChild(option);
+      }
+      if (vals[key] != null) input.value = vals[key];
+    } else if (def.enum && Array.isArray(def.enum)) {
+      input = document.createElement('select');
+      input.className = 'tool-config-input';
+      input.dataset.key = key;
+      input.id = key==='device_path'?'device':'channel';label.htmlFor=input.id;
+      const effectiveValue = vals[key] ?? def.default ?? '';
+      if (!effectiveValue) {
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = `-- Select --`;
+        input.appendChild(placeholder);
+      }
+      for (const opt of def.enum) {
+        const option = document.createElement('option');
+        option.value = opt;
+        option.textContent = opt;
+        if (effectiveValue === opt) option.selected = true;
+        input.appendChild(option);
+      }
+      input.value = effectiveValue;
+
+}
+    const help = _fieldHelp(def);
+
+    const host = bodyEl;
+    host.appendChild(label);
+    host.appendChild(input);
+    if (help) host.appendChild(help);
+  }
+
+  const close = () => { overlay.classList.add('hidden'); };
+  const save = async () => {
+    if (!(await ensureEdit())) return;
+    const values = {};
+    for (const input of bodyEl.querySelectorAll('[data-key]')) {
+      if (!input.value.trim()) continue;
+
+values[input.dataset.key]=input.value.trim();
+    }
+    if (!saveLocal(instanceId, values))return;
+    _toolConfigs[configKey]=values;
+    close();
+  };
+
+  const newSaveBtn = saveBtn.cloneNode(true);
+  saveBtn.parentNode.replaceChild(newSaveBtn, saveBtn);
+  newSaveBtn.addEventListener('click', save);
+
+  const closeBtn = document.getElementById('tool-config-close');
+  if (closeBtn) {
+    const newCloseBtn = closeBtn.cloneNode(true);
+    closeBtn.parentNode.replaceChild(newCloseBtn, closeBtn);
+    newCloseBtn.addEventListener('click', close);
+  }
+  const cancelBtn = document.getElementById('tool-config-cancel');
+  if (cancelBtn) {
+    const newCancelBtn = cancelBtn.cloneNode(true);
+    cancelBtn.parentNode.replaceChild(newCancelBtn, cancelBtn);
+    newCancelBtn.addEventListener('click', close);
+  }
+
+  overlay.classList.remove('hidden');
+}
+
+function fps(c){
+ if(c.status!=='live'||c.history.length<2)return '—';
+ const ns=c.history;return ((ns.length-1)*1000/(ns.at(-1)-ns[0]||1)).toFixed(1)
+}
+// 页面内模拟驱动，仅替代画布的请求与持久化。无网络、硬件或控制接口。
+const viewerNative=$('#detail-panel'),stage=$('#work'),_backdrop=$('#tool-detail-backdrop');
+const _toolConfigs={},_cards=cards,isProjectRunning=()=>running,ensureEdit=async()=>!running;
+const projectName='Dobot CRA Joints, Joint Move and Teach',mcpId='dobot-cra-driver';
+const _allMcps=[{id:mcpId,name:projectName,tools:[]}];
+const toolFor=c=>({
+ name:'ext_camera',type:'sensor',multiInstance:true,
+ description:'海康机器人 MV-DB02SNU，每个实例输出一路图像。',
+ inputSchema:{type:'object',properties:{}},topic_in:[],topic_out:[{format:'image/jpeg'}],
+ configSchema:{type:'object',properties:{
+  device_path:{type:'string',scope:'instance',description:'海康相机（按序列号选择）',
+   oneOf:DEVICES.filter(sn=>!isOffline(sn)||sn===c.sn).map(sn=>({const:pathOf(sn),title:'Hikrobot MV-DB02SNU ('+sn+')'+(isOffline(sn)?' · 离线':'')}))},
+  channel:{type:'string',title:'channel',scope:'instance',enum:['rgb','depth'],default:'rgb',description:'rgb 彩色，depth 深度（毫米）。近红外待验证。'}
+ }}
+});
+const configKey=c=>mcpId+':ext_camera:'+c.id;
+function saveLocal(id,values){
+ const c=cards.find(x=>x.id===id);
+ if(!c||running||!Object.hasOwn(channels,values.channel))return false;
+ const sn=values.device_path?DEVICES.find(sn=>pathOf(sn)===values.device_path):c.sn;
+ if(sn===undefined||sn&&sn!==c.sn&&isOffline(sn))return false;
+ if(sn!==c.sn||values.channel!==c.ch)clearCounts(c);
+ c.sn=sn;c.ch=values.channel;example='';sync();return true
+}
+function populateTool(c){
+ const tool=toolFor(c);
+ if(!tool.configSchema.properties.device_path.oneOf.length)tool.configSchema.properties.device_path.oneOf.push({const:'',title:'无可用海康设备'});
+ _allMcps[0].tools=[tool];
+ _toolConfigs[configKey(c)]={device_path:pathOf(c.sn),channel:c.ch};
+ return tool
+}
+function _collectInTopics(){return []}
+function _fetchInfoAndShow(mcp,tool,opts){showToolDetail(mcp,tool,opts)}
+function _openTopicDetailFor(el){
+ const c=cards.find(x=>x.id===el.dataset.cardId);if(!c)return;
+ selection=c.key;visible=true;render();
+ if(matchMedia('(max-width:768px)').matches)viewerNative.scrollIntoView({block:'nearest'})
+}
+function _removeCard(id){
+ if(running){pop('请停止智能控制后修改');return}
+ const c=cards.find(x=>x.id===id);release(c);cards.splice(cards.indexOf(c),1);delete _toolConfigs[configKey(c)];
+ if(!chosen()){selection=cards[0]?.key||'';visible=false}
+ if(!cards.length)fault=null;
+ example='';sync()
+}
+function add(drop){
+ if(running){pop('请停止智能控制后修改');return}
+ if(cards.length===2){pop('此离线演示最多放置两个实例。');return}
+ const key=find('A')?'B':'A',c=newCard(key,'camera-'+key.toLowerCase());
+ cards.push(c);cards.sort((a,b)=>a.key.localeCompare(b.key));example='';
+ if(!chosen())selection=key;
+ if(drop&&cards.length===1)c.place=drop;
+ if(cards.length===2)cards.forEach(item=>delete item.place);
+ sync()
+}
+function guide(){
+ showBox('设计与验收','<div class="guide"><h3>按 RM75 的操作方式配置</h3><p>选“从零配置”进入已放置一张卡的停止状态。点卡头齿轮，选海康设备，channel 选 rgb 或 depth，点“保存”。首次未指定设备时，沿用 RM75 选择第一台可用相机的规则。已绑定的设备离线后只重连原序列号。</p><h3>查看一路图像</h3><p>点“开启智能控制”，再点卡片“查看数据流”。右侧显示该路话题和图像。点 ⓘ 查看描述、驱动、输出话题和输入定义。运行期间请先停止智能控制再改配置。</p><h3>同一相机，两张实例</h3><p>停止后再拖入一张 ext_camera，齿轮里选相同设备和另一路通道。也可直接载入“双实例”。分别点击两张卡的“查看数据流”切换右侧预览。</p><h3>仅用于验收</h3><p>下方可模拟断线、恢复和单路启停。停止 A 时观察 B 的帧数。预设会重置当前模拟配置，模式冲突会载入双实例。演示最多两张卡。</p><div class="hint">所有按钮只改变本页模拟状态。没有网络请求、机械臂操作或真实采集。ARM64 SDK 和实机取流待确认。</div></div>','<button class="solid" data-do="dismiss">知道了</button>')
+}
+function placeCards(){
+
+ const width=stage.clientWidth,height=stage.clientHeight;
+ cards.forEach((c,i)=>{
+  const el=c.el;
+  if(!el)return;
+  const W=el.offsetWidth,H=el.offsetHeight;
+  const originX=Math.round((width-W)/2);
+  const originY=Math.round((height-H)/2+23+(cards.length===2?(i-.5)*Math.min(166,height*.39):0));
+  const x=Math.min(width-W-13,Math.max(13,c.place?.x??originX)),y=Math.min(height-H-9,Math.max(cards.length===2?89:66,c.place?.y??originY));
+  el.style.left=x+'px';el.style.top=y+'px';
+  const tag=el.previousElementSibling;
+  tag.style.left=x+'px';tag.style.top=(y-26)+'px';
+  tag.hidden=cards.length===1
+ })
+}
+function dragCard(c){
+ const el=c.el,head=el.querySelector('.canvas-card-header');
+ head.onpointerdown=e=>{
+  if(e.target.closest('button')||e.button!==0)return;
+  if(running){pop('请停止智能控制后修改');return}
+  head.setPointerCapture(e.pointerId);
+  const x=e.clientX-el.offsetLeft,y=e.clientY-el.offsetTop;
+  el.classList.add('dragging');
+  head.onpointermove=ev=>{c.place={x:Math.round(ev.clientX-x),y:Math.round(ev.clientY-y)};placeCards()};
+  head.onlostpointercapture=()=>{head.onpointermove=null;el.classList.remove('dragging')}
+ }
+}
+function build(c){
+ const tool=populateTool(c);
+ c.topicOut=[{topic:topic(c),format:hints[c.ch]}];
+ const el=_buildCardEl({id:c.id,mcpId,toolName:tool.name,driverName:projectName,x:0,y:0,topicOut:c.topicOut});
+ c.el=el;el.dataset.id=c.key;
+ const tag=document.createElement('div');tag.className='badge'+(visible&&chosen()===c?' active':'');tag.innerHTML='<b>'+c.key+'</b>'+c.id;
+ $('#cards').append(tag,el);
+ for(const [cls,action] of [['.canvas-card-instance-cfg-btn','gear'],['.canvas-card-info-btn','info'],['.canvas-card-close','remove'],['.canvas-view-btn','view']]){
+  const b=el.querySelector(cls);b.dataset.do=action;b.dataset.key=c.key;b.setAttribute('aria-label',c.key+' '+(b.title||'查看数据流'))
+ }
+ el.addEventListener('click',()=>populateTool(c),true);
+ const port=el.querySelector('.canvas-port.out');port.title=hints[c.ch]+' · '+topic(c);
+ dragCard(c)
+}
+function statusRow(c){
+ const active=visible&&chosen()===c,device=c.sn||'未选择';
+ return '<div class="statusline '+(active?'active':'')+'" data-lane="'+c.key+'"><div class="row"><span class="letter">'+c.key+'</span><code class="slot-id">'+c.id+'</code></div>'+
+ '<span>'+device+' · '+channels[c.ch]+'</span>'+lamp(c.status)+
+ '<span class="mono" data-num="size"></span><span class="mono" data-num="rate"></span><span class="mono" data-num="count"></span><span class="mono stamp-time" data-num="last" title="最新帧的本机模拟发布时间"></span>'+
+ '<button class="lane" data-do="lane" data-key="'+c.key+'" '+(!running||!c.sn?'disabled':'')+'>'+icon(c.want?'stop':'play')+(c.want?'停止此路':'启动此路')+'</button></div>'
+}
+function render(){
+ const c=chosen(),runBtn=$('#canvas-project-toggle');
+ runBtn.classList.toggle('running',running);runBtn.textContent=runBtn.title=running?'停止智能控制':'开启智能控制';runBtn.disabled=!cards.length;
+ $('#fault').disabled=!cards.length;$('#fault').value=fault?.type||'';$('.fault').classList.toggle('on',!!fault);
+ $('#faultName').textContent=fault?label(fault.type):'异常模拟';
+ $$('.tabs button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.example===example?'true':'false'));
+ $('#session').innerHTML='设备会话 <b>'+sessions.size+'</b>　采集通道 <b>'+[...sessions.values()].reduce((n,m)=>n+m.size,0)+'</b>　订阅实例 <b>'+cards.filter(x=>x.route).length+'</b>';
+ $('#session').title='本示例累计打开设备 '+opened+' 次';
+ $('#metrics').innerHTML=cards.map(statusRow).join('');
+ $('#note').classList.toggle('error',!!fault);
+ $('#note').innerHTML=fault?'<span>'+problems[fault.type][1]+' <span id="probe"></span></span><button class="recover" data-do="retry">'+problems[fault.type][2]+'</button>':
+ !running?'仅离线模拟。点齿轮选择设备和通道，保存后开启智能控制。首次留空会选择第一台可用相机。':
+ '仅离线模拟。'+(cards.length===2?'点击任一卡的“查看数据流”切换预览。':'停止智能控制后可修改配置。')+(c?.ch==='depth'?'深度以毫米计，近处深红、远处橙黄，黑色无效。':'')+' 最新帧时间取本机发布时刻。';
+ $('#blank').hidden=!!cards.length;
+ viewerNative.classList.toggle('hidden',!(c&&visible));
+ $('#cards').innerHTML='';cards.forEach(build);placeCards();
+ if(c&&visible){
+  $('#detail-title').textContent=topic(c);$('#detail-subtitle').textContent='format: '+hints[c.ch];
+  const live=c.status==='live';
+  const cover=$('.cover');cover.hidden=live;frame.hidden=!live;$('#fps').hidden=!live;
+  if(!live){
+   output.clearRect(0,0,640,480);
+   cover.textContent=c.status==='empty'?'尚未启动，等待数据…':c.status==='idle'?'已停止，等待数据…':label(c.status)
+  }else if(c.route?.packet)showFrame(c.route.packet,c.ch)
+ }else output.clearRect(0,0,640,480);
+ refreshNumbers()
+}
+function refreshNumbers(){
+ for(const c of cards){
+  const el=$('[data-lane="'+c.key+'"]');if(!el)continue;
+  el.querySelector('[data-num=size]').textContent=c.count?'640 × 480':'—';
+  el.querySelector('[data-num=rate]').textContent=fps(c)+' fps';
+  el.querySelector('[data-num=count]').textContent=String(c.count)+' 帧';
+  el.querySelector('[data-num=last]').textContent=timeOf(c.last)
+ }
+ if(visible&&chosen())$('#fps').textContent=fps(chosen())+' fps';
+ if($('#probe')&&fault?.type==='unplug')$('#probe').textContent=fault.sn+' · 每 2 秒检查 · 已尝试 '+fault.probes+' 次'
+}
+$('#detail-body').innerHTML='<span class="stamp">模拟画面</span><span id="fps"></span><span class="cover"></span>';
+frame.id='frame';frame.setAttribute('aria-label','模拟彩色或深度图像');$('#detail-body').appendChild(frame);
+$('#detail-close').onclick=()=>{visible=false;render()};
+$('#tool-detail-close').onclick=_hideDetail;
+_backdrop.onclick=e=>{if(e.target===_backdrop)_hideDetail()};
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.example){loadDemo(b.dataset.example);return}
+ switch(b.dataset.do){
+  case 'guide':guide();break;case 'facts':facts();break;
+  case 'run':run(!running);break;case 'lane':toggleOne(find(b.dataset.key));break;
+  case 'add':add();break;case 'dismiss':modal.close();break;
+  case 'retry':retry();break
+ }
+});
+$('#fault').onchange=e=>simulate(e.target.value);
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!modal.open){_hideDetail();$('#tool-config-overlay').classList.add('hidden')}});
+$('#add').ondragstart=e=>{dragging=true;e.dataTransfer.setData('text/plain','ext_camera');stage.classList.add('drag-over')};
+$('#add').ondragend=()=>{dragging=false;stage.classList.remove('drag-over')};
+stage.ondragover=e=>{if(dragging)e.preventDefault()};
+stage.ondrop=e=>{if(dragging){e.preventDefault();dragging=false;stage.classList.remove('drag-over');const r=stage.getBoundingClientRect();add({x:e.clientX-r.left-110,y:e.clientY-r.top-24})}};
+new ResizeObserver(placeCards).observe(stage);window.addEventListener('resize',placeCards);
+async function zlib(buf,decode=false){
+ const pipe=decode?new DecompressionStream('deflate'):new CompressionStream('deflate');
+ return new Response(new Blob([buf]).stream().pipeThrough(pipe)).arrayBuffer()
+}
+async function makePacket(ch,t,sn){
+ if(ch==='depth'){
+  const packed=await zlib(sampleDepth(t,sn)),raw=await zlib(packed,true);
+  if(raw.byteLength!==614400)throw Error('深度帧长度不匹配');
+  return {packed,raw}
+ }
+ const context=scene(false,t,sn);
+ const blob=await new Promise(resolve=>context.canvas.toBlob(resolve,'image/jpeg',.91));
+ if(!blob||blob.type!=='image/jpeg')throw Error('JPEG 编码失败');
+ const image=await createImageBitmap(blob);
+ return {packed:await blob.arrayBuffer(),image}
+}
+function showFrame(packet,ch){if(ch==='depth')drawDepth(packet.raw);else output.drawImage(packet.image,0,0)}
+async function publish(source,now){
+ if(source.busy||![...source.readers].some(c=>now>=c.after))return;
+ source.busy=true;
+ try{
+  const packet=await makePacket(source.ch,now/1000,source.sn);
+  if(!source.live){packet.image?.close();return}
+  source.packet?.image?.close();source.packet=packet;
+  let changed=false;
+  for(const c of source.readers){
+   if(c.after>now||c.route!==source)continue;
+   c.count++;c.last=Date.now();c.history.push(performance.now());if(c.history.length>12)c.history.shift();
+   if(c.status!=='live'&&c.count>=2){c.status='live';changed=true}
+   if(c===chosen()&&visible&&c.status==='live')showFrame(packet,c.ch)
+  }
+  if(changed)render();else refreshNumbers()
+ }catch(e){
+  if(source.live){console.error(e);fault={type:'encode',sn:source.sn,ch:source.ch};sync()}
+ }finally{source.busy=false}
+}
+function tick(){
+ const now=performance.now();
+ if(fault?.type==='unplug'&&running&&Date.now()>=fault.next){fault.probes++;fault.next=Date.now()+2000;refreshNumbers()}
+ for(const group of sessions.values())for(const src of group.values())publish(src,now)
+}
+window.addEventListener('pagehide',()=>{for(const c of cards)release(c)});
+window.addEventListener('pageshow',e=>{if(e.persisted)sync()});
+loadDemo('rgb');
+setInterval(tick,125);
+</script>
+</body>
+</html>
