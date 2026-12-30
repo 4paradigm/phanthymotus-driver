@@ -1045,6 +1045,22 @@ class ArmPlugin(_KuavoPlugin):
         raise ValueError(f"unknown action: {action}")
 
 
+def _wait_gesture_frame(cancelled, sensors, due, stamp, sampled_at, sample_budget):
+    if cancelled.wait(max(0., due - time.monotonic())):
+        return False
+    # A callback can arrive just after the timer fires. Give it only the
+    # remaining part of the existing bounded frame, outside the motion lock.
+    if sampled_at is not None:
+        sensors.wait_for_joint_update(stamp, sampled_at + sample_budget - time.monotonic())
+    return not cancelled.is_set()
+
+
+def _gesture_frame_origin(sampled_at, finished, period):
+    # A slow send must not leave the next publish only a fraction of a
+    # millisecond away. Keep ordinary serialization inside the period.
+    return finished if finished - sampled_at >= period / 2 else sampled_at
+
+
 class _AcceptedArmGesture(str):
     response_mark = 'kuavo_arm_gesture'
 
@@ -1057,6 +1073,9 @@ class ArmGesturePlugin(_KuavoPlugin):
     # Allow half a tick of scheduler jitter in the trajectory clock. Longer
     # stalls stretch the motion instead of advancing through the missed time.
     MAX_ADVANCE_S = 1.5 * PERIOD
+    # At reduced speed allow one more tick for a slower feedback stream.
+    # Never advance more than MAX_ADVANCE_S of trajectory per sample.
+    MAX_SAMPLE_INTERVAL_S = MAX_ADVANCE_S + PERIOD
     SETTLE_PERIOD = PERIOD
     SETTLE_TIMEOUT = 5.
     RUN_TIMEOUT = 105.
@@ -1067,6 +1086,7 @@ class ArmGesturePlugin(_KuavoPlugin):
     TRACKING_LIMIT_RAD = .20
     LEAD_WAIT_TIMEOUT_S = 1.
     MIN_PROGRESS_SCALE = .05  # Treat a near-stalled trajectory as a bounded wait.
+    RECOVERY_STEP = 1. / 6  # At least six frames from hold to full phase rate.
     MOTIONS = arm_gestures.ACTIONS
     LABELS = ('Salute', 'Welcome', 'Raise arm', 'Shake hands', 'High five', 'Arms out (hold)', 'Reset')
 
@@ -1306,7 +1326,9 @@ class ArmGesturePlugin(_KuavoPlugin):
         capture_ns = None
         waiting_since = None
         velocity_active = False
+        sample_budget = self.MAX_ADVANCE_S
         feedback_wait_frames = 0
+        repeated_samples = 0
         rate_limited_frames = 0
         max_send_ms = 0.
         try:
@@ -1317,14 +1339,19 @@ class ArmGesturePlugin(_KuavoPlugin):
                 command = list(plan['start_positions_rad'])
                 if max(abs(a-b) for a, b in zip(measured, command)) > self.CONVERGENCE_RAD:
                     raise RuntimeError('arm gesture starting posture changed before first frame')
-            for point in plan['waypoints']:
+            points = plan['waypoints']
+            origins = [command] + [p['positions_rad'] for p in points[:-1]]
+            durations = [self._frame_count(a, p['positions_rad'], plan['speed']) * self.PERIOD
+                         for a, p in zip(origins, points)]
+            turns = arm_gestures.turnaround_accelerations(points, durations)
+            previous_scale = 1.
+            for point, duration, turn in zip(points, durations, turns):
                 target = point['positions_rad']
-                duration = self._frame_count(command, target, plan['speed']) * self.PERIOD
                 origin = list(command)
                 elapsed = 0.
                 while elapsed < duration:
-                    delay = max(0., next_frame_at - time.monotonic())
-                    if cancelled.wait(delay):
+                    if not _wait_gesture_frame(cancelled, self.bundle.sensors, next_frame_at,
+                                               capture_ns, sampled_at, sample_budget):
                         return
                     with self.tracker.lock:
                         if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
@@ -1340,24 +1367,25 @@ class ArmGesturePlugin(_KuavoPlugin):
                             raise TimeoutError('arm gesture time budget exceeded')
                         # Sample by elapsed time, excluding the previous
                         # waypoint's settle/hold from both motion and metrics.
-                        first = elapsed == 0.
-                        clock_scale = 1. if first else min(1., self.MAX_ADVANCE_S / (now - sampled_at))
-                        advance = self.PERIOD if first else min(now - sampled_at, self.MAX_ADVANCE_S)
-                        # Approach the lead budget continuously so a lagging
-                        # actuator need not alternate between full speed/stop.
-                        rate_scale = min(1., max(0., (self.MAX_COMMAND_LEAD_RAD - error) / self.CONVERGENCE_RAD))
-                        advance *= rate_scale
-                        candidate_elapsed = min(duration, elapsed + advance)
+                        dt = self.PERIOD if elapsed == 0. or waiting_since is not None else now - sampled_at
+                        # Slow down immediately. On recovery, use the same
+                        # limited phase rate for both position and velocity.
+                        lead_scale = max(0., (self.MAX_COMMAND_LEAD_RAD - error) / self.CONVERGENCE_RAD)
+                        clock_scale = min(1., self.MAX_ADVANCE_S / dt)
+                        rate_scale = min(clock_scale * min(1., lead_scale), previous_scale + self.RECOVERY_STEP)
+                        candidate_elapsed = min(duration, elapsed + dt * rate_scale)
                         if math.isclose(candidate_elapsed, duration):
                             candidate_elapsed = duration
                             candidate = list(target)
                         else:
-                            ratio = arm_gestures.motion_ratio(candidate_elapsed/duration)
+                            ratio = arm_gestures.motion_ratio(candidate_elapsed/duration, *turn)
                             candidate = [a+(b-a)*ratio for a, b in zip(origin, target)]
                         lead = max(abs(a-b) for a, b in zip(sample['q'][4:18], candidate))
-                        if ((capture_ns is not None and sample['capture_ns'] <= capture_ns)
-                                or lead > self.MAX_COMMAND_LEAD_RAD or rate_scale < self.MIN_PROGRESS_SCALE):
+                        repeated = capture_ns is not None and sample['capture_ns'] <= capture_ns
+                        if repeated or lead > self.MAX_COMMAND_LEAD_RAD or lead_scale < self.MIN_PROGRESS_SCALE:
                             feedback_wait_frames += 1
+                            repeated_samples += int(repeated)
+                            previous_scale = 0.
                             if waiting_since is None:
                                 waiting_since = now
                             if now - waiting_since > self.LEAD_WAIT_TIMEOUT_S:
@@ -1377,25 +1405,29 @@ class ArmGesturePlugin(_KuavoPlugin):
                             next_frame_at = max(now, time.monotonic()) + self.PERIOD
                             continue
                         waiting_since = None
+                        previous_scale = rate_scale
                         elapsed = candidate_elapsed
                         command = candidate
                         if rate_scale < 1.:
                             rate_limited_frames += 1
-                        velocity = [(b-a) * arm_gestures.motion_rate(elapsed / duration) / duration * rate_scale * clock_scale
-                                    for a, b in zip(origin, target)]
+                        rate = arm_gestures.motion_rate(elapsed / duration, *turn) * rate_scale / duration
+                        velocity = [(b-a) * rate for a, b in zip(origin, target)]
                         send_started = time.monotonic()
                         self._send(command, velocity)
-                        velocity_active = any(velocity)
                         completed_at = time.monotonic()
+                        peak_velocity = max(map(abs, velocity))
+                        velocity_active = peak_velocity > 0.
+                        # Limit the requested wait so velocity * interval
+                        # cannot exceed one bounded step. At peak speed the
+                        # deadline stays at 25 ms; slow streams need not
+                        # alternate zero and nonzero velocity on every tick.
+                        sample_budget = self.MAX_SAMPLE_INTERVAL_S
+                        if velocity_active:
+                            sample_budget = min(sample_budget, self.MAX_ADVANCE_S * plan['speed'] / peak_velocity)
                         max_send_ms = max(max_send_ms, (completed_at - send_started) * 1000)
-                        sampled_at = now
+                        sampled_at = _gesture_frame_origin(now, completed_at, self.PERIOD)
                         capture_ns = sample['capture_ns']
-                        # Include checking/serialization in the normal period.
-                        # A transport overrun starts a new interval without a
-                        # burst of overdue commands.
-                        next_frame_at = now + self.PERIOD
-                        if completed_at >= next_frame_at:
-                            next_frame_at = completed_at + self.PERIOD
+                        next_frame_at = sampled_at + self.PERIOD
                         if sent is not None and not after_hold:
                             max_frame_gap = max(max_frame_gap, completed_at - sent)
                         sent = completed_at
@@ -1416,6 +1448,7 @@ class ArmGesturePlugin(_KuavoPlugin):
                           'completion_basis': 'measured_arm_display_and_final_targets',
                           'verified_waypoints': verified_waypoints, 'max_waypoint_error_rad': worst,
                           'frames_sent': frames_sent, 'max_frame_gap_ms': round(max_frame_gap * 1000, 2),
+                          'repeated_feedback_frames': repeated_samples,
                           'feedback_wait_frames': feedback_wait_frames, 'rate_limited_frames': rate_limited_frames,
                           'max_send_ms': round(max_send_ms, 3), 'velocity_feedforward': True,
                           'holding_target': plan['action'] == 'arms_out',
@@ -1429,6 +1462,7 @@ class ArmGesturePlugin(_KuavoPlugin):
                 reason = _safe_log(str(exc))
                 self._last_result = {'status': 'error', 'gesture': plan['action'], 'reason': reason,
                                      'frames_sent': frames_sent, 'feedback_wait_frames': feedback_wait_frames,
+                                     'repeated_feedback_frames': repeated_samples,
                                      'rate_limited_frames': rate_limited_frames,
                                      'max_frame_gap_ms': round(max_frame_gap * 1000, 2),
                                      'max_send_ms': round(max_send_ms, 3), 'velocity_feedforward': True}
@@ -1687,6 +1721,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                 status = {'state': 'executing' if active else 'ready',
                           'motion_enabled': self.state.motion_enabled,
                           'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
+                          'pitch_peak_speed_deg_s': gestures.PITCH_SPEED_DEG_S,
                           'head_owner': owner[1] if owner else None,
                           'gesture': self._gesture if active else None,
                           'last_result': self._last_result,
@@ -1768,6 +1803,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                 raise
         return {'state': 'executing', 'action_id': gestures.AcceptedGesture(aid), 'gesture': action,
                 'speed': 'fixed', 'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
+                'pitch_peak_speed_deg_s': gestures.PITCH_SPEED_DEG_S,
                 'control_preparation': preparation}
 
     def _checked_pose(self, generation):
@@ -1824,7 +1860,7 @@ class HeadGesturePlugin(_KuavoPlugin):
         next_frame_at = time.monotonic() + gestures.PERIOD
         after_hold = True
         metrics = {'frames_sent': 0, 'max_frame_gap_ms': 0., 'max_send_ms': 0.,
-                   'feedback_wait_frames': 0, 'rate_limited_frames': 0}
+                   'feedback_wait_frames': 0, 'repeated_feedback_frames': 0, 'rate_limited_frames': 0}
         try:
             for index, (target, hold) in enumerate(points):
                 amplitude = max(gestures.distance(command, gestures.HOME),
@@ -1834,7 +1870,8 @@ class HeadGesturePlugin(_KuavoPlugin):
                 elapsed = 0.
                 waiting_since = None
                 while elapsed < duration:
-                    if cancelled.wait(max(0., next_frame_at - time.monotonic())):
+                    if not _wait_gesture_frame(cancelled, self.bundle.sensors, next_frame_at,
+                                               stamp, sampled_at, gestures.MAX_ADVANCE_S):
                         return
                     with self.tracker.lock:
                         if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
@@ -1844,17 +1881,19 @@ class HeadGesturePlugin(_KuavoPlugin):
                         error = gestures.tracking_error(measured, command)
                         if now > deadline:
                             raise TimeoutError('head gesture time budget exceeded')
-                        advance = gestures.PERIOD if elapsed == 0. else min(now - sampled_at, gestures.MAX_ADVANCE_S)
+                        advance = (gestures.PERIOD if elapsed == 0. or waiting_since is not None
+                                   else min(now - sampled_at, gestures.MAX_ADVANCE_S))
                         margin = gestures.MAX_COMMAND_LEAD_DEG - gestures.RESIDUAL_LIMIT_DEG
                         rate_scale = min(1., max(0., (gestures.MAX_COMMAND_LEAD_DEG - error) / margin))
-                        candidate_elapsed = min(duration, elapsed + advance * rate_scale)
+                        candidate_elapsed = gestures.paced_elapsed(elapsed, duration, advance, rate_scale)
                         if math.isclose(candidate_elapsed, duration):
                             candidate_elapsed = duration
                         frame = gestures.interpolate(origin, target, candidate_elapsed, duration)
                         lead = gestures.distance(measured, frame)
-                        if ((stamp is not None and current <= stamp)
-                                or lead > gestures.MAX_COMMAND_LEAD_DEG or rate_scale < .05):
+                        repeated = stamp is not None and current <= stamp
+                        if repeated or lead > gestures.MAX_COMMAND_LEAD_DEG or rate_scale < .05:
                             metrics['feedback_wait_frames'] += 1
+                            metrics['repeated_feedback_frames'] += int(repeated)
                             if waiting_since is None:
                                 waiting_since = now
                             if now - waiting_since > gestures.SETTLE_TIMEOUT:
@@ -1863,7 +1902,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                             next_frame_at = now + gestures.PERIOD
                             continue
                         waiting_since = None
-                        if rate_scale < 1.:
+                        if candidate_elapsed < min(duration, elapsed + advance):
                             metrics['rate_limited_frames'] += 1
                         send_started = time.monotonic()
                         self._send(frame)
@@ -1873,11 +1912,10 @@ class HeadGesturePlugin(_KuavoPlugin):
                         if sent_at is not None and not after_hold:
                             metrics['max_frame_gap_ms'] = max(metrics['max_frame_gap_ms'], (finished - sent_at) * 1000)
                         after_hold = False
-                        next_frame_at = now + gestures.PERIOD
-                        if finished >= next_frame_at:
-                            next_frame_at = finished + gestures.PERIOD
+                        sampled_at = _gesture_frame_origin(now, finished, gestures.PERIOD)
+                        next_frame_at = sampled_at + gestures.PERIOD
                         elapsed, command, stamp = candidate_elapsed, frame, current
-                        sampled_at, sent_at = now, finished
+                        sent_at = finished
                 # Every peak and return still needs measured arrival. A final
                 # home sample alone cannot confirm a head gesture.
                 final = index == len(points) - 1

@@ -37,6 +37,34 @@ class SensorTests(unittest.TestCase):
         self.assertEqual(self.ros.services, [])
         self.assertEqual(self.ros.published, [])
 
+    def test_frame_wait_wakes_only_on_a_new_valid_capture_and_is_bounded(self):
+        self.ros.raw()
+        previous = self.hub.joint_positions()[2]
+        stamp = {'secs': previous // 10**9, 'nsecs': previous % 10**9}
+        entered, done = threading.Event(), threading.Event()
+
+        def wait():
+            entered.set()
+            self.hub.wait_for_joint_update(previous, 1.)
+            done.set()
+
+        worker = threading.Thread(target=wait)
+        worker.start()
+        self.addCleanup(worker.join, 2.)
+        self.assertTrue(entered.wait(.5))
+        self.ros.raw(sensor_time=stamp)
+        self.assertFalse(done.wait(.02))
+        self.ros.raw()
+        self.assertTrue(done.wait(.5))
+        current = self.hub.joint_positions()[2]
+        self.assertGreater(current, previous)
+        with patch.object(self.hub._joint_updated, 'wait', return_value=False) as block:
+            self.hub.wait_for_joint_update(previous, .01)
+            self.hub.wait_for_joint_update(current, 0.)
+            block.assert_not_called()
+        self.hub.wait_for_joint_update(current, .001)
+        self.assertEqual(self.hub.joint_positions()[2], current)
+
     def vendor_arm_fixture(self):
         self.hub.close()
         self.ros.params['humanoid_description'] = (ROOT / 'resource' / 'kuavo5w_model.urdf').read_text()

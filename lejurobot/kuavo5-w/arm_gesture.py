@@ -20,14 +20,48 @@ JOINT_NAMES = tuple(ARM_NAMES['left']) + tuple(ARM_NAMES['right'])
 PEAK_INTERPOLATION_RATE = 15 / 8
 
 
-def motion_ratio(phase):
-    """Minimum-jerk interpolation with zero velocity/acceleration at each end."""
-    return phase ** 3 * (10 + phase * (-15 + 6 * phase))
+def turnaround_accelerations(waypoints, durations):
+    """Normalized (start acceleration, end deceleration) per incoming stroke."""
+    starts = [0.] * len(waypoints)
+    ends = [0.] * len(waypoints)
+    # Keep the approach, display poses and final return at rest. Only a
+    # reversal between two elbow swings can share a nonzero acceleration.
+    for i in range(1, len(waypoints) - 2):
+        previous, current, following = waypoints[i-1:i+2]
+        if current['hold_s'] or following['hold_s']:
+            continue
+        if not any(current['label'].startswith(prefix) and following['label'].startswith(prefix)
+                   for prefix in ('wave_', 'shake_')):
+            continue
+        positions = zip(previous['positions_rad'], current['positions_rad'], following['positions_rad'])
+        changes = {j: (b-a, c-b) for j, (a, b, c) in enumerate(positions) if a != b or b != c}
+        if changes.keys() - {3, 10} or len(set(changes.values())) != 1:
+            continue
+        incoming, outgoing = next(iter(changes.values()))
+        if incoming * outgoing >= 0:
+            continue
+        # The first swing is shorter. Match angular acceleration in rad/s²
+        # using the actual rounded durations, including for a single cycle.
+        in_scale = abs(incoming) / durations[i] ** 2
+        out_scale = abs(outgoing) / durations[i+1] ** 2
+        shared = 4. * min(in_scale, out_scale)
+        ends[i], starts[i+1] = shared / in_scale, shared / out_scale
+    return list(zip(starts, ends))
 
 
-def motion_rate(phase):
+def motion_ratio(phase, start_accel=0., end_decel=0.):
+    """Quintic interpolation with zero velocity at both endpoints."""
+    u, v = phase, 1 - phase
+    # The correction has zero value and slope at both boundaries. For
+    # coefficients in [0, 4] the rate stays in [0, 15/8] on the full stroke.
+    return u ** 3 * (10 + u * (-15 + 6 * u)) + .5 * u**2 * v**2 * (start_accel*v - end_decel*u)
+
+
+def motion_rate(phase, start_accel=0., end_decel=0.):
     """Derivative of motion_ratio with respect to normalized trajectory time."""
-    return 30 * phase ** 2 * (1 - phase) ** 2
+    u, v = phase, 1 - phase
+    return 30 * u**2 * v**2 + .5 * u * v * (start_accel*v*(2 - 5*u) - end_decel*u*(3 - 5*u))
+
 
 # Left-arm angles in the checked-in v63 geometry. Positive shoulder roll
 # abducts the left arm, negative shoulder pitch raises it forward, and negative

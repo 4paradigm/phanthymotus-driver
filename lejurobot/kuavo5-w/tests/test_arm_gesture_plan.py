@@ -20,18 +20,25 @@ from kuavo_teleop.model import BODY_NAMES, HEAD_NAMES, PreviewModel, quaternion_
 class ArmGesturePlanTests(unittest.TestCase):
     def test_interpolation_is_monotone_speed_bounded_and_has_smooth_ends(self):
         ratio = gestures.motion_ratio
+        self.assertEqual(gestures.PEAK_INTERPOLATION_RATE, 15/8)
         self.assertEqual((ratio(0.), ratio(.5), ratio(1.)), (0., .5, 1.))
         step = 1e-4
-        for i in range(10000):
-            a, b = ratio(i * step), ratio((i + 1) * step)
-            self.assertGreaterEqual(b - a, -1e-12)
-            self.assertLessEqual((b - a) / step, 15/8 + 1e-7)
-            self.assertLessEqual(gestures.motion_rate(i * step), 15/8)
-            self.assertAlmostEqual(gestures.motion_rate((i + .5) * step), (b - a) / step, places=6)
-        for boundary, sign in ((0., 1.), (1., -1.)):
-            a, b, c = [ratio(boundary + sign * step * i) for i in range(3)]
-            self.assertLess(abs((b - a) / step), 1e-6)
-            self.assertLess(abs((c - 2 * b + a) / step**2), .007)
+        # Position and rate are affine in the two coefficients, so their
+        # extrema at a given phase occur at the corners of the allowed range.
+        for pair in ((0., 0.), (4., 0.), (0., 4.), (4., 4.)):
+            with self.subTest(coefficients=pair):
+                self.assertEqual((ratio(0., *pair), ratio(1., *pair)), (0., 1.))
+                for i in range(10000):
+                    a, b = ratio(i * step, *pair), ratio((i + 1) * step, *pair)
+                    rate = gestures.motion_rate((i + .5) * step, *pair)
+                    self.assertGreaterEqual(b - a, -1e-12)
+                    self.assertGreaterEqual(rate, 0.)
+                    self.assertLessEqual(rate, gestures.PEAK_INTERPOLATION_RATE)
+                    self.assertAlmostEqual(rate, (b - a) / step, places=6)
+                for boundary, sign, accel in ((0., 1., pair[0]), (1., -1., -pair[1])):
+                    self.assertEqual(gestures.motion_rate(boundary, *pair), 0.)
+                    a, b, c = [ratio(boundary + sign * step * i, *pair) for i in range(3)]
+                    self.assertAlmostEqual((c - 2*b + a) / step**2, accel, delta=.007)
 
     def setUp(self):
         self.urdf = (DRIVER / 'resource/kuavo5w_model.urdf').read_text()
@@ -88,6 +95,48 @@ class ArmGesturePlanTests(unittest.TestCase):
                     self.assertEqual(point['hold_s'], expected, point['label'])
                 if action in ('welcome', 'shake_hands'):
                     self.assertEqual(sum(point['hold_s'] for point in points), .2)
+
+    def test_elbow_reversals_match_angular_acceleration_without_altering_targets_or_holds(self):
+        for action in ('welcome', 'shake_hands'):
+            for side, cycles in (('left', 1), ('right', 2), ('both', 5)):
+                with self.subTest(action=action, side=side, cycles=cycles):
+                    speed = .73
+                    points = self.run_plan(action, side=side, cycles=cycles, speed=speed)['waypoints']
+                    original = copy.deepcopy(points)
+                    poses = [self.snapshot['q'][4:18]] + [p['positions_rad'] for p in points]
+                    deltas = [[b-a for a, b in zip(p, q)] for p, q in zip(poses, poses[1:])]
+                    frames_per_rad = gestures.PEAK_INTERPOLATION_RATE / speed * 60
+                    durations = [math.ceil(max(map(abs, d)) * frames_per_rad) / 60 for d in deltas]
+                    profile = gestures.turnaround_accelerations(points, durations)
+                    self.assertEqual(points, original)
+                    self.assertEqual(len(profile), len(points))
+                    self.assertEqual(profile[0], (0., 0.))
+                    self.assertEqual(profile[-1], (0., 0.))
+                    self.assertEqual(profile[1][0], 0.)
+                    self.assertEqual(profile[-2][1], 0.)
+                    for i in range(1, 2 * cycles):
+                        end, start = profile[i][1], profile[i+1][0]
+                        self.assertTrue(0 < end <= 4 and 0 < start <= 4)
+                        for a, b in zip(deltas[i], deltas[i+1]):
+                            self.assertAlmostEqual(-a * end / durations[i]**2,
+                                                   b * start / durations[i+1]**2)
+
+    def test_turnarounds_skip_non_swing_labels_holds_and_non_reversing_motion(self):
+        original = self.run_plan('welcome', cycles=1)['waypoints']
+        for change in ('custom', 'different_gesture', 'hold', 'shoulder', 'same_direction'):
+            with self.subTest(change=change):
+                points = copy.deepcopy(original)
+                if change == 'custom':
+                    points[1]['label'] = 'custom'
+                elif change == 'different_gesture':
+                    points[2]['label'] = 'shake_1_2'
+                elif change == 'hold':
+                    points[1]['hold_s'] = .2
+                elif change == 'shoulder':
+                    points[1]['positions_rad'][7] += .1
+                else:
+                    points[2]['positions_rad'][10] = points[1]['positions_rad'][10] + .1
+                self.assertEqual(gestures.turnaround_accelerations(points, [1.] * 4), [(0., 0.)] * 4)
 
     def test_left_and_right_targets_have_mirrored_fk_positions_and_orientations(self):
         signs = (1., -1., 1.)
@@ -257,7 +306,8 @@ class ArmGesturePlanTests(unittest.TestCase):
         previous, duration = self.snapshot['q'][4:18], 0.
         for waypoint in result['waypoints']:
             target = waypoint['positions_rad']
-            duration += math.pi / 2 * max(abs(a-b) for a, b in zip(previous, target)) / result['speed']
+            distance = max(abs(a-b) for a, b in zip(previous, target))
+            duration += math.ceil(distance * gestures.PEAK_INTERPOLATION_RATE / result['speed'] * 60) / 60
             duration += waypoint['hold_s']
             previous = target
         self.assertLess(duration, 105.)

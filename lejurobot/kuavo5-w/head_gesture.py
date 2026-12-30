@@ -3,11 +3,19 @@ from __future__ import annotations
 
 import math
 
-# A single fixed speed. Smaller frames keep feedback pacing responsive.
-PEAK_SPEED_DEG_S = 24.
+# Fixed position profiles. Keep pitch below the new yaw rate, consistent
+# with the more restrictive pitch policy in head_servo. No velocity mode.
+PEAK_SPEED_DEG_S = 48.
+PITCH_SPEED_DEG_S = 40.
+# The old 24 deg/s cosine over the smallest (5 deg) gesture peaked at
+# 2 * 24**2 / 5 deg/s². Short corrections should not accelerate harder.
+MAX_ACCEL_DEG_S2 = 2 * 24.0**2 / 5
 MOTIONS = ('nod', 'shake', 'scan', 'reset')
-PERIOD = .02
-MAX_ADVANCE_S = 2 * PERIOD
+PERIOD = .01
+# Retain the 40 ms cap on wall time sampled from the profile. Limit actual
+# angular increments to two nominal ticks even when feedback runs at 25 Hz.
+MAX_ADVANCE_S = .04
+MAX_STEP_TIME_S = 2 * PERIOD
 HOME = (0., 0.)
 SETTLE_TIMEOUT = 2.5
 PEAK_STABLE_S = .2
@@ -22,12 +30,12 @@ RESIDUAL_LIMIT_DEG = 5.
 RELATIVE_ERROR_FRACTION = .4
 MAX_TRACKING_DEG = 8.
 # Pace the next command before the last command hits the tracking guard.
-# A 5 deg residual plus one 50 Hz step fits below this software
+# A 5 deg residual plus two 100 Hz steps fits below this software
 # threshold. Reserve the remaining 1.5 deg for changes between samples.
 MAX_COMMAND_LEAD_DEG = 6.5
 # Longest path: centre from 30 deg, then three +/-25 deg scans (330 deg total).
-# At 24 deg/s cosine easing takes under 22 s including frame rounding.
-# Holds (6 s) and 8 x 2.5 s settling bring that to under 70 s.
+# Nominal cosine easing takes under 12 s including frame rounding.
+# Holds (6 s) and 8 x 2.5 s settling bring that to under 38 s.
 # Feedback waits count against the same 105 s deadline, inside the 125 s ACP timeout.
 RUN_TIMEOUT = 105.
 ACTIONS = {
@@ -103,7 +111,12 @@ def tracking_error(measured, command):
 
 
 def segment_duration(start, target):
-    steps = max(1, math.ceil(distance(start, target) * math.pi / (2 * PEAK_SPEED_DEG_S * PERIOD)))
+    # Synchronize both axes. For the cosine profile peak speed is pi*d/2T
+    # and peak acceleration is pi²*d/2T².
+    yaw = abs(target[0] - start[0]) / PEAK_SPEED_DEG_S
+    pitch = abs(target[1] - start[1]) / PITCH_SPEED_DEG_S
+    ramp = math.sqrt(2 * distance(start, target) / MAX_ACCEL_DEG_S2)
+    steps = max(1, math.ceil(max(yaw, pitch, ramp) * math.pi / (2 * PERIOD)))
     return steps * PERIOD
 
 
@@ -112,6 +125,21 @@ def interpolate(start, target, elapsed, duration):
         return target
     ratio = .5 * (1. - math.cos(math.pi * elapsed / duration))
     return tuple(a + (b-a) * ratio for a, b in zip(start, target))
+
+
+def paced_elapsed(elapsed, duration, advance, scale):
+    """Limit angular speed near the lead guard, including on the slow cosine tails."""
+    proposed = min(duration, elapsed + advance)
+    if (scale >= 1. and advance <= MAX_STEP_TIME_S) or proposed == elapsed:
+        return proposed
+    # Reducing the phase clock by scale also slows an already slow tail.
+    # Instead cap the actual change in angle, then recover its cosine phase.
+    phase = math.pi * elapsed / duration
+    peak = math.pi / (2 * duration)
+    remaining_cos = math.cos(phase) - 2 * peak * min(advance, MAX_STEP_TIME_S) * scale
+    if remaining_cos <= math.cos(math.pi * proposed / duration):
+        return proposed
+    return duration * math.acos(remaining_cos) / math.pi
 
 
 def segment(start, target):

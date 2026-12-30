@@ -26,7 +26,8 @@ class HeadGestureTests(unittest.TestCase):
         reply = self.call('head_gesture', action, confirm=True, **params)
         self.assertEqual(reply['state'], 'executing', reply)
         self.assertEqual(marked_strings(reply), [reply['action_id']])
-        self.assertEqual((reply['speed'], reply['peak_speed_deg_s']), ('fixed', 24.))
+        self.assertEqual((reply['speed'], reply['peak_speed_deg_s'], reply['pitch_peak_speed_deg_s']),
+                         ('fixed', 48., 40.))
         self.bundle.action_response_sent(reply['action_id'])
         return reply['action_id']
 
@@ -131,7 +132,7 @@ class HeadGestureTests(unittest.TestCase):
         self.assertTrue(all(a[1] <= b[1] for a, b in zip(positions[:at_peak], positions[1:at_peak+1])))
         self.assertTrue(all(a[1] >= b[1] for a, b in zip(positions[at_peak:], positions[at_peak+1:])))
         for a, b in zip([gestures.HOME, *positions], positions):
-            self.assertLessEqual(gestures.distance(a, b), 24 * gestures.MAX_ADVANCE_S + 1e-9)
+            self.assertLessEqual(gestures.distance(a, b), .8 + 1e-9)
         intervals = [b[0] - a[0] for a, b in zip(sent, sent[1:])]
         self.assertGreaterEqual(min(intervals), gestures.PERIOD - .002)
         self.assertGreater(self.callbacks[0][3]['rate_limited_frames'], 0)
@@ -364,7 +365,7 @@ class HeadGestureTests(unittest.TestCase):
         for a, b in zip(sent, sent[1:]):
             self.assertGreaterEqual(b-a + 1e-9, gestures.PERIOD)
         for a, b in zip(poses, poses[1:]):
-            self.assertLessEqual(gestures.distance(a, b), 24 * gestures.MAX_ADVANCE_S + 1e-9)
+            self.assertLessEqual(gestures.distance(a, b), .8 + 1e-9)
 
     def test_failed_hold_cannot_resume_when_feedback_recovers_before_global_pause(self):
         entered, release = threading.Event(), threading.Event()
@@ -444,7 +445,8 @@ class HeadGestureTests(unittest.TestCase):
         self.assertNotIn('stop', schema['x-action-params'])
         self.assertEqual([item['title'] for item in fields['action']['oneOf']],
                          ['Start', 'Info', 'Nod', 'Shake head', 'Scan', 'Reset', 'Stop'])
-        self.assertEqual(gestures.PEAK_SPEED_DEG_S, 24.)
+        info = self.call('head_gesture', 'info')
+        self.assertEqual((info['peak_speed_deg_s'], info['pitch_peak_speed_deg_s']), (48., 40.))
         self.assertIs(schema['x-is-dangerous'], True)
         self.assertIs(fields['confirm']['default'], False)
         for action, default in [('nod', 22), ('shake', 25), ('scan', 25)]:
@@ -636,7 +638,8 @@ class PlannerTests(unittest.TestCase):
                 elapsed = 0.
                 for target, hold in [(gestures.HOME, 0.)] + path:
                     for frame in gestures.segment(previous, target):
-                        self.assertLessEqual(gestures.distance(frame, previous), 24. * gestures.PERIOD + 1e-9)
+                        self.assertLessEqual(abs(frame[0] - previous[0]), 48. * gestures.PERIOD + 1e-9)
+                        self.assertLessEqual(abs(frame[1] - previous[1]), 40. * gestures.PERIOD + 1e-9)
                         self.assertLessEqual(gestures.distance(frame, previous), .48 + 1e-9)
                         self.assertLessEqual(abs(frame[0]), 30)
                         self.assertLessEqual(abs(frame[1]), 25)
@@ -652,4 +655,38 @@ class PlannerTests(unittest.TestCase):
         frames.extend(gestures.segment(peak, gestures.HOME))
         self.assertIn(peak, frames)
         self.assertEqual(frames[-1], gestures.HOME)
-        self.assertLess(len(frames) * gestures.PERIOD, 3.3)
+        self.assertLess(len(frames) * gestures.PERIOD, 2.)
+
+    def test_faster_axis_profiles_keep_small_corrections_acceleration_bounded(self):
+        for goal in ((25., 0.), (0., 22.), (5., 0.), (0., .25), (-30., 25.)):
+            with self.subTest(goal=goal):
+                duration = gestures.segment_duration(gestures.HOME, goal)
+                self.assertLessEqual(max(map(abs, goal)) * math.pi**2 / (2 * duration**2), 230.4 + 1e-9)
+        self.assertAlmostEqual(gestures.segment_duration(gestures.HOME, (25., 0.)), .82)
+        self.assertAlmostEqual(gestures.segment_duration(gestures.HOME, (0., 22.)), .87)
+
+    def test_pacing_caps_angular_change_without_slowing_an_already_slow_tail(self):
+        duration = gestures.segment_duration(gestures.HOME, (25., 0.))
+        for phase in (0., .25, .5, .9, .99):
+            elapsed = phase * duration
+            t = gestures.paced_elapsed(elapsed, duration, .02, .25)
+            self.assertGreater(t, elapsed)
+            self.assertLessEqual(t, min(duration, elapsed + .02))
+            delta = math.cos(math.pi * elapsed / duration) - math.cos(math.pi * t / duration)
+            self.assertLessEqual(delta * 25 / 2, 48 * .02 * .25 + 1e-9)
+            if phase == .99:
+                self.assertEqual(t, duration)
+
+    def test_25_hz_feedback_keeps_small_steps_without_stretching_the_cosine_tails(self):
+        for peak, limit in (((0., 22.), .8), ((25., 0.), .96), ((-25., 0.), .96)):
+            with self.subTest(peak=peak):
+                duration = gestures.segment_duration(gestures.HOME, peak)
+                elapsed, previous = 0., gestures.HOME
+                for _ in range(35):
+                    elapsed = gestures.paced_elapsed(elapsed, duration, .04, 1.)
+                    pose = gestures.interpolate(gestures.HOME, peak, elapsed, duration)
+                    self.assertLessEqual(gestures.distance(previous, pose), limit + 1e-9)
+                    previous = pose
+                    if elapsed == duration:
+                        break
+                self.assertEqual(previous, peak)

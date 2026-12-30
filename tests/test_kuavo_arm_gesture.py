@@ -331,20 +331,120 @@ class ArmGestureTests(unittest.TestCase):
 
         result = self.call('info')['last_result']
         self.assertEqual(result['status'], 'completed')
-        self.assertEqual(len(times), 12)  # Four cosine samples per segment.
+        # One extra sample to ease back to speed after the scheduler stall.
+        self.assertEqual(len(times), 13)
         self.assertEqual(result['max_frame_gap_ms'], 66.67)
         self.assertEqual(result['verified_waypoints'], ['display', 'final'])
-        # Discard excess delay, then advance by actual elapsed time. Never
-        # carry the lost time forward into a later frame.
+        # The second frame advances by at most 25 ms. Recover by at most
+        # 1/6 of nominal rate on the third. No catch-up after the slow send.
         self.assertAlmostEqual(poses[2][-1], .01 * .72479248046875)
-        self.assertAlmostEqual(poses[3][-1], .01 * .9954747392)
+        recovered = .025 / (1/60 + .05) + 1/6
+        phase = (1/60 + .025 + (1/60 + .003) * recovered) / (4/60)
+        self.assertAlmostEqual(poses[3][-1], .01 * fixtures.driver.arm_gestures.motion_ratio(phase))
+        self.assertEqual(poses[5], target)
+        self.assertAlmostEqual(poses[7][-1], .005)
         for i, (a, b) in enumerate(zip(times, times[1:])):
-            if i == 7:
+            if i == 8:
                 self.assertGreaterEqual(b - a, .2)
             else:
                 self.assertAlmostEqual(b - a, 1/60 + {0: .05, 1: .003, 4: .03}.get(i, 0.))
         for a, b in zip(poses, poses[1:]):
             self.assertLessEqual(abs(a[-1] - b[-1]), .0075)
+
+    def test_slower_feedback_does_not_chop_a_60_hz_trajectory_into_stops(self):
+        for hz in (25, 30, 35, 40, 45, 50, 60):
+            with self.subTest(hz=hz):
+                self.check_feedback_cadence(hz)
+
+    def check_feedback_cadence(self, hz):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        tracker = self.bundle.tracker
+        aid, cancelled = tracker.begin('arms', 'arm_gesture', notify=False)
+        self.addCleanup(tracker.cancel, 'arms', 'cleanup')
+        now = 0.
+        frames = []
+        target = START[:-1] + [.16]
+        plan = {'runtime_urdf_sha256': 'fixture', 'action': 'reset', 'speed': .3,
+                'start_positions_rad': START, 'waypoints': [
+                    {'label': 'reset', 'positions_rad': target, 'hold_s': .2}]}
+
+        def wait(delay):
+            nonlocal now
+            now += delay
+            return cancelled.is_set()
+
+        def wait_sensor(stamp, timeout):
+            budget = timeout + plugin.PERIOD
+            self.assertLessEqual(budget, plugin.MAX_SAMPLE_INTERVAL_S + 1e-9)
+            self.assertLessEqual(max(map(abs, frames[-1][1])) * budget, .3 * .025 + 1e-9)
+            wait(max(0., min(timeout, (stamp + 1) / hz - now)))
+
+        def feedback(*_):
+            pose = frames[-1][0] if frames else START
+            tick = int(now * hz + 1e-9)
+            return {'q': [0.] * 4 + pose + [0., 0.], 'captured_at': tick / hz, 'capture_ns': tick}
+
+        def send(pose, velocity=None):
+            frames.append((pose, velocity, now))
+
+        with patch.object(fixtures.driver, 'time') as clock, patch.object(cancelled, 'wait', wait), \
+                patch.object(self.bundle.sensors, 'wait_for_joint_update', wait_sensor), \
+                patch.object(plugin, '_checked', feedback), patch.object(plugin, '_send', send), \
+                patch.object(plugin, '_settle', return_value=0.):
+            clock.monotonic.side_effect = lambda: now
+            plugin._run(aid, cancelled, self.ros.connection[1], 0., plan)
+        result = self.call('info')['last_result']
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['feedback_wait_frames'], 0)
+        self.assertTrue(all(v and v[-1] > 0. for _, v, _ in frames[:-1]))
+        self.assertEqual(frames[-1][:2], (target, [0.] * 14))
+        self.assertAlmostEqual(frames[-1][2], max(1., 40 / hz), delta=1/hz)
+        for (a, _, _), (b, _, _) in zip(frames, frames[1:]):
+            self.assertLessEqual(b[-1]-a[-1], .3 * .025 + 1e-9)
+
+    def test_single_duplicate_in_mid_motion_holds_and_resumes_without_a_phase_jump(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        tracker = self.bundle.tracker
+        aid, cancelled = tracker.begin('arms', 'arm_gesture', notify=False)
+        self.addCleanup(tracker.cancel, 'arms', 'cleanup')
+        now = 0.
+        frames = []
+        target = START[:-1] + [.16]
+        plan = {'runtime_urdf_sha256': 'fixture', 'action': 'reset', 'speed': .3,
+                'start_positions_rad': START, 'waypoints': [
+                    {'label': 'reset', 'positions_rad': target, 'hold_s': .2}]}
+
+        def wait(delay):
+            nonlocal now
+            now += delay
+            return cancelled.is_set()
+
+        def feedback(*_):
+            # Last accepted capture is repeated just as joint speed peaks.
+            stamp = len(frames) if len(frames) == 30 else len(frames) + 1
+            pose = frames[-1][0] if frames else START
+            return {'q': [0.] * 4 + pose + [0., 0.], 'captured_at': now, 'capture_ns': stamp}
+
+        def send(pose, velocity=None):
+            frames.append((pose, velocity))
+
+        with patch.object(fixtures.driver, 'time') as clock, patch.object(cancelled, 'wait', wait), \
+                patch.object(plugin, '_checked', feedback), patch.object(plugin, '_send', send), \
+                patch.object(plugin, '_settle', return_value=0.):
+            clock.monotonic.side_effect = lambda: now
+            plugin._run(aid, cancelled, self.ros.connection[1], 0., plan)
+        result = self.call('info')['last_result']
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['repeated_feedback_frames'], 1)
+        self.assertEqual(frames[30], (frames[29][0], None))
+        # One second nominal duration, six fresh samples to recover.
+        phase = .5
+        for i in range(1, 7):
+            phase += plugin.PERIOD * i / 6
+            position, velocity = frames[30 + i]
+            self.assertAlmostEqual(position[-1], .16 * fixtures.driver.arm_gestures.motion_ratio(phase))
+            self.assertAlmostEqual(velocity[-1], .16 * fixtures.driver.arm_gestures.motion_rate(phase) * i / 6)
+        self.assertEqual(frames[-1], (target, [0.] * 14))
 
     def test_normal_checking_and_sending_time_is_included_in_the_frame_period(self):
         plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
