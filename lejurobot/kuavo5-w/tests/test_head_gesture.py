@@ -26,7 +26,7 @@ class HeadGestureTests(unittest.TestCase):
         reply = self.call('head_gesture', action, **params)
         self.assertEqual(reply['state'], 'executing', reply)
         self.assertEqual(marked_strings(reply), [reply['action_id']])
-        self.assertEqual((reply['speed'], reply['peak_speed_deg_s']), ('medium', 12.))
+        self.assertEqual((reply['speed'], reply['peak_speed_deg_s']), ('medium', 18.))
         self.bundle.action_response_sent(reply['action_id'])
         return reply['action_id']
 
@@ -377,7 +377,7 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual(schema['x-hooks']['on_interrupt_all']['action'], 'stop_move')
         self.assertEqual(schema['x-completion']['actions'], ['nod', 'shake', 'scan', 'reset'])
         self.assertNotIn('speed', fields)
-        self.assertEqual(gestures.PEAK_SPEED_DEG_S, 12.)
+        self.assertEqual(gestures.PEAK_SPEED_DEG_S, 18.)
         for action, default in [('nod', 22), ('shake', 25), ('scan', 25)]:
             field = fields[action + '_amplitude_deg']
             self.assertEqual((field['minimum'], field['default'], field['maximum']), (5, default, 25))
@@ -524,7 +524,7 @@ class PlannerTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, field):
                         gestures.plan(action, {field: invalid})
 
-    def test_extreme_poses_obey_medium_speed_limit_and_fit_acp_budget(self):
+    def test_extreme_poses_obey_fixed_speed_and_small_steps_and_fit_acp_budget(self):
         for action in gestures.MOTIONS:
             with self.subTest(action=action):
                 path = gestures.plan(action, dict(cycles=3, nod_amplitude_deg=25,
@@ -533,7 +533,8 @@ class PlannerTests(unittest.TestCase):
                 elapsed = 0.
                 for target, hold in [(gestures.HOME, 0.)] + path:
                     for frame in gestures.segment(previous, target):
-                        self.assertLessEqual(gestures.distance(frame, previous), 12. * gestures.PERIOD + 1e-9)
+                        self.assertLessEqual(gestures.distance(frame, previous), 18. * gestures.PERIOD + 1e-9)
+                        self.assertLessEqual(gestures.distance(frame, previous), .36 + 1e-9)
                         self.assertLessEqual(abs(frame[0]), 30)
                         self.assertLessEqual(abs(frame[1]), 25)
                         elapsed += gestures.PERIOD
@@ -541,3 +542,11 @@ class PlannerTests(unittest.TestCase):
                     self.assertEqual(previous, target)
                     elapsed += hold + gestures.SETTLE_TIMEOUT
                 self.assertLess(elapsed, gestures.RUN_TIMEOUT)
+
+    def test_fixed_speed_shortens_a_full_nod_while_preserving_peak_and_return(self):
+        peak = (0., 25.)
+        frames = list(gestures.segment(gestures.HOME, peak))
+        frames.extend(gestures.segment(peak, gestures.HOME))
+        self.assertIn(peak, frames)
+        self.assertEqual(frames[-1], gestures.HOME)
+        self.assertLess(len(frames) * gestures.PERIOD, 4.5)

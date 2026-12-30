@@ -27,7 +27,6 @@ JOINT_NAMES = tuple(ARM_NAMES['left']) + tuple(ARM_NAMES['right'])
 # The welcome elbow sweeps the forearm laterally in the torso frame. Only it moves
 # during waving, keeping all shoulder and wrist angles fixed.
 _LEFT_DEG = {
-    'prepare': (0., 8., 0., -45., 0., 0., 0.),
     'salute': (-90., 90., 0., -138., 0., 0., 0.),
     'welcome': (-90., 90., 0., -93., 0., 0., 0.),
     'raise': (-120., 10., 0., -20., 0., 0., 0.),
@@ -180,22 +179,18 @@ def plan(action, args, *, snapshot, bounds):
     if action == 'reset':
         waypoint('reset', _left_pose('reset'), hold=.2)
     else:
-        waypoint('prepare', _left_pose('prepare'))
-        # Cyclic motions verify their endpoints without an artificial dwell.
-        # Display poses and final targets keep a short stable-arrival hold.
+        # Approach the gesture directly from the measured start.
+        # Cyclic extrema have no dwell; display poses and final targets settle.
         waypoint(action, _left_pose(action), hold=0. if action in ('welcome', 'shake_hands') else .2)
         if action == 'welcome':
             for cycle in range(cycles):
                 for index, elbow in enumerate((-78., -108.)):
                     waypoint(f'wave_{cycle+1}_{index+1}', _left_pose(action, elbow=elbow))
-            waypoint('wave_center', _left_pose(action))
         elif action == 'shake_hands':
             for cycle in range(cycles):
                 for index, elbow in enumerate((-48., -62.)):
                     waypoint(f'shake_{cycle+1}_{index+1}', _left_pose(action, elbow=elbow))
-            waypoint('handshake_center', _left_pose(action))
         if action != 'arms_out':
-            waypoint('recover', _left_pose('prepare'))
             waypoint('return', hold=.2, measured=True)
     return {'action': action, 'speed': speed, 'cycles': cycles, 'selected_sides': sides,
             'joint_names': list(JOINT_NAMES), 'waypoints': waypoints,

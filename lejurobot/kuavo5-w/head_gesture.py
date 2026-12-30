@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import math
 
-# The former medium tier is now the only gesture speed.
-PEAK_SPEED_DEG_S = 12.
+# A single fixed speed. Smaller frames keep feedback pacing responsive.
+PEAK_SPEED_DEG_S = 18.
 MOTIONS = ('nod', 'shake', 'scan', 'reset')
-PERIOD = .05
+PERIOD = .02
 HOME = (0., 0.)
 SETTLE_TIMEOUT = 2.5
 # Software policies, not measured hardware safety limits. Historical v63
@@ -20,11 +20,11 @@ RESIDUAL_LIMIT_DEG = 5.
 RELATIVE_ERROR_FRACTION = .4
 MAX_TRACKING_DEG = 8.
 # Pace the next command before the last command hits the tracking guard.
-# A 5 deg residual plus one 20 Hz step fits below this software
+# A 5 deg residual plus one 50 Hz step fits below this software
 # threshold. Reserve the remaining 1.5 deg for changes between samples.
 MAX_COMMAND_LEAD_DEG = 6.5
 # Longest path: centre from 30 deg, then three +/-25 deg scans (330 deg total).
-# At 12 deg/s cosine easing takes under 44 s including frame rounding.
+# At 18 deg/s cosine easing takes under 29 s including frame rounding.
 # Holds (6 s) and 8 x 2.5 s settling bring that to under 70 s.
 # Feedback waits count against the same 105 s deadline, inside the 125 s ACP timeout.
 RUN_TIMEOUT = 105.

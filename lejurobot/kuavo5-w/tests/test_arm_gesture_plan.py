@@ -115,8 +115,8 @@ class ArmGesturePlanTests(unittest.TestCase):
         for side, offset in (('left', 0), ('right', 7)):
             result = self.run_plan('welcome', side=side, cycles=3)
             waving = [p for p in result['waypoints'] if p['label'].startswith('wave_')]
-            self.assertEqual(len(waving), 7)  # Two endpoints per cycle, then centre.
-            fixed = result['waypoints'][1]['positions_rad'][offset:offset+7]
+            self.assertEqual(len(waving), 6)  # Two endpoints per cycle.
+            fixed = result['waypoints'][0]['positions_rad'][offset:offset+7]
             for point in waving:
                 q = point['positions_rad'][offset:offset+7]
                 for index in (0, 1, 2, 4, 5, 6):
@@ -161,7 +161,9 @@ class ArmGesturePlanTests(unittest.TestCase):
                 result = self.run_plan(action, side=side, salute_side=side)
                 self.assertEqual(result['selected_sides'], [side])
                 self.assertTrue(result['returns_to_start'])
-                self.assertEqual(result['waypoints'][0]['label'], 'prepare')
+                self.assertEqual(result['waypoints'][0]['label'], action)
+                self.assertFalse({'prepare', 'recover', 'wave_center', 'handshake_center'} &
+                                 {point['label'] for point in result['waypoints']})
                 self.assertEqual(result['waypoints'][-1]['label'], 'return')
                 self.assertEqual(result['waypoints'][-1]['positions_rad'], initial)
                 for point in result['waypoints']:
@@ -204,8 +206,8 @@ class ArmGesturePlanTests(unittest.TestCase):
         result = self.run_plan('welcome', side='left')
         runtime = PreviewModel(urdf=self.snapshot['urdf'])
         runtime.background_q = dict(zip(BODY_NAMES, self.snapshot['q'][:4]))
-        self.assertNotEqual(result['waypoints'][1]['eef_base']['left'],
-                            baseline['waypoints'][1]['eef_base']['left'])
+        self.assertNotEqual(result['waypoints'][0]['eef_base']['left'],
+                            baseline['waypoints'][0]['eef_base']['left'])
         for waypoint in result['waypoints']:
             expected = runtime.forward('left', waypoint['positions_rad'][:7])[0]
             self.assertEqual(waypoint['eef_base']['left'], expected)
@@ -236,7 +238,7 @@ class ArmGesturePlanTests(unittest.TestCase):
                                instance_id='card', _trace_id='trace', _tool_name='arm_gesture')
         self.assertEqual(result['speed'], .2)
         self.assertEqual(result['cycles'], 5)
-        self.assertEqual(len(result['waypoints']), 15)
+        self.assertEqual(len(result['waypoints']), 12)
         previous, duration = self.snapshot['q'][4:18], 0.
         for waypoint in result['waypoints']:
             target = waypoint['positions_rad']

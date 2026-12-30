@@ -107,7 +107,10 @@ class ArmGestureTests(unittest.TestCase):
 
         self.assertTrue(fixtures.wait_until(echo, timeout=timeout), self.call('info'))
         result = self.assert_terminal(aid, 'completed')
-        self.assertEqual(result['completion_basis'], 'measured_arm_waypoints')
+        self.assertEqual(result['completion_basis'], 'measured_arm_display_and_final_targets')
+        expected = [p['label'] for p in self.plan(action, speed=speed, **params)['waypoints']
+                    if p['hold_s']]
+        self.assertEqual(result['verified_waypoints'], expected)
         self.assertEqual(result['holding_target'], action == 'arms_out')
         self.assertEqual({topic for topic, _, _ in self.ros.published}, {ARM_TOPIC})
         self.assertFalse(self.ros.sent_services)
@@ -221,6 +224,17 @@ class ArmGestureTests(unittest.TestCase):
         self.assertLess(min(q[10] for q in targets), -1.5)
         self.assert_pose(targets[-1], start)
 
+    def test_salute_moves_directly_to_the_gesture_and_back_without_a_preparation_pose(self):
+        plan = self.plan('salute')
+        self.assertEqual([p['label'] for p in plan['waypoints']], ['salute', 'return'])
+        target = plan['waypoints'][0]['positions_rad']
+        targets = self.follow('salute', START, speed=.8)
+        self.assertIn(target, targets)
+        for command in targets:
+            ratio = (command[10] - START[10]) / (target[10] - START[10])
+            self.assertTrue(-1e-9 <= ratio <= 1 + 1e-9)
+            self.assert_pose(command, [a + (b - a) * ratio for a, b in zip(START, target)])
+
     def test_welcome_stream_moves_the_forearm_and_keeps_wrist_fixed(self):
         targets = self.follow('welcome', START, side='right', cycles=1, timeout=20)
         waving = [q for q in targets if abs(q[7]+math.pi/2) < 1e-9
@@ -268,9 +282,9 @@ class ArmGestureTests(unittest.TestCase):
         target = START[:-1] + [.01]
         plan = {'runtime_urdf_sha256': 'fixture', 'action': 'welcome', 'speed': .3,
                 'start_positions_rad': START, 'waypoints': [
-                    {'positions_rad': target, 'hold_s': 0.},
-                    {'positions_rad': START, 'hold_s': .2},
-                    {'positions_rad': target, 'hold_s': 0.}]}
+                    {'label': 'pass', 'positions_rad': target, 'hold_s': 0.},
+                    {'label': 'display', 'positions_rad': START, 'hold_s': .2},
+                    {'label': 'final', 'positions_rad': target, 'hold_s': 0.}]}
 
         def wait(delay):
             nonlocal now
@@ -301,6 +315,7 @@ class ArmGestureTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(len(times), 12)  # Four cosine samples per segment.
         self.assertEqual(result['max_frame_gap_ms'], 66.67)
+        self.assertEqual(result['verified_waypoints'], ['display', 'final'])
         # Discard excess delay, then advance by actual elapsed time. Never
         # carry the lost time forward into a later frame.
         self.assertAlmostEqual(poses[2][-1], .005 * (1-math.cos(math.pi * 2.5/4)))

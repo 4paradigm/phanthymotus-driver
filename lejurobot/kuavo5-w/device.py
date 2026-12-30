@@ -1137,12 +1137,12 @@ class ArmGesturePlugin(_KuavoPlugin):
                                  bounds=self.bundle.sensors.joint_bounds('arm'))
         previous = snapshot['q'][4:18]
         plan['start_positions_rad'] = list(previous)
-        # Estimate nominal interpolation + stable holds, with one settling
-        # allowance. Per-waypoint and overall deadlines still apply at runtime.
+        # Only display and final targets stop for measured convergence.
         budget = self.SETTLE_TIMEOUT
         for point in plan['waypoints']:
             budget += self._frame_count(previous, point['positions_rad'], plan['speed']) * self.PERIOD
-            budget += self.SETTLE_PERIOD + point['hold_s']
+            if point['hold_s'] or point is plan['waypoints'][-1]:
+                budget += self.SETTLE_PERIOD + point['hold_s']
             previous = point['positions_rad']
         if budget > self.RUN_TIMEOUT:
             raise ValueError('gesture path exceeds time budget; reduce cycles or use a nearer starting posture')
@@ -1285,6 +1285,8 @@ class ArmGesturePlugin(_KuavoPlugin):
         sent = None
         frames_sent = 0
         max_frame_gap = 0.
+        verified_waypoints = []
+        after_hold = True
         try:
             with self.tracker.lock:
                 if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
@@ -1329,19 +1331,24 @@ class ArmGesturePlugin(_KuavoPlugin):
                             command = [a+(b-a)*ratio for a, b in zip(origin, target)]
                         self._send(command)
                         completed_at = time.monotonic()
-                        if not first:
+                        if sent is not None and not after_hold:
                             max_frame_gap = max(max_frame_gap, completed_at - sent)
                         sent = completed_at
                         frames_sent += 1
-                error = self._settle(aid, cancelled, generation, model_sha, target, sent, point['hold_s'], issued)
-                if error is None:
-                    return
-                worst = max(worst, error)
+                        after_hold = False
+                if point['hold_s'] or point is plan['waypoints'][-1]:
+                    error = self._settle(aid, cancelled, generation, model_sha, target, sent, point['hold_s'], issued)
+                    if error is None:
+                        return
+                    worst = max(worst, error)
+                    verified_waypoints.append(point['label'])
+                    after_hold = True
             with self.tracker.lock:
                 if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
                     return
                 result = {'status': 'completed', 'gesture': plan['action'],
-                          'completion_basis': 'measured_arm_waypoints', 'max_waypoint_error_rad': worst,
+                          'completion_basis': 'measured_arm_display_and_final_targets',
+                          'verified_waypoints': verified_waypoints, 'max_waypoint_error_rad': worst,
                           'frames_sent': frames_sent, 'max_frame_gap_ms': round(max_frame_gap * 1000, 2),
                           'holding_target': plan['action'] == 'arms_out',
                           'hardware_validated': False, 'collision_checked': False}
