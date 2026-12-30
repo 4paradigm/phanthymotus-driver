@@ -5,6 +5,7 @@ import io
 import ipaddress
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -34,7 +35,8 @@ EXIT_ERRORS = {
 }
 PYAV_ROOT = Path("/opt/lynx-m20/pyav")
 PYAV_VERSION = "15.1.0"
-PYAV_WHEEL = f"av-{PYAV_VERSION}-cp310-cp310-manylinux_2_28_aarch64.whl"
+PYAV_ABI = "cp310"
+PYAV_LOCK = Path(__file__).with_name("requirements.arm64.lock")
 # HIKMICRO 1xx selects physical input 1 (101 main, 102 preview).
 # Keep the family check independent of the selected stream profile.
 CAMERA_INPUTS = {"inspection_camera": 1}
@@ -85,19 +87,38 @@ class DecoderCleanupError(VideoError):
         self.video = video
 
 
+def decoder_wheel() -> str:
+    """Check the interpreter used by both the image build and the preview worker."""
+    major, minor = sys.version_info[:2]
+    abi = f"cp{major}{minor}"
+    if abi != PYAV_ABI or EXTENSION_SUFFIXES[0] != f".cpython-{major}{minor}-aarch64-linux-gnu.so":
+        raise DecoderUnavailable("offline PyAV decoder ABI mismatch")
+    return f"av-{PYAV_VERSION}-{abi}-{abi}-manylinux_2_28_aarch64.whl"
+
+
+def decoder_digest() -> str:
+    """Read exactly one pinned pip requirement, allowing comments and continuations."""
+    lines = PYAV_LOCK.read_text(encoding="utf-8").splitlines()
+    text = "\n".join(line.partition("#")[0].rstrip() for line in lines).replace("\\\n", " ")
+    match = re.fullmatch(r"av[ \t]*==[ \t]*([0-9.]+)[ \t]+--hash=sha256:([0-9a-fA-F]{64})", text.strip())
+    if not match or match[1] != PYAV_VERSION:
+        raise DecoderUnavailable("invalid offline PyAV lock")
+    return match[2].lower()
+
+
 @lru_cache(maxsize=1)
 def _unpack_decoder(package: Path) -> tempfile.TemporaryDirectory:
     """Only the pinned wheel bytes may supply executable code, never a host directory."""
     if not package.is_file():
-        raise FileNotFoundError
+        raise DecoderUnavailable("offline PyAV wheel missing")
     with package.open("rb") as stream:
         data = stream.read(40 * 1024 * 1024)  # The pinned aarch64 wheel is 35.83 MiB.
-    lock = Path(__file__).with_name("requirements.arm64.lock").read_text("ascii").strip()
-    if lock != f"av=={PYAV_VERSION} --hash=sha256:{hashlib.sha256(data).hexdigest()}":
-        raise ValueError("offline wheel checksum mismatch")
+    if hashlib.sha256(data).hexdigest() != decoder_digest():
+        raise DecoderUnavailable("offline PyAV wheel checksum mismatch")
     # Extract the same bytes we checked, even if the host replaces the file meanwhile.
     with zipfile.ZipFile(io.BytesIO(data)) as wheel:
-        wheel.getinfo("av/_core" + EXTENSION_SUFFIXES[0])
+        if "av/_core" + EXTENSION_SUFFIXES[0] not in wheel.namelist():
+            raise DecoderUnavailable("offline PyAV decoder ABI mismatch")
         root = os.environ.get("M20_PYAV_TMP")
         if root:
             Path(root).mkdir(mode=0o700, exist_ok=True)
@@ -118,10 +139,10 @@ class Video:
         # Compose always mounts a directory, empty on robots without the optional wheel.
         try:
             if PYAV_ROOT.is_dir():
-                return _unpack_decoder(PYAV_ROOT / PYAV_WHEEL)
+                return _unpack_decoder(PYAV_ROOT / decoder_wheel())
             if util.find_spec("av") is not None:
                 return None  # Local development outside Compose.
-        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        except (OSError, ValueError, zipfile.BadZipFile):
             pass
         raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
 

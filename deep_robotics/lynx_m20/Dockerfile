@@ -1,4 +1,4 @@
-ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
+ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
 FROM ${ROS_BASE_IMAGE}
 ARG DEEP_ROBOTICS_MSG_REV=a0d1a29eec5c4db5a9107595bb51e3be8122b86c
 ARG DEEP_ROBOTICS_MSG_SHA256=1d268a76e80af8ea5aa3dc28de0c236de87bce55a5d397fdad1e23515f02a537
@@ -17,7 +17,9 @@ WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py domain_bridge.py m20_model.py battery.py battery_plugin.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
 COPY resource/ /work/deep_robotics/lynx_m20/resource/
-COPY hikvision_*.py requirements.arm64.lock /work/deep_robotics/lynx_m20/
+COPY hikvision_camera.py hikvision_client.py hikvision_config.py hikvision_video.py requirements.arm64.lock /work/deep_robotics/lynx_m20/
+# Check the target ABI and lock at build time without installing the optional wheel.
+RUN python3 -B -c 'from deep_robotics.lynx_m20 import hikvision_video as video; video.decoder_wheel(); video.decoder_digest()'
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716

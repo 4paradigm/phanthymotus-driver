@@ -1,7 +1,10 @@
 """Validate the RTSP channel and read mounted camera credentials."""
 
 import json
-from pathlib import Path, PurePosixPath
+import os
+from pathlib import PurePosixPath
+
+SECRET_DIR = PurePosixPath("/run/secrets/hikvision")
 
 
 def positive_id(v: int) -> int:
@@ -12,12 +15,14 @@ def positive_id(v: int) -> int:
 
 def credentials_from_config(cfg: dict) -> tuple[str, str]:
     """Read at most 8 KiB from the mounted camera secret."""
-    secret = PurePosixPath(
-        cfg.get("credential_file") or "/run/secrets/hikvision/m20_hikvision.json"
-    )
-    if not secret.is_absolute() or secret.parent != PurePosixPath("/run/secrets/hikvision"):
+    secret = PurePosixPath(cfg.get("credential_file") or SECRET_DIR / "m20_hikvision.json")
+    if secret.parent != SECRET_DIR or secret.name == "..":
         raise ValueError("mount credential file under /run/secrets/hikvision")
-    with Path(str(secret)).open("rb") as stream:
+
+    def open_secret(path, flags):
+        return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+
+    with open(secret, "rb", opener=open_secret) as stream:
         raw = stream.read(8193)
     if len(raw) > 8192:
         raise ValueError("invalid credential file")

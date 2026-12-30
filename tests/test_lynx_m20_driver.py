@@ -449,6 +449,17 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertIn("/work/deep_robotics/lynx_m20/", dockerfile)
         self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
+        self.assertRegex(dockerfile, r"ARG ROS_BASE_IMAGE=\S+/ros-base@sha256:[0-9a-f]{64}\n")
+        self.assertRegex(dockerfile, r"(?m)^RUN python3 .*decoder_wheel\(\).*decoder_digest\(\)")
+        sources = {
+            src for line in dockerfile.splitlines()
+            if line.startswith("COPY ") and line.endswith(" /work/deep_robotics/lynx_m20/")
+            for src in line.split()[1:-1]
+        }
+        self.assertLessEqual({
+            "hikvision_camera.py", "hikvision_client.py", "hikvision_config.py",
+            "hikvision_video.py", "requirements.arm64.lock",
+        }, sources)
 
     def test_no_stale_s10_identity_remains(self):
         old_model = "s" + "10"

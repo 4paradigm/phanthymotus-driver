@@ -113,6 +113,8 @@ M20 Pro 可选的 `inspection_camera` 从 HIKMICRO 可见光 RTSP 102 取流，�
 
 Standard 和 Pro 共用 ARM64 镜像。如果在构建时通过 `ARG` 从 COS 下载并安装 PyAV，所有设备都要随镜像接收解码库。因此仅在要预览的 Pro 上，由管理员在部署前一次性准备 PyAV。**从内置 PyAV 的预览版升级也需要这一步。** 不启用预览的设备无需准备任何相机文件。Driver 启动和重连都不会下载或安装依赖。
 
+云端构建按摘要固定 ROS 基础镜像，并检查 Python ABI、ARM64 扩展后缀和锁文件中的版本及哈希格式。即使通过构建参数覆盖基础镜像，不兼容时也会构建失败。升级 Python 时，需要同步更新 wheel、锁文件、部署目录和下方下载命令。
+
 在联网管理机上，从本目录用锁文件下载 CPython 3.10、Linux ARM64 的 PyAV 15.1.0 wheel。保留原包中的动态库和许可证。
 
 ```sh
@@ -128,7 +130,7 @@ python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
   set -eu
   umask 022
   wheel=av-15.1.0-cp310-cp310-manylinux_2_28_aarch64.whl
-  hash=$(sed -n 's/^av==15\.1\.0 --hash=sha256://p' requirements.arm64.lock)
+  hash=$(sed -nE 's/#.*//; s/.*--hash=sha256:([[:xdigit:]]{64})[[:space:]]*$/\1/p' requirements.arm64.lock)
   printf '%s  %s\n' "$hash" "$wheel" | sha256sum -c -
   dest=/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/pyav-15.1.0-cp310
   install -d -m 0755 "$dest"
@@ -138,7 +140,7 @@ python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
 
 通过正式流程部署，使 `pyav-15.1.0-cp310` 只读挂载到 `/opt/lynx-m20/pyav`。设备上需要约 35.83 MiB 存放原始 wheel，容器内另需约 104.46 MiB 的可执行临时空间。首次显式启动时，Driver 读取 wheel，按镜像内的锁文件校验 SHA-256，再将同一份已验证的字节解压到进程私有目录。整个过程在读取凭据前完成。仅解码子进程加载该副本，宿主机目录不加入 Python 搜索路径。
 
-同一 Driver 进程内重连、停止后再启动均复用私有副本，进程正常退出时清理。镜像通过 `M20_PYAV_TMP` 指定专用解码目录 `/work/.m20-pyav`。Standard 和 Pro 共用的 `CMD` 在每次容器启动时清理该目录，回收上次异常退出遗留的文件。换包须重新部署。升级版本或 Python ABI 时同步核对锁文件、版本目录和模块兼容性。回滚时恢复原镜像及其部署片段，保留原凭据及此前版本的依赖目录。
+同一 Driver 进程内重连、停止后再启动均复用私有副本，进程正常退出时清理。镜像通过 `M20_PYAV_TMP` 指定专用解码目录 `/work/.m20-pyav`。Standard 和 Pro 共用的 `CMD` 在每次容器启动时清理该目录，回收上次异常退出遗留的文件。换包须重新部署。回滚时恢复原镜像及其部署片段，保留原凭据及此前版本的依赖目录。
 
 ### 部署与授权
 
@@ -156,14 +158,16 @@ M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 
 相机凭据沿用宿主机专属目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，与[仓库中其他驱动的私有配置](../../lejurobot/kuavo5-w/deploy/service.yml)一样，独立于共享数据目录。升级时无需迁移凭据。仅在启用相机前由管理员准备该目录和文件。
 
-Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确认目录归 root 所有、权限为 0700。目录内的 `m20_hikvision.json` 包含 `username` 和 `password`，文件权限为 0600。目录只读挂载到 `/run/secrets/hikvision`。凭据不得写入 YAML、环境变量或 Git。
+Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确认目录归 root 所有、权限为 0700。目录内的 `m20_hikvision.json` 包含 `username` 和 `password`，文件权限为 0600。请直接放置凭据文件，驱动拒绝读取符号链接。目录只读挂载到 `/run/secrets/hikvision`。凭据不得写入 YAML、环境变量或 Git。
 
 ### 使用与排障
 
-- 提示 `offline PyAV decoder unavailable` 时，检查上述只读挂载和离线包。缺包时 `start` 在读取凭据前返回错误。动态库损坏导致解码子进程无法导入时，停止该次预览，不循环重试。按原锁文件重新准备完整目录，在维护窗口重新部署后再启动。
+- Compose 可以为未启用预览的设备创建空目录。出现 `offline PyAV wheel missing` 时，检查只读挂载和原包文件名。出现 `offline PyAV wheel checksum mismatch` 时，按本次发布的锁文件重新交付原包。两种情况都会在读取凭据前中止启动。
+- `offline PyAV decoder ABI mismatch` 或 `invalid offline PyAV lock` 表示解释器、扩展模块或镜像内锁文件不匹配。请维护者核对云端构建版本、锁文件和离线包，重新发布匹配的版本。重复安装同一份 wheel 无法修复镜像内的版本错误。
+- `offline PyAV decoder unavailable` 时，检查离线包读取权限、临时空间和动态库。解码子进程无法导入 PyAV 时会停止该次预览，不循环重试。
 - `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。启动被拒绝时，`info` 保留脱敏原因，直到停止或再次成功启动。`running` 表示预览任务仍在运行，重连时可同时查看 `error`。`ready` 表示最近 3 秒有有效帧提交到 Core 桥，且该话题没有已知发布故障，这个窗口相当于最低帧率 1 fps 下的三个出帧周期，用于提示画面过期。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
 - 重连时按提示检查相机认证或访问权限、通道、网络连接或视频编解码。无法识别原因时显示 `RTSP decoder exited`。修复后自动重试。
-- 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。正常加载解码器后，流中断或读取线程退出也会触发重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，收到有效帧后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话中桥接队列接受的帧数，不代表下游收到的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
+- 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。正常加载解码器后，流中断或读取线程退出也会触发重连。即使网络正常，子进程输出的单张 JPEG 帧边界或尺寸校验失败，也会关闭当前连接并重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，收到有效帧后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话中桥接队列接受的帧数，不代表下游收到的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
 - `preview publish failed` 表示消息组装或向 Core 桥提交失败。丢弃该帧，`ready` 变为 false，保留 RTSP 连接，下一帧发布成功后清除错误。桥接进程报告本话题 `publish_failed` 或 `worker_exited` 时，`ready` 同样为 false。`max_queue_age_s` 统计读取线程收到完整 JPEG 到工作线程开始发布之间的最长等待时间，不包含 Core 桥内部排队。
 - `config` 仅调整 `preview_width`、`preview_height` 和 `target_fps`。默认上限 704×576、25 fps。画面按比例缩小，不裁剪或放大。编码时宽高分别向下取偶数，最小为 2 像素。实际尺寸见 `info` 的 `preview_dimensions`。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
 - `stop` 取消尚未完成的启动，等待工作线程最多 2.5 秒。正常等待期间，`info` 返回 `state=stopping` 和 `ready=false`，停止完成后返回 `idle`。取帧轮询最多 0.2 秒，终止、强制退出、回收读取线程各 0.5 秒，余下 0.8 秒供调度和清理。停止超时或关闭失败时返回 `error` 并保留诊断。即使在启动中途遇到此类故障，也应查看 `info` 并再次停止，确认资源释放后再启动。

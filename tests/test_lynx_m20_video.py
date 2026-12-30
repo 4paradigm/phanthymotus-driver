@@ -1,9 +1,12 @@
+import hashlib
 import io
 import json
 import struct
 import subprocess
 import sys
 import time
+import zipfile
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -51,10 +54,62 @@ def test_invalid_start_never_reads_credentials_or_opens_stream(card, key, value)
     card.client.credentials.assert_not_called()
 
 
+def test_decoder_wheel_matches_robot_abi(monkeypatch):
+    monkeypatch.setattr(video, "sys", Mock(version_info=(3, 10)))
+    monkeypatch.setattr(video, "EXTENSION_SUFFIXES", [".cpython-310-aarch64-linux-gnu.so"])
+    assert video.decoder_wheel() == "av-15.1.0-cp310-cp310-manylinux_2_28_aarch64.whl"
+
+
+@pytest.mark.parametrize("minor,arch", [(10, "x86_64"), (12, "aarch64")])
+def test_decoder_rejects_incompatible_base_image(monkeypatch, minor, arch):
+    monkeypatch.setattr(video, "sys", Mock(version_info=(3, minor)))
+    monkeypatch.setattr(video, "EXTENSION_SUFFIXES", [f".cpython-3{minor}-{arch}-linux-gnu.so"])
+    with pytest.raises(video.DecoderUnavailable, match="ABI mismatch"):
+        video.decoder_wheel()
+
+
+def test_unpack_verified_decoder_and_reuse_private_copy(tmp_path, monkeypatch):
+    package = tmp_path / "test.whl"
+    core = "av/_core" + video.EXTENSION_SUFFIXES[0]
+    with zipfile.ZipFile(package, "w") as wheel:
+        wheel.writestr(core, b"synthetic")
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    lock = tmp_path / "requirements.arm64.lock"
+    monkeypatch.setattr(video, "PYAV_LOCK", lock)
+    monkeypatch.setenv("M20_PYAV_TMP", str(tmp_path / "cache"))
+    lock.write_text(f"av=={video.PYAV_VERSION} --hash=sha256:{digest}")
+    with patch.object(video, "EXTENSION_SUFFIXES", [".wrong-abi.so"]):
+        with pytest.raises(video.DecoderUnavailable, match="ABI mismatch"):
+            video._unpack_decoder(package)
+    lock.write_text(f"# ARM64\nav=={video.PYAV_VERSION} \\\n    --hash=sha256:{digest}  # pinned\n")
+    try:
+        with video._unpack_decoder(package) as directory:
+            assert (Path(directory) / core).read_bytes() == b"synthetic"
+            assert video._unpack_decoder(package).name == directory
+    finally:
+        video._unpack_decoder.cache_clear()
+
+
+@pytest.mark.parametrize("requirement", [
+    "other==15.1.0", "av==1.0", "av==1\nav==15.1.0", "av==15.1.0 --hash=sha256:bad",
+])
+def test_decoder_lock_rejects_unexpected_requirements(tmp_path, monkeypatch, requirement):
+    lock = tmp_path / "requirements.arm64.lock"
+    lock.write_text(f"{requirement} --hash=sha256:{'0' * 64}")
+    monkeypatch.setattr(video, "PYAV_LOCK", lock)
+    with pytest.raises(video.DecoderUnavailable, match="lock"):
+        video.decoder_digest()
+
+
 def test_invalid_decoder_rejects_start_before_credentials(card, tmp_path):
-    with patch.object(camera, "Video", video.Video), patch.object(video, "PYAV_ROOT", tmp_path):
-        (tmp_path / video.PYAV_WHEEL).write_bytes(b"invalid wheel")
-        assert card.dispatch("start", {})["error"] == "offline PyAV decoder unavailable"
+    with (
+        patch.object(camera, "Video", video.Video),
+        patch.object(video, "PYAV_ROOT", tmp_path),
+        patch.object(video, "decoder_wheel", return_value="test.whl"),
+    ):
+        assert card.dispatch("start", {})["error"] == "offline PyAV wheel missing"
+        (tmp_path / "test.whl").write_bytes(b"invalid wheel")
+        assert card.dispatch("start", {})["error"] == "offline PyAV wheel checksum mismatch"
     assert card.info()["state"] == "error" and card.worker is None
     card.client.credentials.assert_not_called()
 
