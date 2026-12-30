@@ -1,11 +1,12 @@
 """Release Q1 completion reporting after the MCP request has been served."""
+import logging
 from threading import Thread
 
 from common.snapshot_archive import acp_notify
 
 
-def _report_completion(receiver, action_id, tool_name, action):
-    # The motion worker owns the only writer after acceptance. EOF also reports
+def _report_completion(receiver, action_id, tool_name, action, on_terminal=None):
+    # The vendor worker owns the only writer after acceptance. EOF also reports
     # a reader-process exit to Core, which is waiting in a separate process.
     with receiver:
         try:
@@ -13,6 +14,13 @@ def _report_completion(receiver, action_id, tool_name, action):
         except (EOFError, OSError):
             result = {"state": "failed", "busy": False, "action": action,
                       "message": "Q1 运控进程在返回动作结果前退出"}
+        finally:
+            # Release local resources before waiting for Core to acknowledge ACP.
+            if on_terminal is not None:
+                try:
+                    on_terminal(action_id)
+                except Exception:
+                    logging.getLogger(__name__).exception("Q1 terminal cleanup failed for %s", action_id)
     status = {"completed": "completed", "stopped": "cancelled", "failed": "error"}[result["state"]]
     acp_notify(action_id, status, result, tool_name, verify_ack=True)
 
@@ -32,11 +40,12 @@ class PipeAction(str):
         value.completion = (receiver, action_id, tool_name, action)
         return value
 
-    def notify_completion(self):
+    def notify_completion(self, on_terminal=None):
+        args = (*self.completion, on_terminal)
         try:
-            Thread(target=_report_completion, args=self.completion, daemon=False).start()
+            Thread(target=_report_completion, args=args, daemon=False).start()
         except RuntimeError:
-            _report_completion(*self.completion)
+            _report_completion(*args)
 
 
 class LocoAction(PipeAction):

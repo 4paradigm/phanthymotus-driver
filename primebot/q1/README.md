@@ -1,7 +1,9 @@
 # PrimeBot Q1 Explorer Bundle
 
-Running the joints and expression cards from a separate Jetson, beside a stock Core, is
-documented in [JETSON.md](JETSON.md).
+See [JETSON.md](JETSON.md) for the standalone Jetson entry with `joints`,
+`expression` and `screen_media`.
+
+The bundle uses TCP 15748 for MCP. Reserve TCP 15848 for the camera relay.
 
 `battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
 canvas and open its data stream to see live battery readings. From driver startup the card
@@ -591,7 +593,7 @@ Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS lin
 | `speak` | `text` (1–360 characters), `interrupt` (default `false`) | firmware acceptance and an ACP action ID |
 | `interrupt` | `trace_id` from `speak` | requests a stop for that sentence |
 | `interrupt_all` | — | requests a stop for every pending sentence from this card |
-| `get_volume` / `set_volume` | `volume` 0–100 for set | firmware volume |
+| `get_volume` / `set_volume` | `volume` 0–100 for set | selected Pulse sink if configured, otherwise firmware volume |
 
 `interrupt: true` requests pre-emption of the current same-priority sentence.
 ACP waits for a trace-matched terminal event on `/interaction/tts_status`.
@@ -599,6 +601,155 @@ END reports completion. STOP reports cancellation when the card requested a
 stop or pre-emption, and completion otherwise. A stop by the vendor assistant
 can therefore be labelled completed on firmware that reports only STOP.
 ERROR, NOT_INQUE and a missing terminal event after 120 seconds report an error.
+
+For automatic screen effects, see [Conversation effects](#conversation-effects-opt-in).
+The optional `screen_media` card observes these DDS statuses independently.
+
+## Speaker
+
+Connect `remote_mic`, `remote_audio` or a TTS provider that publishes
+`audio/pcm-16k` to `speaker`. Q1's native `tts` plays directly through the
+firmware and has no PCM output. The speaker receives ROS 2
+`audio_msgs/msg/AudioChunk` messages and
+converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback.
+
+The card has no instance settings. Connect the source and run the canvas.
+The playback endpoint must be reachable at startup (see below).
+Only `get_volume` and `set_volume` are manual controls.
+
+- `start` subscribes to the canvas-provided `input_topic`. `stop` unsubscribes,
+  discards queued audio and closes the playback connection.
+- `get_volume` reads the output volume (the highest channel on Pulse).
+  `set_volume` takes an integer from 0 to 100 and checks the readback.
+  Pulse must report the requested percentage on every channel. As on `tts`,
+  success returns `state: ready`, `ret: 0` and `volume`. Device failures return
+  `ret: 1`, `error`, `message` and `execution_uncertain`.
+- `info` reports the input topic, playback mode, sample counts, dropped samples,
+  playback errors and the negotiated Pulse buffer duration.
+
+The speaker has no `interrupt` action or barge-in hook. A barge-in event alone
+does not flush queued PCM.
+
+Native `tts.speak` takes priority over PCM. Before sending a sentence to the
+firmware, the driver interrupts TCP playback and discards queued audio. It
+waits up to 200 ms for the writer, allowing a slow connection or drain to
+finish in the background before restarting the writer. The
+subscription remains attached, `info` reports `paused` and new PCM is ignored.
+A new `start` is refused while native speech owns the output. After the last
+sentence ends, fails or is cancelled, playback resumes on fresh input unless
+`speaker.stop` was called. A rejected request releases its hold immediately.
+
+Each PCM message can contain up to 256 KiB. Larger messages count towards
+`invalid_chunks` and `dropped_input_samples`. The paced queue holds up to 200 blocks
+of 20 ms each (four seconds) plus an end marker. The DDS subscription accepts
+201 pending messages in this mode. Send PCM at playback speed. One message
+can contain multiple blocks, and BEST_EFFORT delivery can lose messages
+before the driver sees them. The sample counters cover received PCM only.
+
+The onboard `mic` card's output and `/remote_control/mic` use low-latency
+live playback automatically. All other topics use paced playback, suitable for
+files and synthesized speech. For renamed external microphones, replace
+`speaker.live_topics` in `config.yaml` with the full topic names, for example
+`["/relay/mic"]`. An empty list keeps only the onboard microphone live.
+Matching is exact. Check `info.live` after starting the card.
+
+For live input, DDS and the playback queue each
+hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.
+Chunks arriving less than 16 ms apart share a schedule for up to one burst.
+A later packet starts its own schedule, even when earlier audio arrived late.
+Live Pulse playback opens before subscribing. It waits 32 ms for a full
+eight-block burst, or up to 112 ms for smaller packets. Frames older than
+80 ms are rejected when their timestamps are comparable to the host clock.
+Missing, future or more than 10 s old timestamps use local arrival time.
+The writer skips blocks more than 128 ms behind schedule on Pulse or 80 ms on TCP.
+
+The live writer can shorten a pause when speech is waiting. It keeps two
+blocks in reserve and estimates when the next browser packet is due to avoid
+creating a gap inside a word. It can also trim quiet blocks more than 64 ms
+behind schedule. Both policies only skip full blocks with a peak at or
+below 120 in signed 16-bit PCM (about -49 dBFS). This heuristic can also
+trim very quiet speech.
+
+After an overflow, the writer drains the four extra slots. While at least
+eight blocks remain, each new block replaces the quietest of the oldest
+four. Once two or fewer blocks remain, the queue accepts overlapping bursts
+again. Severe stalls can still cause lost syllables.
+
+`info` reports the input samples skipped by each policy as
+`skipped_quiet_samples` and `trimmed_samples`, separately from
+`dropped_input_samples` (overflows, late or unwritten audio). Paced playback
+bypasses both policies.
+
+Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
+and shares the native TTS volume services on the vendor link.
+On an external Jetson Orin, playback first tries `<Q1_ROBOT_IP>:6001` over
+the direct wired interface. If that legacy TCP listener is absent, the default
+Q1 path falls back to the board's persistent PulseAudio endpoint at
+`tcp:<Q1_ROBOT_IP>:4713`, using the built-in speaker sink. This keeps the card
+pull-and-use when the board's vendor Pulse service is enabled at boot.
+A missing direct route or both unavailable audio endpoints produces a playback
+error. Set `Q1_SPEAKER_HOST` or `speaker.host` to use an explicit TCP target.
+Explicit host or port overrides never redirect to the board's Pulse fallback.
+[PrimeBot SDK audio interfaces](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
+
+### External Jetson and Q1 cold starts
+
+Connect the microphone to Speaker and run the canvas. No per-card settings,
+SSH keys or startup commands are needed on the Jetson once the Q1 has been
+commissioned. Pulling a Jetson image alone cannot install a service on a
+separate motion board.
+
+**Board commissioning** uses the Q1 vendor Pulse service on the private wired
+link. Install and enable
+[`deploy/motus-q1-pulse-tcp.service`](deploy/motus-q1-pulse-tcp.service) and
+[`deploy/motus-q1-pulse-tcp.sh`](deploy/motus-q1-pulse-tcp.sh) once as the Q1
+audio user. The service binds PulseAudio to `tcp:<Q1_ROBOT_IP>:4713`, waits for
+the audio session after boot, and restores the listener after a Pulse restart.
+For a standard board deployment, run the following as that audio user from the
+checked-out repository, then enable user lingering for the audio user.
+
+```bash
+install -Dm600 primebot/q1/deploy/motus-q1-pulse-tcp.service \
+  "$HOME/.config/systemd/user/motus-q1-pulse-tcp.service"
+install -Dm700 primebot/q1/deploy/motus-q1-pulse-tcp.sh \
+  "$HOME/.local/lib/motus-q1-pulse-tcp"
+systemctl --user daemon-reload
+systemctl --user enable --now motus-q1-pulse-tcp.service
+loginctl enable-linger "$(id -un)"
+```
+
+The same two files are copied to `/deploy/` in the driver image for a standard
+deployment pipeline.
+Raw PCM has no authentication, so keep the link private. No per-card settings,
+SSH keys or startup commands are required on the Jetson.
+
+The driver first tries the legacy `<Q1_ROBOT_IP>:6001` PCM listener. If it is
+absent on the default direct Q1 link, it automatically uses the persistent
+Pulse endpoint at `tcp:<Q1_ROBOT_IP>:4713` and the built-in speaker sink.
+It retries startup for at most two seconds, before subscribing to the source.
+A longer outage returns an error so the canvas can roll back. During playback,
+the writer reconnects on fresh input after a disconnect. Audio sent during an
+outage can be lost. No SSH client or private key is required by the driver.
+
+For diagnosis on the board, check `systemctl --user status motus-q1-pulse-tcp`,
+`pactl --server=tcp:<Q1_ROBOT_IP>:4713 info` and `ss -ltn 'sport = :4713'`.
+Explicit `speaker.host` or `speaker.port` overrides do not use this fallback.
+
+A sink selects Pulse playback. Set it through `Q1_PULSE_PLAYBACK_SINK` or
+`speaker.pulse_sink` in `config.yaml`. With neither set, playback stays on TCP.
+Playback and `pactl` use the first configured server in this order:
+
+1. `Q1_SPEAKER_PULSE_SERVER`
+2. `speaker.pulse_server` in `config.yaml`
+3. `PULSE_SERVER` in the container (legacy deployments)
+4. The mic server (`Q1_MIC_PULSE_SERVER` or `mic.pulse_server`)
+5. The PulseAudio client default
+
+Set the playback server explicitly when recording and playback use different
+hosts. Playback settings do not enable recording.
+Volume changes affect all streams on the selected sink and persist after
+the speaker stops. Playback uses `libpulse0` and volume control uses `pactl`
+from `pulseaudio-utils`.
 
 ## Photos and video with `vision_capture`
 
@@ -617,27 +768,31 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
-anywhere, from the repository root:
+Run the host tests from the repository root on Linux. Exclude the modules
+that require ROS and the Q1 SDK. The DDS cases in the other modules skip
+automatically when their dependencies are absent.
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
+  --ignore=primebot/q1/tests/test_battery.py
 ```
 
-Three tests run inside the driver image, against local publishers on isolated domains and
+Four tests run inside the driver image, against local publishers on isolated domains and
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
 process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling) and `test_waist_robot.py` (a simulated MC on domains
+`stop_motion`, a basic posture settling), `test_waist_robot.py` (a simulated MC on domains
 91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
-missing joint state, no command subscriber and exclusion against `loco`):
+missing joint state, no command subscriber and exclusion against `loco`), and
+`test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88).
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
-    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py'
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py &&
+    /usr/bin/python3 -B -m unittest /work/primebot/q1/tests/test_speaker.py'
 ```
 
 The image registers its ROS and overlay paths both through environment variables and a
@@ -678,3 +833,451 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+### PICO 双臂遥操验收
+
+画布上的 `teleop_control` 由主服务入口 `main.py` 注册。独立入口 `deploy/jetson_main.py` 只组合关节、表情与屏幕媒体卡。执行 `status` 可以读取当前模式、控制权、输入及指令计数。
+
+本卡消费 `motus.teleop.command/1`，用 PICO 双手握持、标定和释放事件管理输入。Q1 的接管还依赖厂家模式切换、输入源注册与注销，以及腰部保持指令。PICO 会话负责手势和渐入，厂家适配层负责模式及控制权。每条 live 运动或保持指令在写入厂家进程前经过通用 ControlSink，检查时效、关节限位和限速；看门狗超时触发厂家控制权释放。NumPy 用于 FK/IK；基础镜像缺少系统 NumPy 时安装会增加镜像大小。
+
+进入、退出 `BIPED_CUSTOM_UPPER` 与腰部卡走同一个 `MotionController.switch_mode`：一次请求后，运控遥测和 `GetMcAction` 都确认才算切换完成。可进入的模式表和 1014、1002 两个模式号只在 `waist.py` 维护一份。
+
+**live 必须使用本机 URDF。** FK/IK 读取 `/opt/phanthy-motus/models/q1/q1_v3.urdf`（可用 `Q1_MODEL_PATH` 覆盖）。该文件缺失时，`shadow` 用内置的 Q1 v3 参数继续预览，live 准入返回 `kinematics_model_missing:<路径>`，不会用内置参数驱动手臂。`status` 的 `kinematics_model` 显示当前使用的模型。
+
+**Live 合并验收待完成，当前仅用于受控实机验证。** 先前镜像 `release.261218.434c2c8` 曾在板载 NVIDIA Jetson 的 Q1 探索版观察到手臂跟随。当前版本仍需重新验证。仍需在目标 Q1 探索版记录固件、实际关节与运控状态流频率和最大间隔，核对 300/300 ms 新鲜度门限（关节反馈沿用 `waist.py` 实测的 0.3 s）；记录 50 Hz 指令间隔、1 rad/s 限速、0.4 s 渐入和 500 ms 输入源租约的实测结果。接管失败、正常退出和输入源注销也需要厂家状态回读，记录切换前后的模式及控制方。
+
+全量测试可在一次性 Q1 测试容器内运行：挂载与镜像同一提交的仓库，在仓库根目录执行 `bash primebot/q1/tests/run_in_image.sh`。脚本加载 ROS 和厂家工作空间，准备 pytest 和 JSON Schema 测试依赖，再运行整套 Q1 测试。首次安装依赖需要软件源网络和相应权限。
+
+## Q1 screen media
+
+Add `screen_media` to the canvas in either the full Q1 bundle or the standalone
+Jetson entry. It handles media, drawing and optional conversation effects without an
+`expression` card on the canvas. Use `expression` separately for built-in faces.
+
+Images, text and drawings require [SFTP access to the Q1](#mp4-delivery).
+The Jetson renders them as short MP4 clips and sends the Q1 a local file path.
+Playing a video already on the Q1 and triggering built-in faces require no transfer.
+
+The two cards share one [screen worker](screen_player.py), DDS node and
+PlayEmotion client. The bundle warms the client at startup. Only an active,
+configured `screen_media` canvas can trigger automatic effects. The driver
+reserves the screen during preparation and playback submission. A concurrent manual request
+returns `state=busy`. All requests use priority 0.
+
+[expression.py](expression.py) defines the built-in catalog and validates
+emotion names. Both cards send only validated playback fields to the worker,
+report `response_reason` and distinguish an uncertain send from a local
+failure. The optional native speech subscriber uses the same DDS node.
+
+| Action | Parameters | Effect |
+| --- | --- | --- |
+| `show_image` | `path`, `duration_sec` | Image directly under `/home/user/motus_screen/` on the Q1 or an [approved HTTP(S) image URL](#image-sources) |
+| `play_video` | `path`, `loop_count` (default 1) | Q1-local absolute MP4 path; 0 requests infinite looping |
+| `show_text` | `text`, `font_size` (48), `color`, `background`, `duration_sec` | Wrapped, centered text, including Chinese |
+| `draw` | `drawing`, `background`, `duration_sec`, `animate` | Render a JSON array string of graphical primitives |
+| `show_drawing` | `image_base64`, `background`, `duration_sec` | Decode a PNG/JPEG/WEBP/BMP image and fit it onto the display |
+| `reset` | — | Request calm, replacing the previous media |
+| `info` | optional `action_id` or `submission_id` | Query a specific submission using the ID field returned, or omit both for service readiness, effects and the last request |
+| `ui` | — | Open the built-in Motus drawing workbench |
+
+The [official Q1 SDK service definition](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs/interaction/srv/PlayEmotion.srv)
+includes `image`, but the Q1 Explorer running v1.0.0.4 rejected that request
+with code 5, status 2 and reason 38. The card uses only the two modes listed
+in the device's `PlayEmotion.srv`, `emotion` for faces and `file` for MP4.
+
+For every play request, `accepted=true` means the vendor service admitted the
+request. The SDK has no screen readback or playback-completion notification.
+`playback_completed` remains null; a lost response gives unknown status without
+automatic retry. The local `request_id`, when available, links a reply to
+`info.last_request`. When PlayEmotion replies, `response_code` is the framework
+code, `response_status` is the vendor's `status.value`, and `response_reason`
+is its separate `status.reason`. Only use the SDK reason table for that last
+field. A zero reason does not override a failure code or status.
+The `info` action leaves the screen unchanged. `screen_media` tracks its own
+manual requests and automatic transitions. The original `expression` card
+retains its own status and input validation.
+
+For `show_text`, `draw`, `show_drawing` and `show_image`, the driver returns
+the service reply directly if it arrives within one second. Slower submissions
+return `state: pending` with one of two identifiers.
+
+- A normal MCP tool call returns `action_id`. Agent Core waits up to 30 seconds
+  for an ACP event. `completed` means PlayEmotion accepted the request.
+  Preparation failure, rejection or an unknown outcome reports `error` with
+  the original result. Use `info(action_id=...)` to query the same submission.
+- The drawing workbench sets `_screen_poll: true` and polls
+  `info(submission_id=...)`. These replies omit `action_id` so Core cannot
+  register an ACP wait for a request that only supports polling. The raw MCP
+  schema declares this boolean with default `false`. It is hidden from the
+  canvas and model action parameters.
+
+Direct Python callers of `dispatch()` must explicitly pass `_screen_poll=True`
+to poll. Otherwise a slow call uses ACP. The caller must pass the original
+`action_id` object to `card.response_sent()` after sending the initial reply.
+The MCP handler does this automatically. If a direct caller omits this step,
+the driver sends no ACP notification and releases the local task on completion
+so it cannot delay shutdown.
+
+The driver keeps all pending submissions and the last 16 completed asynchronous
+submissions in memory. Restarting the driver clears these records.
+Their IDs are separate from the numeric `request_id` assigned by the screen
+worker. No timeout replays the request.
+
+### Conversation effects (opt-in)
+
+Both deployments leave automatic expressions off by default. To try all six
+events, set `Q1_SCREEN_EFFECTS=builtin` in the deployment environment and start
+`screen_media` on the canvas. For speech alone, leave the preset unset and set
+only `screen_media.effects.on_speaking.emotion` to `speaking` in the YAML
+configuration. Starting the container alone triggers no effect.
+With effects configured, Core sends the internal `effect` action with a
+`hook_id` from `x-hooks`. Only the raw MCP schema accepts this action.
+The workbench, canvas action menu and model tools omit it.
+Use `info.speech_effect` to check `enabled`, `active` (canvas started), `hooks`
+(bound events), `speaking` and `native_speech`. The `showing` field tracks the
+current request, including accepted and unknown results. Verify the physical
+screen separately. Invalid settings produce a startup warning and appear in
+`config_error`. An invalid `repeat` or a `duration_s` on `on_error` disables
+only the affected visual. Other configuration errors can disable all automatic
+effects. Manual media controls remain available.
+
+| Core event | Typical source | Q1 builtin preset |
+| --- | --- | --- |
+| `on_kws_wakeup` | Agent Core detects the wake word | `open_eyes` (3020) once |
+| `on_hearing` | Perception ASR detects speech onset through VAD | `listening` (3026) once |
+| `on_thinking` | Agent Core starts inference | `thinking` (3025) on a loop |
+| `on_speaking` | Perception TTS starts speaking | `speaking` (3027) on a loop |
+| `on_error` | Agent Core signals an error | `confused` (3005) on a three-second loop timer |
+| `on_idle` | Turn or speech ends | Request `calm` (3001) once when releasing the effect |
+
+The [Q1 arbiter](speech_face.py) ports the six [A3 conversation hooks](../../agibot/A3/face_play.py).
+It shares the screen lock with `expression`, defers events while it is busy
+and matches native speech traces to the current canvas session. A3 can account
+for a transition clip (`lead_s`) and schedule a handback for a manual clip
+of known duration. Q1 has no transition or completion feedback from
+PlayEmotion and no heartbeat-based replay. The [effect tests](tests/test_screen_states.py)
+and [manual playback tests](tests/test_speech_face.py) exercise these rules
+with a simulated clock.
+
+#### Selecting media
+
+Edit `screen_media.effects` in `config.yaml` or `deploy/config.jetson.yaml`
+to select individual events. Without the preset, the following example enables
+just the wake-up and speaking effects. Replace the example MP4 with a file
+readable by the Q1 firmware and set its measured length.
+
+```yaml
+screen_media:
+  effects:
+    on_kws_wakeup: {emotion: "", e_path: "/home/user/wake.mp4", repeat: 1, duration_s: 2.4}
+    on_speaking: {emotion: speaking, e_path: "", repeat: 0}
+  idle_e_path: ""
+  idle_hold: false
+```
+
+- Choose one of `emotion` and `e_path` per enabled effect. A nonempty YAML
+  selection overrides the preset for that event. The preset fills in empty
+  entries, so leave `Q1_SCREEN_EFFECTS` unset to enable only selected events.
+- `repeat: 0` loops the animation. Both `on_speaking` and `on_error` default
+  to 0 and accept only that integer. The error animation has a fixed
+  three-second timer, so omit `duration_s` for `on_error`. For a
+  finite effect, set `duration_s` to the measured seconds per play, greater
+  than 0 and at most 3600. The card schedules a return to idle at the later of half the total
+  duration and 0.3 s before its estimated end. For the example this is 2.1 s.
+  Omit the duration when unknown. The driver then waits for a subsequent event
+  instead of guessing the end time.
+- Configure idle separately with `idle_e_path` to play a Q1-local MP4 once on
+  release, or loop that MP4 with `idle_hold: true`. Startup plays no idle media.
+
+#### Event handling and priority
+
+Agent Core routes events to `screen_media` via `x-hooks`. A partial configuration
+registers the selected events and any necessary speech and release events.
+The screen worker can also observe Q1 `TtsStatus` on `/interaction/tts_status`.
+BEGIN or PLAYING for a recognized Motus trace marks native speech as active.
+END, STOP, failure or timeout retires the trace. Earlier terminal events and
+unmarked Core idle events cannot end a newer native sentence. The full bundle
+supplies the `tts` card. The standalone Jetson entry can observe native speech
+on the same robot domain. If the optional subscriber fails to initialize,
+`info` reports the exception type in `native_speech_error`. Manual playback
+and configured Core hooks remain available.
+
+Use one speech source per utterance. Avoid triggering both native and
+Perception TTS or sending duplicate hooks for the same audio. Only `screen_media` advertises the hooks.
+The original `tts` card can be used without any changes.
+
+- The same event is throttled for 0.5 s. Hearing events cannot interrupt
+  thinking, speaking or error animations. A 0.3 s grace period lets a new
+  sentence cancel a pending speech release. Speech end releases only the
+  speaking animation. If it was unbound, throttled or rejected, hearing and
+  thinking animations stay up until their own release. A busy screen defers
+  hook processing. Automatic requests have a one-second reply budget.
+- Accepted or unknown manual playback from either card suppresses ordinary
+  effects for 10 s per repetition, up to 120 s. An infinite manual video
+  (`loop_count: 0`) keeps this protection until replaced or reset.
+- When protection expires, the next eligible effect can take over.
+  Neither expiry nor a bare `on_idle` cuts off a manual clip.
+  The driver keeps `info.speech_effect.showing` set to `manual` until
+  a replacement or `reset`. Firmware may already have restored its eyes.
+  `idle_e_path` and `idle_hold` apply when an automatic effect is released.
+  An explicit `reset` always requests calm.
+- A configured `on_error` can override even a manual hold. An `on_speaking`
+  event marked `error=true` also selects this effect when configured. It loops
+  for three seconds. If the error still owns the screen at expiry, the driver
+  requests the speaking effect if configured and speech continues. Otherwise
+  it requests idle. An older timer cannot clear newer content. The driver
+  does not replay displaced manual media.
+- The shared lock only covers this driver. External clients or firmware can
+  still change the screen. Avoid mixing independent display controllers while
+  automatic effects are active.
+
+Stopping `screen_media` on the canvas leaves manual content in place and tries
+to release an automatic effect. A busy screen returns `state=stopping` while
+Core polls `info` for the result. Once stopping finishes, `info` keeps the stop
+outcome for Core and checks current service readiness when the screen is free.
+The `x-stop` contract treats `unknown` and
+`rejected` as unsuccessful releases.
+
+Driver shutdown rejects new submissions and discards queued effects. While
+encoding or uploading, the driver can release an automatic effect without
+waiting for preparation to finish. A late result cannot start playback.
+Shutdown allows up to one second each for an in-progress pipe write, the
+screen lock and the release reply. Manual content, including an
+infinite video loop, stays in place. Use `reset` before stopping the driver
+to end a manual loop. After the player stops,
+outstanding submissions and ACP notifications share up to three more
+seconds to finish. Slow I/O or forced container termination can still interrupt
+delivery. A missing receipt leaves the outcome unknown. Check the screen
+before resubmitting and use `reset` after reconnecting if a loop remains.
+
+### Drawing and text
+
+The canvas coordinates are pixels within 800×480, with (0,0) at the top left.
+Colors are opaque CSS color names or #RRGGBB. The default background is black.
+`draw` accepts a JSON array encoded as a string, containing up to 200 shapes and
+36 KB of UTF-8 JSON. An empty array displays the background. Supported shapes:
+
+```json
+[
+  {"type":"line", "points":[[40,50],[250,50]], "color":"#ffffff", "width":4},
+  {"type":"polyline", "points":[[40,90],[90,120],[150,90]], "color":"#00ffff"},
+  {"type":"rectangle", "start":[40,150], "end":[240,260], "fill":"#114477"},
+  {"type":"circle", "center":[340,200], "radius":55, "color":"yellow"},
+  {"type":"arrow", "points":[[410,200],[650,200]], "color":"#ffcc00", "width":8},
+  {"type":"text", "position":[40,300], "text":"欢迎参观 Q1", "font_size":48}
+]
+```
+
+`show_text` wraps and centers the text. A `text` primitive in `draw` uses its
+specified position. If the rendered text extends beyond the canvas, the
+driver rejects the drawing before playback. Move the text, shorten it or
+reduce `font_size`. Both actions use WenQuanYi Micro Hei for Chinese and Latin
+text. Select another font with `screen_media.font_path`.
+
+`show_drawing` accepts raw Base64 without the data-URL prefix, limited to
+2 MiB of decoded image bytes and 4 million source pixels. The image is fitted
+with preserved aspect ratio.
+
+In a Core version supporting `motus.workbench/1`, select `ui` on the card and
+execute to open the 800×480 drawing board. Use a mouse or touch to draw freehand
+or add shapes, then click **显示到 Q1**. You can also choose a local picture
+and inspect its preview before sending. The browser fits the image to the
+display and may reduce resolution or use JPEG to fit Core's 40,000-character
+message limit. The preview shows the version sent. Switching back preserves
+the drawing. The board also provides undo, clearing, reset and request status.
+Editing a drawing or choosing a picture never starts playback.
+The workbench declares `info` and `stop` alongside the drawing actions. The
+`ui` response contains the `motus.workbench/1` protocol and HTML, and `info`
+reports a Boolean `busy` field for Core's close check.
+
+Use a direct MCP call with a string for multiline text or the literal strings
+`true` and `false` if the generic canvas field trims or coerces those values.
+
+### Image sources
+
+HTTP(S) image downloads are disabled by default. To allow `show_image`
+to fetch a URL, set `Q1_SCREEN_IMAGE_ORIGINS` to a comma-separated list such as
+`https://media.example.org,https://static.example.org:8443`. The scheme, host
+and explicit port must match. The driver downloads the picture without following
+redirects and checks its format (JPEG, PNG, WEBP or BMP), size (up to 2 MiB)
+and pixel count (up to 4 million). Downloads have a four-second limit.
+
+For a Q1-local picture, give `show_image` an absolute path such as
+`/home/user/motus_screen/welcome.png`. The driver reads regular files directly
+under that directory over SFTP. Subdirectories and symlinks are rejected.
+The filename stem must start with an ASCII letter, digit or underscore and may
+also contain periods and hyphens. Supported extensions are `.jpg`, `.jpeg`,
+`.png`, `.webp` and `.bmp`. The same size and pixel limits as downloads apply.
+For a picture on the operator's computer, use the workbench file picker.
+
+`play_video` accepts an absolute MP4 path anywhere the Q1 player can read.
+It passes that path and the loop count directly to the player. The driver
+never uploads or removes that file.
+
+### MP4 delivery
+
+For `show_text`, `draw`, `show_drawing` and `show_image`, Pillow renders the
+content and FFmpeg encodes a silent H.264 clip at 800×480 and 25 fps. The driver
+transfers the clip over SFTP and requests `PlayEmotion(type="file", loop_count=1)`.
+
+These actions accept an integer `duration_sec` of 1–10 seconds (default 5).
+Set `animate=true` on `draw` or select **逐笔绘制** on the board to reveal
+the strokes in order and hold the final picture. This plays a rendered
+recording after submission. It does not stream live pen coordinates.
+
+```json
+{"action":"draw","duration_sec":4,"animate":true,"drawing":"[{\"type\":\"arrow\",\"points\":[[140,240],[660,240]],\"width\":18,\"color\":\"#50fad8\"}]"}
+```
+
+Use an authorized device identity. A dedicated SFTP-only identity limits access.
+The player must be able to read the media directory on the Q1. A successful
+manual SSH transfer alone does not establish SFTP availability.
+
+MP4 is the only delivery mode. New deployments need no mode setting.
+On existing deployments, omit `Q1_SCREEN_MODE` and `screen_media.mode` or
+set them to `mp4`. A nonempty environment value takes precedence over YAML.
+An effective value of `image` or any other unsupported mode blocks media
+preparation. Check `mode_config_error` in `info`, remove the stale setting
+and configure SFTP. Expressions, reset and existing MP4 playback remain available.
+
+Startup checks the `Q1_ROBOT_IP` setting, SFTP account and directory
+syntax, and the presence of both mounted files. The driver logs a warning
+on failure and keeps local video playback and expressions available.
+Use `info` without an action ID to repeat the check. A null `sftp_config_error`
+means the local checks passed. Only a transfer can verify authentication,
+network reachability and directory access.
+
+| Deployment setting | Meaning |
+| --- | --- |
+| `Q1_ROBOT_IP` | Q1 board IPv4 on the driver's network. The same address identifies the SFTP host on port 22. |
+| `Q1_SCREEN_SFTP_USER` | Authorized account, default `motus_screen`. Prefer restricting it to the media directory with shell access and forwarding disabled. |
+| `Q1_SCREEN_SFTP_DIR` | Existing directory as seen by SFTP, default `/home/user/motus_screen`. A chroot may expose it as `/media`. Both must map to the player's `/home/user/motus_screen`. |
+| `Q1_SCREEN_AUTH_DIR` | Absolute directory on the Jetson, default `/etc/phanthy-motus/q1-screen`. Store only `id_ed25519` and `known_hosts` here. |
+
+Use a private key readable only by the driver account (mode 0600) and a
+verified host key for the numeric board address. Keep personal keys out of
+the container. Keep credentials out of source, images, canvas data and logs.
+Restrict writers to trusted provisioning and the driver. The account needs
+directory listing, read, write, chmod, rename and removal within this area.
+See the OpenSSH [SFTP commands](https://man.openbsd.org/sftp.1) and
+[server restrictions](https://man.openbsd.org/sshd_config.5#ForceCommand).
+
+Keep the identity directory outside AgentCore's shared working directory
+(`/opt/phanthy-motus`). Both [Dashboard](deploy/service.yml) and
+[standalone Jetson](deploy/compose.jetson.yaml) mount it read-only at
+`/run/q1-screen`. Dashboard recreates the mount when it replaces the service
+on redeploy. Persist SFTP settings, allowed image origins and any
+host directory override in the Compose project's `.env`.
+
+Compose creates an empty directory if the host path is missing. The driver
+can start with that directory empty. Missing credentials stop the transfer
+locally with `request_sent=false`. Playback of a video already on the Q1
+requires no transfer.
+
+For standalone Jetson, set `Q1_IMAGE`, `Q1_MODEL_DIR`, `Q1_ROBOT_IP` and the
+site's SFTP settings in `deploy/.env`. Validate the settings offline.
+
+```bash
+docker compose --env-file deploy/.env -f deploy/compose.jetson.yaml config --quiet
+```
+
+Preparation has a 10-second budget. Each generated clip is limited to 4 MiB.
+The driver uploads a unique `.part`, compares its contents byte-for-byte,
+then renames it to `.mp4`. Failed preparation leaves `request_sent=false`.
+A lost reply after submission remains `unknown` and never triggers a retry.
+Query `info.last_request` and check the display before sending another request.
+Reserve filenames matching `motus-<10-digit timestamp>-<32 lowercase hex digits>.part`
+or `.mp4` for the driver. Before each upload and after 135 seconds of idle
+time it tries to remove regular files at least 120 seconds old. Files that
+could not be removed still count toward the 16-file limit. If the directory
+was full, the driver checks for a free slot again before uploading.
+Shutdown cancels the idle timer. The next upload retries cleanup after a
+restart. User media should use other filenames.
+
+### Offline and hardware verification
+
+From the driver repository root, run:
+
+```bash
+python -m unittest discover -s primebot/q1/tests -p 'test_screen*.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_expression.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_speech_face.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_integration.py' -v
+python -m unittest discover -s primebot/q1/tests -p 'test_deploy_contract.py' -v
+```
+
+Run the existing native TTS regression tests in a supported Linux environment
+with pytest installed.
+
+```bash
+python -m pytest primebot/q1/tests/test_tts.py -q
+```
+
+The screen tests render actual images, fetch inputs over local HTTP, verify shared
+request serialization, exercise error paths, and inspect the vendor request
+using a simulated ROS service. They do not confirm the firmware's physical output.
+For Linux tests install `fonts-wqy-microhei` so the configured font is available.
+Optional local tests use FFmpeg with libx264, ffprobe, prlimit and OpenSSH.
+Set `Q1_TEST_SFTP_SERVER` to the absolute path to the local `sftp-server`
+executable to test transfer over local pipes without credentials or a device.
+Set `CHROME_BINARY` to a local Chromium executable for the workbench test.
+The conversation arbiter and native status observer tests simulate events to check
+stale traces, duplicate events, terminal cleanup and manual screen ownership
+without starting the robot or Agent Core.
+
+With the compiled Q1 SDK ROS message package sourced, the following optional
+test runs the production screen worker against a fake PlayEmotion service on
+domain 93 and checks the Q1-local MP4 request.
+
+```bash
+Q1_RUN_DDS_TESTS=1 python -m unittest discover -s primebot/q1/tests -p 'test_dds_link.py' -k screen_media -v
+```
+
+After the normal driver build and robot access are approved, use Q1 Explorer
+with the current image and Core, record the service response and actual screen
+for each case:
+
+1. Existing expression happy and reset, followed by a PNG directly under
+   `/home/user/motus_screen/` and an approved HTTP(S) image reachable from
+   the driver. Verify rejection of an unlisted origin before playback.
+2. A prepared 800×480 short MP4 on the Q1: play once, three times, then infinite
+   looping followed by reset. Record actual repetitions and interruption.
+3. Chinese/English text and a second text update, then every vector type in a
+   single drawing. Confirm position, color, text, dimensions and replacing content.
+4. A supplied Base64 drawing and mouse/touch workbench drawing, including clear
+   and redraw. Verify a local picture preview, a static greeting, a progressive
+   drawing and automatic cleanup on the Q1. Confirm both the visible clip
+   and the screen behavior after it ends.
+5. Switch between both cards during playback and submit concurrent requests.
+   Confirm busy handling, no duplicate vendor requests, and visible calm reset.
+6. Invalid input, unreachable image URL, unreadable Q1-local MP4, and service
+   interruption. Capture errors and ensure status does not claim physical success.
+7. Leave effects disabled and check existing Q1 functions. Set
+   `Q1_SCREEN_EFFECTS=builtin` and confirm the preset has no effect before
+   canvas start. Start `screen_media` without `expression` and check
+   `info.speech_effect.active`. Follow a Core conversation from wake word
+   through hearing, thinking, speaking and idle. Record which events fired,
+   the requests and the actual expressions. Check that repeated hearing events
+   cannot interrupt thinking or speaking.
+8. In a separate trial with native `tts` on the full bundle, speak two short
+   sentences. Correlate their DDS statuses by trace, then record the visible
+   animation, loop behavior and transition timing.
+9. Interrupt a longer sentence by trace. Test overlapping or preempted speech.
+   Confirm that an older terminal cannot clear the current animation. Simulate
+   missing terminal events and failures offline.
+10. During the speaking animation, show text or a picture via `screen_media`.
+    Verify that speech end leaves it visible and the hold suppresses new starts.
+    Reset, then check a fresh utterance outside the throttle interval. Stop
+    `screen_media` while speaking and check release. Repeat with manual content
+    visible. Confirm subsequent speech has no effect while the card is stopped.
+11. Use simulated events to check error priority over manual media, the
+    three-second interval, speech resumption and stale timers. On Q1, use a
+    controlled test event for the error effect and record the visible result.
+    With a known-duration Q1-local clip, verify the scheduled return to idle
+    and the `idle_e_path` and `idle_hold` settings. Restore the agreed setup.
+
+On Q1 Explorer v1.0.0.4, MP4 trials in [PR #962](https://github.com/4paradigm/phanthymotus-driver/pull/962)
+showed text, drawings and workbench uploads. The [six-hook trial](https://github.com/4paradigm/phanthymotus-driver/pull/962#issuecomment-7977361850)
+confirmed the six simulated events on screen, speech interruption, manual
+priority and video loops. Those trials did not verify every live conversation
+transition, remote image downloads, Q1-local image reads or timed cleanup.
