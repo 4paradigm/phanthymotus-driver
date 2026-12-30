@@ -3,15 +3,49 @@ import json
 from threading import Event
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from common.control.descriptor import parse_descriptor
 from joint_servo import JOINT_STREAM_SOURCE, JointServoCard, joint_descriptor
-from teleop_kinematics import Q1_JOINT_LIMITS
+from teleop_kinematics import DUAL_ARM_INDICES, Q1_JOINT_LIMITS
 from teleop_vendor_link import TeleopLinkSession
 
 
 class JointServoContract(unittest.TestCase):
+    def test_single_card_circle_without_topic(self):
+        link = Mock()
+        q = [0.0] * 22
+        for i, value in zip(DUAL_ARM_INDICES[4:], [0.005, -0.203, 0.02, 1.047]):
+            q[i] = value
+        card = JointServoCard("test", None, link, lambda: (q, None, 0.001), "/missing/q1.urdf")
+        card._node = Mock()
+        card._model.from_urdf = True
+        self.assertEqual(card.dispatch("draw_right_circle", {})["state"], "error")
+        link.acquire.assert_not_called()
+        link.acquire.return_value = link.release.return_value = {"ok": True}
+        now = [0.0]
+
+        def send(payload, guard):
+            with guard() as refused:
+                self.assertIsNone(refused)
+            for i, v in zip(DUAL_ARM_INDICES, payload["arm_position"]):
+                q[i] = v
+            return {"ok": True}
+
+        link.send_command.side_effect = send
+        cancel = Event()
+        cancel.wait = lambda dt: now.__setitem__(0, now[0] + dt)
+        with patch("joint_servo.time.monotonic", side_effect=lambda: now[0]), \
+                patch("joint_servo.Event", return_value=cancel):
+            card.dispatch("draw_right_circle", {"confirm": True})
+            card._worker.join(timeout=5)
+        status = card.dispatch("info", {})
+        self.assertTrue(status["last_run"]["closure"]["ok"])
+        self.assertEqual(status["last_run"]["reason"], "circle_complete")
+        self.assertFalse(status["has_authority"])
+        self.assertEqual(status["ik_frames_accepted"], 0)
+        link.release.assert_called_once()
+
     def test_descriptor_matches_ik_solver_groups(self):
         descriptor = parse_descriptor(joint_descriptor("/q1/robot_description", Q1_JOINT_LIMITS))
         self.assertEqual(descriptor.frame, "pelvis")

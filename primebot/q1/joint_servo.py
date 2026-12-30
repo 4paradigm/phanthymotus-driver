@@ -146,12 +146,14 @@ class JointServoCard:
         self._last_error = None
         self._run_status = None
         self._stream_session = None
+        self._circle = False
         self._wait_for_trajectory_s = WAIT_FOR_TRAJECTORY_S
 
     def get_tool(self):
         schema = action_schema({
             "start": (["input_topic"], "订阅连接的 IK 输出，保持执行停用"),
             "enable": (["confirm", "wait_for_ik_s"], "现场确认后启用双臂执行"),
+            "draw_right_circle": (["confirm"], "独立执行右腕水平画圆一圈，半径 6 毫米"),
             "pause": ([], "停止执行并释放上肢控制权"),
             "stop": ([], "释放控制权并停止订阅"),
             "info": ([], "查看控制接口和执行状态"),
@@ -167,7 +169,7 @@ class JointServoCard:
         schema["x-resource"] = ["base", "waist", "arm_l", "arm_r"]
         # Physical enable is an explicit operator action on the card.
         schema["x-action-params"].pop("enable")
-        return tool(self.PREFIX, "actuator", "Q1 双臂关节伺服，支持 ActuCore IK。订阅后需单独启用执行。",
+        return tool(self.PREFIX, "actuator", "Q1 双臂关节伺服，支持 Q1 IK 和独立右臂画圆。",
                     schema, topic_in=self.INPUT)
 
     def start(self):
@@ -203,8 +205,8 @@ class JointServoCard:
                 return self._info()
             if action == "start":
                 return self._subscribe(args)
-            if action == "enable":
-                return self._enable(args)
+            if action in ("enable", "draw_right_circle"):
+                return self._enable(args, circle=action == "draw_right_circle")
             if action == "pause":
                 self._pause()
                 return self._info()
@@ -222,7 +224,7 @@ class JointServoCard:
     def _info(self):
         with self._lock:
             return {
-                "state": "running" if self._topic else "idle",
+                "state": "running" if self._enabled or self._topic else "idle",
                 "control_enabled": self._enabled,
                 "has_authority": self._authority,
                 "ik_ready": self._enabled and self._stream_session is not None,
@@ -268,10 +270,12 @@ class JointServoCard:
             self._topic = ""
         return self._info()
 
-    def _enable(self, args):
+    def _enable(self, args, *, circle=False):
         if args.get("confirm") is not True:
             return {"state": "error", "message": "请在现场确认机器人站稳且两臂周围无障碍后传入 confirm=true"}
-        if not self._topic or not self._model.from_urdf:
+        if circle and self._node is None:
+            return {"state": "error", "message": "Q1 驱动未就绪"}
+        if not self._model.from_urdf or (not circle and not self._topic):
             return {"state": "error", "message": "启用前需要已连接的指令话题和本机 Q1 URDF"}
         wait_s = args.get("wait_for_ik_s", WAIT_FOR_TRAJECTORY_S)
         if type(wait_s) not in (int, float) or not WAIT_FOR_TRAJECTORY_S <= wait_s <= MAX_WAIT_FOR_TRAJECTORY_S:
@@ -280,6 +284,7 @@ class JointServoCard:
             return {"state": "error", "message": "执行已经启用或正在释放控制权"}
         with self._lock:
             self._packet = None
+            self._circle = circle
             self._enabled = True
             self._last_error = None
             self._run_status = {"phase": "acquiring"}
@@ -305,7 +310,7 @@ class JointServoCard:
             return
         with self._lock:
             self._received += 1
-            if self._enabled:
+            if self._enabled and not self._circle:
                 self._packet = msg.data
 
     def _positions(self):
@@ -330,7 +335,7 @@ class JointServoCard:
                 raise RuntimeError(reply.get("error") or "上肢接管失败")
             with self._lock:
                 self._authority = True
-            reason = self._stream(cancel)
+            reason = self._draw_circle(cancel) if self._circle else self._stream(cancel)
         except Exception as exc:
             if not cancel.is_set():
                 with self._lock:
@@ -351,6 +356,43 @@ class JointServoCard:
                     self._packet = None
                     self._run_status = {**(self._run_status or {}), "phase": "ended",
                                         "reason": reason}
+
+    def _draw_circle(self, cancel):
+        import numpy as np
+        from q1_ik import circle_steps
+
+        # The local planner supplies 30 Hz targets. Keep the same guarded
+        # vendor transport and 100 Hz cadence used by the external stream.
+        def sample():
+            waist, arms = self._positions()
+            return np.asarray(waist + arms), 0.0
+
+        with self._lock:
+            self._run_status = {"phase": "planning", "action": "draw_right_circle"}
+        frames = circle_steps(self._model, sample, cancel, lambda: not cancel.is_set())
+        previous = None
+        for waist, target, _, closure, point in frames:
+            tick = time.monotonic()
+            if previous is not None and max(abs(a - b) for a, b in zip(previous, target)) > MAX_SPEED / RATE_HZ:
+                raise RuntimeError("画圆指令超过关节速度限制")
+            next_frame = tick + 1 / RATE_HZ
+            deadline = tick + 0.09
+            while time.monotonic() < next_frame and not cancel.is_set():
+                sent = time.monotonic()
+                reply = self._send(cancel, deadline, tuple(waist), tuple(target))
+                if not reply.get("ok"):
+                    if cancel.is_set():
+                        return "paused"
+                    raise RuntimeError(reply.get("error") or "画圆指令下发超时")
+                with self._lock:
+                    self._applied += 1
+                    self._last_target = list(target)
+                    self._run_status = {"action": "draw_right_circle", "phase": point["phase"],
+                                        "closure": closure, "actual_m": point["actual_m"],
+                                        "target_m": point["target_m"]}
+                cancel.wait(max(0, min(next_frame, sent + 1 / VENDOR_RATE_HZ) - time.monotonic()))
+            previous = target
+        return "paused" if cancel.is_set() else "circle_complete"
 
     def _stream(self, cancel):
         waist, last = self._positions()
