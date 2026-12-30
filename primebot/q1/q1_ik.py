@@ -93,7 +93,7 @@ def plan_circle(model, right, waist, cancelled):
     return frames.tolist()
 
 
-def circle_steps(model, feedback, cancel, valid):
+def circle_steps(model, feedback, cancel, valid, *, track_progress=False):
     """Share the same path, tracking checks and closure test across both execution modes."""
     start, _ = feedback()
     waist, left, right = start[:2], start[2:6], start[6:]
@@ -108,7 +108,8 @@ def circle_steps(model, feedback, cancel, valid):
     sweep = last_angle = 0.0
     max_drawing_error = 0.0
     lower, upper = model.limits("right")
-    for index in range(len(frames) + CLOSE_TIMEOUT_FRAMES):
+    index = stalled = 0
+    while index < len(frames) + CLOSE_TIMEOUT_FRAMES:
         if cancel.is_set():
             return
         if not valid():
@@ -131,17 +132,31 @@ def circle_steps(model, feedback, cancel, valid):
             last_angle = angle
         if not closing:
             max_drawing_error = max(max_drawing_error, error)
+            if track_progress and error > 0.0025:
+                stalled += 1
+                if stalled > RATE_HZ:
+                    raise ValueError("右腕连续 1 秒未跟上目标，已停止画圆")
+            else:
+                stalled = 0
         if closing:
             stable = stable + 1 if error <= CLOSE_TOLERANCE_M else 0
-            if stable == 0:
-                # Slowly remove steady-state joint error near the starting pose.
-                # Keep the trim and its slew below the normal drawing limits.
-                step = CLOSE_TRIM_SPEED_RAD_S / RATE_HZ
-                trim += np.clip((right - measured[6:]) * 0.15, -step, step)
-                trim = np.clip(trim, -CLOSE_TRIM_LIMIT_RAD, CLOSE_TRIM_LIMIT_RAD)
-                trim = np.clip(right + trim, lower, upper) - right
+        step = CLOSE_TRIM_SPEED_RAD_S / RATE_HZ
+        if (closing and not stable) or stalled:
+            # Correct only while holding a waypoint, using the same bounded
+            # joint trim as the return phase.
+            trim += np.clip((np.asarray(goal) - measured[6:]) * 0.15, -step, step)
+            trim = np.clip(trim, -CLOSE_TRIM_LIMIT_RAD, CLOSE_TRIM_LIMIT_RAD)
+            trim = np.clip(np.asarray(goal) + trim, lower, upper) - goal
+        elif not closing:
+            trim -= np.clip(trim, -step, step)
+            trim = np.clip(np.asarray(goal) + trim, lower, upper) - goal
         frame = np.asarray(goal) + trim
         command = model.fk_arm("right", frame, waist=waist)
+        if track_progress and (np.max(np.abs(frame - right)) > MAX_JOINT_TRAVEL_RAD
+                               or math.dist(command["position"], target) > 0.006
+                               or any(p[1] > command["chain_points"][0][1] - 0.03
+                                      for p in command["chain_points"][3:])):
+            raise ValueError("画圆跟随补偿超出安全范围")
         if closing and (math.dist(command["position"], origin) > 0.012
                         or command["position"][1] > command["chain_points"][0][1] - 0.05):
             raise ValueError("回位补偿超出右腕工作区")
@@ -154,8 +169,12 @@ def circle_steps(model, feedback, cancel, valid):
         yield waist, left.tolist() + frame.tolist(), age, closure, {
             "phase": "closing" if closing else "drawing", "target_m": target,
             "command_m": command["position"], "actual_m": actual, "error_m": error,
+            "target_rad": list(goal), "actual_rad": measured[6:].tolist(),
+            "command_rad": frame.tolist(), "frame_index": index, "waiting": bool(stalled),
         }
         previous = frame
+        if not stalled:
+            index += 1
         if stable >= CLOSE_SETTLE_FRAMES:
             if sweep < math.tau - 0.4:
                 raise ValueError("右腕已回到起点，但实测轨迹未完成一圈")

@@ -147,6 +147,7 @@ class JointServoCard:
         self._run_status = None
         self._stream_session = None
         self._circle = False
+        self._circle_trace = []
         self._wait_for_trajectory_s = WAIT_FOR_TRAJECTORY_S
 
     def get_tool(self):
@@ -155,6 +156,7 @@ class JointServoCard:
             "enable": (["confirm", "wait_for_ik_s"], "现场确认后启用双臂执行"),
             "draw_right_circle": (["confirm"], "独立执行右腕水平画圆一圈，半径 6 毫米"),
             "preview_right_circle": ([], "只检查当前姿态和画圆轨迹，不接管电机"),
+            "circle_trace": ([], "读取最近一次单卡画圆的逐帧目标和实测关节角"),
             "pause": ([], "停止执行并释放上肢控制权"),
             "stop": ([], "释放控制权并停止订阅"),
             "info": ([], "查看控制接口和执行状态"),
@@ -210,6 +212,9 @@ class JointServoCard:
                 return self._subscribe(args)
             if action == "preview_right_circle":
                 return self._preview_circle()
+            if action == "circle_trace":
+                with self._lock:
+                    return {"samples": list(self._circle_trace), "error": self._last_error}
             if action in ("enable", "draw_right_circle"):
                 return self._enable(args, circle=action == "draw_right_circle")
             if action == "pause":
@@ -307,6 +312,8 @@ class JointServoCard:
         with self._lock:
             self._packet = None
             self._circle = circle
+            if circle:
+                self._circle_trace.clear()
             self._enabled = True
             self._last_error = None
             self._run_status = {"phase": "acquiring", "action": "draw_right_circle" if circle else "enable"}
@@ -387,14 +394,18 @@ class JointServoCard:
         # vendor transport and 100 Hz cadence used by the external stream.
         def sample():
             waist, arms = self._positions()
+            with self._lock:
+                self._last_measured = list(arms)
             return np.asarray(waist + arms), 0.0
 
         with self._lock:
             self._run_status = {"phase": "planning", "action": "draw_right_circle"}
-        frames = circle_steps(self._model, sample, cancel, lambda: not cancel.is_set())
+        frames = circle_steps(self._model, sample, cancel, lambda: not cancel.is_set(), track_progress=True)
         previous = None
         for waist, target, _, closure, point in frames:
             tick = time.monotonic()
+            with self._lock:
+                self._circle_trace.append(dict(point, stamp_ms=time.time_ns() // 1_000_000))
             if previous is not None and max(abs(a - b) for a, b in zip(previous, target)) > MAX_SPEED / RATE_HZ:
                 raise RuntimeError("画圆指令超过关节速度限制")
             next_frame = tick + 1 / RATE_HZ
@@ -410,6 +421,8 @@ class JointServoCard:
                     self._applied += 1
                     self._last_target = list(target)
                     self._run_status = {"action": "draw_right_circle", "phase": point["phase"],
+                                        "frame_index": point["frame_index"], "waiting": point["waiting"],
+                                        "error_m": point["error_m"],
                                         "closure": closure, "actual_m": point["actual_m"],
                                         "target_m": point["target_m"]}
                 cancel.wait(max(0, min(next_frame, sent + 1 / VENDOR_RATE_HZ) - time.monotonic()))

@@ -51,6 +51,21 @@ class JointServoContract(unittest.TestCase):
         self.assertFalse(status["has_authority"])
         self.assertEqual(status["ik_frames_accepted"], 0)
         link.release.assert_called_once()
+        trace = card.dispatch("circle_trace", {})["samples"]
+        self.assertGreater(len(trace), 30)
+        self.assertEqual(len(trace[0]["actual_rad"]), 4)
+        self.assertEqual(len(trace[0]["target_rad"]), 4)
+        link.send_command.side_effect = None
+        link.send_command.return_value = {"ok": True}
+        with patch("joint_servo.time.monotonic", side_effect=lambda: now[0]), \
+                patch("joint_servo.Event", return_value=cancel):
+            card.dispatch("draw_right_circle", {"confirm": True})
+            card._worker.join(timeout=5)
+        status = card.dispatch("info", {})
+        self.assertIn("未跟上目标", status["last_error"])
+        self.assertFalse(status["has_authority"])
+        self.assertEqual(link.release.call_count, 2)
+        self.assertTrue(card.dispatch("circle_trace", {})["samples"][-1]["waiting"])
 
     def test_descriptor_matches_ik_solver_groups(self):
         descriptor = parse_descriptor(joint_descriptor("/q1/robot_description", Q1_JOINT_LIMITS))
