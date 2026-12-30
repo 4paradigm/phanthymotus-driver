@@ -69,6 +69,7 @@ COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py rela
 COPY depth.py orbbec.py /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py joint_move.py joint_controller.py /driver/rokae/helios/
 COPY inex_sdk_rpc.py inex_sdk_worker.py waist.py /driver/rokae/helios/
+COPY home.py home_store.py home_vmr_client.py home_vmr_worker.py dock_vision.py dock_track.py charger.py /driver/rokae/helios/
 COPY arm_teach.py teach_inex.py teach_store.py trajectory_teach.py trajectory_data.py teach_servo.py teach_tracking.py /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
 COPY deploy/ /deploy/
