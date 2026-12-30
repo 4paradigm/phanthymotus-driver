@@ -542,7 +542,7 @@ class M20Nodes:
             if not allow_while_charging and self.charging is not None and self.charging.busy:
                 if hasattr(self, "publish_motion_event"):
                     self.publish_motion_event("motion_command_blocked", reason="charging")
-                return {"state": "precondition_failed", "reason": "chassis_busy",
+                return {"state": "precondition_failed", "reason": "charging",
                         "message": "Charging is active. Wait for exit before moving the chassis."}
             return command(*args)
         finally:
@@ -1059,7 +1059,7 @@ class M20HibernatePlugin:
             raise ValueError(f"Unsupported hibernation action: {action}")
         result = self.nodes.run_motion(self._execute, action, allow_while_asleep=True,
                                        allow_while_charging=action == "wake")
-        if result.get("reason") == "chassis_busy":
+        if result.get("reason") in ("chassis_busy", "charging"):
             result.update(sleep_ready=False, physical_state_confirmed=False)
         return result
 

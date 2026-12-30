@@ -81,7 +81,9 @@ class TestDirectDock:
         for card, action in (("motion", "stand"), ("navigation", "goal"), ("navigation", "localize"),
                              ("charging", "start_charging"), ("hibernation", "hibernate")):
             result = self.bundle.dispatch(card, dict(action=action, x=0, y=0, yaw=0))
-            assert result["reason"] == "chassis_busy"
+            assert result["reason"] == "charging"
+            if card == "hibernation":
+                assert result["sleep_ready"] is False and result["physical_state_confirmed"] is False
         self.request.assert_not_called()
         assert self.bundle.dispatch("motion", {"action": "stopmotion"})["state"] == "stopped"
         for card, action in (("navigation", "status"), ("navigation", "cancel"), ("motion", "soft_estop")):
@@ -209,7 +211,9 @@ class TestDirectDock:
         for name, action in (("motion", "stand"), ("navigation", "goal"),
                              ("navigation", "localize"), ("hibernation", "hibernate")):
             result = self.bundle.dispatch(name, dict(action=action, x=0, y=0, yaw=0))
-            assert result["reason"] == "chassis_busy"
+            assert result["reason"] == "charging"
+            if name == "hibernation":
+                assert result["sleep_ready"] is False and result["physical_state_confirmed"] is False
         assert self.nodes.publish_motion_event.call_args_list == [
             call("motion_command_blocked", reason="charging")] * 4
         assert self.request.call_args_list == [DOCK]
@@ -367,8 +371,12 @@ class TestDirectDock:
         self.plugin.publisher, self.plugin.message = Mock(), SimpleNamespace
         self.plugin._publish()
         topic = json.loads(self.plugin.publisher.publish.call_args.args[0].data)
-        assert "reports" not in topic and topic["phase"] == "docking"
-        assert self.run("status")["reports"]["1002/6"]["raw"]["Items"]["BasicStatus"]
+        assert "reports" not in topic and "mode" not in topic and topic["phase"] == "docking"
+        status = self.run("status")
+        assert "mode" not in status and status["reports"]["1002/6"]["raw"]["Items"]["BasicStatus"]
+        with self.controller.lock:
+            pending = self.controller.status(cached=True)
+            assert pending["busy"] and pending["phase"] == "unknown" and "mode" not in pending
 
     def test_estop_before_stand_write(self, monkeypatch):
         self.basic["MotionState"] = 0
@@ -683,7 +691,7 @@ class TestDirectDock:
     def test_direct_dock_without_map_or_completion_deadline(self, sign):
         self.controller.sign = sign
         status = self.run("dock", confirm_at_dock=True)
-        assert (status["mode"], status["phase"]) == ("direct", "docking")
+        assert status["phase"] == "docking" and "mode" not in status
         self.now += 3600
         assert self.update(1)["phase"] == "docking"
         assert self.update(2)["phase"] == "verifying"

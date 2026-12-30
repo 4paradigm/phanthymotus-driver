@@ -400,7 +400,7 @@ class ChargingController:
             if advance:
                 return None
             # Do not read mutable report buffers while a command owns the lock.
-            return dict(ready=self.ready, busy=True, phase="unknown", mode="direct",
+            return dict(ready=self.ready, busy=True, phase="unknown",
                         soft_estop_latched=self.estop.is_set(), attempt=self.attempt,
                         error=self.error or self.start_error, currents_a=[],
                         battery_age_s=None, reports={})
@@ -452,7 +452,7 @@ class ChargingController:
                 if type(charge) is int:
                     result["message"] = f"等待退桩完成，机器人仍上报 Charge={charge}"
         self._log_transition(phase)
-        return dict(result, phase=phase, soft_estop_latched=self.estop.is_set(), mode="direct", busy=activity is not None,
+        return dict(result, phase=phase, soft_estop_latched=self.estop.is_set(), busy=activity is not None,
                     ready=self.ready, attempt=self.attempt, error=self.error or self.start_error or issue,
                     currents_a=currents, battery_age_s=None if stamp is None else now - stamp,
                     reports={k: dict(age_s=now-t, raw=v) for k, (t, v) in self.raw.items()})
@@ -613,6 +613,8 @@ class AutoCharge:
                 return {"state": "disabled", "ready": False, "message": self._disabled_message()}
             raise RuntimeError("auto_charge disabled")
         if action in ("info", "start", "stop"):
+            # Bundle lifetime owns the monitor and chassis interlock. Canvas stop
+            # must not release either while a physical charging action is pending.
             state = "idle" if action == "stop" or self.controller.done.is_set() else "ready"
             if state == "ready" and (self.controller.start_error or not self.controller.ready):
                 state = "error"
