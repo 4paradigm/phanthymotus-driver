@@ -83,6 +83,12 @@ class Settings:
     # residual load after a move (up to 0.4 Nm on the wrist roll) would otherwise
     # sit against the push threshold; 0 turns this off.
     retare_s: float = 10.0
+    # A small residual push at a low target speed is a stale rest bias, not a
+    # hand. Relearn it while moving so a raised arm cannot keep driving itself.
+    retare_push_nm: float = 5.0
+    retare_speed_deg_s: float = 5.0
+    retare_pose_deg: float = 10.0
+    retare_moving_s: float = 2.0
 
 
 class ArmFollower:
@@ -99,6 +105,8 @@ class ArmFollower:
         self.side = [0] * self.count
         self.turned = [-math.inf] * self.count
         self.stamp = self.predicted_at = self.angles_then = None
+        self.last_predicted = self.last_effort = None
+        self.rest_angles = None
         self.blocked = self.waiting = self.overpushed = False
         self.fault = None
         self.telemetry = {
@@ -131,6 +139,8 @@ class ArmFollower:
         dt = 0.0 if self.stamp is None else stamp - self.stamp
         self.stamp = stamp
         load = [p - e for e, p in zip(effort, predicted)]
+        self.last_predicted = list(predicted)
+        self.last_effort = list(effort)
         if self.bias is None:
             return self._take_rest(load, angles)
         self.push = [value - rest for value, rest in zip(load, self.bias)]
@@ -181,10 +191,15 @@ class ArmFollower:
             self.speed = [0.0] * self.count
         else:
             self.target = then
-        if not self.blocked and not any(self.speed) and s.retare_s > 0:
+        rest = not any(self.speed)
+        moved_from_rest = max((abs(a - b) for a, b in zip(self.target, self.rest_angles)), default=0.0)
+        slow_light = (max(map(abs, self.speed)) < s.retare_speed_deg_s
+                      and max(map(abs, self.push)) < s.retare_push_nm
+                      and moved_from_rest > s.retare_pose_deg)
+        if not self.blocked and s.retare_s > 0 and (rest or slow_light):
             # Keep a slow residual from eating the threshold; a push that is
-            # moving the arm is not touched because its speed is not zero.
-            share = min(1.0, dt / s.retare_s)
+            # moving the arm quickly is not touched.
+            share = min(1.0, dt / (s.retare_s if rest else s.retare_moving_s))
             self.bias = [bias + push * share for bias, push in zip(self.bias, self.push)]
         return list(self.target)
 
@@ -197,6 +212,7 @@ class ArmFollower:
             return self._stop('arm_not_at_rest')
         self.bias = [sum(c) / len(c) for c in columns]
         self.target = list(angles)
+        self.rest_angles = list(angles)
         return list(self.target)
 
     def _stop(self, reason):

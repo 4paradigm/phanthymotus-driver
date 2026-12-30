@@ -138,6 +138,14 @@ class FollowTests(unittest.TestCase):
         self.assertTrue(any(follower.speed))
         self.assertEqual(before, follower.bias)
 
+    def test_a_small_residual_is_retared_after_a_large_pose_change(self):
+        arm = self.arm(Settings(retare_s=.5))
+        before = list(arm.f.bias)
+        for _ in range(300):
+            arm.step(hand(0, 3.))
+        self.assertGreater(arm.f.target[0] - START[0], 10.)
+        self.assertNotEqual(before, arm.f.bias)
+
     def test_stops_short_of_a_joint_limit_and_comes_back(self):
         arm = self.arm(Settings(limit_margin=3.))
         for _ in range(1000):

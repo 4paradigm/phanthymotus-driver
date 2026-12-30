@@ -265,7 +265,9 @@ def main_both(folder, seconds):
                     emit('follow', arm=side, push=[round(follower.push[i], 1) for i in FREE],
                          target=[round(goals[side][i] - starts[side][i], 2) for i in FREE],
                          blocked=blocked[side] if follower.blocked else '', waiting=follower.waiting,
-                         hard=follower.overpushed)
+                         hard=follower.overpushed,
+                         debug={'predicted': follower.last_predicted,
+                                'effort': follower.last_effort, 'bias': follower.bias})
             due += CYCLE_S
             late += time.monotonic() > due
             due = max(due, time.monotonic() - CYCLE_S)
@@ -417,7 +419,9 @@ def main():
                          push=[round(follower.push[i], 1) for i in range(7)],
                          target=[round(out[i] - start[i], 2) for i in range(7)],
                          blocked=blocked[0] if follower.blocked else '', waiting=follower.waiting,
-                         hard=follower.overpushed)
+                         hard=follower.overpushed,
+                         debug={'predicted': follower.last_predicted,
+                                'effort': follower.last_effort, 'bias': follower.bias})
             due += CYCLE_S
             slow += time.monotonic() > due
             due = max(due, time.monotonic() - CYCLE_S)
