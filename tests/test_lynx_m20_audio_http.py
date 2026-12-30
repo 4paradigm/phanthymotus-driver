@@ -39,6 +39,7 @@ class Camera(SimpleNamespace):
     session = b'<TwoWayAudioSession xmlns="urn:device"><sessionId>1</sessionId></TwoWayAudioSession>'
 
     def send(self, request, **kwargs):
+        assert request.url.startswith("https://127.0.0.1/")
         r = requests.Response()
         r.status_code, r.request, r.connection = 200, request, self
         path, data = request.path_url, b""

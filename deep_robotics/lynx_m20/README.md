@@ -145,7 +145,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 保留原输入，只将输出切换为 Speaker 并写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道并回读核对。只在尝试过临时配置写入时才写回原始 XML。目标与原配置一致时，全程不写通道配置。恢复未确认时禁止重开，排障后再次 stop 重试。
 
-Requests 与 urllib3 的固定版本也用于保持设备要求的流式 PUT 格式（`Content-Length: 0`，无 `Transfer-Encoding` 分块标记）。升级前先运行 `tests/test_lynx_m20_audio_http.py::AudioTests::test_stream_stop_and_restart` 核对请求头和传输字节，再复测设备兼容性。
+M20 在本镜像的 `requirements.txt` 单独锁定 Requests 和 urllib3，用于设备私有证书校验、Digest 认证及流式 PUT 格式（`Content-Length: 0`，无 `Transfer-Encoding` 分块标记）。升级前先运行 `tests/test_lynx_m20_audio_http.py::AudioTests::test_stream_stop_and_restart` 核对请求头和传输字节，再复测设备兼容性。
 
 **停止与恢复**  升级前先 stop，确认 `session_open=false` 且 `cleanup_failures` 为空。镜像通过 exec 将停止信号交给 Driver，先执行底盘停止回调，再释放音频，最后关闭共享节点。整机停止会通知所有音频线程，不经过 MCP 的 1.5 秒异步判断。单卡 stop 只停止本方向。流中断最多重试两次，间隔为 0.5 和 1 秒。
 
