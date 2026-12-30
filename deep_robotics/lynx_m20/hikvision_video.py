@@ -1,23 +1,14 @@
 """Continuous libav decode in a child process with credentials supplied on stdin."""
 
-import hashlib
-import io
 import ipaddress
 import json
-import os
-import re
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-import zipfile
 from contextlib import closing, suppress
-from functools import lru_cache
 from importlib import util
-from importlib.machinery import EXTENSION_SUFFIXES
-from pathlib import Path
 from urllib.parse import quote
 
 FRAME_HEADER = struct.Struct("!IHH")  # JPEG byte length and encoded width/height
@@ -32,10 +23,6 @@ EXIT_ERRORS = {
     CONNECTION: "RTSP connection failed",
     CODEC: "RTSP video decode or encode failed",
 }
-PYAV_ROOT = Path("/opt/lynx-m20/pyav")
-PYAV_VERSION = "15.1.0"
-PYAV_ABI = "cp310"
-PYAV_LOCK = Path(__file__).with_name("requirements.arm64.lock")
 PREVIEW_SCHEMA = {
     "target_fps": {"type": "integer", "minimum": 1, "maximum": 30, "default": 25},
     "preview_width": {"type": "integer", "minimum": 2, "maximum": 2688, "default": 704},
@@ -69,57 +56,12 @@ class DecoderUnavailable(VideoError):
     """An incomplete decoder installation cannot be fixed by reconnecting RTSP."""
 
     EXIT_CODE = 78
-    MESSAGE = "offline PyAV decoder unavailable"
+    MESSAGE = "PyAV decoder unavailable"
 
 
-def decoder_wheel() -> str:
-    """Check the interpreter used by both the image build and the preview worker."""
-    major, minor = sys.version_info[:2]
-    abi = f"cp{major}{minor}"
-    if abi != PYAV_ABI or EXTENSION_SUFFIXES[0] != f".cpython-{major}{minor}-aarch64-linux-gnu.so":
-        raise DecoderUnavailable("offline PyAV decoder ABI mismatch")
-    return f"av-{PYAV_VERSION}-{abi}-{abi}-manylinux_2_28_aarch64.whl"
-
-
-def decoder_digest() -> str:
-    """Read exactly one pinned pip requirement, allowing comments and continuations."""
-    lines = PYAV_LOCK.read_text(encoding="utf-8").splitlines()
-    text = "\n".join(line.partition("#")[0].rstrip() for line in lines).replace("\\\n", " ")
-    match = re.fullmatch(r"av[ \t]*==[ \t]*([0-9.]+)[ \t]+--hash=sha256:([0-9a-fA-F]{64})", text.strip())
-    if not match or match[1] != PYAV_VERSION:
-        raise DecoderUnavailable("invalid offline PyAV lock")
-    return match[2].lower()
-
-
-@lru_cache(maxsize=1)
-def _unpack_decoder(package: Path) -> tempfile.TemporaryDirectory:
-    """Only the pinned wheel bytes may supply executable code, never a host directory."""
-    if not package.is_file():
-        raise DecoderUnavailable("offline PyAV wheel missing")
-    with package.open("rb") as stream:
-        data = stream.read(40 * 1024 * 1024)  # The pinned aarch64 wheel is 35.83 MiB.
-    if hashlib.sha256(data).hexdigest() != decoder_digest():
-        raise DecoderUnavailable("offline PyAV wheel checksum mismatch")
-    # Extract the same bytes we checked, even if the host replaces the file meanwhile.
-    with zipfile.ZipFile(io.BytesIO(data)) as wheel:
-        if "av/_core" + EXTENSION_SUFFIXES[0] not in wheel.namelist():
-            raise DecoderUnavailable("offline PyAV decoder ABI mismatch")
-        root = os.environ.get("M20_PYAV_TMP")
-        if root:
-            Path(root).mkdir(mode=0o700, exist_ok=True)
-        private = tempfile.TemporaryDirectory(prefix="m20-pyav-", dir=root)
-        try:
-            wheel.extractall(private.name)
-        except BaseException:
-            private.cleanup()
-            raise
-        return private
-
-
-def prepare_decoder():
-    if PYAV_ROOT.is_dir():
-        return _unpack_decoder(PYAV_ROOT / decoder_wheel())
-    if util.find_spec("av") is None:  # Local development outside Compose.
+def check_decoder() -> None:
+    """Check availability before reading credentials. Only the child imports libav."""
+    if util.find_spec("av") is None:
         raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
 
 
@@ -208,26 +150,11 @@ class Video:
                 raise RuntimeError("RTSP reader did not stop")
 
 
-def _load_av(decoder_dir):
-    """Import the verified private copy in this child without changing sys.path."""
-    if decoder_dir is None:
-        import av
-
-        return av
-    spec = util.spec_from_file_location("av", Path(decoder_dir) / "av" / "__init__.py")
-    av = util.module_from_spec(spec)
-    sys.modules["av"] = av  # PyAV imports its own submodules by absolute name.
-    spec.loader.exec_module(av)
-    if av.__version__ != PYAV_VERSION:
-        raise ImportError
-    return av
-
-
 def decode() -> None:
     """The only process importing libav; no impact on other Cards' logging."""
     data = json.loads(sys.stdin.buffer.read())
     try:
-        av = _load_av(data.get("decoder_dir"))
+        import av
     except Exception:
         sys.exit(DecoderUnavailable.EXIT_CODE)
 

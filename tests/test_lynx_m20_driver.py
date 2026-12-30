@@ -450,16 +450,26 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
         self.assertRegex(dockerfile, r"ARG ROS_BASE_IMAGE=\S+/ros-base@sha256:[0-9a-f]{64}\n")
-        self.assertRegex(dockerfile, r"(?m)^RUN python3 .*decoder_wheel\(\).*decoder_digest\(\)")
         sources = {
             src for line in dockerfile.splitlines()
             if line.startswith("COPY ") and line.endswith(" /work/deep_robotics/lynx_m20/")
             for src in line.split()[1:-1]
         }
         self.assertLessEqual({
-            "hikvision_camera.py", "hikvision_config.py",
-            "hikvision_video.py", "requirements.arm64.lock",
+            "hikvision_camera.py", "hikvision_config.py", "hikvision_video.py",
         }, sources)
+
+    def test_image_installs_pinned_preview_decoder_and_checks_codecs(self):
+        dockerfile = (DRIVER / "Dockerfile").read_text()
+        lock = (DRIVER / "requirements.arm64.lock").read_text()
+        self.assertRegex(lock, r"(?m)^av==15\.1\.0 --hash=sha256:[0-9a-f]{64}$")
+        self.assertIn("--only-binary=:all:", dockerfile)
+        self.assertIn("--require-hashes", dockerfile)
+        self.assertIn("-r /tmp/requirements.arm64.lock", dockerfile)
+        runtime = dockerfile.rsplit("\nFROM ", 1)[-1]
+        self.assertIn("import av", runtime)
+        for codec, mode in (("h264", "r"), ("hevc", "r"), ("mjpeg", "w")):
+            self.assertIn(f"av.Codec('{codec}', '{mode}')", runtime)
 
     def test_no_stale_s10_identity_remains(self):
         old_model = "s" + "10"

@@ -9,7 +9,7 @@ from common import camera_info
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.lynx_m20.hikvision_config import credentials_from_config
 from deep_robotics.lynx_m20.hikvision_video import (
-    PREVIEW_SCHEMA, DecoderUnavailable, Video, VideoError, prepare_decoder, video_settings,
+    PREVIEW_SCHEMA, DecoderUnavailable, Video, VideoError, check_decoder, video_settings,
 )
 
 LOG = logging.getLogger(__name__)
@@ -141,8 +141,7 @@ class Camera:
             self.video = None
         return True
 
-    def _loop(self, manifest, credentials, decoder):
-        manifest["decoder_dir"] = decoder.name if decoder else None
+    def _loop(self, manifest, credentials):
         failures = 0
         while not self.cancel.is_set():
             reason = None
@@ -196,7 +195,7 @@ class Camera:
                     self.worker = self.last = self.error = self.dimensions = None
                 return self.info()
 
-    def _launch(self, cfg, manifest, credentials, decoder):
+    def _launch(self, cfg, manifest, credentials):
         stopped = self.stop()
         if stopped["state"] == "error":
             raise ValueError(stopped["error"])
@@ -205,7 +204,7 @@ class Camera:
             self._reset_metrics()
             try:
                 self.worker = threading.Thread(
-                    target=self._loop, args=(manifest, credentials, decoder), daemon=True, name=self.name + "-video"
+                    target=self._loop, args=(manifest, credentials), daemon=True, name=self.name + "-video"
                 )
                 self.worker.start()
             except (OSError, RuntimeError) as exc:
@@ -258,7 +257,7 @@ class Camera:
         # Disk I/O runs unlocked. Check ownership again before replacing the live stream.
         error = None
         try:
-            decoder = prepare_decoder()
+            check_decoder()
             if self.opening is ticket:
                 credentials = _credentials(cfg)
         except Exception as exc:
@@ -269,7 +268,7 @@ class Camera:
             self.opening = None
             if error is not None:
                 raise self._start_error(error)
-            result = self._launch(cfg, manifest, credentials, decoder)
+            result = self._launch(cfg, manifest, credentials)
             return result if args is None else configured
 
     def dispatch(self, action: str, args: dict) -> dict:

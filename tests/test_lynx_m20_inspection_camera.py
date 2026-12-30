@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 import yaml
 
-from deep_robotics.lynx_m20 import device, hikvision_config as config, hikvision_video as video
+from deep_robotics.lynx_m20 import device, hikvision_config as config
 from deep_robotics.lynx_m20.hikvision_camera import Camera
 from deep_robotics.lynx_m20.hikvision_config import camera_config, credentials_from_config
 
@@ -68,11 +68,11 @@ def test_camera_secret_cannot_be_a_symlink(tmp_path, monkeypatch):
         credentials_from_config({})
 
 
-def test_read_only_camera_mounts():
+def test_camera_mounts_only_credentials_and_uses_image_decoder():
     service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
     mounts = {m["target"]: m for m in service["volumes"] if isinstance(m, dict)}
-    wheel = mounts[video.PYAV_ROOT.as_posix()]
-    assert wheel["source"].endswith(f"/pyav-{video.PYAV_VERSION}-{video.PYAV_ABI}")
-    for target in ("/run/secrets/hikvision", video.PYAV_ROOT.as_posix()):
-        assert mounts[target]["read_only"] is True
-        assert mounts[target]["bind"]["create_host_path"] is True
+    assert all("/opt/lynx-m20/pyav" not in str(volume) for volume in service["volumes"])
+    secret = mounts["/run/secrets/hikvision"]
+    assert secret["source"] == "/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision"
+    assert secret["read_only"] is True
+    assert secret["bind"]["create_host_path"] is True

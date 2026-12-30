@@ -1,11 +1,8 @@
-import hashlib
 import io
 import json
 import subprocess
 import sys
 import time
-import zipfile
-from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -26,7 +23,7 @@ def card():
     with (
         patch.dict(sys.modules, {"sensor_msgs.msg": Mock()}),
         patch.object(camera, "credentials_from_config", return_value=("synthetic-user", "synthetic-pass")),
-        patch.object(camera, "prepare_decoder", return_value=None),
+        patch.object(camera, "check_decoder", return_value=None),
         patch.object(camera, "Video", return_value=Mock(frames=0, overwritten=0)),
     ):
         card.prepare_core()
@@ -58,82 +55,55 @@ def test_invalid_start_never_reads_credentials_or_opens_stream(card, key, value)
     camera.credentials_from_config.assert_not_called()
 
 
-def test_decoder_wheel_matches_robot_abi(monkeypatch):
-    monkeypatch.setattr(video, "sys", Mock(version_info=(3, 10)))
-    monkeypatch.setattr(video, "EXTENSION_SUFFIXES", [".cpython-310-aarch64-linux-gnu.so"])
-    assert video.decoder_wheel() == "av-15.1.0-cp310-cp310-manylinux_2_28_aarch64.whl"
+def test_start_discovers_installed_decoder_without_importing_it_in_parent(card, tmp_path, monkeypatch):
+    # Only the decoder child should load native libraries or change libav logging.
+    (tmp_path / "av.py").write_text("raise AssertionError('imported by parent')")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "av", raising=False)
+    camera.Video.return_value.samples.return_value = iter(card.cancel.wait, True)
+    with patch.object(camera, "check_decoder", video.check_decoder):
+        result = card.dispatch("start", {})
+    assert result["state"] == "running", result
+    camera.credentials_from_config.assert_called_once()
 
 
-@pytest.mark.parametrize("minor,arch", [(10, "x86_64"), (12, "aarch64")])
-def test_decoder_rejects_incompatible_base_image(monkeypatch, minor, arch):
-    monkeypatch.setattr(video, "sys", Mock(version_info=(3, minor)))
-    monkeypatch.setattr(video, "EXTENSION_SUFFIXES", [f".cpython-3{minor}-{arch}-linux-gnu.so"])
-    with pytest.raises(video.DecoderUnavailable, match="ABI mismatch"):
-        video.decoder_wheel()
-
-
-def test_unpack_verified_decoder_and_reuse_private_copy(tmp_path, monkeypatch):
-    package = tmp_path / "test.whl"
-    core = "av/_core" + video.EXTENSION_SUFFIXES[0]
-    with zipfile.ZipFile(package, "w") as wheel:
-        wheel.writestr(core, b"synthetic")
-    digest = hashlib.sha256(package.read_bytes()).hexdigest()
-    lock = tmp_path / "requirements.arm64.lock"
-    monkeypatch.setattr(video, "PYAV_LOCK", lock)
-    monkeypatch.setenv("M20_PYAV_TMP", str(tmp_path / "cache"))
-    lock.write_text(f"av=={video.PYAV_VERSION} --hash=sha256:{digest}")
-    with patch.object(video, "EXTENSION_SUFFIXES", [".wrong-abi.so"]):
-        with pytest.raises(video.DecoderUnavailable, match="ABI mismatch"):
-            video._unpack_decoder(package)
-    lock.write_text(f"# ARM64\nav=={video.PYAV_VERSION} \\\n    --hash=sha256:{digest}  # pinned\n")
-    try:
-        with video._unpack_decoder(package) as directory:
-            assert (Path(directory) / core).read_bytes() == b"synthetic"
-            assert video._unpack_decoder(package).name == directory
-    finally:
-        video._unpack_decoder.cache_clear()
-
-
-@pytest.mark.parametrize("requirement", [
-    "other==15.1.0", "av==1.0", "av==1\nav==15.1.0", "av==15.1.0 --hash=sha256:bad",
-])
-def test_decoder_lock_rejects_unexpected_requirements(tmp_path, monkeypatch, requirement):
-    lock = tmp_path / "requirements.arm64.lock"
-    lock.write_text(f"{requirement} --hash=sha256:{'0' * 64}")
-    monkeypatch.setattr(video, "PYAV_LOCK", lock)
-    with pytest.raises(video.DecoderUnavailable, match="lock"):
-        video.decoder_digest()
-
-
-def test_invalid_decoder_rejects_start_before_credentials(card, tmp_path):
+def test_missing_decoder_rejects_start_before_credentials(card):
     with (
-        patch.object(camera, "prepare_decoder", video.prepare_decoder),
-        patch.object(video, "PYAV_ROOT", tmp_path),
-        patch.object(video, "decoder_wheel", return_value="test.whl"),
+        patch.object(camera, "check_decoder", video.check_decoder),
+        patch.dict(sys.modules, {"av": None}),
     ):
-        assert card.dispatch("start", {})["error"] == "offline PyAV wheel missing"
-        (tmp_path / "test.whl").write_bytes(b"invalid wheel")
-        assert card.dispatch("start", {})["error"] == "offline PyAV wheel checksum mismatch"
+        assert card.dispatch("start", {}) == {"state": "error", "error": video.DecoderUnavailable.MESSAGE}
     assert card.info()["state"] == "error" and card.worker is None
     camera.credentials_from_config.assert_not_called()
+    camera.Video.assert_not_called()
+
+
+def test_broken_decoder_import_reports_permanent_failure():
+    with (
+        patch.dict(sys.modules, {"av": None}),
+        patch.object(sys, "stdin", Mock(buffer=io.BytesIO(b"{}"))),
+        pytest.raises(SystemExit) as exc,
+    ):
+        video.decode()
+    assert exc.value.code == video.DecoderUnavailable.EXIT_CODE
 
 
 @pytest.mark.parametrize("failure", [ImportError, MemoryError])
-def test_decoder_preparation_failure_allows_retry(card, failure):
-    camera.prepare_decoder.side_effect = failure("private detail")
+def test_decoder_check_failure_allows_retry(card, failure):
+    camera.check_decoder.side_effect = failure("private detail")
     assert card.dispatch("start", {}) == {"state": "error", "error": video.DecoderUnavailable.MESSAGE}
     camera.credentials_from_config.assert_not_called()
     assert card.dispatch("config", {"target_fps": 10})["state"] == "configured"
-    camera.prepare_decoder.side_effect = None
+    camera.check_decoder.side_effect = None
     camera.Video.return_value.samples.return_value = iter(card.cancel.wait, True)
     assert card.dispatch("start", {})["state"] == "running"
 
 
-@pytest.mark.parametrize("stage", ["prepare_decoder", "credentials_from_config"])
+@pytest.mark.parametrize("stage", ["check_decoder", "credentials_from_config"])
 def test_stop_cancels_pending_start(card, stage):
     getattr(camera, stage).side_effect = lambda *_: card.stop()
     assert card.dispatch("start", {})["error"] == "preview start cancelled"
-    if stage == "prepare_decoder":
+    if stage == "check_decoder":
         camera.credentials_from_config.assert_not_called()
     camera.Video.assert_not_called()
     assert card.info()["state"] == "idle"
@@ -188,7 +158,7 @@ def test_bad_frame_reconnects_with_capped_backoff_and_safe_errors(card, caplog, 
         stream = video.Video()
     camera.Video.side_effect = [stream] + [OSError("private detail")] * 4
     with patch.object(card.cancel, "wait", side_effect=[False] * 4 + [True]) as wait:
-        card._loop(video.video_settings(card.cfg), None, None)
+        card._loop(video.video_settings(card.cfg), None)
     card.pub.publish.assert_not_called()
     assert pipe.closed and "invalid preview frame" in caplog.text
     assert [c.args[0] for c in wait.call_args_list] == [1, 2, 4, 8, 8]
@@ -202,7 +172,7 @@ def test_failed_close_prevents_restart_until_reclaimed(card):
     process.poll.side_effect = [OSError(), OSError(), 0]
     with patch.object(subprocess, "Popen", return_value=process):
         camera.Video.return_value = video.Video()
-    card._loop(video.video_settings(card.cfg), None, None)
+    card._loop(video.video_settings(card.cfg), None)
     assert card.dispatch("start", {})["state"] == "error"
     assert card.info()["error"] == "RTSP source unavailable or invalid; RTSP decoder did not stop"
     camera.Video.assert_called_once()
@@ -265,7 +235,7 @@ def decode_preview(card, av, frames=(), *, error=None):
     args["credentials"] = ["u", "p"]
     output = io.BytesIO()
     with (
-        patch.object(video, "_load_av", return_value=av),
+        patch.dict(sys.modules, {"av": av}),
         patch.object(av, "open", side_effect=error) as connect,
         patch.object(av.logging, "set_level"),
         patch.object(video, "time") as clock,
@@ -292,7 +262,7 @@ def test_decoder_errors_are_redacted(card):
     except ModuleNotFoundError as exc:
         if exc.name != "av":
             raise
-        # The shared M20 image deliberately ships without PyAV.
+        # Keep the error mapping test runnable without local native extensions.
         av = Mock()
         for name in errors:
             setattr(av.error, name, type(name, (Exception,), {}))

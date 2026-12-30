@@ -107,34 +107,13 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 M20 Pro 可选的 HIKMICRO 卡从 RTSP 102 取流，在 Core 域的 `/<ns>/lynx_m20/inspection_camera` 发布 `image/jpeg`。仅支持实时预览。原厂 `video1` 和 `video2` 地址查询保持不变。卡片默认关闭，按需注册到 MCP，注册失败时日志只记录阶段和异常类型，其他 Pro 工具仍可用。
 
-### 准备离线解码包
+### 镜像内置解码器
 
-Standard 和 Pro 共用 ARM64 镜像，只有启用预览的 Pro 需要准备 PyAV，**从内置 PyAV 的预览版升级也需要这一步**。云端构建固定 ROS 基础镜像摘要并校验 CPython 3.10、ARM64 扩展后缀及锁文件。升级 Python 时同步更新 wheel、锁文件和部署目录。
+Standard 和 Pro 共用的 ARM64 镜像内置 PyAV 15.1.0。升级时使用随镜像发布的 `deploy/service.yml`，保留原有相机凭据和授权开关即可。机器人无需联网安装 PyAV，也无需挂载 wheel。旧版本留下的 `pyav-15.1.0-cp310` 目录不会被读取，可以保留供旧镜像回滚使用。
 
-在联网管理机上，从本目录下载带原始动态库和许可证的 wheel。
+云端构建按 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 的 PyAV 和 PyYAML 安装包。构建阶段仅移除 Python 扩展的调试信息和非必需符号，保留配套的 libav 库。最终镜像须通过 PyYAML 解析、H.264 和 HEVC 解码器及 MJPEG 编码器检查。升级 Python 或依赖时需同步更新锁文件及 `requirements.txt`。
 
-```sh
-python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
-  --implementation cp --python-version 3.10 --abi cp310 --platform manylinux_2_28_aarch64 \
-  -r requirements.arm64.lock -d wheels
-```
-
-离线交付原始 wheel，无需在宿主机上安装或解压。目标机管理员使用对应发布版本中可信的 `requirements.arm64.lock`，在含该文件和 wheel 的目录执行以下步骤。目标目录应归 root 所有，其他账户不可写。不要修改运行中的挂载。
-
-```sh
-(
-  set -eu
-  umask 022
-  wheel=av-15.1.0-cp310-cp310-manylinux_2_28_aarch64.whl
-  hash=$(sed -nE 's/#.*//; s/.*--hash=sha256:([[:xdigit:]]{64})[[:space:]]*$/\1/p' requirements.arm64.lock)
-  printf '%s  %s\n' "$hash" "$wheel" | sha256sum -c -
-  dest=/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/pyav-15.1.0-cp310
-  install -d -m 0755 "$dest"
-  install -m 0644 "$wheel" "$dest/$wheel"
-)
-```
-
-Compose 将该目录只读挂载到 `/opt/lynx-m20/pyav`。原包约 35.83 MiB，容器内另需约 104.46 MiB 可执行临时空间。首次 `start` 在读取凭据前按镜像内锁文件校验 SHA-256，把同一份字节解压到私有目录。仅解码子进程加载该副本，凭据走标准输入，标准输出按帧传输长度、编码宽高和 JPEG。驱动不联网安装依赖。重连和再次启动复用私有副本，容器重启会清理 `/work/.m20-pyav`。换包须重新部署，回滚时恢复原镜像及部署片段并保留原凭据和依赖目录。
+共用镜像会增加所有 M20 的下载量和磁盘占用。[此前同类镜像的测量记录](https://github.com/4paradigm/phanthymotus-driver/pull/763#issuecomment-8193136142)显示，PyAV 安装后约占 81 MiB，Python 依赖层压缩后约 31 MiB。实际大小以对应版本的云端构建为准。Standard 和未启用预览的 Pro 不启动解码进程。仅预览子进程加载 PyAV，凭据通过标准输入传递，不写入命令行。
 
 ### 部署与授权
 
@@ -155,11 +134,11 @@ M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 - `start` 启动预览。`info` 返回状态和脱敏错误。初始和正常停止后为 `idle`，`running` 包括重连期间。`ready` 表示最近 3 秒有帧提交到 Core 桥且该话题没有已知发布故障。
 - `config` 只接受 `preview_width`、`preview_height`、`target_fps`，默认上限 704×576、25 fps。按单调时钟限帧，等比缩小，宽高向下取偶数，最小 2 像素。配置或凭据预检失败会保留原流。改配置后等新帧到达，再从 `preview_dimensions` 和 `camera_info` 读取实际尺寸。相机 ID 固定为 `deeprobotics/lynx-m20/inspection_camera`，消息时间戳为主机发布时间，画面内时间来自相机。
 - `stop` 可取消启动，最多等待工作线程 2.5 秒。正常等待时为 `stopping`。若回收失败，查看 `info` 并再次停止，确认资源释放后再启动。
-- 解码包报错时，检查只读挂载、文件名和哈希。若报 ABI 或锁文件错误，核对镜像与包版本。`offline PyAV decoder unavailable` 需检查读取权限、临时空间和动态库。加载失败会停止预览。`camera credentials unavailable` 需检查凭据挂载、权限及内容。
+- `PyAV decoder unavailable` 表示解码器缺失或加载失败，请核对所部署的镜像及其构建检查结果。若仍出现 `offline PyAV wheel missing`，请确认已更新镜像并重新创建驱动容器。`camera credentials unavailable` 需检查凭据挂载、权限及内容。
 - 断流、8 秒无帧或帧边界、尺寸异常时重新读取凭据并重连。重试间隔为 1、2、4、8 秒，之后保持 8 秒，收到有效帧后重置。按日志检查认证、通道、网络或编解码。
 - `preview publish failed` 只丢弃当前帧，保留连接。桥接进程报告 `publish_failed` 或 `worker_exited` 时也会清除就绪状态。`frames` 统计桥接队列接收的帧，`output_fps` 在重连后重新计算，`max_queue_age_s` 统计完整 JPEG 等待提交的最长时间。
 
-交付前在获准使用的 M20 Pro 上检查 `tools/list`、持续出帧、停止后解码进程归零、再次启动恢复画面，以及缺少凭据时里程计和导航仍可用。本机可单独安装本机平台的 `av==15.1.0` 运行编码单元测试。
+交付前在获准使用的 M20 Pro 上检查 `tools/list`、持续出帧、停止后解码进程归零、再次启动恢复画面，以及缺少凭据时里程计和导航仍可用。本机可按 `requirements.txt` 安装本机平台的依赖，运行编码单元测试。
 
 ## Lights
 
