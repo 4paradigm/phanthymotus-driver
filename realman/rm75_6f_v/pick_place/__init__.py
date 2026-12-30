@@ -323,8 +323,6 @@ class PickPlacePlugin(MotionRunner):
         return result
 
     def _make_observation(self, photo, active, feedback, frames):
-        if "input_identity" not in photo:
-            photo = dict(photo, input_identity=self.inputs.identity())
         return make_observation(photo, active["observation_id"], active["config"], feedback, frames,
                                 endpoint=self.client.status()["endpoint"])
 

@@ -65,6 +65,7 @@ class TransferTests(unittest.TestCase):
 
     def make_photo(self):
         photo = {"jpeg": b"photo", "depth_zlib": zlib.compress(self.depth.tobytes()),
+                 "input_identity": self.camera.identity(),
                  "captured_at": 1234, "width": self.depth.shape[1], "height": self.depth.shape[0], "depth_scale_m": 0.001,
                  "intrinsics": {"fx": 10, "fy": 20, "ppx": 1, "ppy": 1,
                                 "model": "distortion.none", "coeffs": [0]*5}}

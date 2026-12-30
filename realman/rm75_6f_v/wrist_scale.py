@@ -54,14 +54,15 @@ class Reading:
         return (self.force_span_n if empty else self.z_span_n) > MAX_SPAN_N
 
 
-def _window(samples, timestamp):
+def _window(samples, timestamp, wall_timestamp):
     forces, joints = zip(*samples)
     center = tuple(map(median, zip(*forces)))
     spread = max(math.dist(a, b) for i, a in enumerate(forces) for b in forces[i:])
     z = [force[2] for force in forces]
     motion = max(max(axis) - min(axis) for axis in zip(*joints))
+    measured_at = datetime.fromtimestamp(wall_timestamp, timezone.utc).isoformat()
     return Reading(center, timestamp, spread, max(z) - min(z), motion,
-                   datetime.now(timezone.utc).isoformat(), len(samples), tuple(map(median, zip(*joints))))
+                   measured_at, len(samples), tuple(map(median, zip(*joints))))
 
 
 class WristScale:
@@ -75,9 +76,10 @@ class WristScale:
     def is_calibrated(value):
         return WristScale.valid_scale(value) and value != 1.0
 
-    def __init__(self, client, config, *, clock=time.monotonic):
+    def __init__(self, client, config, *, clock=time.monotonic, wall_clock=time.time):
         self.client = client
         self._clock = clock
+        self._wall_clock = wall_clock
         self.zero = None
         self.scale = config.get("scale")
         if self.scale is not None and not self.valid_scale(self.scale):
@@ -109,7 +111,7 @@ class WristScale:
                 raise MeasurementError("cancelled", "已取消采样")
             samples.append(self._sample_once())
         timestamp = self._clock()
-        reading = _window([(force, joints) for force, joints, _ in samples], timestamp)
+        reading = _window([(force, joints) for force, joints, _ in samples], timestamp, self._wall_clock())
         external = [z for _, _, z in samples if z is not None]
         if len(external) == len(samples):
             reading = replace(reading, compensated_z_n=median(external),

@@ -2041,6 +2041,15 @@ class RealManRM75SDKClientTests(unittest.TestCase):
                 self.assertEqual(arm.max_speed_percent, expected)
                 self.assertEqual(cart.max_speed_percent, expected)
 
+    def test_joint_and_cartesian_reject_invalid_speed_limits(self):
+        for limit in (0, True, 3.9, 101):
+            config = {"safety": {"max_speed_percent": limit}}
+            client = self.device.RM75SDKClient(config)
+            for plugin in (self.device.RM75Plugin, self.device.CartesianPlugin):
+                with self.subTest(limit=limit, plugin=plugin.__name__):
+                    with self.assertRaisesRegex(ValueError, "Invalid safety.max_speed_percent"):
+                        plugin(client, config)
+
     def test_disabled_by_default_and_motion_is_independently_locked(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             client = self.device.RM75SDKClient({"arm_ip": "", "tcp_port": 8080})

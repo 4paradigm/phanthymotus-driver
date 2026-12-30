@@ -12,7 +12,7 @@ from wrist_scale import G, WristScale, _window
 
 
 def window(z, time=0, angle=0):
-    return _window([((0, 0, z), (angle,) * 7)] * 15, time)
+    return _window([((0, 0, z), (angle,) * 7)] * 15, time, wall_timestamp=0)
 
 
 class ScaleTests(unittest.TestCase):
@@ -72,6 +72,13 @@ class ScaleTests(unittest.TestCase):
 
     def test_resolution(self):
         self.assertEqual(self.scale.measure(window(2), window(2))["code"], "below_resolution")
+
+    def test_sample_clocks(self):
+        scale = WristScale(None, {}, clock=lambda: 12.5, wall_clock=lambda: 1704067200)
+        scale.check_sensor = scale._sample_once = Mock(return_value=((0, 0, 2), (0,) * 7, None))
+        reading = scale.sample(threading.Event(), interval_s=0)
+        self.assertEqual(reading.timestamp, 12.5)
+        self.assertEqual(scale.stats(reading)["measured_at"], "2024-01-01T00:00:00+00:00")
 
     def test_zero_compensated_force_is_valid(self):
         client = Mock()

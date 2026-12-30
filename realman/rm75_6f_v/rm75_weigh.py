@@ -115,7 +115,7 @@ class _Cycle(MotionJob):
         self.result = {"object": target, "valid": False, "returned": False,
                        "speed_percent": config["speed_percent"], "return_to_pick": True,
                        "experimental": True}
-        self.scale = WristScale(card.client, card.settings, clock=card._clock)
+        self.scale = WristScale(card.client, card.settings, clock=card._clock, wall_clock=card._wall_clock)
 
     def set_stage(self, stage):
         self.stage = stage
@@ -298,8 +298,9 @@ class WeighPlugin(MotionRunner):
 
     PREFIX = ACTION
 
-    def __init__(self, client, settings, ros2, safety, *, motion_config, inputs=None, clock=time.monotonic):
-        self.client, self._clock = client, clock
+    def __init__(self, client, settings, ros2, safety, *, motion_config, inputs=None,
+                 clock=time.monotonic, wall_clock=time.time):
+        self.client, self._clock, self._wall_clock = client, clock, wall_clock
         self.settings = copy.deepcopy(settings)
         self.motion_config = motion_config
         self._motion_overrides = {}
@@ -393,7 +394,7 @@ class WeighPlugin(MotionRunner):
         return definition
 
     def _prepare(self, config, cancel):
-        scale = WristScale(self.client, self.settings, clock=self._clock)
+        scale = WristScale(self.client, self.settings, clock=self._clock, wall_clock=self._wall_clock)
         zero = scale.sample(cancel)
         scale.tare(zero)
         check = scale.sample(cancel)
