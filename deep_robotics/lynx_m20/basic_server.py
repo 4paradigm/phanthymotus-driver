@@ -3,51 +3,15 @@
 from __future__ import annotations
 
 import json
-import math
 import socket
 import struct
 import threading
 import time
-from contextlib import contextmanager
 from datetime import datetime
 
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
-REPORT_STALE_AFTER_S = 3.0
-REPORT_GROUPS = {
-    "1002:4": ("MotionStatus", "MotorStatus"),
-    "1002:5": ("BatteryStatus", "DeviceTemperature", "DevEnable", "GPS", "CPU"),
-    "1002:6": ("BasicStatus",),
-    "1002:7": ("LocationStatus",),
-    "1007:3": ("LocationStatus",),
-}
-
-
-def _has_data(value):
-    if isinstance(value, (dict, list)):
-        return any(map(_has_data, value.values() if isinstance(value, dict) else value))
-    return math.isfinite(value) if isinstance(value, float) else value not in (None, "")
-
-
-def _finite_number(value):
-    return type(value) is int or (type(value) is float and math.isfinite(value))
-
-
-def _report_error(key, items):
-    if not isinstance(items, dict):
-        return "invalid"
-    if (code := str(items.get("ErrorCode", 0))) != "0":
-        return f"ErrorCode={code}"
-    if key == "1002:6" and type(items.get("ControlUsageMode")) is int:
-        return None  # Mode feedback may arrive without a BasicStatus wrapper.
-    if key in ("1002:7", "1007:3"):
-        status = items.get("LocationStatus")
-        return None if isinstance(status, dict) and _finite_number(status.get("Location")) else "invalid"
-    groups = [items.get(field) for field in REPORT_GROUPS[key]]
-    if key == "1002:5" and isinstance(items.get("BatteryList"), list):
-        groups.extend(items["BatteryList"])
-    return None if any(_has_data(group) for group in groups if isinstance(group, dict)) else "invalid"
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -115,20 +79,20 @@ class BasicServerClient:
         self.timeout = float(native.get("timeout", 1.5))
         self.enabled = bool(native.get("enabled", True))
         self._tcp = None
-        self._reply_timeouts = 0
         self._udp = None
         self._decoder = StreamDecoder()
         # Reliable TCP requests may block for up to ``timeout`` while waiting
         # for a reply.  Keep them independent from the 20 Hz UDP velocity
         # stream so a slow heartbeat can never delay motion or its zero frame.
-        self._tcp_lock = threading.RLock()
+        self._tcp_lock = threading.Lock()
         self._udp_lock = threading.Lock()
         self._message_id_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self._reports = {}  # key -> (received_at, valid payload, error)
+        self.latest = {}
+        self._received_at = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -136,89 +100,47 @@ class BasicServerClient:
             self._message_id = (self._message_id + 1) & 0xFFFF
             return self._message_id
 
-    @contextmanager
-    def _tcp_session(self):
+    def _connect_tcp(self):
         if self._tcp is None:
             self._tcp = socket.create_connection((self.host, self.tcp_port), timeout=self.timeout)
             self._tcp.settimeout(self.timeout)
-        try:
-            yield
-        except (OSError, ValueError):
-            self._close_tcp()
-            raise
 
-    def _remember(self, payload: dict) -> dict:
-        body = payload.get("PatrolDevice") if isinstance(payload, dict) else None
-        if not isinstance(body, dict):
-            return {}
+    def _remember(self, payload: dict) -> None:
+        body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
-        error = _report_error(key, body.get("Items")) if key in REPORT_GROUPS else None
         with self._state_lock:
-            self._reports[key] = (time.monotonic(), None if error else payload, error)
-        return body
+            self.latest[key] = payload
+            self._received_at[key] = time.monotonic()
 
     def read_report(self, key: str, *, since: float, max_age: float) -> dict | None:
         with self._state_lock:
-            received_at, payload, _ = self._reports.get(key, (0.0, None, None))
+            received_at = self._received_at.get(key, 0.0)
             if received_at <= since or time.monotonic() - received_at > max_age:
                 return None
-            return payload
-
-    def report(self, command: int) -> dict:
-        if not self.enabled:
-            return {"state": "disabled"}
-        with self._state_lock:
-            key = f"1002:{command}"
-            if command == 7:
-                # The M20 navigation report table says 1007/3, its JSON example says 1002/7.
-                key = max((key, "1007:3"), key=lambda k: self._reports.get(k, (0,))[0])
-            return self._report(key, time.monotonic())
-
-    def _report(self, key, now):
-        received_at, payload, error = self._reports.get(key, (None, None, None))
-        if error:
-            return {"state": "invalid" if error == "invalid" else "error", "report": key, "error": error}
-        if received_at is None:
-            return {"state": "waiting", "report": key}
-        return payload if now - received_at < REPORT_STALE_AFTER_S else {"state": "stale", "report": key}
-
-    def localization(self):
-        report = self.report(7)
-        if "PatrolDevice" not in report:
-            return {"code": None, "confidence": None, "report_state": report["state"]}
-        location = report["PatrolDevice"]["Items"]["LocationStatus"]
-        confidence = location.get("Confidence")
-        return {"code": location["Location"], "report_state": "received",
-                "confidence": confidence if _finite_number(confidence) else None}
+            return self.latest.get(key)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
-        with self._tcp_lock, self._tcp_session():
+        with self._tcp_lock:
+            self._connect_tcp()
             message_id = self._next_id()
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                try:
-                    data = self._tcp.recv(65536)
-                except TimeoutError:
-                    break
+                data = self._tcp.recv(65536)
                 if not data:
-                    raise ConnectionError("basic_server TCP 连接已关闭")
-                # TCP pushes and replies share this socket. Cache every frame, even after the matching reply.
-                response = None
+                    raise ConnectionError("basic_server TCP connection closed")
+                reply = None
                 for received_id, payload in self._decoder.feed(data):
-                    body = self._remember(payload)
+                    self._remember(payload)
+                    body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        response = payload
-                if response is not None:
-                    self._reply_timeouts = 0
-                    return response
-            # One late reply is tolerated. Two timeouts indicate a half-open session.
-            self._reply_timeouts += 1
-            if self._reply_timeouts >= 2:
-                self._close_tcp()
-        raise TimeoutError("basic_server TCP 响应超时")
+                        reply = payload
+                # A pushed status report can follow the reply in the same read.
+                if reply is not None:
+                    return reply
+            raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
         if not self.enabled:
@@ -234,25 +156,20 @@ class BasicServerClient:
         if not self.enabled or self._thread:
             return
         def heartbeat():
-            while not self._stop.is_set():
-                deadline = time.monotonic() + 1.0
+            while not self._stop.wait(1.0):
                 try:
                     self.request(100, 100)
                     self.last_error = None
                 except Exception as exc:
                     self.last_error = str(exc)
-                self._stop.wait(max(0, deadline - time.monotonic()))
+                    self._close_tcp()
         self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
         self._thread.start()
 
     def snapshot(self) -> dict:
         with self._state_lock:
-            now = time.monotonic()
-            latest = {k: data for k, (_, data, error) in self._reports.items() if not error}
-            errors = {k: error for k, (_, _, error) in self._reports.items() if error}
-            stale = [k for k in latest if k in REPORT_GROUPS and self._report(k, now).get("state") == "stale"]
-            return dict(enabled=self.enabled, host=self.host, connected=self._tcp is not None,
-                        last_error=self.last_error, reports=latest, stale_reports=stale, report_errors=errors)
+            latest = dict(self.latest)
+        return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None, "last_error": self.last_error, "reports": latest}
 
     def _close_tcp(self):
         with self._tcp_lock:
@@ -261,9 +178,8 @@ class BasicServerClient:
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
-            self._reply_timeouts = 0
             with self._state_lock:
-                self._reports.clear()
+                self._received_at.clear()
 
     def _close_udp(self):
         with self._udp_lock:

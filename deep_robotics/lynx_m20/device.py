@@ -12,11 +12,10 @@ import threading
 import time
 from array import array
 
-from common.vendor_runtime import action_schema, jsonable, tool
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from deep_robotics.lynx_m20.camera import M20CameraPlugin
+from common.vendor_runtime import action_schema, jsonable, tool
 from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
-from deep_robotics.lynx_m20.odom import M20OdomPlugin
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -24,11 +23,6 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 STREAM_STALE_AFTER_S = 3.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
-NATIVE_REPORTS = {
-    "native_motion_status": (4, "运控与 16 关节状态"),
-    "native_device_status": (5, "双电池、温度和相机状态，不含可用的灯光回读"),
-    "native_basic_status": (6, "运动、步态、模式、充电和休眠状态"),
-}
 
 
 def _state_json_value(value):
@@ -108,6 +102,7 @@ def resolve_model_variant(config):
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
+        from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu, PointCloud2
         from std_msgs.msg import String, UInt8MultiArray
         from rclpy.node import Node
@@ -158,7 +153,7 @@ class M20Nodes:
         )
         # Internal feedback for state and motion events.
         motion_topic = topics.get("motion_info", "/MOTION_INFO")
-        self.internal_streams = {"motion_info": {"robot_topic": motion_topic}}
+        self.streams["motion_info"] = {"robot_topic": motion_topic, "topic": None}
         self.robot.create_subscription(MotionInfo, motion_topic, self._callback("motion_info", None), 20)
         streams = [
             ("imu", Imu, "/IMU", "data/json", 50),
@@ -170,9 +165,6 @@ class M20Nodes:
             ("joints", JointsData, "/JOINTS_DATA", "sensor/skeleton", 20),
         ]
         if self.is_pro:
-            from nav_msgs.msg import Odometry
-            from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
@@ -185,7 +177,7 @@ class M20Nodes:
                 qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
                 self.robot.create_subscription(msg_type, robot_topic, callback, qos)
                 continue
-            as_json = fmt in ("data/json", "data/odometry", "sensor/skeleton")
+            as_json = fmt in ("data/json", "sensor/skeleton")
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
             self.robot.create_subscription(
@@ -193,29 +185,17 @@ class M20Nodes:
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
                 depth,
-                # Keep pose callbacks independent of high-rate IMU and point cloud processing.
-                callback_group=MutuallyExclusiveCallbackGroup() if key == "odometry" else None,
             )
 
-        self.odom = None
-        self._start_state_stream(String, f"/{namespace}/lynx_m20")
+        self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
         self._motion_thread.start()
 
-    def _start_state_stream(self, string_type, base):
-        self.status_topics = {key: f"{base}/{key}" for key in ("state", *NATIVE_REPORTS)}
-        publishers = {key: self.core.create_publisher(string_type, path, 1) for key, path in self.status_topics.items()}
-        sent = {}
-
+    def _start_state_stream(self, string_type, topic):
+        self.state_output = [{"topic": topic, "format": "data/json"}]
+        publisher = self.core.create_publisher(string_type, topic, 1)
         def publish():
-            for key, (command, _) in NATIVE_REPORTS.items():
-                report = self.native.report(command)
-                if "PatrolDevice" not in report or report is sent.get(key):
-                    continue
-                items = _state_json_value(report["PatrolDevice"]["Items"])
-                if self._publish_json(key, publishers[key], string_type, items):
-                    sent[key] = report
-            self._publish_json("state", publishers["state"], string_type, self.snapshot())
-
+            payload = json.dumps(self.snapshot(), ensure_ascii=False, allow_nan=False)
+            publisher.publish(string_type(data=payload))
         self.robot.create_timer(1.0, publish)
 
     def _record_stream(self, key, value, received_at):
@@ -267,10 +247,9 @@ class M20Nodes:
                 self._publish_errors[key] = str(exc) or type(exc).__name__
             if key == "joints":
                 self._log_joint_drop(exc)
-            return False
+            return
         with self.lock:
             self._publish_errors.pop(key, None)
-        return True
 
     def _log_joint_drop(self, exc):
         self._joint_drops += 1
@@ -298,21 +277,17 @@ class M20Nodes:
             received_at = time.monotonic()
             if key == "joints":
                 return self._publish_skeleton(msg, publisher, string_type, received_at)
-            received_ms = time.time_ns() // 1_000_000 if key == "motion_info" else None
             value = jsonable(msg)
             if key == "motion_info":
                 header = value.get("header", {})
-                stamp = header.get("stamp") or {}
-                if not any(stamp.values()):
+                if not any(header.get("stamp", {}).values()):
                     header.pop("stamp", None)
                     if not header.get("frame_id"):
                         value.pop("header", None)
-                    value.update(timestamp=received_ms / 1000, stamp_source="received")
+                    value.update(timestamp=time.time(), stamp_source="received")
             value = self._record_stream(key, value, received_at)
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
-                if self.odom is not None:
-                    self.odom.observe(data, received_at, received_ms)
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
                 if motion_state is not None and motion_state != self._last_motion_state:
@@ -563,8 +538,7 @@ class M20Nodes:
         errors = self.core.errors()
         with self.lock:
             now = time.monotonic()
-            statuses = {key: self._stream_status(key, now, errors) for key in self.internal_streams | self.streams}
-            values = dict(self.values, stream_status=statuses)
+            values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
         if errors:
             values["publish_errors"] = errors
         motion = values.get("motion_info", {})
@@ -577,8 +551,7 @@ class M20Nodes:
     def _stream_status(self, key, now, errors):
         age = now - self._received_at[key] if key in self._received_at else None
         state = "fresh"
-        stream = self.streams.get(key) or self.internal_streams[key]
-        failure = errors.get(stream.get("topic")) or self._publish_errors.get(key)
+        failure = errors.get(self.streams[key]["topic"]) or self._publish_errors.get(key)
         if failure:
             state = "publish_error"
         elif key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
@@ -589,20 +562,18 @@ class M20Nodes:
             state = "waiting"
         elif age >= STREAM_STALE_AFTER_S:
             state = "last_known" if key in ("hard_estop", "charge_status", "gps") else "stale"
-        result = dict(robot_topic=stream["robot_topic"], state=state,
+        result = dict(robot_topic=self.streams[key]["robot_topic"], state=state,
                       age_s=None if age is None else round(age, 3))
         if failure:
             result["error"] = failure
         return result
 
-    def stream_snapshot(self, key):
+    def lidar_status(self, key):
         errors = self.core.errors()
         with self.lock:
-            return self.values.get(key), self._stream_status(key, time.monotonic(), errors)
-
-    def lidar_status(self, key):
-        sample, status = self.stream_snapshot(key)
-        return {**(sample or {}), **status, "source_publishers": self.robot.count_publishers(status["robot_topic"])}
+            status = {**self.values.get(key, {}), **self._stream_status(key, time.monotonic(), errors)}
+        status["source_publishers"] = self.robot.count_publishers(status["robot_topic"])
+        return status
 
     def close(self, *, stop_motion=True):
         if self._closed:
@@ -631,19 +602,17 @@ class M20StatePlugin:
 
     def __init__(self, nodes):
         self.nodes = nodes
-        self.streams = nodes.streams
+        self.streams = {key: stream for key, stream in nodes.streams.items() if stream["topic"]}
 
     def _topic_out(self, name):
-        if name in self.nodes.status_topics:
-            return [{"topic": self.nodes.status_topics[name], "format": "data/json"}]
+        if name == "state":
+            return self.nodes.state_output
         stream = self.streams[name]
         return [{"topic": stream["topic"], "format": stream["format"]}]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key)) for key in self.streams)
-        result.extend(tool(key, "sensor", f"{desc}（Type=1002 Cmd={cmd}）", topic_out=self._topic_out(key))
-                      for key, (cmd, desc) in NATIVE_REPORTS.items())
         result.append(tool("model", "resource", "云深处山猫 M20 关节骨架模型"))
         return result
     def start(self): self.nodes.native.start()
@@ -651,12 +620,10 @@ class M20StatePlugin:
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name == "model": return {"urdf": kinematic_urdf()}
-        if name not in self.streams and name not in self.nodes.status_topics:
+        if name != "state" and name not in self.streams:
             return None
         if state := self.LIFECYCLE_STATES.get(action):
             return {"state": state, "topic_out": self._topic_out(name)}
-        if name in NATIVE_REPORTS:
-            return _state_json_value(self.nodes.native.report(NATIVE_REPORTS[name][0]))
         if name == "state": return self.nodes.snapshot()
         if name in LIDAR_CARDS: return {**self.streams[name], **self.nodes.lidar_status(name)}
         return {"state": "running", **self.streams[name]}
@@ -1154,8 +1121,6 @@ def build_plugins(config, namespace, ros2):
     if nodes.is_pro:
         plugins.append(M20ProNavigationPlugin(nodes))
     try:
-        nodes.odom = M20OdomPlugin(nodes, namespace)
-        plugins.append(nodes.odom)
         for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
             if config.get(name, {}).get("enabled", True) is True:
                 url = f"rtsp://{nodes.native.host}:8554/{stream}"

@@ -64,15 +64,19 @@ class M20CameraPlugin:
         state = "error" if "error" in details else self.LIFECYCLE_STATES.get(action, stream)
         result = dict(details, state=state, stream_state=stream, topic_out=self.topic_out)
         if action == "info":
-            power = self.native.report(5)
-            side = "Front" if self.PREFIX == "camera_front" else "Back"
-            for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
-                power = power.get(key) if isinstance(power, dict) else None
-            power_on = bool(power) if type(power) is int and power in (0, 1) else None
-            result.update(camera_info=self.camera_info, power_on=power_on)
+            result.update(camera_info=self.camera_info, power_on=self._power_on())
         elif action not in ("start", "stop"):
             result.update(source_url=self.url, source_format="video/h265")
         return result
+
+    def _power_on(self):
+        value = self.native.read_report("1002:5", since=0.0, max_age=3.0)
+        side = "Front" if self.PREFIX == "camera_front" else "Back"
+        for key in ("PatrolDevice", "Items", "DevEnable", "Video", side):
+            if not isinstance(value, dict) or str(value.get("ErrorCode", 0)) != "0":
+                return None
+            value = value.get(key)
+        return bool(value) if type(value) is int and value in (0, 1) else None
 
     def _run(self):
         self._retries = 0

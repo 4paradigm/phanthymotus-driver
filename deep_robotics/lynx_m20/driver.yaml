@@ -13,7 +13,6 @@ build_context_extras:
 # Pro-only odometry, navigation and optional payloads are discovered via tools/list.
 cards:
   - { name: state,                 type: sensor }
-  - { name: odom,                  type: sensor }
   - { name: imu,                   type: sensor }
   - { name: lidar,                 type: sensor }
   - { name: lidar_rear,            type: sensor }
@@ -24,9 +23,6 @@ cards:
   - { name: model,                 type: resource }
   - { name: camera_front,          type: sensor }
   - { name: camera_rear,           type: sensor }
-  - { name: native_motion_status,  type: sensor }
-  - { name: native_device_status,  type: sensor }
-  - { name: native_basic_status,   type: sensor }
   - { name: motion_events,         type: sensor }
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }

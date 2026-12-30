@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import queue
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -125,16 +123,16 @@ class RuntimeIntegrationTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
-        removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
+        removed = {"motion_info", "errors", "capabilities", "ros_graph", "device",
+                   "native_motion_status", "native_device_status", "native_basic_status", "odom"}
         self.assertTrue(expected.isdisjoint(removed))
         self.assertIn("hibernation", expected)
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
-            "sensor_msgs.msg": Mock(),
-            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=type("UInt8MultiArray", (), {})),
-            "rclpy.callback_groups": Mock(),
+            "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {}), CompressedImage=Mock()),
+            "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
         for variant in ("standard", "pro"):
@@ -152,9 +150,6 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
-                        # Even when constructed after odom, state must not claim its tool.
-                        late_state = device.M20StatePlugin(nodes)
-                        self.assertNotIn("odom", {card["name"] for card in late_state.get_tools()})
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
                                                    device.M20ProNavigationPlugin)):
@@ -168,11 +163,6 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
-                        if variant == "pro":
-                            core.create_publisher.assert_any_call(SimpleNamespace, f"{base}/odometry", 10)
-                            pose = {"pose": {"pose": {"position": {"x": 2.5}}}}
-                            next(c.args[2] for c in robot.create_subscription.call_args_list if c.args[1] == "/ODOM")(pose)
-                            self.assertEqual(pose, json.loads(core.create_publisher.return_value.publish.call_args.args[0].data))
                         topics = [call.args[1] for call in core.create_publisher.call_args_list]
                         for name in ("lidar", "lidar_rear", "state", "imu"):
                             self.assertEqual(1, topics.count(f"{base}/{name}"), name)
@@ -213,9 +203,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                             spec, = reply["camera_info"]
                                             self.assertEqual((480, 360, None, "unknown"), (spec["width"], spec["height"], spec["half_fov_rad"], spec["source"]))
                                             self.assertEqual([{"topic": spec["topic"], "format": "image/jpeg"}], card["topic_out"])
-                                        if name == "odom" and action == "info":
-                                            self.assertEqual([{"topic": f"{base}/state/odom", "format": "state/odom"}], reply["topic_out"])
-                                        if name in ("joints", "imu", "odometry", "camera_front", "camera_rear", *device.NATIVE_REPORTS):
+                                        if name in ("joints", "imu", "camera_front", "camera_rear"):
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         self.assertTrue(native.request.call_count)
@@ -231,10 +219,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 core.destroy_node.assert_called_once()
 
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
-        nodes = Mock(is_pro=True, streams={}, internal_streams={"motion_info": {"robot_topic": "/MOTION_INFO"}})
+        nodes = Mock(is_pro=True, streams={})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
-                sys.modules, {"std_msgs.msg": Mock(), "sensor_msgs.msg": Mock()}):
+                sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {})), "sensor_msgs.msg": Mock()}):
             with self.assertRaisesRegex(RuntimeError, "worker unavailable"):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)
@@ -243,31 +231,31 @@ class RuntimeIntegrationTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         module = "deep_robotics.lynx_m20.gas_sensor"
+        string_module = {"std_msgs.msg": SimpleNamespace(String=Mock())}
         failures = {
             "missing module": (patch.dict(sys.modules, {module: None}), None),
             "constructor": (patch(module + ".GasSensorPlugin", side_effect=KeyError("cfg")), None),
-            "no publisher": (nullcontext(), None),
-            "duplicate lane": (nullcontext(), RuntimeError("duplicate lane")),
+            "no publisher": (patch.dict(sys.modules, string_module), None),
+            "duplicate lane": (patch.dict(sys.modules, string_module), RuntimeError("duplicate lane")),
         }
         for name, (failure, publisher_error) in failures.items():
-            nodes = Mock(is_pro=True, streams={}, internal_streams={"motion_info": {"robot_topic": "/MOTION_INFO"}},
-                         status_topics={key: f"/test/lynx_m20/{key}" for key in ("state", *device.NATIVE_REPORTS)})
-            gas_publisher = Mock(return_value=None, side_effect=publisher_error)
-            nodes.core.create_publisher.side_effect = lambda cls, topic, depth: gas_publisher() if topic.endswith("/gas_sensor") else Mock()
+            nodes = Mock(is_pro=True, streams={}, state_output=[])
+            nodes.core.create_publisher.return_value = None
+            nodes.core.create_publisher.side_effect = publisher_error
             with (
                 self.subTest(failure=name),
-                patch.dict(sys.modules, {"std_msgs.msg": Mock(), "sensor_msgs.msg": Mock()}),
                 patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": "true"}, clear=True),
                 patch.object(device, "M20Nodes", return_value=nodes),
                 failure,
                 patch("socket.socket") as sock,
                 self.assertLogs(level="WARNING") as logs,
             ):
-                plugins = device.build_plugins({"battery": {"enabled": False}}, "test", Mock())
+                config = {name: {"enabled": False} for name in ("battery", "camera_front", "camera_rear")}
+                plugins = device.build_plugins(config, "test", Mock())
                 bundle = DriverBundle(plugins)
                 names = {tool["name"] for tool in bundle.get_all_tools()}
                 self.assertNotIn("gas_sensor", names)
-                self.assertTrue({"state", "motion", "navigation", "odom", "camera_front", "camera_rear"} <= names)
+                self.assertTrue({"state", "motion", "navigation"} <= names)
                 self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
                 nodes.core.start.assert_called_once()
                 nodes.close.assert_not_called()
