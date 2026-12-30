@@ -1383,15 +1383,12 @@ class WeighPlugin:
             arm_pub.publish(msg)
 
         def publish_hand(side, percents):
-            # 与 hand 卡 set_fingers_raw 相同：0=张开 100=握紧，硬件里 1.0=张开，所以取反
+            # 与 hand 卡 set_fingers_raw 相同：0=张开 100=握紧，硬件里 1.0=张开，所以取反。
+            # 所有会调用这里的动作（prepare / reset / weigh / calibrate）都已在 dispatch / _start_async 持有手部仲裁。
             msg = JointState()
             msg.name = [str(i + 1) for i in range(6)]
             msg.position = [(100.0 - p) / 100.0 for p in percents]
-            if self._hand is not None:
-                with self._hand.claim_motion(side, "weigh.hand"):
-                    hand_pubs[side].publish(msg)
-            else:
-                hand_pubs[side].publish(msg)
+            hand_pubs[side].publish(msg)
 
         executor = SingleThreadedExecutor(context=ctx)
         executor.add_node(node)
@@ -1517,8 +1514,14 @@ class WeighPlugin:
                 self._busy.release()
                 return {"state": "error", "code": "internal_error", "experimental": True,
                         "error": str(exc)[:300]}
-            claim = self._hand.claim_motion(claim_side, f"weigh.{action}")
-            claim.__enter__()
+            try:
+                # Claim spans the async worker lifetime; __exit__ is idempotent
+                # and released in work()'s finally block.
+                claim = self._hand.claim_motion(claim_side, f"weigh.{action}")
+                claim.__enter__()
+            except Exception:
+                self._busy.release()
+                raise
 
         def work():
             try:

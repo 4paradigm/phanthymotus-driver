@@ -4432,6 +4432,18 @@ class ArmGesturePlugin:
         except ImportError as e:
             print(f"[ArmGesturePlugin] WARNING: hand msg import failed ({e})")
 
+    class _NoopClaim:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def _hand_claim(self, side: str, reason: str):
+        if self._hand is None:
+            return self._NoopClaim()
+        return self._hand.claim_motion(side, reason)
+
     def _open_palms(self, side: str) -> dict:
         """Open the selected hands. Best effort: the arm never waits on the hands."""
         opened, missing = [], []
@@ -4489,20 +4501,13 @@ class ArmGesturePlugin:
             if check is not None:
                 return check
             baseline_seq, baseline = self._feedback_snapshot(side)
-            if self._hand is not None:
-                with self._hand.claim_motion(side, "arm_gesture.reset"):
-                    palms = self._open_palms(side)
-                    result = self._publish_pose(side, self._NEUTRAL, speed)
-                    if "error" in result:
-                        return result
-                    return {**self._wait_for_arm_feedback(
-                        side, self._NEUTRAL, baseline_seq, baseline), **palms}
-            palms = self._open_palms(side)
-            result = self._publish_pose(side, self._NEUTRAL, speed)
-            if "error" in result:
-                return result
-            return {**self._wait_for_arm_feedback(
-                side, self._NEUTRAL, baseline_seq, baseline), **palms}
+            with self._hand_claim(side, "arm_gesture.reset"):
+                palms = self._open_palms(side)
+                result = self._publish_pose(side, self._NEUTRAL, speed)
+                if "error" in result:
+                    return result
+                return {**self._wait_for_arm_feedback(
+                    side, self._NEUTRAL, baseline_seq, baseline), **palms}
         if action not in self._GESTURES:
             return {"error": f"unknown action: {action}"}
         if not self._publisher:
@@ -4590,25 +4595,23 @@ class ArmGesturePlugin:
 
         baseline_seq, baseline = self._feedback_snapshot(side)
         action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
-        claim = self._hand.claim_motion(side, f"arm_gesture.{action}") if self._hand is not None else None
+        # Claim spans the async sequence lifetime; __exit__ is idempotent and runs in on_done.
+        claim = self._hand_claim(side, f"arm_gesture.{action}")
 
         def on_done(cancelled):
-            if claim is not None:
-                claim.__exit__(None, None, None)
+            claim.__exit__(None, None, None)
             info = {"gesture": action, "side": side}
             if failure:
                 _acp_notify(action_id, "error", {**failure, **info}, "arm_gesture")
             else:
                 _acp_notify(action_id, "cancelled" if cancelled else "completed", info, "arm_gesture")
 
-        if claim is not None:
-            claim.__enter__()
+        claim.__enter__()
         try:
             palms = self._open_palms(side)
             self._sequence.start(_worker, on_done=on_done)
         except Exception:
-            if claim is not None:
-                claim.__exit__(None, None, None)
+            claim.__exit__(None, None, None)
             raise
         feedback = self._wait_for_arm_feedback(
             side, frames[0][0], baseline_seq, baseline)

@@ -843,6 +843,19 @@ def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tm
         bad_side = weigh.dispatch("weigh", {"side": "invalid"})
         assert bad_side["state"] == "error"
         assert imitate.dispatch("info", {})["state"] == "running"
+
+        # If a preempt callback raises during weigh._start_async, _busy must not leak.
+        def failing_preempt(side, reason):
+            raise RuntimeError("preempt boom")
+
+        hand.register_stream_preempt(failing_preempt)
+        try:
+            with pytest.raises(RuntimeError, match="preempt boom"):
+                weigh.dispatch("prepare", {"side": "right", "confirm": True})
+            assert not hand.motion_in_flight("right")
+            assert not weigh._busy.locked()
+        finally:
+            hand._stream_preempts.remove(failing_preempt)
     finally:
         imitate.stop()
         rig.active_tianyi.remove(arm_g._pub_node)
