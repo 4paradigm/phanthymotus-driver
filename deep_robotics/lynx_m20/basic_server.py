@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._received_at = {}
         self._report_received_at = {}
         self._pushed_reports = {}
         self.last_error = None
@@ -121,6 +122,15 @@ class BasicServerClient:
                 self._pushed_reports[key] = payload
                 self._report_received_at[key] = time.monotonic()
 
+            self._received_at[key] = time.monotonic()
+
+    def read_report(self, key: str, *, since: float, max_age: float) -> dict | None:
+        with self._state_lock:
+            received_at = self._received_at.get(key, 0.0)
+            if received_at <= since or time.monotonic() - received_at > max_age:
+                return None
+            return self.latest.get(key)
+
     def report(self, message_type: int, command: int):
         """Return genuine status push and monotonic reception time atomically."""
         key = f"{message_type}:{command}"
@@ -146,11 +156,18 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
+                data = self._tcp.recv(65536)
+                if not data:
+                    raise ConnectionError("basic_server TCP connection closed")
+                reply = None
+                for received_id, payload in self._decoder.feed(data):
                     self._remember(payload)
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
+                        reply = payload
+                # A pushed status report can follow the reply in the same read.
+                if reply is not None:
+                    return reply
             raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
@@ -190,6 +207,7 @@ class BasicServerClient:
                 self._tcp = None
             self._decoder = StreamDecoder()
             with self._state_lock:
+                self._received_at.clear()
                 self._report_received_at.clear()
                 self._pushed_reports.clear()
 

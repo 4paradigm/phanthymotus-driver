@@ -241,9 +241,18 @@ class PatrolTask:
         if self.done.is_set():
             raise ValueError("shutdown")
         self.deadline = time.monotonic() + duration
-        self.active = True
         self.seen = False
-        self.current["request_id"] = self.nodes.native.submit_patrol_goal(items)
+
+        def submit():
+            # A write may take effect before raising; retain active ownership
+            # for the subsequent guarded cancellation.
+            self.active = True
+            return self.nodes.native.submit_patrol_goal(items)
+
+        result = self.nodes.run_motion(submit)
+        if isinstance(result, dict) and result.get("state") == "precondition_failed":
+            raise ValueError(result["reason"])
+        self.current["request_id"] = result
         self.record({})
 
     def finish(self, state, reason=None):

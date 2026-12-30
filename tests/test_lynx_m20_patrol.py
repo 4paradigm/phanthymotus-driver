@@ -40,6 +40,7 @@ def card():
     native.request.side_effect = request
     native.report.side_effect = report
     nodes = SimpleNamespace(native=native, check_patrol_motion=Mock(), lock=threading.Lock(),
+                            run_motion=Mock(side_effect=lambda command: command()),
                             values={"motion_info": {"data": dict(vel_x=0, vel_y=0, vel_yaw=0)}})
     return PatrolTask(nodes, "test")
 
@@ -340,4 +341,24 @@ def test_no_motion_with_one_mark_or_in_normal_mode(card):
     card.nodes.native.basic["ControlUsageMode"] = 0
     with pytest.raises(ValueError, match="navigation_mode"):
         card.dispatch("run_marked", args)
+    assert not card.nodes.native.calls
+
+
+def test_patrol_sleep_or_chassis_interlock_blocks_goal(card):
+    for reason in ("sleep_not_cleared", "chassis_busy"):
+        card.nodes.run_motion.side_effect = None
+        card.nodes.run_motion.return_value = {"state": "precondition_failed", "reason": reason}
+        state = card.dispatch("start", ARGS)
+        assert state["state"] == "failed" and state["reason"] == reason
+        assert not card.active
+        assert not card.nodes.native.calls
+
+def test_marked_route_respects_sleep_interlock(card):
+    mark_pair(card)
+    card.nodes.run_motion.side_effect = None
+    card.nodes.run_motion.return_value = {"state": "precondition_failed", "reason": "sleep_not_cleared"}
+    result = card.dispatch("run_marked", dict(route_mode="round_trip", same_map="confirmed"))
+    assert result["state"] == "failed"
+    assert result["reason"] == "sleep_not_cleared"
+    assert not card.active
     assert not card.nodes.native.calls
