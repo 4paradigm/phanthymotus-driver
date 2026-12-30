@@ -8,10 +8,14 @@ import time
 
 import requests
 
-from deep_robotics.lynx_m20.audio_common import AudioConfigError, AudioDeviceError, FRAME_BYTES, WIRE_BYTES
+from deep_robotics.lynx_m20.audio_common import AudioConfigError, AudioDeviceError, FORMAT, FRAME_BYTES, WIRE_BYTES
 from deep_robotics.lynx_m20.hikvision_audio import (
     AudioStreamEnded, CHANNEL, CONTROL_TIMEOUT, STREAM_TIMEOUT, mode_fields,
 )
+
+# Both labels carry signed mono PCM. The TTS end marker delimits utterances.
+_PCM_FORMATS = (FORMAT, "pcm_16k_16bit_mono")
+AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff" * 2
 
 # Estimated playback budget: five initial 100 ms TTS chunks plus 300 ms
 # scheduling margin. Confirm on the target before tuning queue depth or age.
@@ -66,43 +70,64 @@ def pcm_to_ulaw(pcm, *, volume=100):
 class Playback:
     """One subscription generation. Drop old frames on reconnect or stop."""
 
-    def __init__(self, get_volume):
-        self._volume = get_volume
+    def __init__(self, volume=100):
         self._lock = threading.Lock()
         self._queue = deque()
         self._accepting = True
-        self._stats = dict(frames_dropped=0, transport_end=None, buffer_high_water_frames=0,
-                           max_queue_wait_ms=0, frames_expired=0)
+        self._stats = dict(volume=volume, chunks_rejected=0, frames_dropped=0, transport_end=None,
+                           buffer_high_water_frames=0, max_queue_wait_ms=0, frames_expired=0)
 
     def info(self):
         with self._lock:
             return {**self._stats, "buffer_frames": len(self._queue)}
 
-    def offer(self, pcm):
+    def set_volume(self, value):
         with self._lock:
-            frames = (len(pcm) + FRAME_BYTES - 1) // FRAME_BYTES
-            if not self._accepting or len(self._queue) + frames > MAX_QUEUE_FRAMES:
-                self._stats["frames_dropped"] += frames
+            self._stats["volume"] = value
+
+    def _expire(self, now):
+        while self._queue and now - self._queue[0][0] > MAX_QUEUE_AGE:
+            self._queue.popleft()
+            self._stats["frames_expired"] += 1
+            self._stats["frames_dropped"] += 1
+
+    def offer(self, pcm, fmt=FORMAT):
+        # The last queue slot may be partial. It counts toward both limits and
+        # keeps the timestamp of its first sample, including across callbacks.
+        with self._lock:
+            if fmt not in _PCM_FORMATS or not pcm or len(pcm) % 2 or len(pcm) > 6400:
+                self._stats["chunks_rejected"] += 1
                 return
             now = time.monotonic()
-            for offset in range(0, len(pcm), FRAME_BYTES):
-                self._queue.append((now, pcm[offset:offset + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")))
+            self._expire(now)
+            stamp, last = self._queue[-1] if self._queue else (now, b"")
+            room = FRAME_BYTES - len(last) if last else 0
+            if pcm == AUDIO_EOF_MAGIC:
+                if room:
+                    self._queue[-1] = stamp, last.ljust(FRAME_BYTES, b"\0")
+                return
+            capacity = (MAX_QUEUE_FRAMES - len(self._queue)) * FRAME_BYTES + room
+            if not self._accepting or len(pcm) > capacity:
+                self._stats["frames_dropped"] += (len(pcm) + FRAME_BYTES - 1) // FRAME_BYTES
+                return
+            if room:
+                self._queue[-1] = stamp, last + pcm[:room]
+            for offset in range(room, len(pcm), FRAME_BYTES):
+                self._queue.append((now, pcm[offset:offset + FRAME_BYTES]))
             high = self._stats["buffer_high_water_frames"]
             self._stats["buffer_high_water_frames"] = max(high, len(self._queue))
 
     def _frame(self):
         with self._lock:
-            while self._queue:
-                queued_at, chunk = self._queue.popleft()
-                age = time.monotonic() - queued_at
-                if age > MAX_QUEUE_AGE:
-                    self._stats["frames_expired"] += 1
-                    self._stats["frames_dropped"] += 1
-                    continue
-                wait = self._stats["max_queue_wait_ms"]
-                self._stats["max_queue_wait_ms"] = max(wait, round(age * 1000))
-                return pcm_to_ulaw(chunk, volume=self._volume())
-        return None
+            now = time.monotonic()
+            self._expire(now)
+            if not self._queue or len(self._queue[0][1]) < FRAME_BYTES:
+                return None
+            queued_at, chunk = self._queue.popleft()
+            wait = self._stats["max_queue_wait_ms"]
+            self._stats["max_queue_wait_ms"] = max(wait, round((now - queued_at) * 1000))
+            volume = self._stats["volume"]
+        return pcm_to_ulaw(chunk, volume=volume)
 
     def run(self, transport, stop, progress):
         with self._lock:

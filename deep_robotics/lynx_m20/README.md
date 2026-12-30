@@ -70,7 +70,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 验证状态
 
-音频默认关闭。合入后仍禁止业务启用，直至部署负责人核对当前提交与 ARM64 镜像摘要并签收[当前镜像验收](acceptance/hikvision-audio.md)。当前提交的实测数据以 PR 里与该提交对应的官方 ARM64 镜像、现场回执和恢复读数为准。[扬声器 #929](https://github.com/4paradigm/phanthymotus-driver/pull/929) 核对写入帧数、现场听感、末次 HTTP 应答、停止后缓冲和音量回读。
+音频默认关闭。合并前须由部署负责人核对当前提交与 ARM64 镜像摘要并签收[当前镜像验收](acceptance/hikvision-audio.md)。当前提交的实测数据以 PR 里与该提交对应的官方 ARM64 镜像、现场回执和恢复读数为准。[扬声器 #929](https://github.com/4paradigm/phanthymotus-driver/pull/929) 核对写入帧数、现场听感、末次 HTTP 应答、停止后缓冲和音量回读。临时硬件音量上限 70 为保守估值，不能据此推断设备最大值。
 
 **此前版本的验收记录（2026-12-30）**  扬声器 `49ff6a4` 播放队列最长等待 97 ms，限值 800 ms。独立的 DDS 队列限值为 200 ms，需另查 `bridge_queue_dropped`。更换镜像须按[现场验收清单](acceptance/hikvision-audio.md)重新核验。
 
@@ -128,12 +128,12 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 3. 仅支持同机 Core，使用 host 网络和回环地址。
 4. 确认解析为 Pro。音频变量与 `M20_MODEL_VARIANT` 一样由 Compose 项目环境传入。正式项目使用 `/opt/phanthy-motus/.env`。独立 PR 项目需要在启动进程中显式传入已批准的值，不能只依赖服务的 `env_file`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。当前固件的证书只有 CN，因此仅对指定设备名允许 CN 回退。固件提供带匹配 SAN 的证书后应移除此兼容处理并重新验证。
 5. 通过 `M20_SPEAKER_ENABLED=true` 控制注册。仅在获批的受控验收窗口或当前镜像通过验收且取得通道独占授权后，才可设 `M20_AUDIO_EXCLUSIVE=true`。
-6. 可通过 `M20_AUDIO_SPEAKER_VOLUME` 指定临时硬件音量，填 0 至 70 的十进制整数。未设置或仅含空白时沿用 `speaker_volume`（镜像默认 50）。显式 0 设置为音量 0，其他格式错误或越界时拒绝开流。
+6. 可通过 `M20_AUDIO_SPEAKER_VOLUME` 指定临时硬件音量，填 0 至 70 的十进制整数。未设置或仅含空白时沿用 `speaker_volume`（镜像默认 50）。显式 0 设置为音量 0，其他格式错误或越界时拒绝开流。出现 `missing original speaker volume` 时，核实设备通道 1 的 `speakerVolume` 原值可读，禁止猜测恢复值。
 7. 重部署后核对 MCP 工具清单和原有 Pro 卡片。已注册的卡通过 `info` 返回后端或桥接初始化错误。若显式启用后仍缺卡，检查 Driver 注册日志中的 `Skipping optional audio` 及镜像版本，保持停用并回滚。
 
 注册和独占开关只接受去掉首尾空白、不区分大小写的 true。空串或拼写错误视为关闭，未设置才沿用 `config.yaml`。设备地址、TLS 名称、基线摘要的环境变量仅含空白或为空时，沿用配置文件中的值。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
-- `speaker.enabled: true` 开启注册。画布未连线时，省略 input_topic 的 start 只返回当前状态，不打开通道或中断已有播放。显式传入空值或无效主题时报错。播放需提供绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。仅对 audio/pcm-16k 识别公司 TTS 的 AUDIO_EOF_MAGIC，忽略该结束包并继续订阅。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。成功返回 `state=ready` 和 `volume`，不改写硬件音量。桥接输入丢弃在本机跨进程队列等待超过 200 毫秒的块。该计时从桥接进程接收时开始，不含上游延迟。订阅变更期间需等子进程确认，若此时上游已开始播报，等待过久可能丢失开头。先确认新订阅就绪再发送。播放队列最多 40 帧（800 毫秒），发送计数不能证明实际发声。订阅明确被拒时可在排障后再次 start。若回执超时、序号不匹配或退订未确认，stop 和 info 会持续返回 error 及 restart_required。确认设备恢复后经批准重启 Driver，重复 stop 不能解除该错误。
+- `speaker.enabled: true` 开启注册。画布未连线时，省略 input_topic 的 start 只返回当前状态，不打开通道或中断已有播放。显式传入空值或无效主题时报错。播放需提供绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。每个输入包须是非空的完整 16 位采样，最多 6400 字节。连续包按 640 字节组帧，两种标签都识别 TTS 的 AUDIO_EOF_MAGIC。句尾只补齐最后一帧，标记本身不入队，订阅继续。未满帧按首个采样入队时间计时，没有结束标记时等待后续采样，超时、断流、停止或换源均丢弃余量。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。成功返回 `state=ready` 和 `volume`，不改写硬件音量。启动或停止尚未完成时拒绝音量读写，待状态稳定后重试。桥接输入丢弃在本机跨进程队列等待超过 200 毫秒的块。该计时从桥接进程接收时开始，不含上游延迟。订阅变更期间需等子进程确认，若此时上游已开始播报，等待过久可能丢失开头。先确认新订阅就绪再发送。播放队列最多 40 帧（800 毫秒），发送计数不能证明实际发声。订阅明确被拒时可在排障后再次 start。若回执超时、序号不匹配或退订未确认，stop 和 info 会持续返回 error 及 restart_required。确认设备恢复后经批准重启 Driver，重复 stop 不能解除该错误。
 
 [Core 认证中间件](https://github.com/4paradigm/phanthymotus/blob/a1ca849/agent-core/src/auth.py#L107-L126)在启用认证时只允许来自同机的 Driver 向 `/api/acp/complete` 提交回执。`acp_notify` 能校验证书并向具名地址发送请求，远端证书不能替代同机授权。为避免开流后才发现请求被拒，音频仅支持同机部署。`AGENT_CORE_URL` 默认 `https://localhost:15678`，仅支持 localhost、127.0.0.1 或 [::1] 的 HTTP(S) 根地址。非回环地址即使配置了 CA 也拒绝开流。若为 HTTPS 显式提供 `AGENT_CORE_CA_CERT`，启动前检查 CA 能否加载。停止与恢复不依赖回调可达。
 
