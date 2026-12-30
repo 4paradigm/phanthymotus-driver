@@ -313,8 +313,22 @@ class Recorder:
                     angles, stamp = self.robot.sample(self.arms)
                     if self.stop_requested.is_set():
                         break
-                    if self.last_stamp is not None and not 0 < stamp - self.last_stamp <= MAX_GAP_MS * 1000000:
-                        raise TeachError('joint_feedback_duplicate_or_gap')
+                    if self.last_stamp is not None:
+                        if stamp < self.last_stamp:
+                            raise TeachError('joint_feedback_duplicate_or_gap')
+                        while stamp == self.last_stamp:
+                            if self.stop_requested.is_set():
+                                break
+                            if self.clock() - self.last_sample_at > MAX_GAP_MS / 1000:
+                                raise TeachError('joint_feedback_duplicate_or_gap')
+                            time.sleep(0.005)
+                            angles, stamp = self.robot.sample(self.arms)
+                            if self.stop_requested.is_set():
+                                break
+                        if self.stop_requested.is_set():
+                            break
+                        if not 0 < stamp - self.last_stamp <= MAX_GAP_MS * 1000000:
+                            raise TeachError('joint_feedback_duplicate_or_gap')
                     self.last_stamp = stamp
                     self.last_sample_at = self.clock()
                     elapsed = int(round((self.last_sample_at - self.started_at) * 1000))

@@ -287,6 +287,29 @@ class RecorderTests(unittest.TestCase):
         self.assertTrue(record['end_reason'].startswith('joint_angles_unavailable'), record['end_reason'])
         self.assertGreaterEqual(record['point_count'], 2)
 
+    def test_a_duplicate_frame_is_retried_before_ending_the_recording(self):
+        class DuplicateRobot:
+            def __init__(self):
+                self.calls = 0
+
+            def sample(self, arms):
+                self.calls += 1
+                if self.calls == 2:
+                    stamp = 1
+                elif self.calls == 3:
+                    stamp = 2
+                else:
+                    stamp = self.calls
+                return {arm: [1.0] * 7 for arm in arms}, stamp
+
+        recorder = Recorder(self.store, 'duplicate', ('left',), DuplicateRobot())
+        recorder.start()
+        time.sleep(0.3)
+        record = recorder.stop()
+        self.assertEqual('recorded', record['state'])
+        self.assertEqual('stopped_by_user', record['end_reason'])
+        self.assertGreaterEqual(record['point_count'], 4)
+
     def test_the_end_of_a_recording_is_told_once_to_whoever_waits_for_it(self):
         told = []
         robot = FakeRobot()
