@@ -14,6 +14,8 @@ import zlib
 from PIL import Image
 import pytest
 
+from common import camera_info
+from common.camera_contract import stream_semantics
 from common.vendor_runtime import DriverBundle, make_handler
 from dobot.cra.camera import ExtCameraPlugin
 from dobot.cra.camera_codec import RawFrame
@@ -65,12 +67,14 @@ class Stream:
 class FakeSDK:
     def __init__(self):
         self.devices = [Device("A-1"), Device("B 2")]
+        self.scans = 0
         self.streams = []
         self.opens = []
         self.channels = {"rgb", "depth"}
         self.open_error = None
 
     def enumerate(self):
+        self.scans += 1
         return self.devices
 
     def open(self, serial):
@@ -149,6 +153,92 @@ def test_card_fields_binding_replay_and_no_open_on_save(rig):
     assert r.call("start")["serial_number"] == "B 2"
 
 
+def assert_camera_contract(status, channel, size, rect=None):
+    output, = status["topic_out"]
+    raw, = status["camera_info"]
+    info = camera_info.parse(raw)
+    assert info.topic == output["topic"]
+    assert info.format == output["format"] == {"rgb": "image/jpeg", "depth": "image/depth-zlib"}[channel]
+    assert info.id == f"hikrobot/MV-DB02SNU/{channel}"
+    assert (info.width, info.height) == size
+    assert info.pipeline and info.source == "unknown" and not info.known
+    assert info.K is info.D is info.half_fov_rad is info.half_fov_v_rad is None
+    assert info.vendor.get("content_xywh") == rect
+    expected = stream_semantics("arm_1", status["serial_number"], channel)
+    assert {k: status[k] for k in expected} == expected
+    if channel == "rgb":
+        assert {"depth_unit", "invalid_depth_value", "depth_aligned_to_rgb"}.isdisjoint(status)
+
+
+@pytest.mark.parametrize("channel,source_size,rect", [
+    ("rgb", (4, 4), None),
+    ("depth", (4, 3), [0, 0, 640, 480]),
+    ("depth", (1536, 1280), [32, 0, 576, 480]),
+    ("depth", (16, 9), [0, 60, 640, 360]),
+], ids=["rgb", "depth-full", "depth-jetson", "depth-wide"])
+def test_camera_info_follows_output_before_first_frame_and_after_stop(rig, channel, source_size, rect):
+    idle_size = (640, 480) if channel == "depth" else (None, None)
+    size = (640, 480) if channel == "depth" else source_size
+    configured = rig.call("config", channel=channel)
+    assert configured["frame_id"] is None
+    assert_camera_contract(configured, channel, idle_size)
+    assert_camera_contract(rig.call(), channel, idle_size)
+    assert not rig.sdk.opens
+    assert_camera_contract(rig.call("start"), channel, idle_size)
+    wait(lambda: len(rig.sdk.streams) == 1)
+    w, h = source_size
+    frame = RGB if channel == "rgb" else RawFrame(b"\x34\x12" * (w * h), w, h, "16UC1", depth_scale_m=.001)
+    rig.sdk.streams[0].send(**{channel: frame})
+    wait(lambda: rig.call()["fresh"])
+    status = rig.call()
+    assert status["fps"] is None  # One frame already establishes the output geometry.
+    assert status["topic_out"][0]["topic"] == f"/arm_1/ext_camera/cam_a/{channel}"
+    assert_camera_contract(status, channel, size, rect)
+    if rect:
+        assert status["preview_mapping"]["content_xywh"] == rect
+        assert status["source_size"] == [frame.width, frame.height]
+        status["camera_info"][0]["vendor"]["content_xywh"][0] = -1
+        assert_camera_contract(rig.call(), channel, size, rect)
+    assert_camera_contract(rig.call("stop"), channel, idle_size)
+
+
+def test_camera_declarations_are_per_topic_and_model_not_per_serial(rig):
+    assert rig.call("info", "")["camera_info"] == []
+    first = rig.call("config", "one", device_path="hikrobot://A-1", channel="depth")
+    second = rig.call("config", "two", device_path="hikrobot://B%202", channel="depth")
+    assert first["frame_id"] != second["frame_id"]
+    declarations = first["camera_info"] + second["camera_info"]
+    assert declarations[0]["id"] == declarations[1]["id"] == "hikrobot/MV-DB02SNU/depth"
+    assert declarations[0]["topic"] != declarations[1]["topic"]
+    for view in (first, second):
+        topic = view["topic_out"][0]["topic"]
+        assert camera_info.for_topic(declarations, topic).raw == view["camera_info"][0]
+    changed = rig.call("config", "one", channel="rgb")
+    assert_camera_contract(changed, "rgb", (None, None))
+    assert camera_info.for_topic(changed["camera_info"], declarations[0]["topic"]) is None
+    assert rig.call("stop", "")["camera_info"] == []
+
+
+def test_unknown_depth_geometry_on_open_error_and_reconnect(rig):
+    rig.sdk.open_error = PermissionError()
+    rig.call("start", channel="depth")
+    wait(lambda: rig.call()["error_code"] == "ACCESS_DENIED")
+    assert_camera_contract(rig.call(), "depth", (640, 480))
+    rig.call("stop")
+    rig.sdk.open_error = None
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    rig.sdk.streams[0].send(depth=DEPTH)
+    wait(lambda: rig.call()["fresh"])
+    assert_camera_contract(rig.call(), "depth", (640, 480), [0, 0, 640, 480])
+    rig.sdk.streams[0].input.put(CameraError("DEVICE_OFFLINE", "unplug"))
+    wait(lambda: len(rig.sdk.streams) == 2 and rig.call()["state"] == "starting")
+    assert_camera_contract(rig.call(), "depth", (640, 480))
+    rig.sdk.streams[1].send(depth=RawFrame(b"\x01\x00" * 30, 6, 5, "16UC1", depth_scale_m=.001))
+    wait(lambda: rig.call()["fresh"])
+    assert_camera_contract(rig.call(), "depth", (640, 480), [32, 0, 576, 480])
+
+
 @pytest.mark.parametrize("key", ["", "23cam", "a/b", "相机", "x\n", "_"+128*"x", 1, None, False])
 def test_id_validation(rig, key):
     with pytest.raises(ValueError):
@@ -213,8 +303,9 @@ def test_dual_stream_encoded_independently_and_invalid_frame_isolated(rig):
     wait(lambda: rig.call(key="B")["fresh"])
     b = rig.call(key="B")
     assert b["unit"] == "mm" and b["width"] == 640 and b["height"] == 480
-    assert b["source_size"] == [4, 3] and b["depth_aligned_to_rgb"] is None
-    assert b["hardware_capture_timestamp_available"] is None
+    assert b["source_size"] == [4, 3] and b["depth_aligned_to_rgb"] is False
+    assert b["hardware_capture_timestamp_available"] is False
+    assert b["depth_unit"] == "mm" and b["invalid_depth_value"] == 0
     assert zlib.decompress(rig.pubs[1].data[-1]) == b"\x34\x12" * (640 * 480)
     rig.call("stop")
     stream.send(depth=DEPTH)
@@ -490,6 +581,107 @@ def test_publish_error_from_old_connection_does_not_cancel_new_frame(rig):
     assert len(pub.data) == 1
 
 
+def test_tools_list_during_scan_keeps_cached_choices_until_scan_completes(rig):
+    saved, other = rig.sdk.devices
+    rig.call("config", device_path=saved.path)
+    entered, release = threading.Event(), threading.Event()
+    scans = []
+
+    def scan():
+        scans.append(1)
+        entered.set()
+        release.wait(5)
+        return [other]
+
+    def choices():
+        tool, = rig.plugin.get_tools()
+        options = tool["configSchema"]["properties"]["device_path"]["oneOf"]
+        return {item["const"]: item["title"] for item in options}
+
+    cached = choices()
+    rig.sdk.enumerate = scan
+    rig.plugin._catalog._expires = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(choices)
+            assert entered.wait(1)
+            second = pool.submit(choices)
+            assert second.result(timeout=1) == first.result(timeout=1) == cached
+            assert rig.call()["discovery_error"] == "DISCOVERING"
+        finally:
+            release.set()
+    wait(lambda: rig.call()["available_devices"] == [other.describe()])
+    updated = choices()
+    assert updated[other.path] == cached[other.path]
+    assert "离线" in updated[saved.path] and "离线" not in cached[saved.path]
+    assert scans == [1] and not rig.sdk.opens
+
+
+def test_start_rechecks_scan_started_by_tools_list_after_wait(rig, monkeypatch):
+    catalog = rig.plugin._catalog
+    waited, resume = threading.Event(), threading.Event()
+    scanning, finish = threading.Event(), threading.Event()
+    original_wait = catalog.wait
+
+    def pause_after_wait(timeout):
+        original_wait(timeout)
+        waited.set()
+        resume.wait(5)
+
+    def scan():
+        scanning.set()
+        finish.wait(5)
+        return rig.sdk.devices
+
+    catalog._expires = float("inf")
+    monkeypatch.setattr(catalog, "wait", pause_after_wait)
+    with ThreadPoolExecutor() as pool:
+        request = pool.submit(rig.call, "start")
+        try:
+            assert waited.wait(1)
+            rig.sdk.enumerate = scan
+            catalog._expires = 0
+            rig.plugin.get_tools()
+            assert scanning.wait(1)
+            resume.set()
+            assert request.result(timeout=1)["error_code"] == "ENUM_TIMEOUT"
+            assert not rig.sdk.opens and not rig.pubs
+        finally:
+            resume.set()
+            finish.set()
+            original_wait(1)
+    assert rig.call("start")["error_code"] is None
+    wait(lambda: rig.sdk.opens == ["A-1"])
+
+
+@pytest.mark.parametrize("poll", ["tools/list", "info"])
+def test_expired_catalog_is_not_refreshed_by_polling_until_last_stop(rig, poll):
+    rig.call("start")
+    rig.call("start", "peer", channel="depth")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stream, = rig.sdk.streams
+    stream.send(rgb=RGB, depth=DEPTH)
+    wait(lambda: rig.call()["fresh"] and rig.call(key="peer")["fresh"])
+    scans = rig.sdk.scans
+    rig.sdk.devices = rig.sdk.devices[1:]
+    catalog = rig.plugin._catalog
+    catalog._expires = 0
+    for key in ("cam-a", "peer"):
+        for _ in range(3):
+            if poll == "tools/list":
+                assert rig.bundle.get_all_tools()[0]["name"] == "ext_camera"
+            else:
+                # DriverBundle.dispatch also reads get_tools() before each info call.
+                assert rig.call(key=key)["fresh"]
+        catalog.wait(1)  # Drain any scan accidentally queued by polling.
+        assert rig.sdk.scans == scans and stream.closed == 0
+        rig.call("stop", key)
+    assert stream.closed == 1
+    rig.bundle.get_all_tools()
+    wait(lambda: rig.call()["available_devices"] == [rig.sdk.devices[0].describe()])
+    assert rig.sdk.scans == scans + 1 and rig.sdk.opens == ["A-1"]
+
+
 def test_slow_enumeration_never_blocks_list_info_or_stop(rig):
     entered, release = threading.Event(), threading.Event()
 
@@ -501,7 +693,9 @@ def test_slow_enumeration_never_blocks_list_info_or_stop(rig):
     rig.sdk.enumerate = slow
     rig.plugin._catalog._expires = 0
     with ThreadPoolExecutor() as pool:
-        request = pool.submit(rig.call, "start")
+        # Bypass the bundle's pre-dispatch tools/list. The scan must begin
+        # after start has captured its generation for stop to invalidate.
+        request = pool.submit(rig.plugin.dispatch, "start", {"instance_id": "cam-a"})
         try:
             assert entered.wait(.5)
             assert rig.bundle.get_all_tools()[0]["name"] == "ext_camera"
@@ -517,15 +711,14 @@ def test_slow_enumeration_never_blocks_list_info_or_stop(rig):
 @pytest.mark.parametrize("keys", [("cam-a", "cam_a"), ("cam-a", "cam-a")])
 def test_concurrent_config_replay_and_normalization(monkeypatch, rig, keys):
     catalog = rig.plugin._catalog
-    snapshot = catalog.snapshot
+    wait_for_scan = catalog.wait
     barrier = threading.Barrier(2)
 
-    def together(**kwargs):
-        if kwargs.get("wait"):
-            barrier.wait(timeout=2)
-        return snapshot(**kwargs)
+    def together(timeout):
+        barrier.wait(timeout=2)
+        wait_for_scan(timeout)
 
-    monkeypatch.setattr(catalog, "snapshot", together)
+    monkeypatch.setattr(catalog, "wait", together)
     with ThreadPoolExecutor() as pool:
         calls = [pool.submit(rig.call, "config", key, device_path="hikrobot://A-1") for key in keys]
     assert sum(isinstance(f.exception(), ValueError) for f in calls) == int(keys[0] != keys[1])
@@ -556,6 +749,71 @@ def test_timeout_during_close_prevents_reopen_and_reconfiguration(rig):
     rig.call("config", channel="depth")
     assert rig.call("start")["channel"] == "depth"
     wait(lambda: len(rig.sdk.streams) == 2)
+
+
+def test_tools_list_reaps_timed_out_session_and_allows_restart(rig):
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stream, = rig.sdk.streams
+    entered, release = threading.Event(), threading.Event()
+    close = stream.close
+
+    def blocked_close():
+        entered.set()
+        release.wait(5)
+        close()
+
+    stream.close = blocked_close
+    scans = rig.sdk.scans
+    plugin = rig.plugin
+    timeout = plugin._stop_s
+    plugin._stop_s = 0
+    try:
+        assert rig.call("stop")["error_code"] == "STOP_TIMEOUT"
+        assert entered.wait(1)
+        route, session = plugin._retiring["cam-a"]
+        plugin._catalog._expires = 0
+        plugin.get_tools()
+        plugin._catalog.wait(1)
+        assert rig.sdk.scans == scans and stream.closed == 0
+    finally:
+        plugin._stop_s = timeout
+        release.set()
+    for owner in (route, session):
+        owner.thread.join(1)
+        assert not owner.thread.is_alive()
+    # No second stop or info call to clean up before the next tools/list.
+    plugin.get_tools()
+    assert not plugin._retiring and not plugin._sessions
+    plugin._catalog.wait(1)
+    assert rig.sdk.scans == scans + 1
+    assert stream.closed == 1 and rig.pubs[0].closed
+    assert rig.call("start")["error_code"] is None
+    wait(lambda: len(rig.sdk.streams) == 2)
+    rig.sdk.streams[1].send(rgb=RGB)
+    wait(lambda: rig.call()["fresh"])
+    assert rig.sdk.opens == ["A-1", "A-1"] and not rig.pubs[0].data
+
+
+def test_failed_close_blocks_background_scans_and_reopen_from_another_card(rig):
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stream, = rig.sdk.streams
+
+    def failed_close():
+        stream.closed += 1
+        raise RuntimeError("SDK did not confirm release")
+
+    stream.close = failed_close
+    scans = rig.sdk.scans
+    assert rig.call("stop")["error_code"] == "CLOSE_FAILED"
+    rig.plugin._catalog._expires = 0
+    rig.bundle.get_all_tools()
+    assert rig.call("start")["error_code"] == "CLOSE_FAILED"
+    assert rig.call("start", "peer", device_path="hikrobot://A-1")["error_code"] == "STOPPING"
+    rig.plugin._catalog.wait(1)
+    assert rig.sdk.scans == scans and rig.sdk.opens == ["A-1"]
+    assert stream.closed == 1 and len(rig.pubs) == 1
 
 
 def test_late_open_is_closed_and_cannot_publish_after_stop(rig):
@@ -663,6 +921,10 @@ def test_real_rpc_to_compressed_image_with_fake_dds(monkeypatch):
         wait(lambda: all(published.values()))
         for key, ch, fmt in [("a", "rgb", "jpeg"), ("b", "depth", "16UC1; compressedDepth zlib")]:
             status = invoke(key, "info")
+            info = camera_info.for_topic(status["camera_info"], f"/dobot_cra/ext_camera/{key}/{ch}")
+            assert info is not None and (info.width, info.height) == ((4, 4) if ch == "rgb" else (640, 480))
+            assert status["hardware_capture_timestamp_available"] is False
+            assert status["stream_index"] == 0
             msg, = published[f"/dobot_cra/ext_camera/{key}/{ch}"]
             assert msg.format == fmt and msg.header.stamp == "ros-clock"
             assert msg.data.typecode == "B"
@@ -687,8 +949,10 @@ def test_exclusive_device_can_still_be_shared_when_not_listed(rig):
     stream, = rig.sdk.streams
     stream.send(rgb=RGB)
     wait(lambda: rig.call()["fresh"])
+    # Simulate an exclusive backend's missing entry without scanning during capture.
     rig.sdk.devices = []
-    rig.plugin._catalog._expires = 0
+    rig.plugin._catalog._devices = {}
+    assert rig.call()["available_devices"] == []
     rig.call("config", "other", device_path="hikrobot://A-1", channel="depth")
     assert rig.call("start", "other")["state"] == "running"
     stream.send(depth=DEPTH)

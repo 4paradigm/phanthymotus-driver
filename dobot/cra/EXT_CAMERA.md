@@ -1,10 +1,10 @@
 # CR3A 外接相机 · ext_camera
 
-[卡片设计与离线原型](docs/ext_camera/README.md) · [验收记录](docs/ext_camera/ACCEPTANCE.md)
+[操作步骤](docs/ext_camera/README.md) · [卡片设计](docs/ext_camera/DESIGN.md) · [验收清单与历史记录](docs/ext_camera/ACCEPTANCE.md)
 
 本卡沿用 [RM75](../../realman/rm75_6f_v/camera.py) 的多实例传感器接口，目标设备为通过 USB 连接的海康机器人 MV-DB02SNU。每个实例独立配置一台设备和一路图像。没有机械臂控制命令，也不需要相机用户填写控制器 IP。
 
-**当前验证范围**　Jetson Orin NX 上用 MV-DB02SNU、USB 5000M 和 Linux SDK V1.4.0.3 完成隔离联调。真实 ROS 2 订阅者已解码同机彩色和深度，停一路后另一路持续发布，全部停止后可重开。SDK 取帧有跳号，仍需检查持续帧率、已知距离和现场画布。详见[验收记录](docs/ext_camera/ACCEPTANCE.md)。
+**旧版验证范围**　`96737109` 的[验收记录](docs/ext_camera/ACCEPTANCE.md)包含 Jetson Orin NX、MV-DB02SNU、USB 5000M 和 Linux SDK V1.4.0.3 的联调结果。真实 ROS 2 订阅者解码了同机彩色和深度，停一路后另一路持续发布，全部停止后可重开。现场画布已显示彩色图。SDK 取帧有跳号，仍需检查持续帧率、已知距离和画布深度渲染。
 
 ## 画布操作
 
@@ -16,7 +16,8 @@
 
 ## 接入前提
 
-- 机械臂已有的越疆 Python SDK 与相机的海康 RGB-D SDK 各自独立。默认依赖只增加 Pillow。仓库不分发海康二进制包。实机需核实支持本机型、系统和 Linux aarch64 的厂商发行包、授权、动态库、Python 版本以及运行账号的最小 USB 访问范围。
+- 彩色 JPEG 编码和校验需要运行环境安装 [requirements.txt](requirements.txt) 固定的 `Pillow==12.2.0`，深度转换使用 NumPy。旧版 CRA 镜像可能缺少 Pillow。挂载厂商 SDK 不会补装 Python 依赖，联调前需核对容器内的版本和 JPEG 支持。
+- 机械臂已有的越疆 Python SDK 与相机的海康 RGB-D SDK 各自独立。仓库不分发海康二进制包。实机需核实支持本机型、系统和 Linux aarch64 的厂商发行包、授权、动态库、Python 版本以及运行账号的最小 USB 访问范围。
 - 适配器延迟导入厂商的 `Mv3dRgbdImport.Mv3dRgbdApi` 和 `Mv3dRgbdImport.Mv3dRgbdDefine`。按厂商提供的结构调用，参考 [RGB-D SDK 说明](https://www.v-club.com/home/article/1467)、[SDK 头文件](https://gitee.com/Hikrobot/Mv3dRgbdSDK/blob/master/Include/Mv3dRgbdApi.h) 和 [Python 调用示例](https://www.iotword.com/34784.html)。每次取帧后复制数据再请求下一帧。使用现有设备模式，不改相机参数。
 - 部署配置不自动挂载全部 USB，也不放开设备权限。`DOBOT_CONTROLLER_IP` 未设置时部署模板仍使用原 LAN2 默认地址。仅使用相机时可显式传空字符串，并确认平台没有恢复旧的关节连接参数。
 - 经验证的模式参数放在 [config.yaml](config.yaml) 的 `ext_camera` 节中，或由 `CONFIG_PATH` 指向的配置提供。四项默认均为 `null`。不同设备若标定或输出模式不同，不应共用同一份参数。
@@ -50,7 +51,16 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 - `MVS/lib/aarch64` 提供相机控制库、USB 传输库和相对链接。在 `CommonParameters.ini` 副本的 `[U3V]` 下设置 `TransferWays=1`。实测保留默认传输块 1 MiB 与缓存 5 即可启动，未调整主机 `usbfs_memory_mb`。
 - `python/Mv3dRgbdImport` 提供两个厂商绑定文件。仅在副本中把写死的 linux64 主库路径改成容器内对应的 ARM64 绝对路径。
 - 这是独立相机联调配置，显式清空控制器地址、关闭自动重启并移除 MKNOD。默认服务保持不变，平台不会自动应用它。不要将其直接用于运行中的机械臂项目。检查前确认基础服务未启用特权或全量设备挂载，合并后的配置不会自动移除已有映射。
-- USB 重连可能改变节点号。每次重插、重启后重新生成并核对，旧映射不能用于新节点。应用映射需要后续单独安排重建服务。驱动自身的重连机制仅在目标设备仍对容器可见时生效。
+
+### 何时重新生成覆盖配置
+
+使用暂存目录的 `--sdk-dir` 会将 `PYTHONPATH` 设为 `/work:/opt/dobot-camera/python`，将 `LD_LIBRARY_PATH` 设为 `/opt/dobot-camera/Mv3dRgbdSDK/lib/aarch64:/opt/dobot-camera/MVS/lib/aarch64`。`--usb-only` 仅将库搜索路径 `LD_LIBRARY_PATH` 设为 `/opt/dobot-camera/usb`。Compose 会替换基础服务中对应变量的整项值，不会自动拼接原有路径。
+
+每次重新插拔 USB、重启主机、更换 SDK 目录，或基础镜像、服务配置、生成脚本中的 `PYTHONPATH` 或 `LD_LIBRARY_PATH` 发生变化后，都需重新运行检查脚本生成覆盖配置。若原服务依赖其他 Python 或动态库目录，需在覆盖配置中显式保留。去掉上例的 `--quiet`，在本机检查合并结果中的路径、挂载和 USB 节点，避免沿用旧映射。
+
+重新生成文件不会更新运行中的容器。应用变更需另行安排重建服务。驱动自身的重连仅在目标设备仍对容器可见时生效。
+
+### 相机模式参数
 
 | 键 | 约束 |
 | --- | --- |
@@ -91,11 +101,17 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 | 彩色 | `/dobot_cra/ext_camera/wrist_rgb/rgb` | `image/jpeg` | `jpeg` |
 | 深度 | `/dobot_cra/ext_camera/wrist_depth/depth` | `image/depth-zlib` | `16UC1; compressedDepth zlib` |
 
-使用核心域的 `sensor_msgs/msg/CompressedImage` 和传感器 QoS。光学帧 ID 按物理设备与通道生成，时间戳为本机 ROS 发布时间。硬件时间能力和彩深配准状态未知。深度输出为 **640 × 480 小端 uint16 毫米值**，zlib 解压后 614400 字节。无效码、非有限、溢出和低于 1 mm 的读数置零。按最近邻等比适配，保留源尺寸及有效矩形。例如 1280 × 1024 缩至 600 × 480，左右各补 20 列。预览未经标定，不能直接推导机械臂坐标。
+使用核心域的 `sensor_msgs/msg/CompressedImage` 和传感器 QoS。通过 [stream_semantics](../../common/camera_contract.py) 声明光学帧 ID、编码和单位。消息采用本机 ROS 发布时间，未提供硬件采集时间，深度流未执行到彩色图的配准。因此 `hardware_capture_timestamp_available` 和深度通道的 `depth_aligned_to_rgb` 均为 `false`。这两个字段描述当前输出，设备能力需另行验证。
+
+按实例查询时，`info.camera_info` 中的一条[相机声明](../../common/camera_info.py)与 `topic_out` 的话题和格式一致。彩色尺寸在首帧发布后填写，深度始终声明 **640 × 480**。深度首帧发布后，`vendor.content_xywh` 给出有效区域的左上角坐标和宽高。停止或重连时清除上一轮测得的尺寸和区域。镜头未标定，`source="unknown"`，视场角、内参和畸变系数留空。预览不能直接推导机械臂坐标。
+
+深度输出为小端 uint16 毫米值，zlib 解压后 614400 字节。无效码、非有限、溢出和低于 1 mm 的读数置零。按最近邻等比适配，保留源尺寸及有效矩形。旧版实测 1536 × 1280 缩至 576 × 480，左右各补 32 列。
 
 ## 诊断和恢复
 
 检查 `discovery_error` 和 `discovery_message` 确认发现阶段，再按实例查 `error_code` 和 `error`。全局插件启动只预热枚举，取流按需进行。
+
+设备清单缓存 2 秒。只要仍有相机会话，包括正在重连或等待释放的会话，列卡和查询状态都沿用缓存，避免后台 USB 枚举干扰取流。判断在线状态请查实例的 `fresh` 和错误码。要发现新接入的设备，等所有会话释放且缓存到期，再刷新工具清单。
 
 | 状态 | 操作 |
 | --- | --- |

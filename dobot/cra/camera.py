@@ -7,18 +7,39 @@ import re
 import threading
 import time
 
-from common.camera_contract import optical_frame_id
+from common.camera_contract import optical_frame_id, stream_semantics
+from common.camera_info import build as build_camera_info
 
 if __package__:
+    from .camera_codec import DEPTH_HEIGHT, DEPTH_WIDTH
     from .camera_session import CameraSession, Subscription, camera_error
-    from .hikrobot_camera import CameraError, HikrobotSDK
+    from .hikrobot_camera import MODEL, CameraError, HikrobotSDK
 else:
+    from camera_codec import DEPTH_HEIGHT, DEPTH_WIDTH
     from camera_session import CameraSession, Subscription, camera_error
-    from hikrobot_camera import CameraError, HikrobotSDK
+    from hikrobot_camera import MODEL, CameraError, HikrobotSDK
 
 
 FORMATS = {"rgb": "image/jpeg", "depth": "image/depth-zlib"}
 MESSAGE_FORMATS = {"rgb": "jpeg", "depth": "16UC1; compressedDepth zlib"}
+
+
+def _camera_info(topic, channel, status):
+    if not topic:
+        return []  # A bundle-level query has no instance output to describe.
+    width, height = status["width"], status["height"]
+    vendor = {}
+    if channel == "depth":
+        # The buffer size is fixed. The valid rectangle depends on the input
+        # mode, which is only known once this subscription publishes a frame.
+        width, height = DEPTH_WIDTH, DEPTH_HEIGHT
+        if "preview_mapping" in status:
+            vendor["content_xywh"] = list(status["preview_mapping"]["content_xywh"])
+    return [build_camera_info(
+        topic=topic, id=f"hikrobot/{MODEL}/{channel}", format=FORMATS[channel],
+        width=width, height=height, half_fov_rad=None, source="unknown",
+        pipeline=("dobot/cra/camera.py",), vendor=vendor,
+    )]
 
 
 class _Publisher:
@@ -77,18 +98,24 @@ class _Catalog:
             self._devices, self._error = devices, error
             self._expires = time.monotonic() + 2
 
-    def snapshot(self, *, refresh=False, wait=0):
+    def refresh(self):
+        with self._lock:
+            if time.monotonic() >= self._expires and not (self._work and self._work.is_alive()):
+                self._work = threading.Thread(target=self._scan, name="cra-camera-enum", daemon=True)
+                self._work.start()
+
+    def wait(self, timeout):
         with self._lock:
             work = self._work
-            if refresh and time.monotonic() >= self._expires and not (work and work.is_alive()):
-                self._work = work = threading.Thread(target=self._scan, name="cra-camera-enum", daemon=True)
-                work.start()
-        if wait and work:
-            work.join(wait)
+        if work:
+            work.join(timeout)
+
+    def snapshot(self, *, require_complete=False):
         with self._lock:
-            if work and work.is_alive() and time.monotonic() >= self._expires:
-                return ({} if wait else self._devices), CameraError("ENUM_TIMEOUT" if wait else "DISCOVERING",
-                                                                   "相机枚举尚未完成")
+            if self._work and self._work.is_alive() and time.monotonic() >= self._expires:
+                if require_complete:
+                    return {}, CameraError("ENUM_TIMEOUT", "相机枚举尚未完成")
+                return self._devices, CameraError("DISCOVERING", "相机枚举尚未完成")
             return self._devices, self._error
 
 
@@ -112,9 +139,17 @@ class ExtCameraPlugin:
         self._generation = {}
         self._shutdown = False
 
+    def _refresh_catalog(self):
+        # Under the same lock as _subscribe. Even tools/call looks up tools,
+        # so never schedule background USB scans while a handle may be live.
+        if not self._shutdown and not self._sessions:
+            self._catalog.refresh()
+
     def start(self):
         # Warm the first tools/list without delaying registration on an absent SDK.
-        self._catalog.snapshot(refresh=True, wait=0.25)
+        with self._lock:
+            self._refresh_catalog()
+        self._catalog.wait(0.25)
 
     def stop(self):
         with self._lock:
@@ -122,9 +157,11 @@ class ExtCameraPlugin:
         self._stop("")
 
     def get_tools(self):
-        devices, discovery = self._catalog.snapshot(refresh=not self._shutdown)
-        choices = {path: f"{d.name} ({d.serial_number})" for path, d in devices.items()}
         with self._lock:
+            self._reap()
+            self._refresh_catalog()
+            devices, discovery = self._catalog.snapshot()
+            choices = {path: f"{d.name} ({d.serial_number})" for path, d in devices.items()}
             for key, (device, _) in self._configs.items():
                 if not device:
                     continue
@@ -157,6 +194,7 @@ class ExtCameraPlugin:
     def _info(self, key):
         device, channel = self._configs.get(key, (None, "rgb"))
         serial = device.serial_number if device else None
+        topic = self._topic(key, channel)
         devices, discovery = self._catalog.snapshot()
         route = self._routes.get(key)
         error = self._errors.get(key)
@@ -179,12 +217,9 @@ class ExtCameraPlugin:
             "discovery_error": discovery.code if discovery else (None if devices else "NO_DEVICE"),
             "discovery_message": str(discovery) if discovery else (None if devices else "未检测到可用海康相机"),
             "active_instances": sorted(self._routes),
-            "frame_id": optical_frame_id(self._namespace, serial, channel),
-            "timestamp_source": "publication_clock", "hardware_capture_timestamp_available": None,
-            "encoding": "16UC1" if channel == "depth" else "bgr8",
-            "unit": "mm" if channel == "depth" else "color",
-            **({"invalid_depth_value": 0, "depth_aligned_to_rgb": None} if channel == "depth" else {}),
-            "topic_in": [], "topic_out": [{"topic": self._topic(key, channel), "format": FORMATS[channel]}],
+            **stream_semantics(self._namespace, serial, channel),
+            "camera_info": _camera_info(topic, channel, status),
+            "topic_in": [], "topic_out": [{"topic": topic, "format": FORMATS[channel]}],
         }
 
     def _reap(self):
@@ -281,8 +316,11 @@ class ExtCameraPlugin:
                 return self._receipt(key, action)
             generation = self._generation.setdefault(key, 0)
             needs_scan = action == "start" or bool(path and (not previous or previous.path != path))
+            if needs_scan:
+                self._refresh_catalog()
 
-        devices, discovery = self._catalog.snapshot(refresh=True, wait=0.75 if needs_scan else 0)
+        if needs_scan:
+            self._catalog.wait(0.75)
         with self._lock:
             if self._shutdown or key in self._retiring:
                 raise ValueError("相机正在关闭")
@@ -297,6 +335,9 @@ class ExtCameraPlugin:
             if any(other != key and other.replace("-", "_") == key.replace("-", "_")
                    for other in self._configs):
                 raise ValueError("instance_id collides with an existing ROS topic")
+            # Recheck the current snapshot under the registry lock so a new
+            # background scan cannot race the decision to open a first handle.
+            devices, discovery = self._catalog.snapshot(require_complete=needs_scan)
             # Exclusive backends may omit an open device from the next discovery.
             # The exact live serial is still available for another instance.
             devices = dict(devices)

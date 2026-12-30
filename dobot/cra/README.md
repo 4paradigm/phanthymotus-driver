@@ -10,7 +10,7 @@
 | `joint_move` | actuator | 绝对/相对关节运动、停止、暂停及继续 |
 | `joints` | sensor | 六轴实际角度驱动的 CR3A 结构骨架、逐关节转角 JSON，以及共享连接配置 |
 | `teach` | actuator | 驱动控制的拖拽录制、按名称管理轨迹、到起点运动、ServoJ 流式回放及暂停/恢复 |
-| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU 外接相机，按实例选择设备及彩色或深度。已在 Jetson 隔离容器验证彩深双路，需另备 ARM64 SDK |
+| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU 外接相机，按实例选择设备及彩色或深度。需另备 ARM64 RGB-D SDK。参见[卡片设计](docs/ext_camera/DESIGN.md)和[验收记录](docs/ext_camera/ACCEPTANCE.md) |
 
 `model` 为渲染器内部读取的 resource，不是可见卡片。
 本版不注册 `safe_skin` 或 `safe_skin_control`，不发布安全皮肤 topic。
@@ -89,10 +89,11 @@ bash build.sh --mirror none dobot/cra
 ```
 
 SDK 及构建工具固定版本，源码校验 SHA-256；构建机需访问 GitHub codeload。
-两阶段构建仅在 builder 中安装构建工具，运行镜像仍包含 SDK、numpy、requests、PyYAML 等必要第三方依赖。
+两阶段构建仅在 builder 中安装构建工具，运行镜像按 [requirements.txt](requirements.txt) 安装越疆 SDK、NumPy、Pillow、requests 和 PyYAML。外接相机的彩色 JPEG 编码与校验依赖 `Pillow==12.2.0`。
 这些运行依赖会增加镜像体积；本次未测量实际 ARM64 镜像体积。
 部署使用 `/deploy/service.yml`、host 网络、平台 DDS loopback 配置，domain 42，
 MCP 端口 `15746`，容器名 `embodied-dobot-cra`。机械臂组件无需主机 SDK 或 privileged。相机所需的厂商库、模式参数和 USB 访问条件见[外接相机说明](EXT_CAMERA.md)。
+相机联调使用临时 Compose 覆盖配置。USB 节点、SDK 目录、`PYTHONPATH` 或 `LD_LIBRARY_PATH` 变动后，需重新生成并核对合并配置。
 
 ```bash
 python3 -m venv .venv
@@ -283,6 +284,6 @@ J6 0→+3°→0 的跟随滞后约 92 ms，去滞后后 RMS 误差 0.027°，过
 
 早期版本录制目录中遗留的 `native.csv` 不再使用，delete_trajectory 时一并删除。不自动记录/回放 DO，也不改变工具负载设置。
 
-本次新增代码仅使用标准库，requirements.txt 与 SDK pin 不变。
+示教模块未额外引入第三方依赖，越疆 SDK 版本保持不变。
 本地测试覆盖真实回环 TCP 的官方 SDK、1440 字节反馈、MCP HTTP、ACP、录制与 ServoJ 回放/暂停/继续/停止模拟；
 模拟器不代表控制器固件行为。
