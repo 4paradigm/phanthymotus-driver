@@ -1051,6 +1051,83 @@ class WaistTests(unittest.TestCase):
         self.assertIn("error", self.call("center", confirm=True))
         self.assertFalse(self.plan._publisher.messages)
 
+    def lower_idle(self, rid=0):
+        # Keep the other inputs fresh throughout the production recovery window.
+        start = time.monotonic()
+        while True:
+            self.refresh_state()
+            self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
+            if time.monotonic() - start >= 0.35:
+                return
+            time.sleep(0.04)
+
+    def test_planner_id_rollback_after_idle_recovers_without_reusing_ids(self):
+        self.plan._on_state(Feedback(93, Feedback.IDLE, 1))
+        self.plan._on_state(Feedback(0, Feedback.IDLE, 0))
+        self.assertIn("regressed", self.call("status")["blocked"])
+        self.assertIn("regressed", self.call("center", confirm=True)["error"])
+        self.lower_idle()
+        self.assertFalse(self.call("status")["blocked"])
+        rid = self.begin()["request_id"]
+        self.assertEqual(rid, 94)
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        self.settle(10)
+        self.assertEqual([r[1] for r in self.reports], ["completed"])
+
+    def test_lower_idle_must_be_continuous_fresh_and_rechecked_at_publication(self):
+        self.plan._on_state(Feedback(93, Feedback.IDLE, 1))
+        self.lower_idle(1)
+        self.assertFalse(self.plan.waist_blocker())
+        time.sleep(0.25)
+        self.assertIn("regressed", self.plan.waist_blocker())
+        self.plan._on_state(Feedback(1, Feedback.IDLE, 1))
+        self.assertIn("regressed", self.plan.waist_blocker())
+        self.lower_idle(2)
+        self.plan._on_state(Feedback(3, Feedback.IDLE, 1))
+        self.assertIn("regressed", self.plan.waist_blocker())
+        self.lower_idle(3)
+        self.card.pause_streams = lambda *_: self.plan._on_state(Feedback(3, Feedback.EXECUTING, 0.1))
+        self.assertIn("regressed", self.call("center", confirm=True)["error"])
+        self.assertIsNone(self.plan.head_status()["owner"])
+        self.assertFalse(self.plan._publisher.messages)
+        self.plan._on_state(Feedback(93, Feedback.IDLE, 1))
+        self.assertIn("regressed", self.plan.waist_blocker())
+        self.lower_idle(2)
+        self.assertIn("regressed", self.plan.waist_blocker())
+        self.lower_idle(3)
+        self.assertFalse(self.plan.waist_blocker())
+
+    def test_lower_idle_cannot_override_pending_or_executing_direct_plan(self):
+        self.plan._on_state(Feedback(93, Feedback.IDLE, 1))
+        self.lower_idle()
+        direct = self.plan.dispatch("plan", {"joint_indices": [12], "target_positions": [0.1]})
+        rid = direct["request_id"]
+        self.lower_idle()
+        self.assertIn("error", self.call("center", confirm=True))
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.2))
+        self.lower_idle(1)
+        self.assertIn("error", self.call("center", confirm=True))
+        self.assertEqual(len(self.plan._publisher.messages), 1)
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
+        self.assertFalse(self.plan.waist_blocker())
+
+    def test_lower_idle_cannot_acknowledge_a_move_or_unconfirmed_stop(self):
+        self.plan._on_state(Feedback(93, Feedback.IDLE, 1))
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.3))
+        self.lower_idle()
+        self.sample(10)
+        self.assertFalse(self.done.wait(0.08))
+        self.call("stop")
+        self.assertTrue(self.done.wait(1))
+        self.lower_idle()
+        self.assertIn("error", self.call("start"))
+        self.assertIn("error", self.plan.acquire_head("gesture"))
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.3))
+        self.settle(3)
+        self.assertEqual([r[1] for r in self.reports], ["error"])
+
     def test_angle_stays_unknown_when_joint_stream_stalls(self):
         self.stale_sample()
         self.assertIsNone(self.call("status")["angle_deg"])
