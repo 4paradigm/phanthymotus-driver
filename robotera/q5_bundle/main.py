@@ -304,11 +304,15 @@ def main():
     # process so D455 processing cannot starve control-card callbacks.
     try:
         from q5_camera_worker import CameraWorker
-        camera_configs = {"namespace": namespace, "plugins": {
-            name: dict(cfg.get("plugins", {}).get(name) or {})
-            for name in ("camera_rgb", "camera_depth", "camera_pointcloud")
-            if cfg.get("plugins", {}).get(name, {}).get("enabled")
-        }}
+        camera_configs = {
+            "namespace": namespace,
+            "joint_state_position_unit": cfg.get("joint_state_position_unit", "radians"),
+            "plugins": {
+                name: dict(cfg.get("plugins", {}).get(name) or {})
+                for name in ("camera_rgb", "camera_depth", "camera_pointcloud")
+                if cfg.get("plugins", {}).get(name, {}).get("enabled")
+            },
+        }
         camera_worker = CameraWorker(camera_configs)
         camera_worker.start()
         client.camera_worker = camera_worker

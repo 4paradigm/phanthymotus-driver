@@ -99,6 +99,8 @@ plugins:
     enabled: true
     source_topic: "/camera/camera/aligned_depth_to_color/image_raw"
     camera_info_topic: "/camera/camera/color/camera_info"
+    frame_id: "camera_color_optical_frame"
+    base_ground_z_m: 0.09  # estimated wheel-axle height above floor (accuracy_validated: false)
     max_hz: 15.0
     compression_level: 1
   camera_pointcloud:

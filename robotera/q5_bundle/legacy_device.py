@@ -17,6 +17,7 @@ import struct
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 import urllib.error
 import urllib.parse
@@ -33,6 +34,7 @@ from xbot_common_interfaces.srv import SetVolume
 # control cards here as explicit exports while their implementation remains
 # consolidated in direct_control.py.
 import camera_specs
+import head_body_mount
 import q5_ssh
 from legacy_direct_control import (
     ArmControlPlugin,
@@ -1114,6 +1116,13 @@ class CameraDepthPlugin(_Q5MediaPlugin):
         self._source_topic = str(plugin_config.get("source_topic", "/camera/camera/aligned_depth_to_color/image_raw"))
         self._info_topic = str(plugin_config.get("camera_info_topic", "/camera/camera/color/camera_info"))
         self._topic = f"/{namespace}/camera/depth"
+        self._mount_topic = f"/{namespace}/camera/depth/body_mount"
+        self._frame_id = str(plugin_config.get("frame_id") or head_body_mount.DEFAULT_CHILD_FRAME)
+        self._mount_epoch = str(plugin_config.get("mount_epoch") or uuid.uuid4().hex)
+        self._base_ground_z_m = float(
+            plugin_config.get("base_ground_z_m", head_body_mount.DEFAULT_BASE_GROUND_Z_M)
+        )
+        self._joint_state_unit = str(plugin_config.get("joint_state_position_unit") or "radians")
         self._compression_level = max(1, min(9, int(plugin_config.get("compression_level", 1))))
         self._color_profile = str(plugin_config.get("color_profile") or "")
         self._frames_received = 0
@@ -1125,9 +1134,38 @@ class CameraDepthPlugin(_Q5MediaPlugin):
         self._encoder = None
         self._info_subscription = None
         super().__init__(plugin_config, namespace, executor, client)
+        self._body_mount = head_body_mount.Q5HeadBodyMount(
+            self._node,
+            self._mount_topic,
+            epoch=self._mount_epoch,
+            child_frame=self._frame_id,
+            base_ground_z_m=self._base_ground_z_m,
+            joint_state_position_unit=self._joint_state_unit,
+        )
 
     def _effective_color_profile(self):
         return self._color_profile or _Q5_RGB_COLOR_PROFILE
+
+    def _camera_info_declarations(self):
+        with self._lock:
+            intrinsics = dict(self._camera_intrinsics) if self._camera_intrinsics else None
+        return camera_specs.safe_declare(
+            self._camera_spec_tool,
+            self._topic,
+            self._format,
+            intrinsics=intrinsics,
+            color_profile=self._effective_color_profile(),
+            namespace=self._ns,
+            mount_topic=self._mount_topic,
+            mount_epoch=self._mount_epoch,
+            frame_id=self._frame_id,
+        )
+
+    def dispatch(self, action, args):
+        result = super().dispatch(action, args)
+        if isinstance(result, dict) and action in ("start", "info"):
+            result["body_mount_status"] = self._body_mount.status()
+        return result
 
     def get_tool(self):
         return {
@@ -1165,25 +1203,34 @@ class CameraDepthPlugin(_Q5MediaPlugin):
     def _on_depth(self, msg):
         if not self._running:
             return
+        # Stamp on Orin host_realtime receipt so paired body_mount packets
+        # share the exact clock domain as Q5HeadBodyMount's /joint_states
+        # history and ActuCore navi's capture-age gate.
+        capture_ns = time.time_ns()
+        received_mono = time.monotonic()
         # Do no image work on the ROS executor. Pointcloud shares this depth
         # source, and callback-side encoding otherwise starves concurrent cards.
         with self._lock:
-            self._latest = msg
+            self._latest = (msg, capture_ns, received_mono)
             self._frames_received += 1
 
     def _encode_loop(self):
         while self._running:
             with self._lock:
-                msg, self._latest = self._latest, None
-            if msg is None or time.monotonic() - self._last_sent < 1.0 / self._max_hz:
+                latest, self._latest = self._latest, None
+            if latest is None or time.monotonic() - self._last_sent < 1.0 / self._max_hz:
                 time.sleep(0.005)
                 continue
-            self._encode_depth(msg)
+            msg, capture_ns, received_mono = latest
+            if time.monotonic() - received_mono >= 0.35:
+                continue
+            self._encode_depth(msg, stamp_ns=capture_ns)
 
-    def _encode_depth(self, msg):
+    def _encode_depth(self, msg, *, stamp_ns: int | None = None):
         if getattr(msg, "encoding", "") not in ("16UC1", "mono16"):
             self._invalid_frames += 1
             return
+        capture_ns = int(stamp_ns) if type(stamp_ns) is int and stamp_ns > 0 else time.time_ns()
         try:
             compressed = camera_specs.encode_depth_zlib(
                 msg.data,
@@ -1193,6 +1240,9 @@ class CameraDepthPlugin(_Q5MediaPlugin):
                 is_bigendian=int(getattr(msg, "is_bigendian", 0)),
                 compression_level=self._compression_level,
             )
+            # Compute FK after zlib compression (~15-25 ms) so /joint_states
+            # samples arriving right after depth capture bracket capture_ns.
+            mount_pkt = self._body_mount.compute_packet(capture_ns, self._frame_id)
             self._send_media({
                 "kind": "depth_zlib",
                 "data": compressed,
@@ -1200,7 +1250,11 @@ class CameraDepthPlugin(_Q5MediaPlugin):
                 "height": camera_specs.DEPTH_CONTRACT_HEIGHT,
                 "source_width": int(msg.width),
                 "source_height": int(msg.height),
-                "timestamp_ms": int(time.time() * 1000),
+                "timestamp_ms": capture_ns // 1_000_000,
+                "stamp_ns": capture_ns,
+                "frame_id": self._frame_id,
+                "body_mount": mount_pkt,
+                "body_mount_status": self._body_mount.status(),
             })
         except Exception as exc:
             self._invalid_frames += 1

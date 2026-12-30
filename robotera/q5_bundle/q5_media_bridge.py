@@ -360,6 +360,11 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
         history=HistoryPolicy.KEEP_LAST,
         depth=1,
     )
+    QOS_MOUNT = QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=16,
+    )
     QOS_AUDIO = QoSProfile(
         reliability=ReliabilityPolicy.BEST_EFFORT,
         history=HistoryPolicy.KEEP_LAST,
@@ -393,6 +398,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     pub_state_odom = node.create_publisher(String, f"{prefix}/state/odom", QOS_MEDIA)
     pub_rgb = node.create_publisher(CompressedImage, f"{prefix}/camera/rgb", QOS_MEDIA)
     pub_depth = node.create_publisher(CompressedImage, f"{prefix}/camera/depth", QOS_MEDIA)
+    pub_depth_mount = node.create_publisher(String, f"{prefix}/camera/depth/body_mount", QOS_MOUNT)
     pub_pointcloud = node.create_publisher(UInt8MultiArray, f"{prefix}/camera/pointcloud", QOS_MEDIA)
     pub_laser_scan = node.create_publisher(UInt8MultiArray, f"{prefix}/state/laser_scan/points", QOS_MEDIA)
     # Audio is a live lossy stream. Match the audio cards used by the other
@@ -546,8 +552,21 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             out.data = media["data"]
             pub_rgb.publish(out)
         elif kind == "depth_zlib":
+            mount_pkt = media.get("body_mount")
+            if isinstance(mount_pkt, dict):
+                mount_msg = String()
+                mount_msg.data = json.dumps(mount_pkt, ensure_ascii=False, allow_nan=False)
+                pub_depth_mount.publish(mount_msg)
             out = CompressedImage()
-            out.header.stamp = node.get_clock().now().to_msg()
+            stamp_ns = media.get("stamp_ns")
+            if type(stamp_ns) is int and stamp_ns > 0:
+                out.header.stamp.sec = stamp_ns // 1_000_000_000
+                out.header.stamp.nanosec = stamp_ns % 1_000_000_000
+            else:
+                out.header.stamp = node.get_clock().now().to_msg()
+            frame_id = media.get("frame_id")
+            if isinstance(frame_id, str) and frame_id:
+                out.header.frame_id = frame_id
             out.format = "16UC1; compressedDepth zlib"
             out.data = media["data"]
             pub_depth.publish(out)

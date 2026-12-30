@@ -172,7 +172,7 @@ class Plugin:
             frame="body",
             rate_hz=self._hz,
             pose_drift="unbounded",
-            timing={"stamp_source": "robot"},
+            timing={"stamp_source": "received"},
         )
 
         self._lock = threading.Lock()

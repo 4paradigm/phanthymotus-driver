@@ -16,6 +16,8 @@ import math
 import re
 import zlib
 
+import head_body_mount
+
 # Intel RealSense D455 RGB datasheet FOV (full angle, degrees, 16:10 1280x800
 # native sensor). Used only as a pre-stream fallback before live CameraInfo K
 # arrives from `/camera/camera/color/camera_info`.
@@ -273,6 +275,11 @@ def declare(
     fmt: str,
     intrinsics: dict | None = None,
     color_profile: str | None = None,
+    *,
+    namespace: str | None = None,
+    mount_topic: str | None = None,
+    mount_epoch: str | None = None,
+    frame_id: str | None = None,
 ) -> list[dict]:
     """Build ``motus.camera/1`` declarations for a Q5 camera tool's ``info()``."""
     from common.camera_info import build
@@ -312,6 +319,31 @@ def declare(
     if is_depth_zlib and effective_src != DEPTH_CONTRACT_SIZE:
         pipeline.append("robotera/q5/depth_to_640x480")
 
+    # Attach dynamic body_mount + host_realtime clock pairing AFTER merging
+    # runtime CameraInfo so live intrinsics never clobber mount metadata.
+    if is_depth_zlib and mount_topic and mount_epoch:
+        resolved_frame = str(frame_id or head_body_mount.DEFAULT_CHILD_FRAME)
+        resolved_ns = str(namespace or "").strip()
+        if not resolved_ns:
+            stripped = str(mount_topic).strip("/")
+            resolved_ns = stripped.split("/", 1)[0] if stripped else "q5"
+        merged_vendor = dict(fields.get("vendor") or {})
+        merged_vendor["frame_id"] = resolved_frame
+        merged_vendor["clock_id"] = head_body_mount.DEFAULT_CLOCK_ID
+        merged_vendor["timestamp_semantics"] = "source_capture_mapped"
+        merged_vendor["clock_reference"] = {
+            "domain_id": resolved_ns,
+            "clock_id": head_body_mount.DEFAULT_CLOCK_ID,
+            "timestamp_basis": head_body_mount.DEFAULT_CLOCK_ID,
+        }
+        merged_vendor["body_mount_required"] = True
+        merged_vendor["body_mount"] = head_body_mount.build_declaration(
+            mount_topic,
+            epoch=mount_epoch,
+            child_frame=resolved_frame,
+        )
+        fields["vendor"] = merged_vendor
+
     return [
         build(
             topic=topic,
@@ -329,6 +361,11 @@ def safe_declare(
     fmt: str,
     intrinsics: dict | None = None,
     color_profile: str | None = None,
+    *,
+    namespace: str | None = None,
+    mount_topic: str | None = None,
+    mount_epoch: str | None = None,
+    frame_id: str | None = None,
 ) -> list[dict]:
     """Best-effort wrapper around ``declare()`` for live ``info()`` handlers."""
     try:
@@ -338,6 +375,10 @@ def safe_declare(
             fmt,
             intrinsics=intrinsics,
             color_profile=color_profile,
+            namespace=namespace,
+            mount_topic=mount_topic,
+            mount_epoch=mount_epoch,
+            frame_id=frame_id,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"[camera_specs] failed to build declaration for {tool_name}: {exc}", flush=True)

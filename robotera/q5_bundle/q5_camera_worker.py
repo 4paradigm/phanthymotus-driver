@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import multiprocessing as mp
 import os
 import queue
 import threading
 import time
+import uuid
 
 import camera_specs
+import head_body_mount
 
 
 class CameraWorker:
@@ -19,7 +22,11 @@ class CameraWorker:
         self._commands = self._ctx.Queue()
         self._media = self._ctx.Queue(maxsize=12)
         self._camera_info_queue = self._ctx.Queue(maxsize=4)
-        self._configs = configs
+        self._configs = copy.deepcopy(configs or {})
+        self._namespace = str(self._configs.get("namespace") or "q5")
+        self._mount_epoch = str(self._configs.get("mount_epoch") or uuid.uuid4().hex)
+        self._configs["mount_epoch"] = self._mount_epoch
+        self._body_mount_topic = f"/{self._namespace}/camera/depth/body_mount"
         self._process = None
         self._running = False
         # Parent-process cache of the same JPEG frames forwarded to the media
@@ -28,11 +35,18 @@ class CameraWorker:
         self._latest_frames = {}
         self._frame_sequences = {}
         self._latest_camera_info = None
-        rgb_cfg = ((configs or {}).get("plugins") or {}).get("camera_rgb") or {}
+        self._latest_body_mount_status = None
+        plugins_cfg = self._configs.get("plugins") or {}
+        rgb_cfg = plugins_cfg.get("camera_rgb") or {}
         remote_start = rgb_cfg.get("remote_start") if isinstance(rgb_cfg, dict) else {}
         if not isinstance(remote_start, dict):
             remote_start = {}
         self._color_profile = str(remote_start.get("color_profile") or "")
+        depth_cfg = plugins_cfg.get("camera_depth") or {}
+        self._depth_frame_id = str(
+            (depth_cfg.get("frame_id") if isinstance(depth_cfg, dict) else None)
+            or head_body_mount.DEFAULT_CHILD_FRAME
+        )
         self._frame_ready = threading.Condition()
 
     def latest_camera_info(self) -> dict | None:
@@ -41,6 +55,25 @@ class CameraWorker:
 
     def color_profile(self) -> str:
         return self._color_profile
+
+    def namespace(self) -> str:
+        return self._namespace
+
+    def mount_epoch(self) -> str:
+        return self._mount_epoch
+
+    def body_mount_topic(self) -> str:
+        return self._body_mount_topic
+
+    def depth_frame_id(self) -> str:
+        return self._depth_frame_id
+
+    def latest_body_mount_status(self) -> dict | None:
+        with self._frame_ready:
+            return (
+                dict(self._latest_body_mount_status)
+                if self._latest_body_mount_status else None
+            )
 
     def start(self):
         if self._running:
@@ -94,6 +127,8 @@ class CameraWorker:
             with self._frame_ready:
                 self._latest_frames[kind] = frame
                 self._frame_sequences[kind] = self._frame_sequences.get(kind, 0) + 1
+                if kind == "depth_zlib" and isinstance(frame.get("body_mount_status"), dict):
+                    self._latest_body_mount_status = dict(frame["body_mount_status"])
                 self._frame_ready.notify_all()
             sender(frame)
 
@@ -177,12 +212,31 @@ class CameraProxy:
             }
             if self._kind in ("rgb", "depth"):
                 card = "camera_rgb" if self._kind == "rgb" else "camera_depth"
+                extra = {}
+                if self._kind == "depth":
+                    extra = {
+                        "namespace": self._worker.namespace(),
+                        "mount_topic": self._worker.body_mount_topic(),
+                        "mount_epoch": self._worker.mount_epoch(),
+                        "frame_id": self._worker.depth_frame_id(),
+                    }
+                    result["body_mount_status"] = self._worker.latest_body_mount_status() or {
+                        "topic": self._worker.body_mount_topic(),
+                        "mode": "dynamic",
+                        "parent_frame": head_body_mount.DEFAULT_PARENT_FRAME,
+                        "child_frame": self._worker.depth_frame_id(),
+                        "epoch": self._worker.mount_epoch(),
+                        "status": "unavailable",
+                        "reason": "waiting for first depth frame",
+                        "accuracy_validated": False,
+                    }
                 declarations = camera_specs.safe_declare(
                     card,
                     self._topic,
                     self._format,
                     intrinsics=self._worker.latest_camera_info(),
                     color_profile=self._worker.color_profile(),
+                    **extra,
                 )
                 if declarations:
                     result["camera_info"] = declarations
@@ -238,6 +292,8 @@ def _run_camera_worker(commands, media, camera_info_queue, configs):
     executor = rclpy.executors.MultiThreadedExecutor(num_threads=3)
     client = _WorkerClient(media, camera_info_queue)
     namespace = str(configs.get("namespace", "q5"))
+    mount_epoch = configs.get("mount_epoch")
+    joint_state_unit = str(configs.get("joint_state_position_unit") or "radians")
     classes = {"rgb": CameraRgbPlugin, "depth": CameraDepthPlugin,
                "pointcloud": CameraPointCloudPlugin}
     plugins = {}
@@ -246,7 +302,12 @@ def _run_camera_worker(commands, media, camera_info_queue, configs):
     for config_name, config in configs.get("plugins", {}).items():
         kind = config_names.get(config_name)
         if kind in classes:
-            plugins[kind] = classes[kind](config, namespace, executor, client)
+            plugin_cfg = dict(config or {})
+            if kind == "depth":
+                if mount_epoch:
+                    plugin_cfg.setdefault("mount_epoch", mount_epoch)
+                plugin_cfg.setdefault("joint_state_position_unit", joint_state_unit)
+            plugins[kind] = classes[kind](plugin_cfg, namespace, executor, client)
     for plugin in plugins.values():
         try:
             plugin.start()

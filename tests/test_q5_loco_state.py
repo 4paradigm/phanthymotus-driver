@@ -98,7 +98,7 @@ def test_tool_and_odom_interface_conform_to_motus_odom_v1():
     assert not parsed.has("vy") and not parsed.has("vz")
     assert parsed.rate_hz == 10.0
     assert parsed.pose_drift == "unbounded"
-    assert parsed.timing == {"stamp_source": "robot"}
+    assert parsed.timing == {"stamp_source": "received"}
     assert plugin.dispatch("unknown_action", {}) is None
 
 
