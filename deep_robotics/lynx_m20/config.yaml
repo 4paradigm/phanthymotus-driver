@@ -46,7 +46,6 @@ audio:
     # Keep disabled until acceptance/hikvision-audio.md is signed off for this image.
     # Only an approved supervised trial may enable audio before sign-off.
     host: null
-    scheme: "https"
     # Set the approved device identity via M20_AUDIO_TLS_SERVER_NAME.
     tls_server_name: null
     tls_ca_file: "/run/secrets/hikvision/m20_hikvision_device_cert.pem"

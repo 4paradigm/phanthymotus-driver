@@ -71,7 +71,7 @@ class HikvisionMicrophonePlugin(AudioActions):
             self.partial_frames_dropped += len(pending) // FRAME_BYTES
         pending.clear()
 
-    def _start_action(self, args, cancelled):
+    def _start_action(self, _args, cancelled):
         current = self._info()
         if current["state"] in ACTIVE:
             return current

@@ -185,10 +185,9 @@ class AudioTests(unittest.TestCase):
             self.assertEqual(ORIGINAL, self.cam.profile)
 
     def test_stop_during_open_waits_for_mcp_response(self):
-        name = self.name
         with patch.object(audio, "SYNC_WAIT", 0), patch.object(audio, "acp_notify", return_value=True) as send:
-            self.cam.on_open = lambda: self.bundle.action_response_sent(self.call(name, "stop")["action_id"])
-            action = self.call(name, "start")["action_id"]
+            self.cam.on_open = lambda: self.bundle.action_response_sent(self.call(self.name, "stop")["action_id"])
+            action = self.call(self.name, "start")["action_id"]
             wait_for(lambda: send.called)
             self.assertEqual("completed", send.call_args.args[1])
             self.bundle.action_response_sent(action)
