@@ -2,6 +2,8 @@
 
 import queue
 from concurrent.futures import CancelledError
+import hashlib
+import json
 import ssl
 import threading
 import time
@@ -70,6 +72,7 @@ class HikvisionTransport:
     def __init__(self, config):
         self.config = dict(config)
         self.original = None
+        self._profile_unchanged = False
         self._restore_written = False
         self.control = None
         self.opened = False
@@ -141,9 +144,14 @@ class HikvisionTransport:
             if (_name(root) != "TwoWayAudioChannel" or original.get("enabled") != "false"
                     or original.get("audioCompressionType") != "G.711ulaw"):
                 raise AudioConfigError("unexpected audio configuration or busy channel")
-            # A crash can leave the temporary configuration on an idle device.
-            # A matching target is not proof of ownership. Never adopt or reset it.
-            if (original.get("audioInputType"), original.get("audioOutputType")) != ("LineIn", "LineOut"):
+            # A crash can leave the temporary profile on an idle channel.
+            # Never learn a new baseline from the device at startup.
+            modes = original.get("audioInputType"), original.get("audioOutputType")
+            if "baseline_sha256" in self.config:
+                digest = hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
+                if not all(modes) or len(original) != len(root) or digest != self.config["baseline_sha256"]:
+                    raise AudioConfigError("approved channel baseline mismatch")
+            elif modes != ("LineIn", "LineOut"):
                 raise AudioConfigError("unconfirmed channel baseline; check previous session")
             check_cancelled()
             _, caps = self._xml("GET", CHANNEL + "/capabilities")
@@ -154,23 +162,33 @@ class HikvisionTransport:
                     raise AudioConfigError("device does not advertise required audio mode")
             if not original.get("speakerVolume"):
                 raise AudioConfigError("missing original speaker volume")
+            limit = next((n for n in caps.iter() if _name(n) == "speakerVolume"), None)
+            if limit is not None:
+                try:
+                    allowed = int(limit.get("min", 0)) <= volume <= int(limit.get("max", 70))
+                except ValueError:
+                    raise AudioConfigError("invalid speaker volume limits") from None
+                if not allowed:
+                    raise AudioConfigError("speaker volume outside device limits")
             target["speakerVolume"] = str(volume)
             check_cancelled()
             self.original = raw
-            if root.tag.startswith("{"):
-                # Keep the camera's default namespace local to this outgoing XML.
-                ns = root.tag.split("}", 1)[0] + "}"
-                root.set("xmlns", ns[1:-1])
-                for element in root.iter():
-                    element.tag = element.tag.removeprefix(ns)
-            for node in root:
-                if _name(node) in target:
-                    node.text = target[_name(node)]
-            self._xml("PUT", CHANNEL, ET.tostring(root, encoding="utf-8", xml_declaration=True))
-            check_cancelled()
-            _, check = self._xml("GET", CHANNEL)
-            if not _matches_profile(check, original | target):
-                raise AudioDeviceError("temporary audio configuration readback mismatch")
+            self._profile_unchanged = target.items() <= original.items()
+            if not self._profile_unchanged:
+                if root.tag.startswith("{"):
+                    # Keep the camera's default namespace local to this outgoing XML.
+                    ns = root.tag.split("}", 1)[0] + "}"
+                    root.set("xmlns", ns[1:-1])
+                    for element in root.iter():
+                        element.tag = element.tag.removeprefix(ns)
+                for node in root:
+                    if _name(node) in target:
+                        node.text = target[_name(node)]
+                self._xml("PUT", CHANNEL, ET.tostring(root, encoding="utf-8", xml_declaration=True))
+                check_cancelled()
+                _, check = self._xml("GET", CHANNEL)
+                if not _matches_profile(check, original | target):
+                    raise AudioDeviceError("temporary audio configuration readback mismatch")
             check_cancelled()
             # The device may apply the open even if its response is lost.
             self.opened = True
@@ -203,7 +221,7 @@ class HikvisionTransport:
         if self.original is not None:
             try:
                 # A lost readback must not replay an acknowledged profile write.
-                if not self._restore_written:
+                if not self._profile_unchanged and not self._restore_written:
                     self._xml("PUT", CHANNEL, self.original)
                     self._restore_written = True
                 _, current = self._xml("GET", CHANNEL)
@@ -283,7 +301,7 @@ class AudioSession:
         return {"state": "idle", "frames": 0, "frames_dropped": 0,
                 "last_frame_at": None, "last_error": None, "transport_end": None,
                 "buffer_frames": 0, "buffer_high_water_frames": 0,
-                "max_queue_wait_ms": 0, "frames_expired": 0, "chunks_rejected": 0,
+                "max_queue_wait_ms": 0, "frames_expired": 0,
                 "reconnect_attempts": 0}
 
     def info(self):
@@ -454,14 +472,12 @@ class AudioSession:
                 notify()
 
     def offer(self, pcm):
+        """Queue a PCM chunk validated by the speaker subscription."""
         with self._lock:
             item = self._worker
             if not item or item[1].is_set():
                 return False
             state = self._stats
-            if not pcm or len(pcm) % 2 or len(pcm) > 6400:
-                state["chunks_rejected"] += 1
-                return False
             frames = (len(pcm) + FRAME_BYTES - 1) // FRAME_BYTES
             if state["state"] == "reconnecting":
                 state["frames_dropped"] += frames

@@ -29,7 +29,7 @@ def _encode(sample):
 
 def pcm_to_ulaw(pcm, *, volume=100):
     if len(pcm) != FRAME_BYTES:
-        raise AudioConfigError("expected 20 ms Core PCM frame")
+        raise ValueError("expected 20 ms Core PCM frame")
     if volume == 0:
         return b"\xff" * WIRE_BYTES
     samples = struct.unpack("<320h", pcm)
@@ -71,9 +71,9 @@ def _audio_options(section, prefix, *keys):
     return options
 
 
-def card_config(config, name):
+def card_enabled(config, name):
     cfg = _audio_options(config.get(name, {}), name, "enabled")
-    return cfg if cfg and cfg.get("enabled") is True else None
+    return bool(cfg) and cfg.get("enabled") is True
 
 
 def device_config(config):
@@ -81,7 +81,7 @@ def device_config(config):
     if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
         return None
     return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host",
-                          "tls_server_name", "speaker_volume")
+                          "tls_server_name", "baseline_sha256", "speaker_volume")
 
 
 def valid_audio_topic(topic):
@@ -150,11 +150,10 @@ class AudioActions:
 
     PREFIX = ""
 
-    def __init__(self, cfg, audio):
+    def __init__(self, audio):
         if not self.PREFIX:
             raise TypeError("audio card requires a tool prefix")
         self.audio = audio
-        self.cfg = cfg
         self.error = None
         self.config_error = None if audio is not None else "audio transport unavailable; check Driver dependencies"
         self.lock = threading.RLock()

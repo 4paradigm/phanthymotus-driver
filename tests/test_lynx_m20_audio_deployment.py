@@ -202,7 +202,7 @@ class DeploymentTests(unittest.TestCase):
         bridge._commands, bridge._replies = Queue(), Queue()
         bridge._subscription = (2, AudioChunk, Mock())
         bridge._replies.put(("unsubscribe", 1, True))  # Late reply for the previous topic.
-        plugin = HikvisionSpeakerPlugin(SimpleNamespace(core=bridge), {"enabled": True}, audio)
+        plugin = HikvisionSpeakerPlugin(SimpleNamespace(core=bridge), audio)
         plugin.subscription = 2
         result = plugin.stop()
         self.assertEqual("error", result["state"])
@@ -216,11 +216,11 @@ class DeploymentTests(unittest.TestCase):
         audio.info.return_value = {"frames": 0, "frames_dropped": 0,
                                    "state": "idle", "last_error": None}
         nodes = SimpleNamespace(core=SimpleNamespace(audio_subscription_fault=lambda: True))
-        speaker = HikvisionSpeakerPlugin(nodes, {"enabled": True}, audio)
+        speaker = HikvisionSpeakerPlugin(nodes, audio)
         info = speaker.dispatch("info", {})
         self.assertNotIn("bridge_subscription_fault", info)
         self.assertTrue(info["restart_required"])
-        card = HikvisionSpeakerPlugin(object(), {"enabled": True}, audio)
+        card = HikvisionSpeakerPlugin(object(), audio)
         self.assertEqual(0, card.dispatch("info", {})["bridge_queue_dropped"])
 
 if __name__=="__main__":

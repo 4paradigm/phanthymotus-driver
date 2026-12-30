@@ -13,7 +13,7 @@ from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
 class Tests(unittest.TestCase):
     def card(self):
         from deep_robotics.lynx_m20.hikvision_audio import AudioSession
-        return HikvisionSpeakerPlugin(Mock(), {"enabled": True}, AudioSession(Mock(cleanup_failures=[])))
+        return HikvisionSpeakerPlugin(Mock(), AudioSession(Mock(cleanup_failures=[])))
 
     def test_invalid_callback_refuses_start_without_blocking_stop(self):
         card = self.card()
@@ -174,7 +174,7 @@ class Tests(unittest.TestCase):
 
     def test_hikvision_schema_uses_english_labels(self):
 
-        definition = HikvisionSpeakerPlugin(None, {"enabled": True}, None).get_tool()
+        definition = HikvisionSpeakerPlugin(None, None).get_tool()
         schema = definition["inputSchema"]
         self.assertEqual(
             [("start", "Start"), ("stop", "Stop"), ("info", "Status"),
@@ -185,13 +185,6 @@ class Tests(unittest.TestCase):
         self.assertEqual("Volume (%)", schema["properties"]["volume"]["title"])
         self.assertEqual(["volume"], schema["x-action-params"]["set_volume"]["params"])
         self.assertNotRegex(repr(definition), r"[\u4e00-\u9fff]")
-
-    def test_disabled_volume_actions_do_not_touch_device(self):
-        card = self.card()
-        card.cfg["enabled"] = False
-        for action in ("get_volume", "set_volume"):
-            self.assertEqual("error", card.dispatch(action, {"volume": 0})["state"])
-        card.audio.transport.open.assert_not_called()
 
     def test_unwired_canvas_start_is_idle_without_io(self):
         card = self.card()
@@ -246,7 +239,7 @@ class AudioFlowTests(unittest.TestCase):
         transport.transmit = transmit
         audio = AudioSession(transport)
         core = Mock()
-        card = HikvisionSpeakerPlugin(types.SimpleNamespace(core=core), {"enabled": True}, audio)
+        card = HikvisionSpeakerPlugin(types.SimpleNamespace(core=core), audio)
         chunk = Chunk()
         chunk.data = (12000).to_bytes(2, "little", signed=True) * 320
 
@@ -268,6 +261,12 @@ class AudioFlowTests(unittest.TestCase):
             self.assertEqual("/audio/test", card.dispatch("start", {})["input_topic"])
             core.create_subscription.assert_called_once()
             callback = core.create_subscription.call_args.args[2]
+            bad = Chunk()
+            for bad.data in (b"", b"1", bytes(6402)):
+                callback(bad)
+            bad.format, bad.data = "unsupported", bytes(640)
+            callback(bad)
+            self.assertEqual(4, card.dispatch("info", {})["chunks_rejected"])
             end = Chunk()
             end.data = b"\x01\x00\xff\xff" * 2
             with patch.object(audio, "offer") as offer:
@@ -321,7 +320,7 @@ class AudioFlowTests(unittest.TestCase):
             consume.set()
             return 1
         core = types.SimpleNamespace(create_subscription=subscribe, destroy_subscription=lambda _: True)
-        card = HikvisionSpeakerPlugin(types.SimpleNamespace(core=core), {"enabled": True}, audio)
+        card = HikvisionSpeakerPlugin(types.SimpleNamespace(core=core), audio)
         try:
             with patch.dict(sys.modules, modules()):
                 self.assertEqual("ready", card.dispatch("start", {"input_topic": "/tts/first"})["state"])
@@ -342,8 +341,7 @@ class AudioFlowTests(unittest.TestCase):
             callbacks.append(cb) or len(callbacks))
         core.destroy_subscription.return_value = True
         with device_server() as (state, audio), patch.dict(sys.modules, modules()):
-            card = HikvisionSpeakerPlugin(types.SimpleNamespace(core=core),
-                                          {"enabled": True}, audio)
+            card = HikvisionSpeakerPlugin(types.SimpleNamespace(core=core), audio)
             a, b = Chunk(), Chunk()
             a.data, b.data = b"\xe8\x03" * 320, b"\xb8\x0b" * 320
             try:

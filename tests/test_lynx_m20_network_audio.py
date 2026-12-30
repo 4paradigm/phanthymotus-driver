@@ -134,7 +134,9 @@ class NetworkAudioTests(unittest.TestCase):
     def test_codec(self):
         self.assertEqual(bytes([255])*160,pcm_to_ulaw(bytes(640)))
         self.assertEqual(160,len(pcm_to_ulaw(bytes.fromhex("e803")*320)))
-        with self.assertRaises(ValueError): pcm_to_ulaw(b"x")
+        with self.assertRaises(ValueError) as bad_frame:
+            pcm_to_ulaw(b"x")
+        self.assertIs(type(bad_frame.exception), ValueError)
 
     def test_fault_releases_last_lease(self):
         t=FakeTransport()
@@ -292,6 +294,13 @@ class FailureTests(unittest.TestCase):
                 raw=b"<ResponseStatus><statusCode>1</statusCode></ResponseStatus>"
             return raw,ET.fromstring(raw)
         t._xml=xml
+        original_caps = caps
+        for bounds in (b'min="51" max="100"', b'min="0" max="49"', b'max="invalid"'):
+            caps = original_caps.replace(b"</TwoWayAudioChannel>", b"<speakerVolume " + bounds + b'/></TwoWayAudioChannel>')
+            with self.assertRaisesRegex(ValueError, "speaker volume"):
+                t.open()
+            self.assertEqual((original, 0), (state["raw"], state["opens"]))
+        caps = original_caps.replace(b"</TwoWayAudioChannel>", b'<speakerVolume min="0" max="100"/></TwoWayAudioChannel>')
         t.open()
         self.assertEqual("{urn:device:audio}TwoWayAudioChannel", ET.fromstring(state["raw"]).tag)
         self.assertIn(b"<audioInputType>LineIn</audioInputType>", state["raw"])
@@ -307,6 +316,35 @@ class FailureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "baseline"):
             t.open()
         self.assertEqual((1, 1), (state["opens"], state["closes"]))
+        # Explicitly approved profile. No config writes, even on a failed verification retry.
+        import hashlib
+        import json
+        approved = state["raw"]
+        state["closes"] = 0
+        fields = {n.tag.split("}")[-1]: n.text for n in ET.fromstring(approved)}
+        digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        t.config.update(baseline_sha256=digest, speaker_volume=37)
+        t._xml = Mock(side_effect=xml)
+        state["raw"] = approved.replace(b"37", b"36")
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            t.open()
+        state["raw"] = approved
+        t.open()
+        state["raw"] = original
+        for _ in range(2):
+            with self.assertRaisesRegex(OSError, "restore"):
+                t.close()
+        state["raw"] = approved
+        t.close()
+        self.assertFalse(any(c.args[:2] == ("PUT", CHANNEL) for c in t._xml.call_args_list))
+        self.assertIsNone(t.original)
+        state["closes"] = 0
+        t.config["speaker_volume"] = 20
+        t.open()
+        active = {n.tag.split("}")[-1]: n.text for n in ET.fromstring(state["raw"])}
+        self.assertEqual(fields | {"speakerVolume": "20"}, active)
+        t.close()
+        self.assertEqual(approved, state["raw"])
 
 
 class TransportTests(unittest.TestCase):

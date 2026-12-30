@@ -177,6 +177,8 @@ class CoreBridge:
                     self._input_rejected += 1
                     continue
                 try:
+                    # Callback must only validate and enqueue. Device I/O would
+                    # stall unsubscribe while this generation is locked.
                     item[2](deserialize_message(encoded, item[1]))
                 except Exception:
                     self._input_rejected += 1

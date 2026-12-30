@@ -12,8 +12,8 @@ AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff" * 2
 class HikvisionSpeakerPlugin(AudioActions):
     PREFIX = "speaker"
 
-    def __init__(self, nodes, cfg, audio):
-        super().__init__(cfg, audio)
+    def __init__(self, nodes, audio):
+        super().__init__(audio)
         self.nodes = nodes
         self.subscription = self.topic = None
         self.dropped = self._generation = self._bridge_drop_start = 0
@@ -58,8 +58,6 @@ class HikvisionSpeakerPlugin(AudioActions):
             return super().dispatch("info", args)
         if self.config_error or action not in ("get_volume", "set_volume"):
             return super().dispatch(action, args)
-        if self.cfg.get("enabled") is not True:
-            return {"state": "error", "error": "speaker is disabled"}
         if action == "get_volume":
             return {"state": "ready", "volume": self.audio.get_volume()}
         try:
@@ -78,7 +76,7 @@ class HikvisionSpeakerPlugin(AudioActions):
         result = self.audio.info()
         return {**result, "input_topic": self.topic, "frames_written": result["frames"],
                 "volume": self.audio.get_volume(),
-                "chunks_rejected": self.dropped + result.get("chunks_rejected", 0),
+                "chunks_rejected": self.dropped,
                 "bridge_queue_dropped": max(0, self._bridge_drops() - self._bridge_drop_start),
                 "last_error": self.error or result["last_error"],
                 "restart_required": self._bridge_fault(),
@@ -86,8 +84,6 @@ class HikvisionSpeakerPlugin(AudioActions):
                 if self.topic else []}
 
     def _open(self, topic, cancelled=None):
-        if self.cfg.get("enabled") is not True:
-            return {"state": "error", "error": "speaker disabled; explicit authorization required"}
         if not valid_audio_topic(topic):
             return {"state": "error", "error": "valid absolute input_topic required"}
         current = self._info()
