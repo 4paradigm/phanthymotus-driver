@@ -287,11 +287,22 @@ def make_office_handler(
                 pass
 
         def do_POST(self):
-            if urlparse(self.path).path == "/file/upload" and not ipaddress.ip_address(
+            req_path = urlparse(self.path).path
+            if req_path == "/file/upload" and not ipaddress.ip_address(
                 self.client_address[0]
             ).is_loopback:
                 self.close_connection = True
                 self.send_json(403, {"ok": False, "error": "upload requires loopback"})
+                return
+            if req_path == "/mcp" and not ipaddress.ip_address(
+                self.client_address[0]
+            ).is_loopback:
+                self.close_connection = True
+                self.send_json(403, {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "/mcp requires loopback"},
+                })
                 return
             # MUST run before reading body or path checks (see common/file_intake.py)
             if file_intake.serve_upload(self, max_bytes=MAX_VIDEO_BYTES):

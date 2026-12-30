@@ -1668,7 +1668,12 @@ class CoffeePlugin:
             # only after the ledger write succeeds so a write failure still releases the unused
             # pre-dispatch reservation cleanly (create_order has not been invoked yet).
             if commerce_order_id:
-                self._grant_verifier.update_order_record(commerce_order_id, status="dispatching")
+                updated_rec = self._grant_verifier.update_order_record(commerce_order_id, status="dispatching")
+                if updated_rec is None:
+                    print(
+                        f"[armcafe] WARNING: grant ledger record missing before create_order for order={commerce_order_id}",
+                        flush=True,
+                    )
             pre_dispatch_phase = False
             order = self.client.create_order(
                 cloud_items,

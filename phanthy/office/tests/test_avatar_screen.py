@@ -457,6 +457,21 @@ class AvatarScreenTest(unittest.TestCase):
                             {"name": "avatar_screen", "arguments": {"action": "info"}})
         self.assertEqual(json.loads(reply["result"]["content"][0]["text"])["state"], "idle")
 
+        # Non-loopback LAN clients MUST be denied POST /mcp (even tools/list) so _hook_token
+        # and local-only tools are never exposed across the office LAN.
+        handler_cls = self.server.server.RequestHandlerClass
+        sent: list[tuple[int, dict]] = []
+        fake = object.__new__(handler_cls)
+        fake.path = "/mcp"
+        fake.client_address = ("192.168.1.99", 54321)
+        fake.headers = {}
+        fake.close_connection = False
+        fake.send_json = lambda status, payload: sent.append((status, payload))
+        fake.do_POST()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], 403)
+        self.assertIn("loopback", sent[0][1]["error"]["message"])
+
 
 class _FakeNode:
     """The ROS graph as the card sees it; publishers appear when the test says so."""
