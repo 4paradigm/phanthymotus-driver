@@ -71,6 +71,20 @@ def _arg(args, key):
     return value
 
 
+def base_taken(card):
+    """Called under the base lock: why another linked base card keeps ``card``
+    from moving, or None.  Shared by every card linked with share_base().
+
+    busy() first: a worker that ends in between leaves its stop fault behind."""
+    for other in card._peers:
+        if other.busy():
+            return {"error": "another card is moving or stopping the base; stop it first"}
+        if other._stop_fault is not None:
+            return {"state": "error", "error": f"the last stop of {other.PREFIX} is unconfirmed; send its "
+                    "stop_move to retry zero speed and release before moving", "result": other._stop_fault}
+    return None
+
+
 class HeliosRelativeMove:
 
     PREFIX = "loco_relative_move"
@@ -100,24 +114,20 @@ class HeliosRelativeMove:
 
     @staticmethod
     def share_base(*cards):
+        """Link base cards: one drives the chassis at a time.
+
+        Sets each card's peer list and makes them all use the same base lock.
+        """
         for card in cards:
             card._peers = tuple(other for other in cards if other is not card)
+            card._base_lock = HeliosRelativeMove._base_lock
 
     def busy(self):
         with self._lock:
             return bool(self._stopping or self._stops_pending or self._proc is not None)
 
     def _base_taken(self):
-        """Called under _base_lock: why another base card keeps this one from moving, or None.
-
-        busy() first: a worker that ends in between leaves its stop fault behind."""
-        for card in self._peers:
-            if card.busy():
-                return {"error": "another card is moving or stopping the base; stop it first"}
-            if card._stop_fault is not None:
-                return {"state": "error", "error": f"the last stop of {card.PREFIX} is unconfirmed; send its "
-                        "stop_move to retry zero speed and release before moving", "result": card._stop_fault}
-        return None
+        return base_taken(self)
 
     def get_tools(self):
         distance = {"type": "number", "minimum": -MAX_DISTANCE_M, "maximum": MAX_DISTANCE_M, "default": 0}
