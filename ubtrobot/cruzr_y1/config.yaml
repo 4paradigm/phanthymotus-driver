@@ -27,9 +27,6 @@ plugins:
     enabled: true
   arm_control:
     enabled: true
-    # Estimated margin for stationary joints reading slightly past a URDF
-    # limit, not hardware-measured.
-    hold_limit_tolerance_deg: 0.5
     home_preset: avatar_downward
   joints:
     enabled: true
