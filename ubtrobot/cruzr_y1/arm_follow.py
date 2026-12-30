@@ -30,10 +30,6 @@ from dataclasses import dataclass
 # followed the hand, and with the wrist rolled 0.5 deg a static residual of up
 # to 0.4 Nm was seen, so their threshold stays at 0.5.
 PUSH_NM = (1.2, 1.2, 0.5, 0.8, 0.4, 0.5, 0.5)
-# Joint names in the order used by the follower's per-joint settings, so a
-# single-joint follow can name the one it opens.
-FOLLOW_JOINTS = ('shoulder_pitch', 'shoulder_roll', 'shoulder_yaw',
-                 'elbow_roll', 'elbow_yaw', 'wrist_roll', 'wrist_pitch')
 # deg/s for each Nm beyond the threshold, towards positive and negative angles. Tuned after
 # an operator tried each joint alone at 6 deg/s on 2026-12-28: raising the arm outwards
 # (shoulder roll, negative) took twice the push of lowering it, and the two twisting joints,

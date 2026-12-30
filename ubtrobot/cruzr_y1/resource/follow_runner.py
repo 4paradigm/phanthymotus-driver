@@ -24,7 +24,7 @@ import time
 from dataclasses import replace
 
 import armlink as a
-from arm_follow import ArmFollower, BiasTable, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED, FOLLOW_JOINTS
+from arm_follow import ArmFollower, BiasTable, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from wrist_coupling import wrist_coupling_ok
 
@@ -34,15 +34,6 @@ CYCLE_S = 0.02
 STATUS_S = 0.5
 HEARTBEAT_TIMEOUT_S = 1.5
 ARMLINK_CYLINDER = '/dev/shm/shm_buffer_mc_lifter_joint_states'
-
-
-def free_joints(joint):
-    """The joint indices this session follows: all seven, or one by name."""
-    if joint == 'all':
-        return tuple(range(7))
-    if joint not in FOLLOW_JOINTS:
-        raise ValueError('unknown joint: ' + str(joint))
-    return (FOLLOW_JOINTS.index(joint),)
 
 
 def load_bias_tables(folder):
@@ -274,16 +265,11 @@ def main():
     folder = sys.argv[1]
     seconds = float(sys.argv[2])
     side = sys.argv[3]
-    joint = sys.argv[4] if len(sys.argv) > 4 else 'all'
-    if joint != 'all' and joint not in FOLLOW_JOINTS:
-        raise SystemExit('unknown joint: ' + joint)
     if side == 'both':
-        if joint != 'all':
-            raise SystemExit('joint_selection_requires_one_arm')
         return main_both(folder, seconds)
     if side not in ('left', 'right'):
         raise SystemExit('unknown side: ' + side)
-    free = free_joints(joint)
+    free = FREE
     other_side = 'right' if side == 'left' else 'left'
     arm_joints = LEFT_ARM_JOINTS if side == 'left' else RIGHT_ARM_JOINTS
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -389,10 +375,10 @@ def main():
                 if not ready_sent:
                     ready_sent = True
                     last_card[0] = time.monotonic()
-                    emit('ready', arm=side, joint=joint, range_deg='joint_limits')
+                    emit('ready', arm=side, range_deg='joint_limits')
                 if time.monotonic() - last_status >= STATUS_S:
                     last_status = time.monotonic()
-                    emit('follow', joint=joint,
+                    emit('follow',
                          push=[round(follower.push[i], 1) for i in range(7)],
                          target=[round(out[i] - start[i], 2) for i in range(7)],
                          blocked=blocked[0] if follower.blocked else '', waiting=follower.waiting,
@@ -404,7 +390,7 @@ def main():
         time.sleep(.2)
         q = list(map(math.degrees, a.state(a.SHM % (side, 'states'))['q']))
         ages.sort()
-        emit('ended', reason=reason, joint=joint, cycles=n, skipped=skipped,
+        emit('ended', reason=reason, cycles=n, skipped=skipped,
              prediction_age_s=[round(ages[len(ages) // 2], 2), round(ages[-1], 2)] if ages else None,
              telemetry=follower.telemetry,
              moved=[round(x - y, 2) for x, y in zip(q, start)], late_cycles=slow,

@@ -23,7 +23,6 @@ import threading
 from pathlib import Path
 
 import board_login
-from arm_follow import FOLLOW_JOINTS
 
 HERE = Path(__file__).resolve().parent
 RESOURCE = HERE / 'resource'
@@ -98,11 +97,9 @@ def _remote_command(payload_b64, timeout_s, runner, arguments):
     return 'sh -c "$(echo %s | base64 -d)"' % base64.b64encode(outer.encode()).decode('ascii')
 
 
-def _remote(payload_b64, seconds, side, joint='all'):
+def _remote(payload_b64, seconds, side):
     """The command to hand to ssh: decode the script, run it, keep stdin for stop."""
     arguments = '%g %s' % (seconds, side)
-    if joint != 'all':
-        arguments += ' ' + joint
     return _remote_command(payload_b64, int(seconds) + 10, 'follow_runner.py', arguments)
 
 
@@ -122,16 +119,14 @@ class BoardFollow:
         self.heartbeat_stop = threading.Event()
         self.heartbeat_thread = None
 
-    def start(self, seconds=120.0, side='left', joint='all', bias_table=None):
+    def start(self, seconds=120.0, side='left', bias_table=None):
         if not 0 < seconds <= MAX_SECONDS:
             raise BoardFollowError('invalid_seconds')
         if side not in ('left', 'right', 'both'):
             raise BoardFollowError('invalid_side')
-        if joint not in ('all',) + FOLLOW_JOINTS:
-            raise BoardFollowError('invalid_joint')
         payload = _payload(self.urdf, bias_table)
         try:
-            command = board_login.ssh_command(_remote(payload, seconds, side, joint))
+            command = board_login.ssh_command(_remote(payload, seconds, side))
         except board_login.BoardError as exc:
             raise BoardFollowError(exc.reason) from None
         if len(command[-1].encode()) > MAX_COMMAND_BYTES:

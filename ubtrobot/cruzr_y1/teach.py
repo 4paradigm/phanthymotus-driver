@@ -24,7 +24,7 @@ import board_follow
 import board_home
 import board_play
 from arm_home import HOME_DEGREES
-from arm_follow import BiasTable, FOLLOW_JOINTS
+from arm_follow import BiasTable
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
@@ -403,7 +403,7 @@ class TeachCard:
     when the board hand-guiding session has ended and the arms are seen at
     rest, and when a playback or home has finished or been stopped.
     """
-    MOTION_ACTIONS = ('start_trajectory', 'play', 'home', 'calibrate_bias')
+    MOTION_ACTIONS = ('start_trajectory', 'play', 'home')
 
     def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None,
                  follower_factory=None, play_factory=None, home_factory=None, resync_factory=None,
@@ -458,17 +458,12 @@ class TeachCard:
 
     def get_tool(self):
         schema = action_schema({
-            'info': ([], '查看示教卡片的状态、参数和已录制的轨迹。'),
-            'motor_diagnostics': ([], '只读查看双臂14个电机的原始状态，不能据此判断急停或牵引状态。'),
-            'inspect_trajectory': (['name', 'speed'], '只读检查轨迹文件和模型限位，估算速度与加速度；不代表可以运动。'),
             'list_trajectories': ([], '列出已录制的轨迹：名称、录制时间、时长、点数和是否完整。'),
-            'start_trajectory': (['name', 'side', 'joint'],
-                                 '让手臂进入跟随状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory。joint 可只放开一个关节用于定位抖动，默认 all。会改变手臂的状态。'),
-            'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
+            'start_trajectory': (['name', 'side'],
+                                 '让手臂进入跟随状态并开始录制关节角度。由操作者牵引手臂完成动作，再执行 stop_trajectory；side 选择 left/right/both。会改变手臂的状态。'),
+            'stop_trajectory': ([], '请求结束录制并等待停止结果；卡片保持打开。'),
             'play': (['name', 'speed'], '检查轨迹，并在板端位置控制下按倍率回放；需要安全检查和确认。'),
             'home': ([], '通过板端位置控制把双臂移回 Arms down 姿态；已在位的手臂跳过，未在位置控制的远处手臂会被拒绝。不是硬件归零。会改变手臂状态。'),
-            'calibrate_bias': (['side'], '无手姿态 bias 标定：把单臂从 home 分步抬到约 60°，在每个静态点测量 observer 与 effort 的差值并保存标定表。需要工作区清空、手臂在 home 并确认；结束后自动回 home。会改变手臂状态。'),
-            'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
             'delete_trajectory': (['name'], '删除一条已录制的轨迹。'),
             'start': ([], '启动卡片：开始读取关节角度。不产生运动。'),
             'stop': ([], '关闭卡片：退出牵引状态，停止回放，停止读取关节角度。')},
@@ -476,8 +471,6 @@ class TeachCard:
                       'description': '轨迹的名称，1 到 40 个字母、数字、- 或 _，以字母或数字开头。录制时不能与已有轨迹重名。'},
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
-             'joint': {'type': 'string', 'enum': ['all'] + list(FOLLOW_JOINTS), 'default': 'all',
-                       'description': '跟随模式下可只放开这一个关节（肩 pitch/roll/yaw、肘 roll/yaw、腕 roll/pitch）；all 为整条手臂。仅单臂可用。'},
              'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': '1x',
                        'description': '采样点之间的等待倍率，不限制机械臂速度。'}})
         _motion_schema(schema, self.MOTION_ACTIONS)
@@ -613,19 +606,14 @@ class TeachCard:
         """Ask the board session to follow the arms, then write down their angles from then on."""
         name = self.store.check_name(args.get('name'))
         self.store.check_new(name)
-        joint = args.get('joint', 'all')
-        if joint not in ('all',) + FOLLOW_JOINTS:
-            raise TeachError('joint must be all or one of: ' + ', '.join(FOLLOW_JOINTS))
         arms = _arms_of(args.get('side', 'left'))
         if self.collision_model is None:
             raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
-        if joint != 'all' and len(arms) != 1:
-            raise TeachError('joint_selection_requires_one_arm')
         self._subscribe_joints()
         self.robot.arm_angles(arms)
-        return self._begin_following(name, arms, joint)
+        return self._begin_following(name, arms)
 
-    def _begin_following(self, name, arms, joint='all'):
+    def _begin_following(self, name, arms):
         """Let a hand lead one or both arms under position control, and record their angles.
 
         The session runs on the motion board, which alone holds the arm's
@@ -647,9 +635,9 @@ class TeachCard:
             with self.lock:
                 self.following = follower
             if table is None:
-                follower.start(self.max_recording_s, side, joint)
+                follower.start(self.max_recording_s, side)
             else:
-                follower.start(self.max_recording_s, side, joint, bias_table=table)
+                follower.start(self.max_recording_s, side, bias_table=table)
             deadline = time.monotonic() + FOLLOW_READY_S
             ready = None
             while time.monotonic() < deadline:
@@ -695,8 +683,7 @@ class TeachCard:
         except Exception:
             recorder.request_stop('monitor_failed_to_start')
             raise
-        return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'position_following',
-                'joint': joint}
+        return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'position_following'}
 
     def _watch_follow(self, follower, abort):
         """Watch the board session; an end the card did not ask for aborts the recording."""
