@@ -679,8 +679,12 @@ class U1FaceArbiter:
 
     def configure(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            # Degrade out-of-catalog effect names to `off` (`strict=False`) so
+            # Canvas restore on a boot with a partial/empty firmware catalog
+            # still applies `auto_enabled` and all valid settings instead of
+            # rejecting the entire config call.
             self._settings = parse_face_play_config(
-                updates, self.available, base=self._settings, strict=True
+                updates, self.available, base=self._settings, strict=False
             )
             self._user_configured = True
             self._config_version += 1

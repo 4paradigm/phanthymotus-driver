@@ -64,7 +64,7 @@ EARLY_SETTLE_FALLBACK_S = 1.0
 # hook timeout (`call_tool_direct` in `agent-core/src/mcp_client.py`) so a slow
 # sibling RPC or unresponsive vendor service never stalls a hook call.
 HOOK_RPC_LOCK_TIMEOUT_S = 0.25
-HOOK_RPC_TIMEOUT_S = 1.5
+HOOK_RPC_TIMEOUT_S = 1.0
 # Bound manual `stop`/`cancel`, `queue_action`, and `stop_all()` lock waits so
 # container shutdown or user calls cannot stall indefinitely behind a stuck RPC.
 STOP_RPC_LOCK_TIMEOUT_S = 2.0
@@ -729,10 +729,10 @@ class U1Nodes:
 
     def call(self, name: str, request, *, timeout: float = SERVICE_TIMEOUT) -> Any:
         client = self._clients[name]
-        deadline = time.monotonic() + timeout
         if not client.wait_for_service(timeout_sec=timeout):
             raise RuntimeError(f"service unavailable: {client.srv_name}")
         future = client.call_async(request)
+        deadline = time.monotonic() + timeout
         while not future.done() and time.monotonic() < deadline:
             time.sleep(0.01)
         if not future.done():
@@ -1482,12 +1482,12 @@ class AudioPlugin:
         # `_rpc_lock` serializes mutations and service calls on the vendor's
         # single global action controller (`play_action`, `play_text`, `interrupt`).
         # Holding it across `string_call`/`trigger_call` can block sibling cards for
-        # up to `SERVICE_TIMEOUT` (10 s, shared across `wait_for_service` + future
-        # poll in `U1Nodes.call`; `x-hooks` lock waits are bounded to
-        # `HOOK_RPC_LOCK_TIMEOUT_S` and RPCs to `HOOK_RPC_TIMEOUT_S`), which is the
-        # necessary trade-off because U1 Pro exposes only a single global `interrupt`
-        # RPC. Leaf `_lock` protects in-memory `_active` state without ever waiting
-        # on ROS RPCs so subscription callbacks return immediately.
+        # up to `2 * SERVICE_TIMEOUT` (20 s worst case across separate discovery and
+        # reply waits in `U1Nodes.call`; `x-hooks` lock waits are bounded to
+        # `HOOK_RPC_LOCK_TIMEOUT_S` and each RPC phase to `HOOK_RPC_TIMEOUT_S`), which
+        # is the necessary trade-off because U1 Pro exposes only a single global
+        # `interrupt` RPC. Leaf `_lock` protects in-memory `_active` state without ever
+        # waiting on ROS RPCs so subscription callbacks return immediately.
         self._rpc_lock = threading.Lock()
         self._lock = threading.Lock()
         self._active: dict | None = None
@@ -1565,7 +1565,7 @@ class AudioPlugin:
         schema = action_schema(actions, properties)
         schema["x-completion"] = {"actions": ["speak"], "timeout": 120}
         schema["x-resource"] = VENDOR_ACTION_RESOURCE
-        return tool(self.PREFIX, "actuator", "U1 Pro 文本转语音输出。提交文本即可播报；本卡不提供预设动作或原始音频播放。", schema)
+        return tool(self.PREFIX, "actuator", "U1 Pro 文本转语音输出。提交文本即可播报；stop/interrupt 仅中断本卡的播报而不干扰 expression/head/face_play 动作。", schema)
 
     def start(self):
         self.running = True

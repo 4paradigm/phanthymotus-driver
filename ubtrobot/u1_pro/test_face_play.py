@@ -695,6 +695,27 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertEqual(outcomes[0]["state"], "playing")
         self.assertEqual(outcomes[0]["expression"], "nod")
 
+    def test_configure_degrades_out_of_catalog_effect_without_rejecting_other_fields(self):
+        # Simulate a Canvas restore on a boot where the firmware catalog is missing
+        # a previously saved effect (`smile`): `configure` must still apply
+        # `auto_enabled` and valid hooks instead of failing the whole call.
+        partial = {"thinking": ("A029", "思考")}
+        arbiter = U1FaceArbiter(
+            self.backend,
+            partial,
+            {"auto_enabled": False},
+            clock=self.clock,
+            schedule=self.timers.schedule,
+        )
+        applied = arbiter.configure({
+            "auto_enabled": True,
+            "on_speaking": "smile",
+            "on_thinking": "thinking",
+        })
+        self.assertTrue(applied["auto_enabled"])
+        self.assertEqual(applied["effects"]["on_speaking"], "off")
+        self.assertEqual(applied["effects"]["on_thinking"], "thinking")
+
     def test_cancel_auto_rpc_busy_preserves_showing_state_and_skips(self):
         self.arbiter.configure({"on_idle": "off"})
         started = self.arbiter.on_hook("on_thinking")
