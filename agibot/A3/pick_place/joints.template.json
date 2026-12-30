@@ -1,0 +1,50 @@
+{
+  "schema": "a3.joints/1",
+  "clock_domain": "unix",
+  "groups": {
+    "arm": {
+      "unit": null,
+      "captured_at_s": null,
+      "message": {
+        "name": [],
+        "position": []
+      }
+    },
+    "neck": {
+      "unit": null,
+      "captured_at_s": null,
+      "message": {
+        "name": [],
+        "position": []
+      }
+    },
+    "waist": {
+      "unit": null,
+      "captured_at_s": null,
+      "message": {
+        "name": [],
+        "position": []
+      }
+    },
+    "leg": {
+      "unit": null,
+      "captured_at_s": null,
+      "message": {
+        "name": [],
+        "position": []
+      }
+    },
+    "hand": {
+      "unit": null,
+      "captured_at_s": null,
+      "message": {
+        "name": [],
+        "position": [],
+        "header": {
+          "frame_id": null
+        }
+      },
+      "layout": null
+    }
+  }
+}

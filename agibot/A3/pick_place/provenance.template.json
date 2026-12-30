@@ -1,0 +1,11 @@
+{
+  "clock_domain": "unix",
+  "rgb_capture_s": null,
+  "depth_capture_s": null,
+  "vop_camera_id": "agibot/a3/chest_front_d457/rgb",
+  "depth_registered_to": "chest_front_d457_rgb",
+  "rectified": false,
+  "rgb_sha256": null,
+  "depth_sha256": null,
+  "calibration_id": null
+}
