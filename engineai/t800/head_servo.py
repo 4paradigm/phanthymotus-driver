@@ -215,7 +215,7 @@ def head_conflict(peers: dict) -> str:
     `motion_active()` (or `joint_plan.head_status()` for planner ownership), so
     nothing here guesses from action names.
     """
-    for key in ("head", "dance", "gesture", "motion_recorder", "joint_override", "joint_bridge", "arm_servo"):
+    for key in ("head", "dance", "gesture", "motion_recorder", "joint_override", "joint_bridge"):
         plugin = peers.get(key)
         active = getattr(plugin, "motion_active", None)
         if callable(active) and active():

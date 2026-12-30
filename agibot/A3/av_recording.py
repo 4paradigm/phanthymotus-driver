@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from common import snapshot_archive as sa
+from common.ffmpeg import ffmpeg_executable
 
 
 try:  # package import in the image; flat import in the offline tests
@@ -32,25 +33,6 @@ MAX_QUEUE_BYTES = 16 * 1024 * 1024
 # before it lets the first video frame set the window origin, so the pause
 # lands before the window instead of inside it.
 RECORD_START_DELAY_S = 1.2
-
-
-def ffmpeg_executable():
-    """The ffmpeg binary to run: the pinned imageio-ffmpeg build, else PATH.
-
-    The image installs ffmpeg from a sha256-pinned imageio-ffmpeg wheel instead
-    of from the base image's unsigned apt sources.  Development machines and the
-    offline tests may have neither the wheel nor a matching binary; they fall
-    back to whatever ``ffmpeg`` is on PATH.
-    """
-    try:
-        import imageio_ffmpeg
-    except ImportError:
-        return "ffmpeg"
-    try:
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except RuntimeError:
-        # The wheel is installed but carries no binary for this platform.
-        return "ffmpeg"
 
 
 class InputBuffer:
@@ -252,6 +234,9 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
     """
     if session.cancelled:
         raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+    executable = ffmpeg_executable()
+    if not executable:
+        raise RecordingError("ENCODER_UNAVAILABLE", "Recording requires ffmpeg")
     session.set_state("encoding")
     images = prepare_frames(spool_dir, frames, session.duration_s)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -268,7 +253,7 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
             raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
         process = subprocess.Popen(
             encoder_command(images, audio_path, temp, session.duration_s,
-                            executable=ffmpeg_executable()),
+                            executable=executable),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
         session.set_process(process)
         encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S

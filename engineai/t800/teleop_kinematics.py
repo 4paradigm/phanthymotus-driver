@@ -182,14 +182,6 @@ def axis_angle_rot(axis: np.ndarray, angle: float) -> np.ndarray:
     )
 
 
-def urdf_rotation(axis, angle):
-    """Rodrigues rotation for a normalized URDF axis and scalar or vector angles."""
-    x, y, z = axis
-    cross = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
-    return (np.eye(3) + np.sin(angle)[..., None, None] * cross
-            + (1. - np.cos(angle))[..., None, None] * (cross @ cross))
-
-
 def rot_log(rot_err: np.ndarray) -> np.ndarray:
     """SO(3) logarithm: rotation vector w such that exp([w]_x) = rot_err."""
     trace = float(np.trace(rot_err))
@@ -372,28 +364,6 @@ class T800ArmKinematics:
                 chain_points.append([float(pos[0]), float(pos[1]), float(pos[2])])
 
         return pos, rot, joint_origins, joint_axes, chain_points
-
-    def wrist_jacobians(self, side: str, samples: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Batch wrist positions and translational Jacobians in LINK_WAIST_YAW.
-
-        Standalone drawing preflights thousands of samples. Use the same
-        normalized URDF axes as live teleop, omitting the base-to-waist joint.
-        """
-        pos = np.zeros((len(samples), 3))
-        rot = np.broadcast_to(np.eye(3), (len(samples), 3, 3))
-        axes, origins = [], []
-        for joint in self._chains[side]:
-            if joint.name == TORSO_JOINT_NAME:
-                continue
-            pos = pos + rot @ joint.xyz
-            rot = rot @ joint.rot
-            if joint.joint_type == "revolute":
-                angle = samples[:, len(axes)]
-                axes.append(rot @ joint.axis)
-                origins.append(pos)
-                rot = rot @ urdf_rotation(joint.axis, angle)
-        jac = np.cross(axes, pos - np.asarray(origins)).transpose(1, 2, 0)
-        return pos, jac
 
     def fk_arm(self, side: str, q_arm: Sequence[float], *, torso_yaw: float = 0.0) -> dict:
         q = np.asarray(q_arm, dtype=np.float64)

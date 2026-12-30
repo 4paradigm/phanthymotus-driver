@@ -41,7 +41,6 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
 | `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
-| `arm_servo` | actuator | 独立 IK 画图、双臂路径或外部 10 维关节流，默认空跑 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
 | `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi` 头部端口（`head_cmd`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`；明确的运动指令会先暂停它） |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
@@ -51,6 +50,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `led` | actuator | 众擎协议定义的 11 种灯效 |
 | `tts` | actuator | 众擎 TTS 消息；topic 可配置 |
 | `mic` | sensor | 内置麦克风 PCM-16 16kHz 采集，缓冲 1024 字节发布（满足 perception ASR 协议） |
+| `ext_mic` | sensor | 按实例选择 T800 上的 USB 麦克风，经 PulseAudio 输出 16 kHz 单声道音频，可连接 ASR |
 | `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经官方 ALSA `aplay` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
 | `pointcloud` | sensor | Odin2 原始/SLAM 点云转发（`sensor/pointcloud` 二进制渲染流） |
 | `camera` | sensor | Odin2 双目 JPEG 图像转发（左/右目 `image/jpeg` 流） |
@@ -106,144 +106,6 @@ Gesture/Head 的 planner cancel 无论发布
 成功还是重试，都会保留 request-id 门禁直到 planner 反馈 `IDLE`；发布失败
 可再次调用 `stop_gesture` 重试。interrupt/stop 路径不会因
 `reset_after=true` 启动一个未纳入 ACP 的新复位动作。
-
-### 双臂 IK 与 arm_servo
-
-#### 用自然语言画图
-
-画布上连接 `remote_message → decision_core`，将决策卡的绿色执行工具线接到 **`arm_servo`**。
-独立模式可以不接数据线，也可接同一台 T800 的 `joints` 到 `sensor/skeleton`。
-两种接法都直接读取本驱动 StatePlugin 的原始关节快照，保留实测时间戳。
-不要同时接外部 `control/joint`。旧画布若缺少动作或端口，刷新驱动信息后重新添加卡片。
-
-开启智能控制后先用 `get_pose` 核对 `standalone=true`、`dry_run=true` 和两侧腕端坐标。
-自然语言由智能体理解，驱动接收一次完整的 `draw` 或 `follow_path` 调用。
-左右以机器人自身为准，控制点为 `LINK_WRIST_END_L/R`，不含手指、笔尖或其他工具偏移。
-
-| 发送给智能体的示例 | 对应动作参数 |
-|---|---|
-| 左手画直径 12 厘米的圆，右手画边长 8 厘米的正方形，1.25 倍速同步画两圈，只预览 | `{"action":"draw","left":"circle","right":"square","left_size_cm":12,"right_size_cm":8,"speed_scale":1.25,"laps":2,"preview":true}` |
-| 左手画圆，右手画直角正方形，都 8 厘米，4 倍速一圈，先看预计用时 | `{"action":"draw","left":"circle","right":"square","size_cm":8,"speed_scale":4,"laps":1,"preview":true}` |
-| 左手不动，右手画 10 厘米的菱形，半速一圈 | `{"action":"draw","left":"hold","right":"custom","right_outline":[[0,0.5],[0.5,1],[1,0.5],[0.5,0]],"size_cm":10,"speed_scale":0.5,"laps":1}` |
-| 从当前位置开始，左腕向上 2 厘米，右腕向前 1 厘米，然后同时回到原点 | `{"action":"follow_path","points_cm":[[0,0,0,0,0,0],[0,0,2,1,0,0],[0,0,0,0,0,0]]}` |
-
-| 参数 | 约定 |
-|---|---|
-| `left`、`right` | 可选 `circle`、`square`、`triangle`、`heart`、`figure8`、`custom` 或 `hold`。默认左圆右方。单臂画图时另一侧传 `hold`，该臂维持当前关节目标，仍占用双臂 |
-| `size_cm` | 2–30 厘米，默认 8。圆为直径，方为边长，其他轮廓按外框长边。用 `left_size_cm`、`right_size_cm` 单独覆盖 |
-| `left_outline`、`right_outline` | 对应侧选 `custom` 时传 3–16 个有序顶点。每点为 0–1 的 [向内, 向上]，等比缩放后自动闭合 |
-| `points_cm`、`origin` | `follow_path` 用 2–25 行 [左x, 左y, 左z, 右x, 右y, 右z]，首行全零。相对各自起点，+x 前、+y 左、+z 上，每腕半径不超过 15 厘米。默认 `current`，选 `ready` 会先抬起两臂 |
-| `speed_scale`、`laps` | 两臂共用 0.5–4 倍速，可填小数，支持 1–5 圈。默认 1 倍，画图默认 3 圈，路径默认 1 圈。仅末行回零的路径可以重复 |
-| `preview` | 默认 false。true 仅做规划与检查，不启动此次回放，不改变已有接管状态 |
-
-画图从当前姿态平滑过渡到身前的竖直绘图平面。准备段独立规划，时长不随倍速变化。
-两臂按同一时钟逐帧求解位置 IK，圆、爱心和八字在圈间连续。方形、三角形和自定义多边形沿直线逐边运动，
-用余弦曲线平滑加减速，到达顶点时速度和加速度降至零再换向。方形保留四个直角，另一侧的圆无需跟着停顿。
-`follow_path` 的每行坐标都由两腕同时到达。
-
-绘图或路径的目标用时为同一动作的 1 倍用时除以倍速，向上取整到采样周期。下表为默认配置下
-左圆右方同步一圈的离线规划秒数，圆直径与方形边长相同，未计入准备段和末端确认。
-
-| 尺寸 | 0.5 倍 | 1 倍 | 2 倍 | 3 倍 | 4 倍 |
-|---|---:|---:|---:|---:|---:|
-| 8 cm | 11.20 | 5.60 | 2.80 | 1.87 | 1.40 |
-| 20 cm | 18.80 | 9.40 | 4.70 | 3.14 | 2.35 |
-| 30 cm | 27.84 | 13.92 | 6.96 | 4.64 | 3.48 |
-
-预览会返回准备时长 `approach_duration_s`、绘图总时长 `path_duration_s`、含准备的 `duration_s` 和
-闭合轨迹的 `lap_duration_s`。若触及关节速度、加速度或加加速度上限，双臂一起降速，
-`speed_limited` 为真，按 `planned_speed_scale` 读取计划倍速。任一侧不可达、关节越界、模型间隙不足
-或含准备超过 100 秒会整组拒绝。完成时 `playback_path_s` 和 `playback_speed_scale` 按绘图首末帧回放的
-实耗时间计算。真机轨迹精度和腕端速度还需用实测反馈验证。
-
-#### 独立模式的接管与结束
-
-1. 默认空跑。预览返回 `status=preview`，空跑执行同样经过控制循环，但不会写入设备或伪造实测值。
-   独立模式的真机使能由画布齿轮管理，外部流的 YAML 设置只影响外部模式。
-2. 实机前核对机型、附件、急停、净空、负载和现场条件。保持 `lower_body_balance`，确认电源、电机和实测反馈正常。
-   在智能控制停止时将卡片齿轮的「真机运动使能」设为 Yes 并保存。启动后仅允许预览，等待人工确认。
-3. 操作者在卡片 ACTION 选择 **Confirm Takeover of Both Arms (Real Robot)** 并执行。
-   此操作开始渐入接管两臂。用 `get_pose` 确认 `owns_arms=true`、`weight=1`、`dry_run=false` 后发新指令。
-   启动、配置、接管、恢复和绘图只接受同机 Agent Core 调用，无需让智能体代为确认。
-4. `accepted` 表示已受理。按 `action_id` 查看 ACP 终态或 `get_pose.last_result`。
-   实机模式要求末帧下发后的新反馈在 750 ms 内达到最大关节误差 0.03 rad 以内。
-   空跑完成只说明模拟执行结束。动作间保持最后目标，结束使用时显式 `pause` 或 `stop` 交权。
-   中断、故障或其他运动抢占会取消当前任务。恢复后需重新手动接管并发送新动作。
-   释放失败会阻止其他输出接管，应检查设备并重试 `stop`。
-
-本地规划复用随包 URDF 和 NumPy。默认回放频率为 100 Hz，参见[众擎上肢覆盖控制文档](https://engineai.com.cn/open/docs/t800/ros2-interface/06?entry=home&product=t800)。
-独立模式的 `plugins.arm_servo` 配置采用以下软件上限，可按现场负载调低。厂家未在该接口文档中给出绘图的安全速度，首次实机验证应从低速开始。
-
-| 配置项 | 默认上限 | 适用范围 |
-|---|---:|---|
-| `ik_max_speed_rad_s` | 1.6 rad/s | 预检后的本地 IK，每帧每关节位移还受 0.016 rad 限制 |
-| `ik_max_accel_rad_s2` | 12 rad/s² | 本地 IK 规划的关节加速度 |
-| `ik_max_jerk_rad_s3` | 200 rad/s³ | 本地 IK 规划的关节加加速度 |
-| `max_speed_rad_s` | 0.5 rad/s | 外部 IK、VLA 等 `control/joint` 输入，沿用原限速 |
-
-规划预检整条路径，在相邻目标间加密采样检查碰撞。每帧由 ControlSink 检查，迟到不跳点。
-真机循环用最新全身状态检查实测和目标姿态，默认最大跟踪误差 0.08 rad。反馈时限取配置值和
-最大跟踪误差除以计划峰值关节速度两者的较小值。连续写入间隔超过两个控制周期或反馈过期时暂停并交权。
-自碰撞间隙阈值 10 毫米为模型参数。
-身体使用 URDF 碰撞体，手臂盒体用分片外接球近似，脚部网格用估算包络。
-检查不覆盖环境、附加工具或接触力。几何精度、增益、跟踪和交权行为仍需实机验证。
-
-#### 接入 ActuCore 通用 IK
-
-画布接线为 `T800 joints (sensor/skeleton) → ik → (control/joint) T800 arm_servo`。
-IK 使用全身实测关节流按名称对齐。下文的十维 `state/joint` 供 VLA 等策略使用。
-驱动启动时即在 Core 域 `/{namespace}/arm_servo/urdf` 发布随包的
-`resource/serial_t800.urdf`（String，RELIABLE、TRANSIENT_LOCAL、深度 1），
-不占用双臂。用 `info` 确认 `urdf_published=true` 和描述符的 `urdf_topic`。
-模型来源见 [SOURCE.md](resource/SOURCE.md)，实机使用前须核对机型与末端附件。
-
-保留 IK 的 `base_link`、`tip_link`、`arm_group` 为空，自动选择左右臂。
-基准为双肩共同的 `LINK_WAIST_YAW`，随 J12 转动。目标单位为米，
-末端分别为 `LINK_WRIST_END_L`、`LINK_WRIST_END_R`，未附加手指或工具偏移。
-每臂只有 5 个自由度，建议先用 `get_pose` 检查当前腕端，再用 `move_to`
-的三维 `pose` 做小范围位置测试。单臂指定 `arm_l` 或 `arm_r`，双臂用 `arms`
-同时给出两个目标。任意位置与姿态组合不保证可达。IK 的自碰撞检查不覆盖外部障碍。
-
-默认空跑时 `preview` 不会写回实测值。若一段动作结束后断流进入 `paused`，
-下一段动作前先 `resume`，再下发新的 IK 目标。
-
-#### 外部关节流的指令与反馈
-
-1. 连接一路 `control/joint` 到卡片。画布通过 `input_topic` 或单元素 `input_topics`
-   指定话题。将 `/{namespace}/arm_servo/state` 的 `state/joint` 端口接到上游本体观测。
-   在 Core 域使用 `std_msgs/String` JSON，BEST_EFFORT、深度 1。启动后有新鲜反馈即可输出，
-   无需先发命令。原有骨架流 `state/joints` 保持独立。
-2. `start` 和 `info` 返回 `control_interface` 描述符。输入帧须有
-   `schema=motus.control/1`、`mode=joint_position`、`dof=10`、`values`、`source`、
-   递增的 `seq`、Unix 毫秒 `stamp_ms` 和 `obs_stamp_ms`、正数 `ttl_ms`（最大 500），
-   可指定 `priority`。按 J13–J17 左臂、J18–J22 右臂排列，每侧依次为肩 pitch、roll、yaw
-   和肘 pitch、yaw，均为绝对角度 rad。输出 `kind=joint_state`，`joint_names` 和
-   `values` 同序，时间戳取自驱动收到该关节样本的时刻。
-3. 默认 `dry_run: true`，可查看 `info.preview`，不创建硬件发布器。真机配置须在现场
-   确认后显式改为 `dry_run: false`，此时 `start` 和 `resume` 均要求 `confirm=true`。
-   需要 lower_body_balance、新鲜的双臂反馈、正常电源及电机状态、无冲突输出。
-   启动后即保留控制权，首帧从实测位置限步接管。仅对 J13–J22 发 JointOverrideCommand。
-4. 默认期望输入 30 Hz，执行 100 Hz，限速 0.5 rad/s，跟踪偏差上限 0.08 rad，
-   权重在 0.5 s 内渐入。这些参数尚需现场验证。TTL、观测寿命（300 ms）或看门狗
-   （200 ms）先到期时撤销旧目标。健康时以实测位置短时保持，默认再过 200 ms 释放并暂停。
-   关节反馈过期（200 ms）、故障、模式变化、暂停、中断及显式运动抢占会触发释放。
-   释放失败时保留占用并重试，确认释放后可再次 stop 完成清理。
-5. `pause` 保留订阅，`resume` 重新检查并等待新帧，`stop` 结束会话。
-   释放后姿态由固件决定。`info.target` 为准入目标，`last_published` 表示发布调用成功，
-   `actual` 为实测值。发布成功不能证明已到位。
-
-本地回归可从 Driver 根目录运行
-`python -m pytest engineai/t800/tests -k arm -q`。测试用独立正运动学检查直边、顶点、圈数、
-尺寸与左右臂同步，并用模拟 ROS 和反馈验证接管、回执、跟踪及中断，不连接设备。
-
-如需复现 [phanthymotus#544](https://github.com/4paradigm/phanthymotus/pull/544)
-联调，将该仓库根目录（测试提交 `9f5de534`）加入 `PYTHONPATH`，运行
-`python -m pytest engineai/t800/tests/test_arm_servo_ik.py -q`。未提供 ActuCore 时跳过。
-该测试模拟 ROS 传输和关节反馈，使用真实 IK 求解、碰撞预检和 ControlSink，
-覆盖左右单臂、双臂同步、未选臂保持及不可达目标拒绝。误差断言比较空跑关节角
-正解与测试目标，不能代表实机定位精度。
-
-### 头部连续角速度控制 head_servo
 
 `head_servo` 接收 `motus.control/1` `twist`（`control/head_velocity`，6-DOF）头部角速度流。
 `start` 默认订阅 `/actucore/navi/head_cmd`，即 ActuCore `navi` 的 port 2（头部端口，
@@ -395,6 +257,36 @@ Odin2 主驱动和标定深度节点由 `deploy/engineai-odin2.service` 与
 部署文档恢复它们，再启动 T800 driver。
 仓库提供幂等恢复脚本：`sudo bash deploy/install_odin2_services.sh`；脚本会
 重建官方 depth 节点、读取当前 Odin2 标定，并安装/启用两个 systemd 单元。
+
+**外接 USB 麦克风（`ext_mic`）**
+
+1. 将 USB 麦克风或无线接收器插在 T800 上，确认宿主机 `pactl list sources` 有对应的 USB 输入源。
+   例如 DJI 接收器可显示为 `Wireless Mic Rx`。驱动沿用现有 PulseAudio 挂载和工具，不修改系统默认音源。
+2. 在画布添加 `ext_mic`，从该卡的配置中选择设备，连接 `ext_mic → asr`。每个实例只用一个输入，
+   多个实例应选择不同设备。测试外接收音时只给该 ASR 接这一条音频线，避免重复收音。
+3. 如需自动解除静音，打开这张卡的齿轮，启用「启动时自动解除静音」并保存。
+   `auto_unmute` 是实例级布尔值，默认关闭。保存配置不会录音或修改静音状态。
+   启用后，仅当所选输入原本静音时，卡片才在启动采集时解除系统静音。
+   同时使用这个输入的其他程序也能收到声音。运行中手动静音后，卡片不会反复解除。
+4. 启动后在卡片信息中查看 `device_index`、`auto_unmute`、`chunks_published` 和 `age_sec`。驱动收到首帧才报告运行。
+   若后插入设备，可刷新工具列表后重开配置。设备断开后检查 `last_error`，重新接好并确认选项后再启动。
+   采集中也可以保存设备和开关。若设置有变化，`config`、`info` 和 `status` 返回 `pending_restart: true`。
+   当前收音仍使用原设备和原开关，信息中显示的是正在使用的值。停止该实例后再启动，最后保存的设置才生效。
+   若要立即结束收音，请停止实例。仅关闭自动解除静音开关不会让正在收音的设备立即静音。
+5. 停止、采集异常或驱动正常退出时，卡片会恢复本次解除的静音。原本未静音的输入保持不变。
+   如设备被拔出或编号变化，卡片不会对新设备写入。遇到恢复失败或驱动被强制结束，请手动核对系统静音。
+
+`tools/list` 与 `info` 共用 3 秒的 USB 设备列表缓存，包含空列表和扫描错误。
+单次列表扫描超时为 0.6 秒。画布的设备选项还依赖 Agent Core 收到驱动注册更新。
+热插拔后若选项未更新，可等下一轮注册（正常间隔约 30 秒）后重开配置。
+`info` 还会返回 `available_devices` 和该实例的输出话题。
+每次 `start` 都重新核对机载设备。未选择设备时只在恰好有一个 USB 输入源时自动选择。
+设备列表排除 T800 机内的讯飞 `AIUI-USB-MC` 麦克风阵列及输出监听源。
+设备选择字段 `device_index` 保存 PulseAudio 源名。已选择的设备不在列表中时启动报错。
+方案迁移到另一台机器人时可能保留原机的源名。首次启动前请重新选择目标机上的麦克风并核对自动解除静音开关。
+输出话题为 `/<namespace>/ext_mic/<instance_id>/audio`，实例 ID 中的连字符替换为下划线。
+`parec` 请求 16 kHz、单声道、S16_LE，重采样及声道混合由宿主音频服务负责。
+每条 `audio_msgs/msg/AudioChunk` 含 1024 字节（32 ms），格式为 `audio/pcm-16k`。
 
 `speaker` 按众擎飞书《ROS2 接口开发文档》第8章实现：播放走官方 ALSA
 接口 `aplay`（`-t raw -f S16_LE -r 16000 -c 1`，从 stdin 流式播放），

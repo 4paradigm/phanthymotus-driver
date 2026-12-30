@@ -211,23 +211,7 @@ def _t800_acp_notify(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        if tool == "arm_servo":
-            # An immediate interruption can race Agent Core's registration
-            # of the accepted action. Retry only its terminal notification.
-            for attempt in range(3):
-                try:
-                    with urllib.request.urlopen(request, timeout=3, context=context) as response:
-                        ack = json.loads(response.read())
-                    if (not isinstance(ack, dict) or ack.get("ok") is not True
-                            or ack.get("action_id") != action_id):
-                        raise RuntimeError("Agent Core did not acknowledge this arm action")
-                    break
-                except Exception:
-                    if attempt == 2:
-                        raise
-                    time.sleep(.5 * (attempt + 1))
-        else:
-            urllib.request.urlopen(request, timeout=5, context=context)
+        urllib.request.urlopen(request, timeout=5, context=context)
         _update_acp_status(
             state="ready",
             configured=True,
@@ -2061,7 +2045,6 @@ class MotionEventsPlugin:
         "gesture",
         "head",
         "head_servo",
-        "arm_servo",
         "joint_override",
         "joint_bridge",
         "motor_power",

@@ -130,7 +130,6 @@ class FakeNode:
     def create_publisher(self, message_type, topic, qos):
         publisher = FakePublisher()
         publisher.topic = topic
-        publisher.qos = qos
         self.publishers.append(publisher)
         return publisher
 
@@ -195,7 +194,7 @@ def install_ros_stubs():
     rclpy_qos.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
     rclpy_qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
     rclpy_qos.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
-    rclpy_qos.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1, TRANSIENT_LOCAL=2)
+    rclpy_qos.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
     sys.modules["rclpy.node"] = rclpy_node
     sys.modules["rclpy.qos"] = rclpy_qos
     groups = types.ModuleType("rclpy.callback_groups")
@@ -377,7 +376,39 @@ class DevicePluginContractTests(unittest.TestCase):
             self.assertTrue(names.issubset(outputs))
             self.assertEqual("teleop_control" in outputs, bool(enabled))
 
+    def test_ext_mic_bundle_registration_and_pre_start_topic(self):
+        from main import T800DeviceBundle
+
+        for enabled in (False, True):
+            plugins = {"state": {"enabled": False}, "ext_mic": {"enabled": enabled}}
+            with (
+                self.subTest(enabled=enabled),
+                mock.patch.dict(sys.modules, {"device": self.device}),
+                mock.patch("ext_mic._discover", return_value={}) as discover,
+                mock.patch("subprocess.Popen") as spawn,
+            ):
+                bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
+                bundle.start_all()
+                try:
+                    bundle.health()
+                    discover.assert_not_called()
+                    tools = bundle.get_all_tools()
+                    self.assertEqual(["ext_mic"] if enabled else [], [t["name"] for t in tools])
+                    if enabled:
+                        self.assertEqual("sensor", tools[0]["type"])
+                        self.assertTrue(tools[0]["multiInstance"])
+                        info = bundle.dispatch("ext_mic", {"action": "info", "instance_id": "card-ab"})
+                        discover.assert_called_once_with(timeout=0.6)
+                        self.assertEqual("idle", info["state"])
+                        output, = info["topic_out"]
+                        self.assertEqual("/robot/ext_mic/card_ab/audio", output["topic"])
+                        self.assertEqual("audio/pcm-16k", output["format"])
+                    spawn.assert_not_called()
+                finally:
+                    bundle.stop_all()
+
     def test_complete_tool_surface_is_declared(self):
+        from ext_mic import ExtMicPlugin
         from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
@@ -396,6 +427,7 @@ class DevicePluginContractTests(unittest.TestCase):
             self.device.LedPlugin(CONFIG, "robot", self.ros),
             self.device.TtsPlugin(CONFIG, "robot", self.ros),
             self.device.MicPlugin(CONFIG, "robot", self.ros),
+            ExtMicPlugin(CONFIG, "robot", self.ros),
             self.device.SpeakerPlugin(CONFIG, "robot", self.ros),
             self.device.VisionPlugin(CONFIG, "robot", self.ros),
             self.device.MotorPowerPlugin(CONFIG, "robot", self.ros),
@@ -424,12 +456,12 @@ class DevicePluginContractTests(unittest.TestCase):
              "native_interface_probe",
              "loco", "safe_motion_mode", "dance", "joint_plan", "joint_plan_state", "gesture", "head",
              "joint_override", "joint_bridge",
-             "led", "tts", "mic", "speaker", "pointcloud", "camera", "depth",
+             "led", "tts", "mic", "ext_mic", "speaker", "pointcloud", "camera", "depth",
              "motor_power", "native_node_control", "virtual_gamepad", "safety", "native_sdk", "teleop_control"},
             names,
         )
-        self.assertEqual(45, len(names))
-        self.assertEqual(45, len(definitions), "tool names must be unique")
+        self.assertEqual(46, len(names))
+        self.assertEqual(46, len(definitions), "tool names must be unique")
         for tool in definitions:
             schema = tool.get("inputSchema")
             self.assertEqual("object", schema.get("type"), tool["name"])

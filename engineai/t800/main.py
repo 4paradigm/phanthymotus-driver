@@ -142,7 +142,7 @@ class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
         "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
-        "motion_recorder", "head", "head_servo", "arm_servo", "speaker", "teleop_control",
+        "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
     })
     _STOP_ACTIONS = frozenset({
         "stop", "stop_move",
@@ -180,10 +180,10 @@ class T800DeviceBundle:
             StatePlugin,
             TtsPlugin,
             VisionPlugin,
-            _t800_acp_notify,
             _t800_acp_preflight,
             _t800_acp_status,
         )
+        from ext_mic import ExtMicPlugin
         from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
@@ -228,6 +228,7 @@ class T800DeviceBundle:
             ("led", LedPlugin, (config, namespace, ros2)),
             ("tts", TtsPlugin, (config, namespace, ros2)),
             ("mic", MicPlugin, (config, namespace, ros2)),
+            ("ext_mic", ExtMicPlugin, (config, namespace, ros2)),
             ("speaker", SpeakerPlugin, (config, namespace, ros2)),
             ("vision", VisionPlugin, (config, namespace, ros2)),
             ("motor_power", MotorPowerPlugin, (config, namespace, ros2)),
@@ -317,21 +318,6 @@ class T800DeviceBundle:
         # Stream-shaped cards an explicit motion command pauses first (see
         # `_pause_streams_for`). Same rule as unitree/r1 loco -> loco_servo.
         self._streaming_servos = {}
-        if plugins.get("arm_servo", {}).get("enabled", False):
-            from arm_servo import ArmServoPlugin
-
-            instance = ArmServoPlugin(
-                config, namespace, ros2, state, motion_interrupt_group,
-                notify=_t800_acp_notify,
-                planner=instances.get("joint_plan"),
-                dance=instances.get("dance"),
-                on_activity=lambda entry: self._report_servo_activity("arm_servo", entry),
-            )
-            motion_interrupt_group.register("arm_servo", instance.halt, instance.motion_active)
-            instances["arm_servo"] = instance
-            self._streaming_servos["arm_servo"] = instance
-            self._plugins.append(instance)
-
         if plugins.get("head_servo", {}).get("enabled", False):
             from head_servo import HeadServoPlugin, head_conflict
 
@@ -392,7 +378,7 @@ class T800DeviceBundle:
                     for key in (
                         "locomotion", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
-                        "head_servo", "arm_servo", "speaker", "teleop_control",
+                        "head_servo", "speaker", "teleop_control",
                     )
                     if key in instances
                 ]
@@ -446,9 +432,12 @@ class T800DeviceBundle:
         self._active_plugins = []
         self._started = False
 
-    def get_all_tools(self) -> list[dict]:
+    def get_all_tools(self, *, refresh_devices: bool = True) -> list[dict]:
         tools: list[dict] = []
         for plugin in self._active_plugins:
+            # Refresh the hardware selector on tools/list, never on health or dispatch.
+            if refresh_devices and hasattr(plugin, "refresh_devices"):
+                plugin.refresh_devices()
             tools.extend(plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()])
         return tools
 
@@ -457,7 +446,7 @@ class T800DeviceBundle:
         for plugin in self._plugins:
             definitions = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
             configured_tools += len(definitions)
-        active_tools = len(self.get_all_tools())
+        active_tools = len(self.get_all_tools(refresh_devices=False))
         acp_status_fn = getattr(
             self,
             "_acp_status",
@@ -594,9 +583,6 @@ class T800DeviceBundle:
                 servo.pause_for_explicit_command(f"{tool_name}.{action}")
 
     def _report_head_servo_activity(self, entry: dict) -> None:
-        self._report_servo_activity("head_servo", entry)
-
-    def _report_servo_activity(self, name: str, entry: dict) -> None:
         motion_events = getattr(self, "_motion_events", None)
         if motion_events is None:
             return
@@ -614,9 +600,9 @@ class T800DeviceBundle:
             if event in ("watchdog_hold", "paused")
             else "transition"
         )
-        summary = f"{name} {event}" + (f": {reason}" if reason else "")
+        summary = f"head_servo {event}" + (f": {reason}" if reason else "")
         motion_events.record_event(
-            source_tool=name,
+            source_tool="head_servo",
             event_type=event,
             severity=severity,
             phase=phase,
@@ -741,21 +727,19 @@ def make_handler():
             with sse_sessions_lock:
                 sse_client = sse_sessions.get(session_id)
 
-            def response(payload: dict) -> bool:
+            def response(payload: dict) -> None:
                 if sse_client is None:
                     self._send_json(200, payload)
-                    return True
+                    return
                 self.send_response(202)
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 if not sse_client._send_sse("message", json.dumps(payload, ensure_ascii=False)):
                     with sse_sessions_lock:
                         sse_sessions.pop(session_id, None)
-                    return False
-                return True
 
             def ok(result):
-                return response({"jsonrpc": "2.0", "id": request_id, "result": result})
+                response({"jsonrpc": "2.0", "id": request_id, "result": result})
 
             def error(code, message):
                 response({"jsonrpc": "2.0", "id": request_id,
@@ -771,20 +755,11 @@ def make_handler():
                     ok({"tools": _bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
-                    args = params.get("arguments") or {}
-                    if name == "arm_servo" and args.get("action") in (
-                            "start", "config", "confirm_takeover", "resume", "draw", "follow_path"):
-                        import ipaddress
-                        if self.headers.get("Origin") or not ipaddress.ip_address(self.client_address[0]).is_loopback:
-                            error(-32600, "arm_servo requires loopback")
-                            return
-                    result = _bundle.dispatch(name, args)
+                    result = _bundle.dispatch(name, params.get("arguments") or {})
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        sent = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
-                        if sent and name == "arm_servo" and result.get("status") == "accepted":
-                            _bundle._streaming_servos[name].response_sent(result["action_id"])
+                        ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

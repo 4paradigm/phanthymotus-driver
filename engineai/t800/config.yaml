@@ -101,25 +101,6 @@ plugins:
       right: {pitch_rad: 0.0, yaw_rad: -0.6}
       up: {pitch_rad: -0.3, yaw_rad: 0.0}
       down: {pitch_rad: 0.3, yaw_rad: 0.0}
-  arm_servo:
-    enabled: true
-    # External control/joint only. Standalone IK starts dry and requires
-    # the canvas enable_motion setting plus manual takeover per session.
-    dry_run: true
-    expected_hz: 30
-    control_rate_hz: 100
-    watchdog_ms: 200
-    max_obs_age_ms: 300
-    feedback_timeout_ms: 200
-    hold_ms: 200
-    # The external control/joint stream has its own bound.
-    max_speed_rad_s: 0.5
-    # Standalone IK only. Software ceilings, reduce for commissioning or payloads.
-    ik_max_speed_rad_s: 1.6
-    ik_max_accel_rad_s2: 12.0
-    ik_max_jerk_rad_s3: 200.0
-    max_lead_rad: 0.08
-    takeover_s: 0.5
   head_servo:
     enabled: true
     # Live output needs dry_run=false plus confirm=true on start/resume.
@@ -168,6 +149,8 @@ plugins:
     stop_timeout: 10
   mic:
     enabled: true
+  ext_mic:
+    enabled: true  # Expose the card. Only a canvas instance can start recording.
   speaker:
     enabled: true
   vision:
