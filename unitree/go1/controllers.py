@@ -294,7 +294,9 @@ class LocoPlugin:
         if action in ("damp", "stand_down"):
             # Signal preemption immediately and bound _dispatch_lock wait (<= 0.2 s)
             # so a stalled SDK RPC or timed-move join cannot delay emergency posture.
+            mode = M_DAMP_LOCO if action == "damp" else M_STAND_DOWN_LOCO
             with self._tlock:
+                self._emergency_posture_mode = mode
                 self._emergency_epoch += 1
                 if self._cancel is not None:
                     self._cancel.set()
@@ -306,7 +308,6 @@ class LocoPlugin:
                     self._dispatch_lock.release()
             # Lock still held by a stalled RPC: issue ONLY the emergency posture
             # via the shared helper without re-entering _dispatch() unlocked.
-            mode = M_DAMP_LOCO if action == "damp" else M_STAND_DOWN_LOCO
             return self._apply_posture(action, mode)
         pre_snap = None
         start_epoch = None

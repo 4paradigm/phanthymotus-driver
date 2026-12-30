@@ -4,12 +4,8 @@ import math
 import threading
 import time
 
-from common.relative_motion import (
-    MotionSafety,
-    RelativeController,
-    SafetyViolation,
-    wrap,
-)
+from common.motion.relative import MotionSafety, SafetyViolation, wrap
+from common.relative_motion import RelativeController
 
 
 class PoseFeedback:
