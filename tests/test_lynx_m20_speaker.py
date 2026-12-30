@@ -139,7 +139,9 @@ class Tests(unittest.TestCase):
     def test_contract(self):
         card=self.card()
         definition=card.get_tool()
-        self.assertEqual("speaker",definition["name"])
+        self.assertEqual("speaker", definition["name"])
+        self.assertEqual(["mouth", "two_way_audio"], definition["inputSchema"]["x-resource"])
+        self.assertEqual(120, definition["inputSchema"]["x-completion"]["timeout"])
         self.assertEqual("idle", DriverBundle([card]).dispatch("speaker", {})["state"])
         self.assertEqual(FORMAT,definition["topic_in"][0]["format"])
         self.assertEqual(MESSAGE_TYPE,definition["topic_in"][0]["message_type"])
@@ -241,6 +243,14 @@ class AudioFlowTests(unittest.TestCase):
             self.assertEqual("/audio/test", card.dispatch("start", {})["input_topic"])
             core.create_subscription.assert_called_once()
             callback = core.create_subscription.call_args.args[2]
+            end = Chunk()
+            end.data = b"\x01\x00\xff\xff" * 2
+            with patch.object(audio, "offer") as offer:
+                callback(end)
+                offer.assert_not_called()
+                end.format = "pcm_16k_16bit_mono"
+                callback(end)
+                offer.assert_called_once_with(end.data)
 
             callback(chunk)
             card.dispatch("set_volume", {"volume": 100})

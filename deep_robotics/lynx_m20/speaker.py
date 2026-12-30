@@ -5,7 +5,8 @@ from deep_robotics.lynx_m20.audio_common import AudioActions, valid_audio_topic,
 
 # The older Core file player uses a different label for the same byte layout.
 _PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
-EOF = bytes.fromhex("0100ffff0100ffff")
+# perception/plugins/tts.py::_publish_eof ends an utterance, not the subscription.
+AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff" * 2
 
 
 class HikvisionSpeakerPlugin(AudioActions):
@@ -29,8 +30,9 @@ class HikvisionSpeakerPlugin(AudioActions):
             "volume": {"type": "integer", "title": "Volume (%)", "minimum": 0, "maximum": 100,
                        "description": "Software gain. 0 mutes playback. 100 preserves the source level."},
         })
-        schema["x-resource"] = "mouth"
-        schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
+        schema["x-resource"] = ["mouth", "two_way_audio"]
+        # Topic change (~86 s) plus two full close/restore/readback attempts.
+        schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 120}
         schema["properties"]["action"]["oneOf"] = [
             {"const": name, "title": "Status" if name == "info" else name.replace("_", " ").title()}
             for name in schema["properties"]["action"]["enum"]
@@ -107,7 +109,7 @@ class HikvisionSpeakerPlugin(AudioActions):
             if msg.format not in _PCM_FORMATS or not data or len(data) % 2 or len(data) > 6400:
                 self.dropped += 1
                 return
-            if data == EOF:
+            if msg.format == FORMAT and data == AUDIO_EOF_MAGIC:
                 return
             self.audio.offer(data)
 
