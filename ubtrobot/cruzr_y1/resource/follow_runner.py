@@ -278,6 +278,7 @@ def main_both(folder, seconds):
         emit('ended', reason=reason, arms=list(sides), cycles=cycles, skipped=skipped,
              moved={side: [round(x - y, 2) for x, y in zip(final[side], starts[side])] for side in sides},
              prediction_age_s=[round(ages[len(ages) // 2], 2), round(ages[-1], 2)] if ages else None,
+             telemetry={side: followers[side].telemetry for side in sides},
              late_cycles=late, blocked=blocked['both'],
              body_check_ms=round(max(spent) * 1000, 1) if spent else None)
         return 0
@@ -426,6 +427,7 @@ def main():
         ages.sort()
         emit('ended', reason=reason, joint=joint, cycles=n, skipped=skipped,
              prediction_age_s=[round(ages[len(ages) // 2], 2), round(ages[-1], 2)] if ages else None,
+             telemetry=follower.telemetry,
              moved=[round(x - y, 2) for x, y in zip(q, start)], late_cycles=slow,
              held_joints_moved=round(max((abs(q[i] - start[i]) for i in others), default=0.0), 4),
              blocked=blocked[0], body_check_ms=round(max(spent) * 1000, 1) if spent else None)

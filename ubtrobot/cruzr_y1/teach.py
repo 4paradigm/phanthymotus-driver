@@ -406,6 +406,7 @@ class TeachCard:
         self.following = None
         self.following_arms = ()
         self.follow_status = None
+        self.follow_telemetry = None
         self.playing = None
         self.joints_started = False
         self.latest = {}
@@ -505,6 +506,7 @@ class TeachCard:
                             'recording': self.recorder.name if self.recorder and not self.recorder.ended.is_set() else None,
                             'playing': self.playing, 'following': self.following is not None,
                             'stopping': self.stopping is not None, 'hand_guiding': self.follow_status,
+                            'follow_telemetry': self.follow_telemetry,
                             'last_stop': self.stop_result, 'latest': self.latest,
                             'arm_model_error': self.arm_model_error,
                             'board_key_saved': board_login.key_present()}
@@ -537,6 +539,7 @@ class TeachCard:
                     self.cancel = threading.Event()
                     self.finished = threading.Event()
                     self.stop_result = None
+                    self.follow_telemetry = None
                     self.playing = args.get('name') if action == 'play' else None
                     self.latest = {}
                     try:
@@ -691,6 +694,8 @@ class TeachCard:
                     with self.lock:
                         self.follow_status = event
                 elif kind == 'ended':
+                    with self.lock:
+                        self.follow_telemetry = event
                     if not self.cancel.is_set():
                         abort('hand_guiding_ended:' + str(event.get('reason'))[:120])
                     return
@@ -731,6 +736,9 @@ class TeachCard:
         except Exception as exc:
             raise TeachError('hand_guiding_stop_unconfirmed:'
                              + type(exc).__name__ + ':' + str(exc)[:120]) from None
+        if getattr(follower, 'ended', None) is not None:
+            with self.lock:
+                self.follow_telemetry = dict(follower.ended)
         first, stamp = self.robot.sample(arms)
         for _ in range(3):
             time.sleep(SAMPLE_MS / 1000)
@@ -816,6 +824,8 @@ class TeachCard:
             if self.recorder:
                 outcome['recording'] = dict(self.recorder.stop(reason))
             outcome['physical_mode_confirmed'] = False
+            if self.follow_telemetry is not None:
+                outcome['follow_telemetry'] = self.follow_telemetry
             with self.lock:
                 self._release()
             reply = {'state': 'idle', 'result': outcome}

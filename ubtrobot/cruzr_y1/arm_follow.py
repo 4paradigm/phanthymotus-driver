@@ -102,6 +102,13 @@ class ArmFollower:
         self.stamp = self.predicted_at = self.angles_then = None
         self.blocked = self.waiting = self.overpushed = False
         self.fault = None
+        self.telemetry = {
+            'max_push_nm': [0.0] * self.count,
+            'max_prediction_age_s': 0.0,
+            'max_moved_since_prediction_deg': [0.0] * self.count,
+            'overpushed_cycles': 0,
+            'waiting_cycles': 0,
+        }
 
     def step(self, stamp, angles, effort, predicted, predicted_stamp):
         """Take one joint reading; return the targets to send, or None while there is nothing to send."""
@@ -118,6 +125,8 @@ class ArmFollower:
         if self.stamp is not None and not 0 < stamp - self.stamp <= s.max_gap_s:
             return self._stop('joint_feedback_gap')
         age = abs(stamp - predicted_stamp)
+        self.telemetry['max_prediction_age_s'] = max(
+            self.telemetry['max_prediction_age_s'], age)
         if age > s.max_prediction_age_s:
             return self._stop('torque_prediction_stale')
         dt = 0.0 if self.stamp is None else stamp - self.stamp
@@ -126,14 +135,25 @@ class ArmFollower:
         if self.bias is None:
             return self._take_rest(load, angles)
         self.push = [value - rest for value, rest in zip(load, self.bias)]
+        for i, value in enumerate(self.push):
+            self.telemetry['max_push_nm'][i] = max(
+                self.telemetry['max_push_nm'][i], abs(value))
         if any(abs(t - a) > s.max_lag for t, a in zip(self.target, angles)):
             return self._stop('arm_does_not_follow')
         hardest = max(map(abs, self.push))
         self.overpushed = hardest > (s.resume_push_nm if self.overpushed else s.hold_push_nm)
+        if self.overpushed:
+            self.telemetry['overpushed_cycles'] += 1
         if predicted_stamp != self.predicted_at:
             self.predicted_at, self.angles_then = predicted_stamp, list(angles)
-        self.waiting = any(abs(a - b) > limit for a, b, limit in zip(
-            angles, self.angles_then, s.max_moved_since_prediction))
+        moved_since = [abs(a - b) for a, b in zip(angles, self.angles_then)]
+        for i, value in enumerate(moved_since):
+            self.telemetry['max_moved_since_prediction_deg'][i] = max(
+                self.telemetry['max_moved_since_prediction_deg'][i], value)
+        self.waiting = any(value > limit for value, limit in zip(
+            moved_since, s.max_moved_since_prediction))
+        if self.waiting:
+            self.telemetry['waiting_cycles'] += 1
         if self.waiting or self.overpushed:
             self.speed = [0.0] * self.count
             return list(self.target)
