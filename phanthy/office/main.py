@@ -36,8 +36,8 @@ def main() -> None:
         if stopping.is_set():
             return
         stopping.set()
-        bundle.stop_all()
-        # shutdown() blocks until serve_forever returns, so not on the serving thread.
+        # shutdown() blocks until serve_forever returns, so trigger it off the signal
+        # handler and let the single `finally: bundle.stop_all()` clean up on the main thread.
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)

@@ -98,6 +98,7 @@ class PaymentGrantVerifier:
         self._ledger_path = self._resolve_ledger_path(ledger_path)
         self._ledger: dict[str, Any] = {'orders': {}, 'jtis': {}}
         self._ledger_corrupt_reason: str | None = None
+        self._logged_key_warn: set[str] = set()
         self._load_keys_from_env_if_unset()
         self._load_ledger()
 
@@ -127,8 +128,30 @@ class PaymentGrantVerifier:
                         if Path(cand).is_file():
                             pub_file = cand
                             break
-                if pub_file and Path(pub_file).is_file():
-                    self._public_key_b64 = Path(pub_file).read_text(encoding='utf-8').strip()
+                if pub_file:
+                    pub_path = Path(pub_file)
+                    if pub_path.is_file():
+                        self._public_key_b64 = pub_path.read_text(encoding='utf-8').strip()
+                    elif pub_path.is_dir():
+                        warn_key = f'dir:{pub_file}'
+                        if warn_key not in self._logged_key_warn:
+                            self._logged_key_warn.add(warn_key)
+                            print(
+                                f'[payment_grant] CRITICAL ({self._driver_name}): '
+                                f'MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE={pub_file} is a directory '
+                                '(Docker bind-mount trap: ensure Agent Core created grant_public.key '
+                                'before recreating this driver container).',
+                                flush=True,
+                            )
+                    elif not pub_path.exists():
+                        warn_key = f'missing:{pub_file}'
+                        if warn_key not in self._logged_key_warn:
+                            self._logged_key_warn.add(warn_key)
+                            print(
+                                f'[payment_grant] WARNING ({self._driver_name}): public key file '
+                                f'not found yet at {pub_file}; will reload lazily once Agent Core writes it.',
+                                flush=True,
+                            )
 
         if not self._hmac_key:
             # Dev-only symmetric fallback: ONLY load from explicit environment variables,
@@ -357,7 +380,19 @@ class PaymentGrantVerifier:
             }
             self._ledger['orders'][order_id] = record
             self._ledger['jtis'][jti] = order_id
-            self._save_ledger_locked()
+            try:
+                self._save_ledger_locked()
+            except PaymentGrantError:
+                self._ledger['orders'].pop(order_id, None)
+                self._ledger['jtis'].pop(jti, None)
+                raise
+            except OSError as exc:
+                self._ledger['orders'].pop(order_id, None)
+                self._ledger['jtis'].pop(jti, None)
+                raise PaymentGrantError(
+                    f'Failed to persist anti-replay ledger: {type(exc).__name__}: {exc}',
+                    code='ledger_write_failed',
+                ) from exc
             return False, dict(record)
 
     def update_order_record(self, order_id: str, **updates: Any) -> dict[str, Any] | None:

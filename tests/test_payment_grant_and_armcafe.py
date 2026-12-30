@@ -842,3 +842,55 @@ def test_quote_binds_concrete_equipment_id_into_canonical_request(tmp_path):
     assert len(created_orders) == 1
     assert created_orders[0]['equipmentId'] == 77
     assert done.wait(timeout=5.0)
+
+
+def test_env_typo_fails_closed_missing_locked_price_rejected_and_ledger_write_rolls_back(tmp_path, monkeypatch):
+    """Unrecognised ARMCAFE_PAYMENT_REQUIRED fails closed, missing locked price rejects, ledger OSError rolls back."""
+    requester, _, created_orders = _make_fake_armcafe_requester()
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12}}
+
+    # 1. Typo like ARMCAFE_PAYMENT_REQUIRED=ture MUST fail closed (True), NEVER open!
+    for val, expected in (('ture', True), ('required', True), ('on', True), ('0', False), ('false', False)):
+        monkeypatch.setenv('ARMCAFE_PAYMENT_REQUIRED', val)
+        p = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=requester), notify=lambda *a: None)
+        assert p._payment_required is expected, f'unexpected result for {val!r}'
+
+    # 2. Paid call whose item_key is missing from _priced_items MUST fail pre-dispatch (PRE_DISPATCH_REJECTED)
+    hmac_key = 'armcafe_lock_price_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    plugin = CoffeePlugin(
+        cfg, client=CoffeeApiClient(cfg, requester=requester), notify=lambda *a: None,
+        payment_required=True, grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+    req = {'action': 'make_batch', 'items': [{'item_key': 'item_missing', 'makeConfigId': 101, 'count': 1}]}
+    priced = [{'item_key': 'item_other', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref='armcafe:eq:12',
+        items_priced=priced, total_fen=1800, canonical_request=req,
+    )
+    grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_miss_price', jti='jti_miss_price',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    res = bundle.dispatch('coffee_maker', {
+        **req, '_payment_grant': grant, '_priced_items': priced,
+        '_total_fen': 1800, '_currency': 'CNY', '_machine_ref': 'armcafe:eq:12',
+    })
+    assert res['error_code'] == 'PRE_DISPATCH_REJECTED'
+    assert created_orders == []
+
+    # 3. Failed ledger persist (OSError) rolls back in-memory reservation and raises ledger_write_failed
+    def boom_save():
+        raise OSError('No space left on device')
+
+    monkeypatch.setattr(verifier, '_save_ledger_locked', boom_save)
+    grant2 = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_disk_full', jti='jti_disk_full',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    with pytest.raises(PaymentGrantError) as exc:
+        verifier.verify_and_reserve(grant2, tool_name='coffee_maker', expected_quote_hash=qhash)
+    assert exc.value.code == 'ledger_write_failed'
+    assert verifier.get_order_record('ord_disk_full') is None
+    assert 'jti_disk_full' not in verifier._ledger['jtis']

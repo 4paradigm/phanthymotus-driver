@@ -189,13 +189,21 @@ class CoffeePlugin:
             self._payment_required = bool(payment_required)
         else:
             env_req = os.environ.get("ARMCAFE_PAYMENT_REQUIRED", "").strip().lower()
-            # Fail-Closed default: commercial x-payable driver requires valid _payment_grant
-            # unless explicitly opted out via ARMCAFE_PAYMENT_REQUIRED=0 or cfg.payment_required=False.
-            self._payment_required = (
-                env_req in ("1", "true", "yes")
-                if env_req
-                else bool(cfg.get("payment_required", True))
-            )
+            # Fail-Closed parsing: ONLY explicit false tokens disable the payment gate;
+            # typos or unrecognised values (e.g. "on", "required", "ture") stay fail-closed (True).
+            if not env_req:
+                self._payment_required = bool(cfg.get("payment_required", True))
+            elif env_req in ("0", "false", "no", "off"):
+                self._payment_required = False
+            elif env_req in ("1", "true", "yes", "on"):
+                self._payment_required = True
+            else:
+                print(
+                    f"[armcafe] WARNING: unrecognised ARMCAFE_PAYMENT_REQUIRED={env_req!r}; "
+                    "defaulting to True (fail-closed).",
+                    flush=True,
+                )
+                self._payment_required = True
         self._grant_verifier = grant_verifier or PaymentGrantVerifier("qarmbot-armcafe")
 
         self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 1.0) or 1.0))
@@ -1103,6 +1111,8 @@ class CoffeePlugin:
                 raise ValueError(f"menu item not found for {entry}")
 
             printable = _is_printable(matched)
+            # Single-cup actions enforce printable vs non-printable; `make_batch` intentionally
+            # allows mixed regular + printable (latte-art) drinks for the quote-then-dispatch path.
             if action == "make" and printable:
                 raise ValueError("Use make_latte_art for printable drinks")
             if action == "make_latte_art" and not printable:
@@ -1129,7 +1139,11 @@ class CoffeePlugin:
             # strictly by Agent Core's locked grant (when paid), coffee_ops overrides, or live menu.
             entry_item_key = str(entry.get("item_key") or "").strip()
             fallback_key = entry_item_key or f"item_{idx}"
-            if locked_prices_fen is not None and fallback_key in locked_prices_fen:
+            if locked_prices_fen is not None:
+                if fallback_key not in locked_prices_fen:
+                    raise ValueError(
+                        f"Paid order item {fallback_key!r} missing from Agent Core locked_prices_fen"
+                    )
                 price = round(int(locked_prices_fen[fallback_key]) / 100.0, 2)
             elif allow_missing_price:
                 # Quote/catalog may include items unpriced on vendor cloud (ref_price_fen=None/0);
