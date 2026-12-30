@@ -1,7 +1,7 @@
 """One trajectory playback on the motion board, started by the teach card.
 
 Runs inside the factory motion container. It reads the trajectory the card
-uploaded, checks limits, wrist coupling and the whole path, requires both arms
+uploaded, checks limits and wrist coupling, requires both arms
 to be ready, then writes position targets at the recorded speed. The card
 keeps the session alive with stdin lines; a missing heartbeat, the end of
 stdin or a signal ends it. The last targets stay in place under position
@@ -69,7 +69,7 @@ def read_trajectory(path, urdf_text, share):
             or len(points) != len(times):
         raise RuntimeError('invalid_trajectory_shape')
     velocities = {}
-    limits, _, model = parse_arm_urdf(urdf_text, velocity_limits=velocities)
+    limits, _, _ = parse_arm_urdf(urdf_text, velocity_limits=velocities)
     for i, (point, stamp) in enumerate(zip(points, times)):
         if type(stamp) is not int or (stamp != 0 if i == 0 else not 0 < stamp - times[i - 1] <= MAX_GAP_MS):
             raise RuntimeError('invalid_trajectory_time')
@@ -104,7 +104,7 @@ def read_trajectory(path, urdf_text, share):
                 delta = math.radians(points[i][arm][j] - points[i - 1][arm][j])
                 if abs(delta) * max(1.0, share) > velocities[joint] * shortest:
                     raise RuntimeError('joint_velocity_limit:%s:point=%d' % (joint, i))
-    return arms, points, times, duration, model
+    return arms, points, times, duration
 
 
 def main():
@@ -116,7 +116,7 @@ def main():
     reason = 'start_failed'
     try:
         urdf_text = open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read()
-        arms, points, times, duration, model = read_trajectory(path, urdf_text, speed)
+        arms, points, times, duration = read_trajectory(path, urdf_text, speed)
         try:
             os.remove(path)
         except OSError:
@@ -139,20 +139,6 @@ def main():
                 raise RuntimeError('start_pose_mismatch')
         height = lift()
         start_other = {side: list(states[side]) for side in ('left', 'right')}
-        # The whole way is checked before a target is written.
-        for point in points:
-            now = {side: list(states[side]) for side in ('left', 'right')}
-            goal = {side: (list(point[side]) if side in arms else now[side]) for side in ('left', 'right')}
-            try:
-                model.check_path({side: list(map(math.radians, v)) for side, v in now.items()},
-                                 {side: list(map(math.radians, v)) for side, v in goal.items()}, height)
-            except ValueError as exc:
-                raise RuntimeError('move_not_made:' + str(exc)[:160])
-            for arm in arms:
-                states[arm] = list(point[arm])
-        # Restore the live pose; the path check above was on the targets.
-        for side in ('left', 'right'):
-            states[side] = list(start_other[side])
         writers = {arm: a.Writer(os.path.join(folder, 'arm_link.so'), a.SHM % (arm, 'command'))
                    for arm in arms}
         emit('ready', arms=list(arms), duration_s=duration, speed_share=speed)

@@ -130,7 +130,7 @@ def main_both(folder, seconds):
     threading.Thread(target=read_commands, args=(sys.stdin, stop, last_card), daemon=True).start()
     reason = 'start_failed'
     try:
-        limits, _, model = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
+        limits, _, _ = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
         tables = load_bias_tables(folder)
         starts, commands = {}, {}
         for side in sides:
@@ -140,16 +140,8 @@ def main_both(folder, seconds):
             starts[side] = list(map(math.degrees, c0['q']))
             commands[side] = list(c0['q'])
 
-        def lift():
-            b = a.raw(ARMLINK_CYLINDER)
-            if b[348] != 1 or not 0 <= time.time() - a.stamp(b) < .1:
-                raise RuntimeError('lift_state_unusable')
-            return struct.unpack_from('<d', b, 15776)[0]
-
-        height = lift()
         spent = []
         blocked = {side: '' for side in sides}
-        current = {side: list(starts[side]) for side in sides}
 
         def allowed_for(side):
             def allowed(now, then):
@@ -162,18 +154,6 @@ def main_both(folder, seconds):
                 finally:
                     spent.append(time.perf_counter() - t)
             return allowed
-
-        def both_clear(goals):
-            t = time.perf_counter()
-            try:
-                model.check_path({side: list(map(math.radians, current[side])) for side in sides},
-                                 {side: list(map(math.radians, goals[side])) for side in sides}, height)
-                return True
-            except ValueError as exc:
-                blocked['both'] = str(exc)[:110]
-                return False
-            finally:
-                spent.append(time.perf_counter() - t)
 
         names = list(LEFT_ARM_JOINTS) + list(RIGHT_ARM_JOINTS)
         observer = Observer(names)
@@ -204,7 +184,6 @@ def main_both(folder, seconds):
         ages = []
         last_status = 0.0
         ready_sent = False
-        previous = {}
         while time.monotonic() < end:
             if stop.is_set():
                 reason = 'stopped'
@@ -230,7 +209,6 @@ def main_both(folder, seconds):
                 live[side] = (state, q)
             if reason != 'start_failed':
                 break
-            current.update({side: q for side, (_, q) in live.items()})
             p = observer.latest
             for index, side in enumerate(sides):
                 state, q = live[side]
@@ -252,11 +230,6 @@ def main_both(folder, seconds):
                 last_card[0] = time.monotonic()
                 emit('ready', arm='both', arms=list(sides), range_deg='joint_limits')
             goals = {side: followers[side].target for side in sides}
-            if previous != goals:
-                if not both_clear(goals):
-                    reason = 'move_not_made:' + blocked['both']
-                    break
-                previous = {side: list(value) for side, value in goals.items()}
             for side in sides:
                 send = [math.radians(goals[side][i]) if i in FREE else commands[side][i] for i in range(7)]
                 rc = writers[side].write(send)
@@ -320,7 +293,7 @@ def main():
     threading.Thread(target=read_commands, args=(sys.stdin, stop, last_card), daemon=True).start()
     reason = 'start_failed'
     try:
-        limits, _, model = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
+        limits, _, _ = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
         tables = load_bias_tables(folder)
         s0, c0 = a.ready(side)
         names = s0['names']
@@ -340,17 +313,11 @@ def main():
 
         def allowed(now, then):
             t = time.perf_counter()
-            rad = lambda v: list(map(math.radians, v))
             try:
                 if not wrist_coupling_ok(side, now, then):
                     blocked[0] = 'wrist_coupling_limit'
                     return False
-                model.check_path({side: rad(now), other_side: other},
-                                 {side: rad(then), other_side: other}, height)
                 return True
-            except ValueError as e:
-                blocked[0] = str(e)[:110]
-                return False
             finally:
                 spent.append(time.perf_counter() - t)
 

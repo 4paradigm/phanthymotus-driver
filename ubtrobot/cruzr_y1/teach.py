@@ -1060,8 +1060,8 @@ class TeachCard:
         joint state. After the card's direct position sessions that state can
         still be at home while the physical arm is not, so the task plans an
         empty path and reports success without moving. The board session here
-        therefore writes the home targets itself, checks the whole path and
-        wrist coupling before moving, and leaves an arm already at home alone
+        therefore writes the home targets itself, checks limits and wrist
+        coupling before moving, and leaves an arm already at home alone
         (including an arm whose control mode is inactive).
         """
         self.robot.check_safety()

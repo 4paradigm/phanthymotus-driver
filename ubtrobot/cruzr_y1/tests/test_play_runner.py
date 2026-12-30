@@ -36,12 +36,11 @@ class TrajectoryTests(unittest.TestCase):
             Path(path).unlink()
 
     def test_a_quiet_trajectory_is_accepted(self):
-        arms, points, times, duration, model = self.load(record([HANGING, HANGING], [0, 50]))
+        arms, points, times, duration = self.load(record([HANGING, HANGING], [0, 50]))
         self.assertEqual(('left',), arms)
         self.assertEqual(2, len(points))
         self.assertEqual(50, times[-1])
         self.assertAlmostEqual(.05, duration)
-        self.assertIsNotNone(model)
 
     def test_a_joint_beyond_its_limit_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, 'joint_limit:L_shoulder_pitch_joint'):

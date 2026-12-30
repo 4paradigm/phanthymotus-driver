@@ -32,10 +32,10 @@ HEARTBEAT_TIMEOUT_S = 1.5
 ARMLINK_CYLINDER = '/dev/shm/shm_buffer_mc_lifter_joint_states'
 # Estimated starting values; no dedicated Y1 measurement of these guards has been
 # recorded yet. MAX_LOAD_CHANGE_NM is the only stop on hand resistance during
-# home and the nine-point bias sweep.
+# home and the nine-point bias sweep. SPEED_DEG_S is the peak of the ease curve.
 SKIP_TOLERANCE_DEG = 0.5
 FINAL_TOLERANCE_DEG = 0.5
-SPEED_DEG_S = 2.0
+SPEED_DEG_S = 8.0
 SETTLE_S = 0.7
 MAX_LAG_DEG = 1.0
 MAX_LOAD_CHANGE_NM = 12.0
@@ -174,7 +174,7 @@ def main():
     moving, skipped = [], {}
     reason = 'start_failed'
     try:
-        limits, _, model = parse_arm_urdf(
+        limits, _, _ = parse_arm_urdf(
             open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
         states, modes = {}, {}
         for side in SIDES:
@@ -190,14 +190,13 @@ def main():
             current[side] = list(map(math.degrees, a.state(a.SHM % (side, 'states'))['q']))
         height = lift()
         plan = []
-        simulated = {side: list(current[side]) for side in SIDES}
         for side in moving:
             target = list(HOME_DEGREES[side])
             for joint, value in zip(ARMS[side], target):
                 lo, hi = limits[joint]
                 if not lo <= math.radians(value) <= hi:
                     raise RuntimeError('joint_limit:' + joint)
-            start = list(simulated[side])
+            start = list(current[side])
             previous = start
             for index in range(1, 65):
                 fraction = index / 64.0
@@ -205,11 +204,7 @@ def main():
                 if not wrist_coupling_ok(side, previous, sample):
                     raise RuntimeError('wrist_coupling_limit:' + side)
                 previous = sample
-            goal = {**simulated, side: target}
-            model.check_path({s: list(map(math.radians, simulated[s])) for s in SIDES},
-                             {s: list(map(math.radians, goal[s])) for s in SIDES}, height)
             plan.append((side, start, target))
-            simulated[side] = target
         emit('ready', arms=moving, skipped=skipped)
         last_card[0] = time.monotonic()
         if not moving:

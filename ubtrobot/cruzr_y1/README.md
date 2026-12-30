@@ -53,7 +53,7 @@
 
 板端链路：卡片经 SSH 以 `3rbadm@192.168.1.112` 登录，在 `walker-motion.manipulation_robot_app-*` 里用 `sudo -n docker exec` 运行 runner。板卡登录私钥由宿主机预置在 `/opt/phanthy-motus/data/cruzr_y1/board-login/ssh_key`（0600），`teach` 只读取该文件，卡片不再提供私钥配置项，也不回显、不写日志、不进镜像。`deploy/service.yml` 通过 `CRUZR_Y1_BOARD_LOGIN_DIR` 指定这个目录。首次连接通过 `ssh-keyscan` 记录板端主机公钥到同目录 `known_hosts`，之后校验；这是已知的 TOFU 决策，尚未与机器人侧指纹做带外核对。
 
-安全边界：这条路径会直接写厂家的命令缓冲区，绕过原厂规划器；急停/故障源检查、路径碰撞、腕部耦合、跟随误差、负载和心跳都会运行。物理急停已在真机验证，急停后需要重启板端运动栈恢复；板端会话 SIGTERM/SIGKILL 和低阈值 jam 也已验证，仍缺电机/控制器硬件故障注入和最终 50/20 物理 jam。runner 被 SIGKILL 后卡片会因无法确认停止而保留 arm，需要重启驱动恢复。follow 安全阈值已按 2026-12-30 的手推数据收紧，预测年龄上限为 1.5 s，细节见 `TEACH_VERIFICATION.md`；低阈值 jam 已触发 hold/resume，最终 50/20 路径由仿真覆盖。自身上升和手停下垂问题已由按姿态的 bias 标定表解决；当前实机表为 7.5° 间隔，正式表建议 5° 间隔并延长每点采样。任何 teach 直写动作结束后，驱动会标记 factory planner stale，重启 `walker-motion.manipulation_robot_app` 并等待它重新装载当前关节状态；成功后清 marker，失败才保留 marker 并让 `arm_gesture` 拒绝到机器人重启。原厂 `lead_through` 任务在当前 Y1（`avatar_v1`）上会被原厂实现以 `robot version is not supported` 拒绝，因此不提供该模式的卡片入口。
+安全边界：这条路径会直接写厂家的命令缓冲区，绕过原厂规划器；急停/故障源检查、关节限位、腕部耦合、跟随误差、负载和心跳都会运行。按 master 的示教定位，人手拖动、示教回放和 home 不检查环境/自碰撞路径，避免给示教增加每次十几秒的整段校验；如果现场环境会变化，需要在操作侧另行确认。物理急停已在真机验证，急停后需要重启板端运动栈恢复；板端会话 SIGTERM/SIGKILL 和低阈值 jam 也已验证，仍缺电机/控制器硬件故障注入和最终 50/20 物理 jam。runner 被 SIGKILL 后卡片会因无法确认停止而保留 arm，需要重启驱动恢复。follow 安全阈值已按 2026-12-30 的手推数据收紧，预测年龄上限为 1.5 s，细节见 `TEACH_VERIFICATION.md`；低阈值 jam 已触发 hold/resume，最终 50/20 路径由仿真覆盖。自身上升和手停下垂问题已由按姿态的 bias 标定表解决；当前实机表为 7.5° 间隔，正式表建议 5° 间隔并延长每点采样。任何 teach 直写动作结束后，驱动会标记 factory planner stale，重启 `walker-motion.manipulation_robot_app` 并等待它重新装载当前关节状态；成功后清 marker，失败才保留 marker 并让 `arm_gesture` 拒绝到机器人重启。原厂 `lead_through` 任务在当前 Y1（`avatar_v1`）上会被原厂实现以 `robot version is not supported` 拒绝，因此不提供该模式的卡片入口。
 
 ### lifting — 与 Panther 参数一致
 
