@@ -1105,14 +1105,16 @@ class FakeFollow:
         self.ready = ready
         self.ended = None
         self.side = None
+        self.follow_settings = None
 
-    def start(self, seconds, side='left'):
+    def start(self, seconds, side='left', bias_table=None, follow_settings=None):
         self.started = seconds
         self.side = side
+        self.follow_settings = follow_settings
         if self.start_error is not None:
             raise self.start_error
         if self.ready:
-            self.events.put({'event': 'ready', 'arm': side})
+            self.events.put({'event': 'ready', 'arm': side, 'settings': follow_settings})
 
     def next_event(self, timeout=None):
         try:
@@ -1275,6 +1277,41 @@ class HandGuidingTests(unittest.TestCase):
         self.assertEqual('stopped_by_user', stopped['result']['recording']['end_reason'])
         self.assertEqual({}, self.card.dispatch('info', {})['held'])
         self.assertEqual([], self.worker.tasks_asked_for())
+
+    def test_follow_settings_file_is_sent_to_the_board(self):
+        (self.store.root / 'follow_settings.json').write_text(json.dumps({
+            'calm_factor': 0.75,
+            'push_nm': [1.0, 1.0, 0.4, 0.7, 0.4, 0.5, 0.5],
+        }), encoding='utf-8')
+        latest = self.start()
+        self.assertEqual('completed', latest['status'], latest)
+        self.assertEqual(0.75, self.follow.follow_settings['calm_factor'])
+        self.assertEqual(0.4, self.follow.follow_settings['push_nm'][2])
+        stopped = self.card.dispatch('stop_trajectory', {})
+        self.assertEqual('idle', stopped['state'], stopped)
+
+    def test_invalid_follow_settings_are_refused_before_the_board_is_asked(self):
+        (self.store.root / 'follow_settings.json').write_text(json.dumps({
+            'hold_push_nm': 1.0,
+        }), encoding='utf-8')
+        latest = self.start()
+        self.assertEqual('error', latest['status'], latest)
+        self.assertIn('follow_settings_invalid:follow_setting_not_tunable:hold_push_nm',
+                      latest['result']['error'])
+        self.assertIsNone(self.follow)
+        self.assertIsNone(self.gate.owner)
+
+    def test_follow_session_writes_a_telemetry_log(self):
+        latest = self.start()
+        self.assertEqual('completed', latest['status'], latest)
+        relative = latest['result']['follow_log']
+        path = self.store.root / relative
+        self.assertTrue(path.is_file())
+        events = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual('ready', events[0]['event'])
+        self.assertEqual('left', events[0]['arm'])
+        stopped = self.card.dispatch('stop_trajectory', {})
+        self.assertEqual('idle', stopped['state'], stopped)
 
     def test_position_control_mode_can_follow_both_arms(self):
         latest = self.start(side='both')

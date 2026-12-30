@@ -49,7 +49,7 @@
 
 真机测试记录见 [TEACH_VERIFICATION.md](TEACH_VERIFICATION.md)。
 
-卡片动作：`list_trajectories`、`start_trajectory`（`side=left/right/both`，不再支持单关节）、`stop_trajectory`、`play`、`home`、`delete_trajectory`；`start`/`stop` 是画布的启停生命周期。`start_trajectory` 在位置控制下随手推动并录制；`play` 和 `home` 在板端运行，直接写 `/dev/shm/shm_buffer_mc_*_arm_joint_command`，不经过原厂规划器。bias 标定仍在板端代码中维护，但卡片不再暴露标定、检查、诊断或 `stop_motion` 入口；已有 `bias_table.json` 继续用于按肩 pitch 插值。`arm_link.so` 在驱动镜像构建时预编译，会话不再依赖 `walker-motion` 容器里的 `gcc`。
+卡片动作：`list_trajectories`、`start_trajectory`（`side=left/right/both`，不再支持单关节）、`stop_trajectory`、`play`、`home`、`delete_trajectory`；`start`/`stop` 是画布的启停生命周期。`start_trajectory` 在位置控制下随手推动并录制；`play` 和 `home` 在板端运行，直接写 `/dev/shm/shm_buffer_mc_*_arm_joint_command`，不经过原厂规划器。bias 标定仍在板端代码中维护，但卡片不再暴露标定、检查、诊断或 `stop_motion` 入口；已有 `bias_table.json` 继续用于按肩 pitch 插值。follow 调参文件和会话遥测位置、字段及基线见 `TEACH_TUNING.md`。`arm_link.so` 在驱动镜像构建时预编译，会话不再依赖 `walker-motion` 容器里的 `gcc`。
 
 板端链路：卡片经 SSH 以 `3rbadm@192.168.1.112` 登录，在 `walker-motion.manipulation_robot_app-*` 里用 `sudo -n docker exec` 运行 runner。板卡登录私钥由宿主机预置在 `/opt/phanthy-motus/data/cruzr_y1/board-login/ssh_key`（0600），`teach` 只读取该文件，卡片不再提供私钥配置项，也不回显、不写日志、不进镜像。`deploy/service.yml` 通过 `CRUZR_Y1_BOARD_LOGIN_DIR` 指定这个目录。首次连接通过 `ssh-keyscan` 记录板端主机公钥到同目录 `known_hosts`，之后校验；这是已知的 TOFU 决策，尚未与机器人侧指纹做带外核对。
 

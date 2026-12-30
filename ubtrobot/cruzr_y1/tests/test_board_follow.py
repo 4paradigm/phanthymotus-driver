@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import unittest
@@ -82,6 +83,12 @@ class PayloadTests(unittest.TestCase):
                 board_follow.BoardFollow(None).start(60)
         self.assertEqual('arm_urdf_unavailable', caught.exception.reason)
         ssh.assert_not_called()
+
+    def test_the_payload_carries_follow_tuning_when_given(self):
+        raw = base64.b64decode(board_follow._payload(URDF, follow_settings={'calm_factor': 0.75}))
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
+            self.assertEqual({'calm_factor': 0.75},
+                             json.loads(archive.extractfile('follow_settings.json').read()))
 
     def test_the_remote_script_runs_the_runner_in_the_motion_container(self):
         command = board_follow._remote(board_follow._payload(URDF), 30, 'left')
@@ -212,6 +219,16 @@ class CommandReaderTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertTrue(stop.is_set())
         self.assertEqual(0.0, last[0])
+
+    def test_a_follow_tuning_file_only_changes_tuning_fields(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'follow_settings.json').write_text(
+                json.dumps({'calm_factor': 0.75, 'push_nm': [1.0] * 7}), encoding='utf-8')
+            settings = self.runner.load_follow_settings(folder)
+        self.assertEqual(0.75, settings.calm_factor)
+        self.assertEqual((1.0,) * 7, settings.push_nm)
+        self.assertEqual(50.0, settings.hold_push_nm)
+
 
 class PlaybackBoardTests(unittest.TestCase):
     def record(self):

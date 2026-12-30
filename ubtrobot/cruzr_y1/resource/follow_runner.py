@@ -21,10 +21,10 @@ import struct
 import sys
 import threading
 import time
-from dataclasses import replace
+from dataclasses import asdict
 
 import armlink as a
-from arm_follow import ArmFollower, BiasTable, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED
+from arm_follow import ArmFollower, BiasTable, Settings, apply_settings_overrides
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from wrist_coupling import wrist_coupling_ok
 
@@ -43,6 +43,18 @@ def load_bias_tables(folder):
     with open(path, encoding='utf-8') as stream:
         data = json.load(stream)
     return {side: BiasTable(rows) for side, rows in data['sides'].items()}
+
+
+def load_follow_settings(folder):
+    path = os.path.join(folder, 'follow_settings.json')
+    if not os.path.isfile(path):
+        return Settings()
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+        return apply_settings_overrides(Settings(), data)
+    except (OSError, ValueError, TypeError) as exc:
+        raise RuntimeError('follow_settings_invalid:' + str(exc)[:160]) from None
 
 
 class Observer(threading.Thread):
@@ -155,9 +167,7 @@ def main_both(folder, seconds):
         if observer.latest is None:
             raise RuntimeError('observer_not_available:' + (observer.error or 'timeout'))
 
-        only = lambda v, other: tuple(x if i in FREE else other for i, x in enumerate(v))
-        settings = replace(Settings(), push_nm=only(PUSH_NM, math.inf), gain_up=only(GAIN_UP, 0.),
-                           gain_down=only(GAIN_DOWN, 0.), max_speed=only(MAX_SPEED, 0.), limit_margin=0.)
+        settings = load_follow_settings(folder)
         followers, writers = {}, {}
         edges = {}
         for side in sides:
@@ -219,7 +229,7 @@ def main_both(folder, seconds):
                     continue
                 ready_sent = True
                 last_card[0] = time.monotonic()
-                emit('ready', arm='both', arms=list(sides), range_deg='joint_limits')
+                emit('ready', arm='both', arms=list(sides), range_deg='joint_limits', settings=asdict(settings))
             goals = {side: followers[side].target for side in sides}
             for side in sides:
                 send = [math.radians(goals[side][i]) if i in FREE else commands[side][i] for i in range(7)]
@@ -315,9 +325,7 @@ def main():
         if o.latest is None:
             raise RuntimeError('observer_not_available:' + (o.error or 'timeout'))
 
-        only = lambda v, other: tuple(x if i in free else other for i, x in enumerate(v))
-        settings = replace(Settings(), push_nm=only(PUSH_NM, math.inf), gain_up=only(GAIN_UP, 0.),
-                           gain_down=only(GAIN_DOWN, 0.), max_speed=only(MAX_SPEED, 0.), limit_margin=0.)
+        settings = load_follow_settings(folder)
         edge = [tuple(map(math.degrees, limits[n])) for n in names]
         follower = ArmFollower(
             [(min(x, edge[i][0] + 3), max(x, edge[i][1] - 3))
@@ -375,7 +383,7 @@ def main():
                 if not ready_sent:
                     ready_sent = True
                     last_card[0] = time.monotonic()
-                    emit('ready', arm=side, range_deg='joint_limits')
+                    emit('ready', arm=side, range_deg='joint_limits', settings=asdict(settings))
                 if time.monotonic() - last_status >= STATUS_S:
                     last_status = time.monotonic()
                     emit('follow',

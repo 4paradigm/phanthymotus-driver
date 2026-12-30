@@ -46,7 +46,7 @@ class BoardFollowError(Exception):
         self.reason = reason
 
 
-def _payload(urdf_text, bias_table=None):
+def _payload(urdf_text, bias_table=None, follow_settings=None):
     """The files one session needs, as a compressed tar in base64."""
     if not isinstance(urdf_text, str) or '<robot' not in urdf_text:
         raise BoardFollowError('arm_urdf_unavailable')
@@ -72,6 +72,8 @@ def _payload(urdf_text, bias_table=None):
         add('cruzr_y1.urdf', urdf_text.encode())
         if bias_table is not None:
             add('bias_table.json', json.dumps(bias_table, ensure_ascii=False).encode())
+        if follow_settings is not None:
+            add('follow_settings.json', json.dumps(follow_settings, ensure_ascii=False).encode())
     return base64.b64encode(buffer.getvalue()).decode('ascii')
 
 
@@ -119,12 +121,12 @@ class BoardFollow:
         self.heartbeat_stop = threading.Event()
         self.heartbeat_thread = None
 
-    def start(self, seconds=120.0, side='left', bias_table=None):
+    def start(self, seconds=120.0, side='left', bias_table=None, follow_settings=None):
         if not 0 < seconds <= MAX_SECONDS:
             raise BoardFollowError('invalid_seconds')
         if side not in ('left', 'right', 'both'):
             raise BoardFollowError('invalid_side')
-        payload = _payload(self.urdf, bias_table)
+        payload = _payload(self.urdf, bias_table, follow_settings)
         try:
             command = board_login.ssh_command(_remote(payload, seconds, side))
         except board_login.BoardError as exc:

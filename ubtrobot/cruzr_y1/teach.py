@@ -24,7 +24,7 @@ import board_follow
 import board_home
 import board_play
 from arm_home import HOME_DEGREES
-from arm_follow import BiasTable
+from arm_follow import BiasTable, Settings, apply_settings_overrides
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
@@ -623,6 +623,7 @@ class TeachCard:
         """
         self.robot.check_safety()
         self._check_cancel()
+        follow_settings = self._follow_settings()
         side = 'both' if len(arms) == 2 else arms[0]
         with self.lock:
             # Reserve even an uncertain start: a lost answer is not a rejection.
@@ -635,9 +636,9 @@ class TeachCard:
             with self.lock:
                 self.following = follower
             if table is None:
-                follower.start(self.max_recording_s, side)
+                follower.start(self.max_recording_s, side, follow_settings=follow_settings)
             else:
-                follower.start(self.max_recording_s, side, bias_table=table)
+                follower.start(self.max_recording_s, side, bias_table=table, follow_settings=follow_settings)
             deadline = time.monotonic() + FOLLOW_READY_S
             ready = None
             while time.monotonic() < deadline:
@@ -653,6 +654,12 @@ class TeachCard:
                                      + str(event.get('reason') or 'eof')[:120])
             if ready is None:
                 raise TeachError('hand_guiding_not_ready')
+            log_path = None
+            try:
+                log_path = self._follow_log_path(name)
+                self._append_follow_log(log_path, ready)
+            except OSError:
+                log_path = None
             self._mark_command_buffer_written()
         except TeachError:
             raise
@@ -678,20 +685,24 @@ class TeachCard:
                              name='cruzr-teach-watchdog', daemon=True).start()
             threading.Thread(target=recorder.monitor, args=(self.robot.check_safety, abort),
                              name='cruzr-teach-safety', daemon=True).start()
-            threading.Thread(target=self._watch_follow, args=(follower, abort),
+            threading.Thread(target=self._watch_follow, args=(follower, abort, log_path),
                              name='cruzr-teach-follow', daemon=True).start()
         except Exception:
             recorder.request_stop('monitor_failed_to_start')
             raise
-        return {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'position_following'}
+        result = {'result': 'recording', 'name': name, 'arms': list(arms), 'basis': 'position_following'}
+        if log_path is not None:
+            result['follow_log'] = str(log_path.relative_to(self.store.root))
+        return result
 
-    def _watch_follow(self, follower, abort):
+    def _watch_follow(self, follower, abort, log_path=None):
         """Watch the board session; an end the card did not ask for aborts the recording."""
         try:
             while True:
                 event = follower.next_event(0.5)
                 if event is None:
                     continue
+                self._append_follow_log(log_path, event)
                 kind = event.get('event')
                 if kind == 'follow':
                     with self.lock:
@@ -707,6 +718,7 @@ class TeachCard:
                         abort('hand_guiding_process_ended:' + str(follower.reason())[:160])
                     return
         except Exception as exc:
+            self._append_follow_log(log_path, {'event': 'watch_error', 'error': type(exc).__name__ + ':' + str(exc)[:120]})
             if not self.cancel.is_set():
                 abort('hand_guiding_monitor_failed:' + type(exc).__name__ + ':' + str(exc)[:120])
 
@@ -804,6 +816,35 @@ class TeachCard:
         if not isinstance(data, dict) or not isinstance(data.get('sides'), dict):
             raise TeachError('bias_table_invalid')
         return data
+
+    def _follow_settings(self):
+        path = self.store.root / 'follow_settings.json'
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise TeachError('follow_settings_invalid:' + type(exc).__name__) from None
+        try:
+            apply_settings_overrides(Settings(), data)
+            return data
+        except (ValueError, TypeError) as exc:
+            raise TeachError('follow_settings_invalid:' + str(exc)[:120]) from None
+
+    def _follow_log_path(self, name):
+        folder = self.store.root / 'follow_logs'
+        folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        return folder / ('%s-%s-%s.jsonl' % (time.strftime('%Y%m%dT%H%M%S'), name, uuid4().hex[:6]))
+
+    @staticmethod
+    def _append_follow_log(path, event):
+        if path is None:
+            return
+        try:
+            with open(path, 'a', encoding='utf-8') as stream:
+                stream.write(json.dumps(event, ensure_ascii=False, separators=(',', ':')) + '\n')
+        except OSError:
+            pass
 
     def shutdown(self):
         """Stop the card as the driver exits, which would cut short a stop left in the background."""

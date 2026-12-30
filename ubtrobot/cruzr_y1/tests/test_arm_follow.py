@@ -4,7 +4,7 @@ import random
 import unittest
 from collections import deque
 
-from arm_follow import ArmFollower, BiasTable, Settings
+from arm_follow import ArmFollower, BiasTable, Settings, apply_settings_overrides
 
 LIMITS = [(-165., 165.), (-167., 4.), (-142., 172.), (-113., 71.), (-160., 160.), (-57., 57.), (-84., 84.)]
 START = [-75.6, -7.5, 0., 0., 0., 0., 0.]
@@ -20,6 +20,33 @@ class BiasTableTests(unittest.TestCase):
         self.assertEqual([-4.] * 7, table.at(-90.))
         self.assertEqual([2.] * 7, table.at(30.))
         self.assertAlmostEqual(-2.2, table.at(-50.)[0])
+
+
+class SettingsOverrideTests(unittest.TestCase):
+    def test_a_valid_override_replaces_only_the_named_tuning_fields(self):
+        settings = apply_settings_overrides(Settings(), {
+            'calm_factor': 0.75,
+            'push_nm': [1.0] * 7,
+            'rest_samples': 12,
+        })
+        self.assertEqual(0.75, settings.calm_factor)
+        self.assertEqual((1.0,) * 7, settings.push_nm)
+        self.assertEqual(12, settings.rest_samples)
+        self.assertEqual(Settings().hold_push_nm, settings.hold_push_nm)
+
+    def test_the_measured_safety_stops_cannot_be_tuned_from_the_file(self):
+        with self.assertRaisesRegex(ValueError, 'follow_setting_not_tunable:hold_push_nm'):
+            apply_settings_overrides(Settings(), {'hold_push_nm': 1.0})
+        with self.assertRaisesRegex(ValueError, 'follow_setting_not_tunable:max_prediction_age_s'):
+            apply_settings_overrides(Settings(), {'max_prediction_age_s': 2.0})
+
+    def test_bad_values_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'follow_setting_needs_7_values:push_nm'):
+            apply_settings_overrides(Settings(), {'push_nm': [1.0]})
+        with self.assertRaisesRegex(ValueError, 'follow_setting_must_be_between_0_and_1:calm_factor'):
+            apply_settings_overrides(Settings(), {'calm_factor': 1.5})
+        with self.assertRaisesRegex(ValueError, 'follow_setting_must_be_a_positive_integer:rest_samples'):
+            apply_settings_overrides(Settings(), {'rest_samples': 0})
 
 
 class Arm:

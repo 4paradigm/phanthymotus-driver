@@ -23,7 +23,7 @@ targets must stop sending when `fault` is set.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 
 # Estimated, to be tuned on the robot. Order: shoulder pitch, roll, yaw, elbow
 # roll, yaw, wrist roll, pitch. The wrist joints were tried on 2026-12-29: both
@@ -91,6 +91,49 @@ class Settings:
     retare_speed_deg_s: float = 5.0
     retare_pose_deg: float = 10.0
     retare_moving_s: float = 2.0
+
+
+# The fields an operator may tune from follow_settings.json while keeping the
+# measured safety stops (max_gap, hold/resume jam, prediction bounds) fixed.
+TUNING_FIELDS = (
+    'push_nm', 'gain_up', 'gain_down', 'max_speed', 'accel', 'decel', 'leash',
+    'max_lag', 'limit_margin', 'reversal_nm', 'reversal_s', 'calm_factor',
+    'calm_least', 'calm_recovery_s', 'rest_samples', 'rest_spread_nm',
+)
+
+
+def apply_settings_overrides(base, overrides):
+    """Return a Settings with the named tuning fields replaced, rejecting anything else."""
+    if not isinstance(overrides, dict):
+        raise ValueError('follow_settings_must_be_an_object')
+    names = {field.name for field in fields(base)}
+    values = {}
+    for name, value in overrides.items():
+        if name not in TUNING_FIELDS or name not in names:
+            raise ValueError('follow_setting_not_tunable:' + str(name))
+        default = getattr(base, name)
+        if isinstance(default, tuple):
+            if not isinstance(value, (list, tuple)) or len(value) != len(default):
+                raise ValueError('follow_setting_needs_%d_values:%s' % (len(default), name))
+            converted = []
+            for item in value:
+                if type(item) not in (int, float) or not math.isfinite(item) or item < 0:
+                    raise ValueError('follow_setting_must_be_nonnegative_numbers:' + name)
+                converted.append(float(item))
+            values[name] = tuple(converted)
+        elif name == 'rest_samples':
+            if type(value) is not int or value < 1:
+                raise ValueError('follow_setting_must_be_a_positive_integer:' + name)
+            values[name] = value
+        elif name in ('calm_factor', 'calm_least'):
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError('follow_setting_must_be_between_0_and_1:' + name)
+            values[name] = float(value)
+        else:
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError('follow_setting_must_be_a_nonnegative_number:' + name)
+            values[name] = float(value)
+    return replace(base, **values)
 
 
 class BiasTable:
