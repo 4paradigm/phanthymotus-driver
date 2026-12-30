@@ -44,12 +44,13 @@ class HibernateCardTests(unittest.TestCase):
         self.native = Mock(enabled=True)
         self.native.read_report.return_value = reply({"ControlUsageMode": 0})
         self.motion = {"state": 4, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
-        self.nodes = Mock(native=self.native, is_pro=False,
+        self.nodes = Mock(native=self.native, is_pro=False, charging=None,
                           chassis_command_lock=threading.Lock(), sleep_interlock=False,
                           sleep_state_known=True)
         self.nodes.run_motion.side_effect = lambda *args, **kwargs: device.M20Nodes.run_motion(
             self.nodes, *args, **kwargs,
         )
+        self.nodes.send_charge.side_effect = lambda *args: device.M20Nodes.send_charge(self.nodes, *args)
         self.nodes.refresh_sleep_interlock.side_effect = lambda: device.M20Nodes.refresh_sleep_interlock(
             self.nodes,
         )
@@ -216,8 +217,10 @@ class HibernateCardTests(unittest.TestCase):
         self.assertEqual("navigation", self.plugin._check()["actual_mode"])
         self.assertEqual("success", self.call("wake")["state"])
         self.assertEqual("mode_unconfirmed", self.call("hibernate")["reason"])
-        native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 0}}})
-        self.assertTrue(self.plugin._check()["sleep_ready"])
+        # The new report must be strictly newer even on coarse monotonic clocks.
+        with patch.object(time, "monotonic", return_value=time.monotonic() + 1):
+            native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 0}}})
+            self.assertTrue(self.plugin._check()["sleep_ready"])
 
     def test_rejected_commands_do_not_start_readback_or_latch_motion(self):
         self.native.request.return_value = reply({"ErrorCode": 9})
@@ -317,22 +320,17 @@ class HibernateCardTests(unittest.TestCase):
             "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
         )
 
-    def test_sleep_interlock_blocks_docking_but_allows_reset_and_lights(self):
+    def test_sleep_interlock_blocks_exit_and_unguarded_charging_but_allows_lights(self):
         self.nodes.sleep_interlock = True
         self.native.request.return_value = reply({"ErrorCode": 0})
-        charging = device.M20ChargePlugin(self.nodes)
-        for action in ("start_charging", "stop_charging"):
-            self.assertEqual("sleep_not_cleared", charging.dispatch(action, {})["reason"])
-        self.assertEqual([
-            call(1101, 7, None),
-            call(1101, 7, None),
-        ], self.native.request.call_args_list)
-        self.native.request.reset_mock()
-        charging.dispatch("reset", {})
-        self.native.request.assert_called_once_with(2, 24, {"Charge": 2})
+        charging = device.M20ChargePlugin(self.nodes, None)
+        for action in ("start_charging", "reset"):
+            with self.assertRaisesRegex(RuntimeError, "unavailable on Standard"):
+                charging.dispatch(action, {"confirm_at_dock": True, "confirm": True})
+        self.native.request.assert_not_called()
+        self.assertEqual("sleep_not_cleared", charging.dispatch("stop_charging", {})["reason"])
+        self.native.request.assert_called_once_with(1101, 7, None)
         self.assertTrue(self.nodes.sleep_interlock)
-        with self.nodes.chassis_command_lock:
-            self.assertEqual("chassis_busy", charging.dispatch("reset", {})["reason"])
         self.native.request.reset_mock()
         lights = device.M20LightsPlugin(self.nodes)
         result = lights.dispatch("lights", {"front": "off", "rear": "off"})

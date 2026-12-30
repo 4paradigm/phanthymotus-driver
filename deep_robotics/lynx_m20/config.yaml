@@ -39,3 +39,8 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+# Pro: dock and cancel each require a fresh explicit boolean confirmation.
+# Keep the old charging card exit-only. No preset BMS polarity.
+auto_charge:
+  legacy_enabled: false

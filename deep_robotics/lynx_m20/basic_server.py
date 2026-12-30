@@ -7,6 +7,8 @@ import socket
 import struct
 import threading
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 
 
@@ -119,13 +121,26 @@ class BasicServerClient:
                 return None
             return self.latest.get(key)
 
-    def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
+    def report(self, message_type: int, command: int):
+        """Return the cached push and its actual monotonic receive time, atomically."""
+        key = f"{message_type}:{command}"
+        with self._state_lock:
+            return self._received_at.get(key), self.latest.get(key)
+
+    def request(self, message_type: int, command: int, items: dict | None = None, *,
+                before_send: Callable[[], None] | None = None,
+                write_lock: AbstractContextManager | None = None) -> dict:
+        """Serialize the final check and send with the caller, never the reply wait."""
         if not self.enabled:
             return {"state": "disabled"}
         with self._tcp_lock:
             self._connect_tcp()
             message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+            frame = encode_frame(message_id, message_type, command, items)
+            with write_lock if write_lock is not None else nullcontext():
+                if before_send is not None:
+                    before_send()
+                self._tcp.sendall(frame)
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
                 data = self._tcp.recv(65536)

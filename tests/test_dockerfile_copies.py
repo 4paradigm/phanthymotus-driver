@@ -76,6 +76,9 @@ def _copied_names(dockerfile: Path) -> set:
     """Every bare source name a COPY names, plus the directories it copies whole."""
     names, whole_dirs = set(), set()
     for _line, src in _copied_sources(dockerfile):
+        if src == '*.py':
+            names.update(p.name for p in dockerfile.parent.glob(src) if p.is_file())
+            continue
         if any(ch in src for ch in '*?[') or '$' in src:
             continue
         if src.endswith('/'):

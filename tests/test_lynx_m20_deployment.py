@@ -6,6 +6,7 @@ import os
 import queue
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,9 +46,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("always", svc["restart"])
         self.assertEqual("local", svc["logging"]["driver"])
         dockerfile = (DRIVER / "Dockerfile").read_text()
-        self.assertIn("domain_bridge.py", dockerfile)
-        self.assertIn("fastdds-robot.xml.in", dockerfile)
-        self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("COPY *.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/",
+                      dockerfile.splitlines())
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -117,10 +117,51 @@ class DeploymentTests(unittest.TestCase):
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
+    def test_pro_uses_one_bms_subscription_even_without_battery_card(self):
+        from common.vendor_runtime import DriverBundle
+
+        modules = {k: Mock() for k in ("drdds.msg", "std_msgs.msg", "rclpy.clock", "rclpy.qos")}
+        for expose in (True, False):
+            nodes = SimpleNamespace(is_pro=True, streams={}, rtsp_streams={}, state_output=[],
+                                    native=device.BasicServerClient({}), chassis_command_lock=threading.Lock(),
+                                    motion_event_topic="/events", core=Mock(), robot=Mock())
+            config = {"battery": {"enabled": expose}, "auto_charge": {"enabled": True, "current_sign": 1}}
+            with self.subTest(expose=expose), patch.dict(sys.modules, modules), \
+                    patch.object(device, "M20Nodes", return_value=nodes), patch("threading.Thread"):
+                bundle = DriverBundle(device.build_plugins(config, "test", Mock()))
+                from deep_robotics.lynx_m20.auto_charge import AutoCharge
+                auto_charge = next(p for p in bundle.plugins if isinstance(p, AutoCharge))
+                legacy = next(p for p in bundle.plugins if isinstance(p, device.M20ChargePlugin))
+                self.assertIs(auto_charge.controller, nodes.charging)
+                self.assertIs(legacy.controller, nodes.charging)
+                self.assertNotIn(nodes.charging, bundle.plugins)
+                self.assertIn("auto_charge", {t["name"] for t in bundle.get_all_tools()})
+                self.assertEqual(expose, "battery" in {t["name"] for t in bundle.get_all_tools()})
+                with patch.object(nodes.robot, "create_subscription", side_effect=RuntimeError("no BMS")):
+                    with self.assertRaisesRegex(RuntimeError, "no BMS"):
+                        nodes.battery.start()
+                    auto_charge.start()
+                    self.assertFalse(nodes.charging.ready)
+                nodes.battery.start()
+                auto_charge.start()
+                nodes.robot.create_subscription.assert_called_once()
+                receive = nodes.robot.create_subscription.call_args.args[2]
+                slot = SimpleNamespace(current=125, battery_level=52, voltage=7500, remaining_capacity=200,
+                                       nominal_capacity=450, cycles=10)
+                for data, amps in (([slot], [1.25]), ([slot, slot], [1.25, 1.25]),
+                                   ([slot, None], []), ([slot] * 3, [])):
+                    receive(SimpleNamespace(data=data))
+                    with patch.object(nodes.battery, "dispatch", side_effect=AssertionError):
+                        self.assertEqual(amps, nodes.charging.status()["currents_a"])
+                auto_charge.stop()
+                nodes.battery.stop()
+                nodes.robot.destroy_subscription.assert_called_once()
+
     def test_factory_retains_manifest_and_pro_capabilities(self):
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual({"legacy_enabled": False}, config["auto_charge"])
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
         removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
@@ -134,20 +175,30 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        for variant in ("standard", "pro"):
-            with self.subTest(variant=variant):
-                robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+        enabled = {**config, "auto_charge": {"enabled": True, "current_sign": 1}}
+        for variant, cfg, direct in (("standard", config, False), ("pro", enabled, True), ("pro", config, False)):
+            with self.subTest(variant=variant, direct=direct):
+                robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103", enabled=True)
+                native.report.return_value = (None, None)
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
                 with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}, clear=True), patch.object(device, "BasicServerClient", return_value=native):
-                    plugins = device.build_plugins(config, "lynx_m20", ros2)
+                    plugins = device.build_plugins(cfg, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "gas_sensor", "auto_charge"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        charging_schema = next(c["inputSchema"] for c in cards if c["name"] == "charging")
+                        self.assertEqual({"start_charging", "stop_charging", "reset"} if direct else {"stop_charging"},
+                                         set(charging_schema["properties"]["action"]["enum"]))
+                        if variant == "standard":
+                            for action in ("start_charging", "reset"):
+                                with self.assertRaisesRegex(RuntimeError, "unavailable on Standard"):
+                                    bundle.dispatch("charging", {"action": action, "confirm_at_dock": True, "confirm": True})
+                            native.request.assert_not_called()
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
                                                    device.M20ProNavigationPlugin)):
@@ -185,6 +236,15 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                             self.assertEqual("idle", bundle.dispatch(name, {"action":"stop"})["state"])
                                             sock.assert_not_called()
                                         continue
+                                    if name == "auto_charge":
+                                        self.assertEqual(direct, nodes.charging.enabled)
+                                        self.assertEqual(nodes.charging.sign, int(direct))
+                                        params = card["inputSchema"]["x-action-params"]
+                                        self.assertEqual({"dock", "cancel"}, set(params))
+                                        self.assertIn(f"{base}/auto_charge/state", topics)
+                                        for entry in params.values():
+                                            self.assertEqual(["confirm"], entry["required"])
+                                        continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
                                         continue
@@ -193,7 +253,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                          card["topic_out"])
                                     if name == "imu":
                                         self.assertEqual([{"topic": f"{base}/imu", "format": "data/json"}], card["topic_out"])
-                                    start = "running" if card.get("topic_out") else "ready"
+                                    start = "running" if card.get("topic_out") and name != "auto_charge" else "ready"
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])
@@ -234,6 +294,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         }
         for name, (failure, publisher_error) in failures.items():
             nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+            nodes.native.enabled = False  # Isolate the optional gas publisher from Pro charge telemetry.
             nodes.core.create_publisher.return_value = None
             nodes.core.create_publisher.side_effect = publisher_error
             with (
