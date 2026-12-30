@@ -38,7 +38,7 @@ from .descriptor import (
     Group,
     parse_descriptor,
 )
-from .sink import ApplyRejected, ControlSink, Outcome, Verdict
+from .sink import ControlSink, Outcome, Verdict
 
 __all__ = [
     "SCHEMA",
@@ -48,7 +48,6 @@ __all__ = [
     "Group",
     "parse_descriptor",
     "rotation",
-    "ApplyRejected",
     "ControlSink",
     "Outcome",
     "Verdict",

@@ -13,9 +13,8 @@ for.
   1. contract        schema / mode / dof / unit quaternions      → REJECTED
   2. freshness       ttl expiry, stale observation, seq regress  → DROPPED
   3. arbitration     priority, then latest seq                   → DROPPED
- 3a. raw bounds      requested target outside physical bounds    → REJECTED
   4. step clamp      max_delta_per_step                          → CLAMPED
-  5. hard limits     applied bounds, max_velocity               → REJECTED
+  5. hard limits     position bounds, max_velocity               → REJECTED
   6. collision       *not implemented* — see below
   7. force-torque    per-axis absolute threshold                 → ABORTED
   8. continuity      *caller's job* — see below
@@ -96,11 +95,7 @@ class Verdict(str, Enum):
     ABORTED = "aborted"      # force-torque, or escalation after repeated silence
 
 
-class ApplyRejected(RuntimeError):
-    """An actuator refused the step. The caller decides whether to pause."""
-
-
-# Verdicts that did not produce a confirmed step.
+# Verdicts that mean the command never reached `apply`.
 _NOT_APPLIED = (Verdict.DROPPED, Verdict.REJECTED, Verdict.ABORTED)
 
 
@@ -286,11 +281,6 @@ class ControlSink:
         if outcome is not None:
             return self._count(outcome)
 
-        # Check the requested target before step clamping can mask a violation.
-        outcome = self._check_bounds(message["values"])
-        if outcome is not None:
-            return self._count(outcome)
-
         values = tuple(float(v) for v in message["values"])
         warnings: list[str] = []
 
@@ -305,10 +295,7 @@ class ControlSink:
             return self._count(outcome)
 
         gripper = message.get("gripper")
-        try:
-            self._apply(values, float(gripper) if gripper is not None else None)
-        except ApplyRejected as exc:
-            return self._count(Outcome(Verdict.REJECTED, str(exc)))
+        self._apply(values, float(gripper) if gripper is not None else None)
 
         self._last_values = values
         self._last_apply_ms = now
@@ -696,7 +683,7 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_bounds(self, values) -> Outcome | None:
+    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
         """5. Physical limits. Reject the whole command; never clamp to the bound.
 
         The opposite of step clamping, and deliberately so. Clamping to a joint
@@ -725,14 +712,6 @@ class ControlSink:
                     f"[{lo}, {hi}]",
                 )
 
-        return None
-
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
-        # rebase() can seed an out-of-bounds position. A legal request can
-        # still produce an illegal intermediate step from that baseline.
-        outcome = self._check_bounds(values)
-        if outcome is not None:
-            return outcome
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None

@@ -126,7 +126,8 @@ curl -fsS http://127.0.0.1:15701/mcp -H 'Content-Type: application/json' \
 接管动作不进入 `decision_core` 的工具列表。驱动拒绝带智能体追踪参数、来自非回环地址或带浏览器 Origin 的直接接管请求。画布经本机 Agent Core 转发。回环地址不能验证操作者身份，需要限制平台和 G1 本机访问权限。
 
 - 仅允许新鲜的 FSM 500，拒绝所有 801 子状态。手势、遥操、示教、其他手臂伺服及转腰卡可以保留注册，运行时互斥。手势后先用 `arm release`。默认启用遥操时，手势占用由共享流的 `ownership_held` 报告，覆盖 `_legacy_pending`。没有共享流时才由 `_gesture_owned` 记录手势占用。
-- 两种接线均经 `common.control.ControlSink` 校验。独立动作每次使用新实例，按真实反馈年龄、100 ms 指令有效期逐帧提交，若公共检查要限幅则拒绝整步并暂停，避免偏离预检路径。外部流启动和恢复从最后保持角限幅，超出单步范围的有效指令计入 `sink.counters.clamped`。仅随新帧前进，轨迹结束时可能尚未到位。跟踪误差超限、反馈失效、机型异常或写入失败会拒绝启动或暂停。`pause` 保留控制权，`resume` 重建订阅，`stop` 渐出交权。交权失败时检查机器人并重试 `stop`，不要切换控制源。
+- 两种接线均复用 `common.control.ControlSink`。仅 `arm_servo` 在时效检查和仲裁后保留越界原始目标交给硬限位检查拒绝，避免单步限幅掩盖越界。拒绝帧不推进已下发位置，也不刷新运动看门狗。仲裁已记录的序号不能重用。
+- 独立动作每次使用新实例，按真实反馈年龄、100 ms 指令有效期逐帧提交，若公共检查要限幅则拒绝整步并暂停，避免偏离预检路径。外部流启动和恢复从最后保持角限幅，超出单步范围的有效指令计入 `sink.counters.clamped`。仅随新帧前进，轨迹结束时可能尚未到位。跟踪误差超限、反馈失效、机型异常或写入失败会拒绝启动或暂停。`pause` 保留控制权，`resume` 重建订阅，`stop` 渐出交权。交权失败时检查机器人并重试 `stop`，不要切换控制源。
 - 独立动作完成后销毁该次检查实例，允许动作之间空闲。外部流收到过有效指令后，连续 250 ms 无有效帧进入 `holding`，停止发送新目标，下一条合法指令会自动恢复。连续 5 个超时周期进入 `stood_down`，保留控制权和序号历史，仅接受携带升级后新观测的合法指令恢复，避免空闲时突然交权。用 `info.state` 和容器日志查看保持、升级及恢复。结束使用请显式 `stop`。
 
 ### G1_23 独立动作的重力前馈
@@ -160,7 +161,18 @@ Agent Core 理解指令并选择图形或提供自定义路径点。G1 的 [arm_
 
 ### 离线复测
 
-使用镜像已有的 Pinocchio 4.1.0、NumPy 2.2.6 和 SciPy。在测试环境安装 `python -m pip install -r unitree/g1/tests/requirements.txt` 后，从驱动仓库根目录运行 `python -m pytest -q tests/test_g1_motion_core.py tests/test_g1_arm_ik.py tests/test_g1_arm_servo.py tests/test_control_sink.py`，使用真实 URDF 与求解器、模拟 SDK 和反馈，覆盖两种独立接线、画布参数、双臂同时运动、跨圈速度、不可达拒绝、暂停取消、末帧反馈及 MCP 回执。LED 和 Pico DDS 测试在有依赖的独立进程运行，真实 DDS 还需 ROS 2、CycloneDDS 及消息类型。测试依赖无需打包到驱动镜像。离线结果无法验证真机跟随、智能体选工具或现场避障。
+在具备镜像数值依赖（Pinocchio 4.1.0、NumPy 2.2.6 和 SciPy）的测试环境中，从驱动仓库根目录运行以下命令。仅在测试环境安装额外依赖，驱动镜像无需改动。
+
+```bash
+python -m pip install "pytest>=8" "PyYAML>=6"
+python -m pytest -q tests/test_g1_motion_core.py tests/test_g1_arm_ik.py tests/test_g1_arm_servo.py tests/test_control_sink.py
+
+# 额外回归 LED 和 Pico 反馈时，另起 pytest 进程以隔离模拟 ROS 模块。
+python -m pip install "jsonschema>=4.18" "aiohttp>=3.9"
+python -m pytest -q -rs tests/test_g1_led_cycle.py tests/test_pico_feedback.py tests/test_pico_feedback_dds.py
+```
+
+双臂测试使用真实 URDF 与求解器、模拟 SDK 和反馈，覆盖两种独立接线、画布参数、双臂同时运动、跨圈速度、不可达拒绝、暂停取消、末帧反馈及 MCP 回执。Pico 真实 DDS 测试还需按 [Pico 说明](../../pico/4ultra/README.md) 配置隔离的 ROS 2 环境，缺少 `rclpy` 时会跳过。离线结果无法验证真机跟随、智能体选工具或现场避障。
 
 现场验收需区分空跑与真机，记录版本、机型、现场观察、接管与交权、`action_id` 和最终回执。分别验证 `draw` 和 `follow_path` 的实测跟踪、帧间隔、模型间隙和到位误差。另测手势与遥操互斥、外部流短时和长时中断后恢复、暂停和停止。交权故障用隔离的模拟写入器验证，占用未清除时禁止启动其他控制源。
 

@@ -215,15 +215,6 @@ class JointStream:
     """Shared SDK lifetime for joint cards. Callers serialize lifecycle changes."""
 
     @staticmethod
-    def sink(descriptor, apply, hold, *, abort=None, baseline=None, **options):
-        from common.control import ControlSink
-        sink = ControlSink(descriptor, apply, on_watchdog=hold,
-                           on_abort=abort or hold, **options)
-        if baseline is not None:
-            sink.rebase(baseline)
-        return sink
-
-    @staticmethod
     def takeover(channel, ramp):
         channel.open()
         ramp(0., 1., TAKEOVER_S)

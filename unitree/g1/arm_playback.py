@@ -10,12 +10,16 @@ from time import sleep
 
 import numpy as np
 
-from common.control import ApplyRejected
 from common.snapshot_archive import acp_notify
 from g1_joints import NAMES
 from motion.arm_paths import MARGIN, PARTS, SHAPES, SIZE_CM, SPEED_SCALE, Planner, request
 
 log = logging.getLogger(__name__)
+
+
+class ApplyRejected(RuntimeError):
+    """A G1 arm callback refused the step before confirming a write."""
+
 
 CHECK_TTL_S = .100
 # Agent Core adds 10 s to expected_duration_s. Leave room for arrival,

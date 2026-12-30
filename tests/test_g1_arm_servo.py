@@ -93,6 +93,29 @@ def test_reject_invalid_frame(changes):
     assert card.frames == 0 and card.error
 
 
+@pytest.mark.parametrize("model", ["g1_23", "g1_29"])
+@pytest.mark.parametrize("side", ["lower", "upper"])
+def test_raw_arm_limits_after_arbitration_before_slew(model, side):
+    card, _ = setup_card(model)
+    assert start(card)["state"] == "running"
+    baseline = card.last
+    target = list(baseline)
+    target[-1] = card.desc.lower[-1] - .01 if side == "lower" else card.desc.upper[-1] + .01
+
+    def send(**kwargs):
+        card.receive(command(card, **kwargs), card.generation)
+
+    send(values=target, obs_stamp_ms=0)
+    send(values=target)
+    assert card.desc.joint_names[-1] in card.error
+    send(values=target, source="low", priority=1)
+    send()  # The rejected winning frame consumed seq 1.
+    assert card.sink.counters == {"dropped": 3, "rejected": 1}
+    assert card.frames == 0 and card.last == baseline and not card.paused
+    send(seq=2)
+    assert card.frames == 1 and card.last == baseline
+
+
 def test_live_writer_and_watchdog(monkeypatch):
     card, motors = setup_card(dry_run=False)
     motors[15].q = .2

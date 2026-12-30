@@ -1995,7 +1995,6 @@ The chain, in order:
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
 | 3 | priority arbitration between sources | **DROPPED** |
-| 3a | requested physical bounds before step clamping | **REJECTED** |
 | 4 | `max_delta_per_step` | **CLAMPED** (applied) |
 | 5 | position bounds, `max_velocity` | **REJECTED** |
 | 6 | collision re-validation | *not implemented — see below* |
@@ -2003,25 +2002,6 @@ The chain, in order:
 | 8 | continuity / committed window | *your controller's job — see below* |
 | 9 | `watchdog_ms` with no valid command | hold |
 | 10 | N consecutive watchdog periods | **stand down** (recoverable) |
-
-**Compatibility change for ControlSink users** (including RM75, Bumi, R1
-and Tianyi 2.0). A fresh winning target outside a hard position bound now
-returns `REJECTED` even if clamping could have produced a legal step.
-Check the source target and rejection counter before resuming. Legal large
-steps still use the existing slew limit. Advisory limits are unchanged.
-
-Freshness and priority checks precede raw bounds so expired and outranked
-commands remain dropped. The arbitration rules are unchanged. A winning frame
-records its source and sequence even if a later check rejects it. A corrected
-frame needs a newer sequence. Lower priorities remain blocked until more than
-`watchdog_ms` has elapsed since the holder last won arbitration. Repeated
-winning but invalid frames can therefore retain priority without refreshing
-the motion watchdog, which runs from the last successful write.
-
-Step 3a prevents a slew limit from masking an illegal destination. Step 5
-checks the intermediate output again because a rebased position can start
-outside the limits. An actuator can raise `common.control.ApplyRejected` to
-record a rejection without advancing the applied baseline.
 
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody

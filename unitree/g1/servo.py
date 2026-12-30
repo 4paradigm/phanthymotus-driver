@@ -52,7 +52,7 @@ import math
 import threading
 import time
 
-from common.control import Verdict, parse_descriptor
+from common.control import ControlSink, Verdict, parse_descriptor
 
 from arm_sdk import (  # noqa: F401 —— 重新导出，测试与配置按 servo.X 引用它们
     JointStream,
@@ -294,7 +294,12 @@ class G1ServoPlugin:
         if self._executor is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
 
-        sink = JointStream.sink(self._descriptor, self._apply, self._hold)
+        sink = ControlSink(
+            self._descriptor,
+            self._apply,
+            on_watchdog=self._hold,
+            on_abort=self._hold,
+        )
         # Serialize takeover with stop. Do not expose a sink to ROS callbacks
         # until the SDK has finished blending in at the measured position.
         with self._lock:
@@ -337,7 +342,7 @@ class G1ServoPlugin:
                 return {"state": "idle"}
             self._running = False
             self._paused = False
-            sink, node = self._sink, self._sub_node
+            node = self._sub_node
             self._sink = None
             self._sub_node = None
 
@@ -354,7 +359,6 @@ class G1ServoPlugin:
                 node.destroy_node()
             except Exception:  # noqa: BLE001
                 pass
-        del sink
         return {"state": "stopped"}
 
     def _info(self):

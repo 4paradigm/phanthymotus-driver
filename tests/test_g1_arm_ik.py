@@ -51,7 +51,8 @@ def test_tool_binding_and_one_writer():
     assert set(schema["x-completion"]["actions"]) == {"draw", "follow_path"}
     assert schema["properties"]["action"]["enum"][0] == "get_pose"
     assert schema["properties"]["right"]["enum"][0] == "square"
-    for args in ({"input_topic": ""}, {"input_topics": [""]}, {"input_topics": False},
+    for args in ({"input_topic": None}, {"input_topics": [""]}, {"input_topics": False},
+                 {"input_topic": "", "input_topics": ["/ik"]},
                  {"input_topic": "/ik", "input_topics": [card.joints_topic]},
                  {"input_topics": [card.joints_topic, "/ik"]}):
         assert card.dispatch("start", args)["state"] == "error"
@@ -61,6 +62,15 @@ def test_tool_binding_and_one_writer():
     other, _ = setup_card(model="g1_29")
     assert "draw" not in other.get_tool()["inputSchema"]["x-action-params"]
     assert other.dispatch("start", {})["state"] == "error"
+    assert other.dispatch("start", {"input_topic": ""})["state"] == "error"
+
+
+def test_empty_input_topic_starts_unwired_g1_23_in_dry_run():
+    card, _ = card_at()
+    result = card.dispatch("start", {"input_topic": ""})
+    assert result["state"] == "running" and result["standalone"]
+    assert result["dry_run"] and not result["owns_arms"]
+    card._subscribe.assert_not_called()
 
 
 def test_connected_joints_require_fresh_agreeing_observation():

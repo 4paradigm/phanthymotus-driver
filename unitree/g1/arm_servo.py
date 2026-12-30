@@ -6,12 +6,12 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-from common.control import ApplyRejected, parse_descriptor
+from common.control import ControlSink, Outcome, Verdict, parse_descriptor
 from common.motion.protocol import vector
 from arm_sdk import ArmSdkChannel, JointStream, RAMP_HZ, ramp_weights
 from arm_stream import (GravityCompensation, LOCKED_MOTOR_IDS, LOCKED_NAMES,
                         MOTOR_IDS, load_arm_profile)
-from arm_playback import CHECK_TTL_S, LocalMotion, add_tools
+from arm_playback import ApplyRejected, CHECK_TTL_S, LocalMotion, add_tools
 from g1_joints import NAMES
 
 log = logging.getLogger(__name__)
@@ -106,6 +106,27 @@ def model_descriptor(model, topic):
         "force_torque": None,
     }
     return ids, xml, descriptor
+
+
+def _in_bounds(values, desc):
+    return all(lo <= v <= hi for v, lo, hi in zip(values, desc.lower, desc.upper))
+
+
+class _ArmSink(ControlSink):
+    """G1 joint targets must be legal even before slew limiting."""
+
+    def _clamp_step(self, values):
+        if not _in_bounds(values, self.descriptor):
+            # Preserve the illegal target for ControlSink's hard-limit rejection.
+            return values, []
+        return super()._clamp_step(values)
+
+    def submit(self, message):
+        try:
+            return super().submit(message)
+        except ApplyRejected as exc:
+            # The failed callback left the applied baseline and watchdog intact.
+            return self._count(Outcome(Verdict.REJECTED, str(exc)))
 
 
 class G1ArmServo:
@@ -228,7 +249,7 @@ class G1ArmServo:
         if any(bool(motors[i].mode) != (i in self.ids) for i in range(15, 29)):
             raise RuntimeError("arm motor modes do not match selected model")
         q = tuple(float(motors[i].q) for i in self.ids)
-        if not all(lo <= v <= hi for v, lo, hi in zip(q, self.desc.lower, self.desc.upper)):
+        if not _in_bounds(q, self.desc):
             raise RuntimeError("invalid measured angles")
         if not self.dry:
             fsm = self.get_fsm()
@@ -364,11 +385,13 @@ class G1ArmServo:
         self.topic, self.paused, self.error = topic, False, ""
 
     def new_sink(self, apply, baseline):
-        return JointStream.sink(
-            self.desc, apply, self._hold, abort=self._stand_down, baseline=baseline,
+        sink = _ArmSink(
+            self.desc, apply, on_watchdog=self._hold, on_abort=self._stand_down,
             require_observation=True, require_live_lease=True, max_ttl_ms=WATCHDOG_MS,
             clock=lambda: time.monotonic_ns() // 1_000_000,
             future_tolerance_ms=50, min_stamp_ms=time.time_ns() // 1_000_000)
+        sink.rebase(baseline)
+        return sink
 
     def _detach(self):
         self.generation += 1
@@ -514,7 +537,7 @@ class G1ArmServo:
                     if topics and topic != topics[0]:
                         raise ValueError("conflicting input topics")
                     if (not isinstance(topic, str) or (topic and not topic.startswith("/"))
-                            or (not topic and (topics or "input_topic" in args))
+                            or (topics and not topic)
                             or self.node is None or (not self.motion and topic in ("", self.joints_topic))):
                         raise ValueError("start ROS and connect a single valid input or use standalone G1-23")
                     self.dry = True
