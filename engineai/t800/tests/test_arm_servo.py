@@ -98,9 +98,9 @@ def test_descriptor_and_dry_run_feedback():
     tool = p.get_tool()
     assert tool["topic_in"][0]["format"] == "control/joint"
     assert tool["topic_out"][0]["format"] == "state/joint"
-    assert set(tool["inputSchema"]["x-action-params"]) == {"pause", "resume"}
-    assert "x-completion" not in tool["inputSchema"]
-    assert "error" in p.dispatch("start", {})
+    assert {"pause", "resume", "draw", "follow_path", "get_pose"} <= set(tool["inputSchema"]["x-action-params"])
+    assert tool["inputSchema"]["x-completion"]["actions"] == ["draw", "follow_path"]
+    assert "error" in p.dispatch("start", {"input_topics": ["/a", "/b"]})
     desc = r.start()["control_interface"]
     assert desc["joint_names"] == NAMES and desc["dof"] == 10
     assert [(g["offset"], g["resource"]) for g in desc["groups"]] == [(0, "arm_l"), (5, "arm_r")]
@@ -310,6 +310,17 @@ def test_large_first_jump_and_tracking_error(rig):
     rig.observe([-.2] + [0.]*9)
     rig.step()
     assert rig.out[-1].weight == 0 and not rig.plugin.motion_active()
+
+
+def test_external_target_spans_the_input_period(rig):
+    rig.start()
+    rig.send(values=[.003] * 10)
+    for i in range(1, 4):
+        rig.step()
+        assert rig.out[-1].position == pytest.approx([i * .0009] * 10)
+        assert rig.out[-1].velocity == pytest.approx([.09] * 10)
+    rig.step()
+    assert rig.out[-1].position == pytest.approx([.003] * 10)
 
 
 def test_feedback_does_not_reuse_incomplete_or_stale_samples(rig):

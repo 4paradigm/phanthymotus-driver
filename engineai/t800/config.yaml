@@ -103,6 +103,8 @@ plugins:
       down: {pitch_rad: 0.3, yaw_rad: 0.0}
   arm_servo:
     enabled: true
+    # External control/joint only. Standalone IK starts dry and requires
+    # the canvas enable_motion setting plus manual takeover per session.
     dry_run: true
     expected_hz: 30
     control_rate_hz: 100

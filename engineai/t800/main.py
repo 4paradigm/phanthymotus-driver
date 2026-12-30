@@ -180,6 +180,7 @@ class T800DeviceBundle:
             StatePlugin,
             TtsPlugin,
             VisionPlugin,
+            _t800_acp_notify,
             _t800_acp_preflight,
             _t800_acp_status,
         )
@@ -321,6 +322,7 @@ class T800DeviceBundle:
 
             instance = ArmServoPlugin(
                 config, namespace, ros2, state, motion_interrupt_group,
+                notify=_t800_acp_notify,
                 planner=instances.get("joint_plan"),
                 dance=instances.get("dance"),
                 on_activity=lambda entry: self._report_servo_activity("arm_servo", entry),
@@ -739,19 +741,21 @@ def make_handler():
             with sse_sessions_lock:
                 sse_client = sse_sessions.get(session_id)
 
-            def response(payload: dict) -> None:
+            def response(payload: dict) -> bool:
                 if sse_client is None:
                     self._send_json(200, payload)
-                    return
+                    return True
                 self.send_response(202)
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 if not sse_client._send_sse("message", json.dumps(payload, ensure_ascii=False)):
                     with sse_sessions_lock:
                         sse_sessions.pop(session_id, None)
+                    return False
+                return True
 
             def ok(result):
-                response({"jsonrpc": "2.0", "id": request_id, "result": result})
+                return response({"jsonrpc": "2.0", "id": request_id, "result": result})
 
             def error(code, message):
                 response({"jsonrpc": "2.0", "id": request_id,
@@ -767,11 +771,20 @@ def make_handler():
                     ok({"tools": _bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
-                    result = _bundle.dispatch(name, params.get("arguments") or {})
+                    args = params.get("arguments") or {}
+                    if name == "arm_servo" and args.get("action") in (
+                            "start", "config", "confirm_takeover", "resume", "draw", "follow_path"):
+                        import ipaddress
+                        if self.headers.get("Origin") or not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                            error(-32600, "arm_servo requires loopback")
+                            return
+                    result = _bundle.dispatch(name, args)
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
+                        sent = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
+                        if sent and name == "arm_servo" and result.get("status") == "accepted":
+                            _bundle._streaming_servos[name].response_sent(result["action_id"])
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

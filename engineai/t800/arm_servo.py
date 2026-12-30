@@ -9,6 +9,9 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from arm_actions import add_tools
+from arm_paths import MARGIN
+from arm_playback import LocalMotion
 from common.control import ControlSink, parse_descriptor
 from control import (
     T800_JOINT_GROUPS, T800_JOINT_NAMES, T800_JOINT_POSITION_LIMITS,
@@ -85,7 +88,7 @@ class ArmServoPlugin:
     PREFIX = "arm_servo"
 
     def __init__(self, config, namespace, ros2, state, group, *, planner=None, dance=None,
-                 on_activity=None, clock=time.monotonic, wall=time.time):
+                 on_activity=None, notify=None, clock=time.perf_counter, wall=time.time):
         cfg = config["plugins"][self.PREFIX]
         self._raw = build_descriptor(cfg)
         self._raw["urdf_topic"] = f"/{namespace}/arm_servo/urdf"
@@ -104,6 +107,10 @@ class ArmServoPlugin:
         self._dry = cfg.get("dry_run", True)
         if type(self._dry) is not bool:
             raise ValueError("arm_servo.dry_run must be boolean")
+        self._stream_dry = self._dry
+        self._local = self._enabled = False
+        self._motion = LocalMotion(self, notify)
+        self._joints_topic = f"/{namespace}/state/joints"
         self._temperature = config["control"].get("motor_warning_temperature_c", 70.0)
         if not _number(self._temperature) or self._temperature <= 0:
             raise ValueError("invalid motor warning temperature")
@@ -127,9 +134,9 @@ class ArmServoPlugin:
         self._last_input = {}
 
     def get_tool(self):
-        return {
+        tool = {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "T800 双臂连续关节位置控制，J13–J22，默认空跑。暂停交还控制权。",
+            "description": "T800 双臂 IK 画图或外部关节流，J13–J22，默认空跑。暂停交还控制权。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -150,6 +157,8 @@ class ArmServoPlugin:
             "topic_out": [{"format": "state/joint", "topic": self._state_topic,
                            "desc": "J13–J22 实测关节角，与指令同序"}],
         }
+        add_tools(tool)
+        return tool
 
     def start(self):
         # IK can negotiate via info before the canvas starts the motion session.
@@ -181,7 +190,9 @@ class ArmServoPlugin:
             self._core = core
 
     def needs_exclusive_output(self, action, args):
-        return action in ("start", "resume") and not self._dry and args.get("confirm") is True
+        if action == "confirm_takeover":
+            return self._manual(args)
+        return action in ("start", "resume") and not self._stream_dry and args.get("confirm") is True
 
     def motion_active(self):
         return self._reserved.is_set()
@@ -214,71 +225,163 @@ class ArmServoPlugin:
                     (pending is not None and plan.get("request_id", -1) < pending)):
                 raise ValueError("joint_plan busy")
 
+    @staticmethod
+    def _manual(args):
+        return not {"_trace_id", "concurrent", "enable_motion"}.intersection(args)
+
+    def _configure(self, args):
+        enabled = args.get("enable_motion")
+        if type(enabled) is not bool or "_trace_id" in args:
+            raise ValueError("set enable_motion to a boolean in the canvas gear")
+        if enabled and not self._enabled and self._session:
+            raise ValueError("save Yes before starting intelligent control")
+        if not enabled and self._local and self._enabled:
+            if not self._pause("motion disabled"):
+                raise ValueError(self._reason)
+        self._enabled = enabled
+
+    def _takeover(self, args):
+        if not self._manual(args) or not self._enabled:
+            raise ValueError("enable motion before start, then confirm manually on the arm_servo card")
+        if (not self._local or self._phase != "running" or not self._dry
+                or self._owned or self._motion.job):
+            raise ValueError("takeover requires an idle standalone dry session")
+        busy = self._group.blocking_outputs(exclude=(self.PREFIX, "speaker"))
+        if busy:
+            raise ValueError(f"motion busy: {busy}")
+        self._health()
+        self._read()
+        gap = self._motion.planner.checker.clearance(self._actual, self._body)
+        if not math.isfinite(gap) or gap < MARGIN:
+            raise ValueError("self_collision at takeover")
+        self._open_robot()
+        self._position = self._actual
+        self._weight = 0.
+        self._last_tick = self._clock()
+        self._dry = False
+        self._reserved.set()
+
+    def _new_sink(self):
+        return ControlSink(
+            self._descriptor, self._stage,
+            clock=lambda: self._clock() * 1000,
+            wall_clock=lambda: self._wall() * 1000,
+            min_stamp_ms=int(self._wall() * 1000),
+            require_live_lease=True, require_observation=True,
+            max_ttl_ms=500, future_tolerance_ms=50,
+        )
+
+    @staticmethod
+    def _input(args):
+        topics = args.get("input_topics", [])
+        if isinstance(topics, dict):
+            topics = list(topics.values())
+        if not isinstance(topics, (list, tuple)) or len(topics) > 1:
+            raise ValueError("connect at most one input")
+        topic = args.get("input_topic", topics[0] if topics else "")
+        if (not isinstance(topic, str) or (topics and (not topic or topic != topics[0]))
+                or (topic and not topic.startswith("/"))):
+            raise ValueError("invalid or conflicting input topics")
+        return topic
+
     def dispatch(self, action, args):
         if action == "stop":
             return self.stop()
+        if action in ("draw", "follow_path"):
+            return self._motion.submit(action, args)
         with self.admission_lock:
-            if action == "info":
-                return self._info()
-            if action == "pause":
-                return self.halt()
-            if action not in ("start", "resume"):
-                return {"error": f"unknown arm_servo action: {action}"}
-            if not self._dry and args.get("confirm") is not True:
-                return {"error": "live arm_servo requires confirm=true"}
-            if action == "start":
-                if self._session is not None:
-                    return {"error": "already started"}
-                topics = args.get("input_topics") or []
-                topic = args.get("input_topic") or (
-                    topics[0] if isinstance(topics, list) and len(topics) == 1 else "")
-                if not isinstance(topic, str) or not topic.strip():
-                    return {"error": "connect one control/joint input"}
-            elif self._phase != "paused":
-                return {"error": "resume requires a paused session"}
-            if self._owned:
-                return {"error": "override release pending"}
             try:
-                if not self._dry:
-                    busy = self._group.blocking_outputs(exclude=(self.PREFIX, "speaker"))
-                    if busy:
-                        return {"error": "motion busy", "blocking_outputs": busy}
-                    self._health()
-                    self._read()
-                if action == "start":
-                    self._topic = topic.strip()
-                    self._session = threading.Event()
-                    self._open_ros(self._session)
-                    self._last_feedback = None
-                    self._start_loop(self._session)
-                self._sink = ControlSink(
-                    self._descriptor, self._stage,
-                    clock=lambda: self._clock() * 1000,
-                    wall_clock=lambda: self._wall() * 1000,
-                    min_stamp_ms=int(self._wall() * 1000),
-                    require_live_lease=True, require_observation=True,
-                    max_ttl_ms=500, future_tolerance_ms=50,
-                )
-                self._goal = self._position = None
-                self._last_input = {}
-                self._weight = 0.0
-                self._last_tick = self._clock()
-                self._phase, self._reason = "running", ""
-                if not self._dry:
-                    self._reserved.set()
-                return self._info()
+                if action == "info":
+                    return self._info()
+                if action == "get_pose":
+                    return self._motion.get_pose()
+                # Ignore an old ACP interrupt between drawings, but never
+                # during takeover, release or a pending/active job.
+                if (action == "interrupt" and self._local and not self._motion.job
+                        and self._phase == "running" and (self._dry or self._weight == 1)):
+                    return self._status()
+                if action in ("pause", "interrupt"):
+                    return self.halt()
+                if action == "config":
+                    self._configure(args)
+                elif action == "confirm_takeover":
+                    self._takeover(args)
+                elif action in ("start", "resume"):
+                    return self._activate(action, args)
+                else:
+                    raise ValueError(f"unknown arm_servo action: {action}")
+                return self._status()
             except Exception as exc:
-                if action == "start":
-                    self._close()
-                return {"error": str(exc)}
+                return {"ok": False, "error": str(exc)}
+
+    def _activate(self, action, args):
+        if action == "start":
+            if self._session is not None:
+                return {"error": "already started"}
+            if "enable_motion" in args:
+                if type(args["enable_motion"]) is not bool:
+                    raise ValueError("enable_motion must be boolean")
+                self._enabled = self._enabled and args["enable_motion"]
+            topic = self._input(args)
+            local = topic in ("", self._joints_topic)
+        elif self._phase == "paused":
+            topic, local = self._topic, self._local
+        else:
+            return {"error": "resume requires a paused session"}
+        if self._owned:
+            return {"error": "override release pending"}
+        # A previously enabled external stream must never make standalone
+        # drawing live on startup or resume.
+        dry = local or self._stream_dry
+        if not dry:
+            if args.get("confirm") is not True:
+                return {"error": "live arm_servo requires confirm=true"}
+            busy = self._group.blocking_outputs(exclude=(self.PREFIX, "speaker"))
+            if busy:
+                return {"error": "motion busy", "blocking_outputs": busy}
+            self._health()
+            self._read()
+        self._topic, self._local, self._dry = topic, local, dry
+        try:
+            if action == "start":
+                self._session = threading.Event()
+                self._open_ros(self._session)
+                self._last_feedback = None
+                self._start_loop(self._session)
+            self._sink = None if local else self._new_sink()
+            self._goal = self._position = None
+            self._last_input = {}
+            self._weight = 0.0
+            self._last_tick = self._clock()
+            self._phase, self._reason = "running", ""
+            if not dry:
+                self._reserved.set()
+            return self._info()
+        except Exception:
+            if action == "start":
+                self._close()
+            raise
+
+    def response_sent(self, ident):
+        with self.admission_lock:
+            event = self._motion.pending.pop(ident, None)
+            if event:
+                event.set()
+
+    def _status(self):
+        job = self._motion.job
+        return dict(state=self._phase, reason=self._reason, standalone=self._local,
+                    enable_motion=self._enabled, dry_run=self._dry, owns_arms=self._owned,
+                    weight=self._weight, active_action_id=job.ident if job else None,
+                    sent_frames=job.sent if job else None, last_result=self._motion.last_result)
 
     def _info(self):
         return {
-            "state": self._phase, "reason": self._reason, "input": self._topic,
+            **self._status(), "input": self._topic,
             "urdf_published": self._urdf_pub is not None,
-            "dry_run": self._dry, "control_interface": copy.deepcopy(self._raw),
+            "control_interface": copy.deepcopy(self._raw),
             "control_rate_hz": self._hz, "thread_alive": bool(self._thread and self._thread.is_alive()),
-            "reserved": self.motion_active(), "weight": self._weight,
+            "reserved": self.motion_active(),
             "actual": self._actual, "stamp_ms": self._stamp, "target": self._goal,
             "feedback_age_ms": None if self._stamp is None else self._wall() * 1000 - self._stamp,
             "preview": self._position if self._dry else None,
@@ -293,7 +396,8 @@ class ArmServoPlugin:
             except Exception as exc:
                 print(f"[arm_servo] motion event failed: {exc}", flush=True)
 
-    def _pause(self, reason):
+    def _pause(self, reason, *, fault=False):
+        self._motion.finish("error" if fault else "cancelled", reason)
         self._goal = self._sink = None
         self._reason = reason
         if self._owned:
@@ -305,6 +409,8 @@ class ArmServoPlugin:
                 self._reason = f"release failed: {exc}"
                 return False
         self._reserved.clear()
+        if self._local:
+            self._dry = True
         self._weight = 0.0
         if self._session is not None and self._phase != "paused":
             self._phase = "paused"
@@ -326,6 +432,8 @@ class ArmServoPlugin:
             self._session.set()
             self._session = None
         self._phase = "stopped"
+        self._local = self._enabled = False
+        self._dry = self._stream_dry
         self._topic = ""
         if self._sub is not None:
             self._core.destroy_subscription(self._sub)
@@ -341,20 +449,32 @@ class ArmServoPlugin:
             thread.join()
         return {"state": "stopped"}
 
-    def _open_ros(self, session):
+    def _open_robot(self):
         from rclpy.node import Node
+        from interface_protocol.msg import JointOverrideCommand
+
+        if self._robot is None:
+            robot = Node("t800_arm_servo_pub", context=self._ros.ctx_robot)
+            try:
+                self._pub = robot.create_publisher(JointOverrideCommand, self._override_topic, 10)
+                self._ros.executor_robot.add_node(robot)
+            except Exception:
+                robot.destroy_node()
+                raise
+            self._robot = robot
+
+    def _open_ros(self, session):
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
 
         self.start()
+        if self._local:
+            # The optional /<namespace>/state/joints wire is published from
+            # this very StatePlugin. Read its original timestamped snapshot.
+            return
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        if not self._dry and self._robot is None:
-            from interface_protocol.msg import JointOverrideCommand
-
-            robot = Node("t800_arm_servo_pub", context=self._ros.ctx_robot)
-            self._pub = robot.create_publisher(JointOverrideCommand, self._override_topic, 10)
-            self._ros.executor_robot.add_node(robot)
-            self._robot = robot
+        if not self._dry:
+            self._open_robot()
         self._sub = self._core.create_subscription(
             String, self._topic, lambda msg: self._receive(session, msg), qos)
 
@@ -365,20 +485,31 @@ class ArmServoPlugin:
                 with self.admission_lock:
                     if session is not self._session:
                         return
-                    try:
-                        self._tick()
-                    except Exception as exc:
-                        self._counts["execution_errors"] += 1
-                        self._pause(str(exc))
-                session.wait(max(0, 1 / self._hz - (self._clock() - start)))
+                    self._control_step()
+                delay = 1 / self._hz - (self._clock() - start)
+                # Event.wait rounds up to a coarse OS tick on Windows. Keep
+                # short servo periods accurate without spinning or catching up.
+                if 0 < delay <= .02:
+                    time.sleep(delay)
+                elif delay > 0:
+                    session.wait(delay)
 
         self._thread = threading.Thread(target=run, name="t800-arm-servo", daemon=True)
         self._thread.start()
+
+    def _control_step(self):
+        try:
+            self._tick()
+        except Exception as exc:
+            self._counts["execution_errors"] += 1
+            self._pause(str(exc), fault=True)
 
     def _read(self):
         self._actual = self._stamp = None
         snapshot = self._state.dispatch("joints", {})
         self._actual, self._stamp = read_arms(snapshot, self._feedback_ms)
+        if self._local:
+            self._body = {j["idx"]: j["q"] for j in snapshot["joints"]}
 
     def _feedback(self):
         from std_msgs.msg import String
@@ -399,7 +530,7 @@ class ArmServoPlugin:
 
     def _receive(self, session, message):
         sink = self._sink
-        if sink is None or session is not self._session:
+        if self._local or sink is None or session is not self._session:
             return
         try:
             frame = json.loads(message.data)
@@ -426,6 +557,7 @@ class ArmServoPlugin:
             self._last_input = {"verdict": result.verdict.value, "reason": result.reason}
             if result.applied:
                 self._expires = result.expires_at_ms / 1000
+                self._remaining = 1 / self._raw["rate"]["expected_hz"]
                 self._phase = "running"
                 self._reason = ""
             elif sink.aborted:
@@ -437,7 +569,8 @@ class ArmServoPlugin:
         if self._goal is not None and now >= self._expires:
             self._goal = None
             self._phase = "holding"
-            self._position = self._actual
+            if self._position is None or self._dry:
+                self._position = self._actual
             self._release_at = self._expires + self._hold_ms / 1000
             self._counts["expired"] += 1
             self._event("watchdog_hold", "command or observation expired")
@@ -450,10 +583,12 @@ class ArmServoPlugin:
         if self._phase == "releasing":
             self._pause("release retry")
             return
+        cycle_start = self._clock()
         try:
             self._read()
         except ValueError:
-            if self._phase == "paused" or (self._dry and self._goal is None):
+            if self._phase == "paused" or (self._dry and self._goal is None and not self._motion.job):
+                self._last_tick = self._clock()
                 return
             raise
         self._feedback()
@@ -463,6 +598,13 @@ class ArmServoPlugin:
             self._health()
         now = self._clock()
         dt = max(0.0, min(now - self._last_tick, 1 / self._hz))
+        if self._local:
+            if (not self._dry or self._motion.job) and now - self._last_tick >= .1:
+                raise ValueError("arm control loop stalled")
+            self._last_tick = now
+            if dt > 0:
+                self._motion.tick(cycle_start, dt)
+            return
         self._last_tick = now
         self._sink.tick()
         if self._sink.aborted:
@@ -474,6 +616,12 @@ class ArmServoPlugin:
             return
         if self._phase == "holding":
             if self._owned:
+                if max(abs(q - a) for q, a in zip(self._position, self._actual)) > self._lead:
+                    self._pause("tracking error")
+                    return
+                self._position = [
+                    q + max(-v * dt, min(v * dt, a - q))
+                    for q, a, v in zip(self._position, self._actual, self._descriptor.max_velocity)]
                 self._publish(self._position, ZERO, self._weight)
             return
         if self._goal is None or dt <= 0:
@@ -482,10 +630,14 @@ class ArmServoPlugin:
             self._position = self._actual
         previous = self._position
         target = []
+        # Spread a 30 Hz target over the 100 Hz writes, sharing one phase
+        # across all joints instead of sprinting to each sample then resting.
+        fraction = dt / max(dt, self._remaining)
+        self._remaining -= dt
         for q, desired, measured, speed in zip(
                 previous, self._goal, self._actual, self._descriptor.max_velocity):
             step = speed * dt
-            value = q + max(-step, min(step, desired - q))
+            value = q + max(-step, min(step, (desired - q) * fraction))
             if abs(value - measured) > self._lead and not self._dry:
                 self._pause("tracking error")
                 return

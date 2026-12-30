@@ -41,7 +41,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
 | `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
-| `arm_servo` | actuator | 接收双臂 10 维绝对关节角流，返回同序实测值，默认空跑 |
+| `arm_servo` | actuator | 独立 IK 画图、双臂路径或外部 10 维关节流，默认空跑 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
 | `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi` 头部端口（`head_cmd`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`；明确的运动指令会先暂停它） |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
@@ -107,7 +107,59 @@ Gesture/Head 的 planner cancel 无论发布
 可再次调用 `stop_gesture` 重试。interrupt/stop 路径不会因
 `reset_after=true` 启动一个未纳入 ACP 的新复位动作。
 
-### 双臂连续关节位置控制 arm_servo
+### 双臂 IK 与 arm_servo
+
+#### 用自然语言画图
+
+画布上连接 `remote_message → decision_core`，将决策卡的绿色执行工具线接到 **`arm_servo`**。
+独立模式可以不接数据线，也可接同一台 T800 的 `joints` 到 `sensor/skeleton`。
+两种接法都直接读取本驱动 StatePlugin 的原始关节快照，保留实测时间戳。
+不要同时接外部 `control/joint`。旧画布若缺少动作或端口，刷新驱动信息后重新添加卡片。
+
+开启智能控制后先用 `get_pose` 核对 `standalone=true`、`dry_run=true` 和两侧腕端坐标。
+自然语言由智能体理解，驱动接收一次完整的 `draw` 或 `follow_path` 调用。
+左右以机器人自身为准，控制点为 `LINK_WRIST_END_L/R`，不含手指、笔尖或其他工具偏移。
+
+| 发送给智能体的示例 | 对应动作参数 |
+|---|---|
+| 左手画直径 12 厘米的圆，右手画边长 8 厘米的正方形，1.25 倍速同步画两圈，只预览 | `{"action":"draw","left":"circle","right":"square","left_size_cm":12,"right_size_cm":8,"speed_scale":1.25,"laps":2,"preview":true}` |
+| 左手不动，右手画 10 厘米的菱形，半速一圈 | `{"action":"draw","left":"hold","right":"custom","right_outline":[[0,0.5],[0.5,1],[1,0.5],[0.5,0]],"size_cm":10,"speed_scale":0.5,"laps":1}` |
+| 从当前位置开始，左腕向上 2 厘米，右腕向前 1 厘米，然后同时回到原点 | `{"action":"follow_path","points_cm":[[0,0,0,0,0,0],[0,0,2,1,0,0],[0,0,0,0,0,0]]}` |
+
+| 参数 | 约定 |
+|---|---|
+| `left`、`right` | 可选 `circle`、`square`、`triangle`、`heart`、`figure8`、`custom` 或 `hold`。默认左圆右方。单臂画图时另一侧传 `hold`，该臂维持当前关节目标，仍占用双臂 |
+| `size_cm` | 2–30 厘米，默认 8。圆为直径，方为边长，其他轮廓按外框长边。用 `left_size_cm`、`right_size_cm` 单独覆盖 |
+| `left_outline`、`right_outline` | 对应侧选 `custom` 时传 3–16 个有序顶点。每点为 0–1 的 [向内, 向上]，等比缩放后自动闭合 |
+| `points_cm`、`origin` | `follow_path` 用 2–25 行 [左x, 左y, 左z, 右x, 右y, 右z]，首行全零。相对各自起点，+x 前、+y 左、+z 上，每腕半径不超过 15 厘米。默认 `current`，选 `ready` 会先抬起两臂 |
+| `speed_scale`、`laps` | 两臂共用 0.5–2 倍速和 1–5 圈。默认 1 倍，画图默认 3 圈，路径默认 1 圈。仅末行回零的路径可以重复 |
+| `preview` | 默认 false。true 仅做规划与检查，不启动此次回放，不改变已有接管状态 |
+
+画图从当前姿态平滑过渡到身前的竖直绘图平面，准备段不随倍速提速。圆、爱心和八字在圈间连续。
+方形与自定义多边形沿直线逐边插值，顶点处速度和加速度降到零后换向，保留直角或原轮廓。
+两臂按同一时钟逐帧求解位置 IK。任一侧不可达、关节越界、模型间隙不足或含准备动作超过 100 秒时，
+整组拒绝。超出关节速度、加速度或加加速度预算时统一延长周期，检查返回的
+`speed_limited`、`planned_speed_scale`、`lap_duration_s` 和 `duration_s`。
+
+#### 独立模式的接管与结束
+
+1. 默认空跑。预览返回 `status=preview`，空跑执行同样经过控制循环，但不会写入设备或伪造实测值。
+   独立模式的真机使能由画布齿轮管理，外部流的 YAML 设置只影响外部模式。
+2. 实机前核对机型、附件、急停、净空、负载和现场条件。保持 `lower_body_balance`，确认电源、电机和实测反馈正常。
+   在智能控制停止时将卡片齿轮的「真机运动使能」设为 Yes 并保存。启动后仅允许预览，等待人工确认。
+3. 操作者在卡片 ACTION 选择 **Confirm Takeover of Both Arms (Real Robot)** 并执行。
+   此操作开始渐入接管两臂。用 `get_pose` 确认 `owns_arms=true`、`weight=1`、`dry_run=false` 后发新指令。
+   启动、配置、接管、恢复和绘图只接受同机 Agent Core 调用，无需让智能体代为确认。
+4. `accepted` 表示已受理。按 `action_id` 查看 ACP 终态或 `get_pose.last_result`。
+   实机模式要求末帧下发后的新反馈在 750 ms 内达到最大关节误差 0.03 rad 以内。
+   空跑完成只说明模拟执行结束。动作间保持最后目标，结束使用时显式 `pause` 或 `stop` 交权。
+   中断、故障或其他运动抢占会取消当前任务。恢复后需重新手动接管并发送新动作。
+   释放失败会阻止其他输出接管，应检查设备并重试 `stop`。
+
+本地规划复用随包 URDF 和 NumPy。回放默认 100 Hz，每帧由 ControlSink 检查，迟到不跳点。
+规划预检整条路径，真机循环再用最新全身状态检查实测和目标姿态。自碰撞间隙阈值 10 毫米为模型参数。
+身体使用 URDF 碰撞体，手臂盒体用分片外接球近似，脚部网格用估算包络。
+检查不覆盖环境、附加工具或接触力。几何精度、增益、跟踪和交权行为仍需实机验证。
 
 #### 接入 ActuCore 通用 IK
 
@@ -128,7 +180,7 @@ IK 使用全身实测关节流按名称对齐。下文的十维 `state/joint` �
 默认空跑时 `preview` 不会写回实测值。若一段动作结束后断流进入 `paused`，
 下一段动作前先 `resume`，再下发新的 IK 目标。
 
-#### 指令与反馈
+#### 外部关节流的指令与反馈
 
 1. 连接一路 `control/joint` 到卡片。画布通过 `input_topic` 或单元素 `input_topics`
    指定话题。将 `/{namespace}/arm_servo/state` 的 `state/joint` 端口接到上游本体观测。
@@ -154,7 +206,8 @@ IK 使用全身实测关节流按名称对齐。下文的十维 `state/joint` �
    `actual` 为实测值。发布成功不能证明已到位。
 
 本地回归可从 Driver 根目录运行
-`python -m pytest engineai/t800/tests/test_arm_servo.py -q`。测试使用模拟 ROS 和反馈，不连接设备。
+`python -m pytest engineai/t800/tests -k arm -q`。测试用独立正运动学检查直边、顶点、圈数、
+尺寸与左右臂同步，并用模拟 ROS 和反馈验证接管、回执、跟踪及中断，不连接设备。
 
 如需复现 [phanthymotus#544](https://github.com/4paradigm/phanthymotus/pull/544)
 联调，将该仓库根目录（测试提交 `9f5de534`）加入 `PYTHONPATH`，运行
