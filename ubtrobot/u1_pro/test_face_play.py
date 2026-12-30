@@ -711,10 +711,20 @@ class U1FaceArbiterTests(unittest.TestCase):
             "auto_enabled": True,
             "on_speaking": "smile",
             "on_thinking": "thinking",
+            "on_idle": "off",
         })
         self.assertTrue(applied["auto_enabled"])
         self.assertEqual(applied["effects"]["on_speaking"], "off")
         self.assertEqual(applied["effects"]["on_thinking"], "thinking")
+        self.assertEqual(applied["effects"]["on_idle"], "off")
+
+        # Once the deferred catalog refresh arrives, `set_available` restores the
+        # raw user-requested `on_speaking: "smile"` while keeping explicit `on_idle: "off"`.
+        refreshed = arbiter.set_available(CATALOG)
+        self.assertTrue(refreshed["auto_enabled"])
+        self.assertEqual(refreshed["effects"]["on_speaking"], "smile")
+        self.assertEqual(refreshed["effects"]["on_thinking"], "thinking")
+        self.assertEqual(refreshed["effects"]["on_idle"], "off")
 
     def test_cancel_auto_rpc_busy_preserves_showing_state_and_skips(self):
         self.arbiter.configure({"on_idle": "off"})

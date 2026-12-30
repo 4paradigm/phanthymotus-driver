@@ -606,6 +606,7 @@ class U1FaceArbiter:
         self._lock = threading.Lock()
         self._settings = parse_face_play_config(config, self.available, strict=False)
         self._user_configured = False
+        self._requested_effects: dict[str, Any] = {}
         self._config_version = 0
         self._instances: set[str] = set()
         self.canvas_active = False
@@ -668,10 +669,17 @@ class U1FaceArbiter:
                     initial_config, self.available, strict=False
                 )
             else:
+                # Re-resolve untouched hooks from the fresh catalog defaults and
+                # re-apply raw user-requested effect names so a Canvas config
+                # restored before catalog refresh recovers automatically.
+                base_effects = parse_face_play_config(
+                    initial_config, self.available, strict=False
+                )["effects"]
+                merged_base = {**self._settings, "effects": base_effects}
                 self._settings = parse_face_play_config(
-                    {"effects": dict(self._settings["effects"])},
+                    {"effects": dict(self._requested_effects)},
                     self.available,
-                    base=self._settings,
+                    base=merged_base,
                     strict=False,
                 )
             self._config_version += 1
@@ -686,6 +694,14 @@ class U1FaceArbiter:
             self._settings = parse_face_play_config(
                 updates, self.available, base=self._settings, strict=False
             )
+            nested_effects = updates.get("effects")
+            if isinstance(nested_effects, dict):
+                for hook, expr in nested_effects.items():
+                    if hook in HOOKS:
+                        self._requested_effects[hook] = expr
+            for hook in HOOKS:
+                if hook in updates:
+                    self._requested_effects[hook] = updates[hook]
             self._user_configured = True
             self._config_version += 1
             if not self._settings["auto_enabled"]:
