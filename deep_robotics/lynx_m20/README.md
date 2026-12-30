@@ -70,6 +70,10 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 验证状态
 
+音频默认关闭。合并前须由部署负责人核对当前提交与 ARM64 镜像摘要并签收[当前镜像验收](acceptance/hikvision-audio.md)。当前提交的实测数据以 PR 里与该提交对应的官方 ARM64 镜像、现场回执和恢复读数为准。[扬声器 #929](https://github.com/4paradigm/phanthymotus-driver/pull/929) 核对写入帧数、现场听感、末次 HTTP 应答、停止后缓冲和音量回读。临时硬件音量上限 70 为保守估值，不能据此推断设备最大值。
+
+**此前版本的验收记录（2026-12-30）**  扬声器 `49ff6a4` 播放队列最长等待 97 ms，限值 800 ms。独立的 DDS 队列限值为 200 ms，需另查 `bridge_queue_dropped`。更换镜像须按[现场验收清单](acceptance/hikvision-audio.md)重新核验。
+
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 
 已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。另用官方 [SDK 编码公式](https://github.com/DeepRoboticsLab/sdk_deploy/blob/aebe93a7db39ecfec01af40ba269b8456b733d94/src/M20_sdk_deploy/interface/robot/simulation/mujoco_simulation_ros2.py) 和 [URDF](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf) 离线核对了关节顺序、轴方向和零点偏移。
@@ -114,6 +118,47 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## M20 Pro 海康音频
+
+仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。通道状态读取与写入不是原子操作，同时启动两个容器会绕过空闲判断。
+
+1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建 root 所有的空目录。正式启用前由部署方预置目录与文件并核实服务账户读取权限。不要把凭据写入镜像、YAML 或日志。
+2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。必须在启用前确认只读挂载非空且账号可读。若报告 `missing or unreadable HIKMICRO credential mount`，核对预置目录、文件名和权限。若报告 `invalid credential file`，检查文件类型、JSON 结构和 8 KiB 上限。排障时不要输出文件内容。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
+3. 仅支持同机 Core，使用 host 网络和回环地址。
+4. 确认解析为 Pro。音频变量与 `M20_MODEL_VARIANT` 一样由 Compose 项目环境传入。正式项目使用 `/opt/phanthy-motus/.env`。独立 PR 项目需要在启动进程中显式传入已批准的值，不能只依赖服务的 `env_file`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。当前固件的证书只有 CN，因此仅对指定设备名允许 CN 回退。固件提供带匹配 SAN 的证书后应移除此兼容处理并重新验证。
+5. 通过 `M20_SPEAKER_ENABLED=true` 控制注册。仅在获批的受控验收窗口或当前镜像通过验收且取得通道独占授权后，才可设 `M20_AUDIO_EXCLUSIVE=true`。
+6. 可通过 `M20_AUDIO_SPEAKER_VOLUME` 指定临时硬件音量，填 0 至 70 的十进制整数。未设置或仅含空白时沿用 `speaker_volume`（镜像默认 50）。显式 0 设置为音量 0，其他格式错误或越界时拒绝开流。出现 `missing original speaker volume` 时，核实设备通道 1 的 `speakerVolume` 原值可读，禁止猜测恢复值。
+7. 重部署后核对 MCP 工具清单和原有 Pro 卡片。已注册的卡通过 `info` 返回后端或桥接初始化错误。若显式启用后仍缺卡，检查 Driver 注册日志中的 `Skipping optional audio` 及镜像版本，保持停用并回滚。
+
+注册和独占开关只接受去掉首尾空白、不区分大小写的 true。空串或拼写错误视为关闭，未设置才沿用 `config.yaml`。设备地址、TLS 名称、基线摘要的环境变量仅含空白或为空时，沿用配置文件中的值。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
+
+- `speaker.enabled: true` 开启注册。画布未连线时，省略 input_topic 的 start 只返回当前状态，不打开通道或中断已有播放。显式传入空值或无效主题时报错。播放需提供绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。每个输入包须是非空的完整 16 位采样，最多 6400 字节。连续包按 640 字节组帧，两种标签都识别 TTS 的 AUDIO_EOF_MAGIC。句尾只补齐最后一帧，标记本身不入队，订阅继续。未满帧按首个采样入队时间计时，没有结束标记时等待后续采样，超时、断流、停止或换源均丢弃余量。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。成功返回 `state=ready`、软件增益 `volume` 和当前播放状态 `playback_state`，不改写硬件音量。启动或停止尚未完成时拒绝音量读写，待状态稳定后重试。桥接输入丢弃在本机跨进程队列等待超过 200 毫秒的块。该计时从桥接进程接收时开始，不含上游延迟。订阅变更期间需等子进程确认，若此时上游已开始播报，等待过久可能丢失开头。先确认新订阅就绪再发送。播放队列最多 40 帧（800 毫秒），发送计数不能证明实际发声。订阅明确被拒时可在排障后再次 start。若回执超时、序号不匹配或退订未确认，stop 和 info 会持续返回 error 及 restart_required。确认设备恢复后经批准重启 Driver，重复 stop 不能解除该错误。
+
+[Core 认证中间件](https://github.com/4paradigm/phanthymotus/blob/a1ca849/agent-core/src/auth.py#L107-L126)在启用认证时只允许来自同机的 Driver 向 `/api/acp/complete` 提交回执。`acp_notify` 能校验证书并向具名地址发送请求，远端证书不能替代同机授权。为避免开流后才发现请求被拒，音频仅支持同机部署。`AGENT_CORE_URL` 默认 `https://localhost:15678`，仅支持 localhost、127.0.0.1 或 [::1] 的 HTTP(S) 根地址。非回环地址即使配置了 CA 也拒绝开流。若为 HTTPS 显式提供 `AGENT_CORE_CA_CERT`，启动前检查 CA 能否加载。停止与恢复不依赖回调可达。
+
+耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。停止尚未完成时再次 stop 只返回当前 stopping 状态，不会再次清理或发出第二个 action_id。`info.last_completion` 记录最近一次异步结果及送达状态。麦克风（#928）和扬声器（#929）的 `x-resource` 都声明 `two_way_audio`，对应海康通道 1 的异步启停。扬声器同时声明 `mouth`。Core 登记带 action_id 的异步启停及其资源，后续冲突的执行器会等待。传感器自身不等待该屏障。设备会话的互斥与释放由 Driver 内的 AudioSession 管理。若终态丢失，同通道或未声明资源的执行器可能等待超时，多个等待预算可累加。底盘 `base` 和导航 `base/map` 与音频不冲突。
+
+扬声器切换话题按旧流退出 19 秒、6 次控制交换各 4 秒、失败清理 19 秒、两次订阅变更各 3 秒、等待响应写出 5 秒、回调与退避 10.5 秒估算，约 84 秒。Core 等待预算为 120 秒。这些预算不保证网络操作耗时上限，需结合现场数据调整。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
+
+未经授权保持关闭。开流前检查型号、通道 disabled 和 G.711 μ-law。disabled 不能证明独占，须先确认无人使用。缺省仅允许 LineIn/LineOut。其他配置须由管理员在确认无遗留会话后预先核准，显式传入 `M20_AUDIO_BASELINE_SHA256`。用核准的通道 1 XML 直接子元素的本地名和去掉首尾空白的文本（空文本取空串）组成字典 `fields`，取 `hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()`。非空摘要必须与全部字段匹配，格式错误拒绝开流。不要从启动时的现场值自动生成。
+
+保留原输入，只将输出切换为 Speaker 并写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道并回读核对。只在尝试过临时配置写入时才写回原始 XML。目标与原配置一致时，全程不写通道配置。恢复未确认时禁止重开，排障后再次 stop 重试。
+
+M20 在本镜像的 `requirements.txt` 单独锁定 Requests 和 urllib3，用于设备私有证书校验、Digest 认证及流式 PUT 格式（`Content-Length: 0`，无 `Transfer-Encoding` 分块标记）。升级前先运行 `tests/test_lynx_m20_audio_http.py::AudioTests::test_stream_stop_and_restart` 核对请求头和传输字节，再复测设备兼容性。
+
+**停止与恢复**  升级前先 stop，确认 `session_open=false` 且 `cleanup_failures` 为空。镜像通过 exec 将停止信号交给 Driver，先执行底盘停止回调，再释放音频，最后关闭共享节点。整机停止会通知所有音频线程，不经过 MCP 的 1.5 秒异步判断。单卡 stop 只停止本方向。流中断最多重试两次，间隔为 0.5 和 1 秒。
+
+M20 Driver 的容器停止宽限期为 45 秒，覆盖底盘停止、音频清理和 DDS 桥接退出。按下述模拟中约 26 秒的退出时间计算，仍有约 19 秒余量。每次请求按可能有一次 Digest 重发估算，套接字超时不能保证总耗时上限。
+
+- 启动时每次控制请求连接和读取共用 2 秒，连接最多 1 秒、读取最多 1.5 秒。停止在等卡锁前发出取消，当前一步结束后即回滚，不再发起新的开流步骤。当前一步按 4 秒估算。
+- 最后一个线程退出后关闭通道、读取配置、按需写回、再次回读。每步请求预算 750 ms，按此前单卡正常停止少于 400 ms 估算，需在目标镜像实测。仅当回读与本次临时配置的全部字段匹配时才写回原始 XML。原值已恢复则跳过写入，发现其他配置、重复字段或无法回读时禁止写入。
+- 每轮最多 4 次交换，按 6 秒估算。失败后同一次停止最多再试一轮。整机退出和并发停止共用这次重试。流连接和读取超时分别为 1 和 2 秒，线程等待 19 秒覆盖流退出约 6 秒及两轮清理约 12 秒。开流期间取消按当前一步和两轮清理合计约 16 秒估算。
+- 模拟停止重叠、关闭应答丢失、恢复未生效、回读失败和节点延迟时，整机退出约 23 至 26 秒。超时或恢复未确认时保持停用。进程存活时应排障后再次执行 stop，成功前禁止重新开流。
+
+**异常退出处理**  操作前在受控现场保留获准的通道原配置。强杀、断电或超出容器停止宽限期会丢失内存快照。遇到通道仍忙或与核准基线不符时，禁止自动接管、反复开关或猜测原值。经管理员确认独占并批准后，用厂商工具核对设备和通道 1，关闭已确认属于本 Driver 的遗留会话，恢复事前留存的原配置并逐项回读。无法确认归属或基线时保持音频关闭。核对完成后再恢复已批准的镜像与配置。
+
+**协议依据与限制**  2026-12-12 在 M20 Pro 的 HM-TD5767T-7/W 通道 1 上做过独立协议验证。初值为 disabled、G.711ulaw、LineIn/LineOut、音量 50。临时切换 MicIn/Speaker 并保持音量 50，回读匹配。单次 open 后并行 GET 和 PUT 期间收到 40 块数据，close 与恢复 PUT 均返回 HTTP 200，GET 核对原有直接字段全部一致。上传端结束时没有成功的最终 HTTP 回执。该次协议验证与上方的单卡 HTTPS 验收分别记录。
 
 ## Lights
 

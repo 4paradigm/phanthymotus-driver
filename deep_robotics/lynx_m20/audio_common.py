@@ -1,0 +1,222 @@
+"""M20 Pro audio format and Card action completion."""
+
+import ipaddress
+import os
+import ssl
+import threading
+from pathlib import PurePosixPath
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from common.snapshot_archive import CompletionGate, acp_notify
+
+FORMAT = "audio/pcm-16k"
+FRAME_BYTES = 640  # 20 ms, mono, signed 16-bit little endian, 16 kHz
+WIRE_BYTES = FRAME_BYTES // 4
+SYNC_WAIT = 1.5
+ACTIVE = ("starting", "running", "reconnecting")
+
+
+class AudioConfigError(ValueError):
+    """Safe, driver-defined configuration diagnostic."""
+
+
+class AudioDeviceError(OSError):
+    """Safe, driver-defined ISAPI diagnostic."""
+
+
+def public_error(exc):
+    # Network/library errors may contain credentials, paths, URLs or raw XML.
+    return str(exc) if isinstance(exc, (AudioConfigError, AudioDeviceError)) else type(exc).__name__
+
+
+def _permission(section, prefix, key):
+    value = os.getenv(f"M20_{prefix.upper()}_{key.upper()}")
+    return section.get(key) is True if value is None else value.strip().lower() == "true"
+
+
+def card_enabled(config, name):
+    section = config.get(name, {})
+    return isinstance(section, dict) and _permission(section, name, "enabled")
+
+
+def device_config(config):
+    audio = config.get("audio")
+    if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
+        return None
+    section = audio.get("hikvision")
+    if not isinstance(section, dict):
+        return None
+    options = dict(section, exclusive=_permission(section, "audio", "exclusive"))
+    # A blank permission disables access. Blank addresses and hashes inherit config.
+    for key in ("host", "tls_server_name", "baseline_sha256"):
+        value = os.getenv(f"M20_AUDIO_{key.upper()}", "").strip()
+        if value:
+            options[key] = value
+    return options
+
+
+def device_host(cfg):
+    host = cfg.get("host")
+    try:
+        return str(ipaddress.IPv4Address(host if isinstance(host, str) else ""))
+    except ValueError:
+        raise AudioConfigError("M20_AUDIO_HOST must be a valid device IPv4 address") from None
+
+
+def tls_settings(cfg):
+    """Require a per-device TLS name and a mounted trust certificate."""
+    device_host(cfg)
+    name = cfg.get("tls_server_name")
+    if (not isinstance(name, str) or not name or len(name) > 253
+            or any(c in name for c in "/\\:@?#\r\n")):
+        raise AudioConfigError("invalid TLS server name")
+    ca_file = cfg.get("tls_ca_file")
+    if not isinstance(ca_file, str) or not ca_file:
+        raise AudioConfigError("custom TLS identity requires mounted trust certificate")
+    ca = PurePosixPath(ca_file)
+    if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets/hikvision"):
+        raise AudioConfigError("mount TLS trust certificate under /run/secrets/hikvision")
+    return name, str(ca_file)
+
+
+def _callback_error():
+    # Audio runs with a co-located Core only. acp_notify also supports remote
+    # HTTPS and other loopback addresses, neither of which this deployment uses.
+    try:
+        core = urlsplit(os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
+        host = core.netloc.lower()
+        if core.port:
+            host = host.rsplit(":", 1)[0]
+        if (host not in ("localhost", "127.0.0.1", "[::1]") or core.scheme not in ("http", "https")
+                or core.path.strip("/") or core.query or core.fragment):
+            return "audio completion requires a local Agent Core URL"
+        ca = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
+        if core.scheme == "https" and ca:
+            ssl.create_default_context(cafile=ca)
+    except ValueError:
+        return "invalid Agent Core URL"
+    except OSError:
+        return "Core callback CA unavailable"
+    return None
+
+
+class AudioActionId(str):
+    """DriverBundle broadcasts marks. An AdmittedAction would also reach RecordingSlot."""
+    __slots__ = ()
+    response_mark = "m20_audio_admitted"
+
+
+class AudioActions:
+    """Keep fast transitions synchronous. Hand slow device operations to Core ACP."""
+
+    def __init__(self, audio, direction):
+        self.audio = audio
+        self.error = None
+        self.config_error = None if audio is not None else "audio transport unavailable; check Driver dependencies"
+        self.lock = threading.RLock()
+        self._start_intent_lock = threading.Lock()
+        self._start_cancel = audio.start_events[direction] if audio else threading.Event()
+        self._pending = set()
+        self._gate = CompletionGate()
+        self._last_completion = None
+
+    def stop(self):
+        # Driver shutdown cancels both directions. MCP stop cancels just this card.
+        if self.audio is not None:
+            self.audio.shutdown()
+        if self.config_error:
+            return {"state": "idle"}
+        with self.lock:
+            return self._stop()
+
+    def start(self):
+        # Re-enable admission only. No device operation until explicit start.
+        if self.audio is not None:
+            self.audio.driver_stopped.clear()
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, AudioActionId):
+            self._gate.release(action_id)
+
+    def dispatch(self, action, args):
+        if self.config_error:
+            # This card cannot have acquired a stream. Keep info diagnostic.
+            return {"state": "idle"} if action == "stop" else {"state": "error", "error": self.config_error}
+        cancel = self._start_cancel
+        with self._start_intent_lock:
+            if action in ("info", self.PREFIX) or (action == "stop" and "stop" in self._pending):
+                result = self._info()
+                if self._last_completion:
+                    result["last_completion"] = dict(self._last_completion)
+                if self._pending:
+                    result["state"] = "stopping" if "stop" in self._pending else "starting"
+                return result
+            if action not in ("start", "stop"):
+                return {"state": "error", "error": "unsupported audio action"}
+            if "stop" in self._pending or action in self._pending:
+                return {"state": "error", "error": "audio transition in progress"}
+            if action == "start":
+                # The handler may already hold the bundle when stop_all runs.
+                cancel.clear()
+                if self.audio.driver_stopped.is_set():
+                    return {"state": "error", "error": "Driver is stopping"}
+            else:
+                cancel.set()
+                if "start" not in self._pending:
+                    self.audio.request_cleanup_retry()
+            self._pending.add(action)
+
+        done = threading.Event()
+        action_id = AudioActionId(f"{self.PREFIX}_{action}_{uuid4().hex}")
+        result = {}
+        deferred = False
+
+        def run():
+            # Stop never waits for CA parsing. Delivery itself always uses acp_notify.
+            check_on_send = action == "stop" or cancel.is_set()
+            error = None
+            try:
+                if not check_on_send:
+                    error = _callback_error()
+                with self.lock:
+                    if action == "stop":
+                        result.update(self._stop())
+                    elif cancel.is_set():
+                        result.update(self._info())
+                    elif error:
+                        result.update(state="error", error=error)
+                    else:
+                        result.update(self._start_action(args, cancel))
+            except Exception as exc:
+                result.update(state="error", error=public_error(exc))
+            with self._start_intent_lock:
+                cancelled = action == "start" and cancel.is_set()
+                self._pending.remove(action)
+                send_completion = deferred
+                done.set()
+            if send_completion:
+                self._gate.wait(action_id, 5)
+                status = "error" if result.get("state") == "error" else "completed"
+                if cancelled and status == "completed":
+                    status = "cancelled"
+                if check_on_send:
+                    error = _callback_error()
+                delivered = not error and acp_notify(
+                    action_id, status, result, self.PREFIX, retries=2, verify_hostname=True)
+                with self._start_intent_lock:
+                    self._last_completion = {"action_id": str(action_id), "status": status, "delivered": delivered}
+
+        try:
+            threading.Thread(target=run, name=action_id, daemon=True).start()
+        except RuntimeError:
+            with self._start_intent_lock:
+                self._pending.remove(action)
+            return {"state": "error", "error": "audio action worker unavailable"}
+        done.wait(SYNC_WAIT)
+        with self._start_intent_lock:
+            if done.is_set():
+                return result
+            self._gate.open(action_id)
+            deferred = True
+            return {"state": "starting" if action == "start" else "stopping", "action_id": action_id}
