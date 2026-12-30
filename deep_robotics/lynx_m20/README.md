@@ -121,7 +121,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 ## M20 Pro 海康音频
 
-仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。通道状态读取与写入不是原子操作，同时启动两个容器会绕过空闲判断。
+仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集。单机只部署一个 Driver。通道状态读取与写入不是原子操作，同时启动两个容器会绕过空闲判断。
 
 1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建 root 所有的空目录。正式启用前由部署方预置目录与文件并核实服务账户读取权限。不要把凭据写入镜像、YAML 或日志。
 2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。必须在启用前确认只读挂载非空且账号可读。若报告 `missing or unreadable HIKMICRO credential mount`，核对预置目录、文件名和权限。若报告 `invalid credential file`，检查文件类型、JSON 结构和 8 KiB 上限。排障时不要输出文件内容。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
@@ -132,11 +132,15 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 注册和独占开关只接受去掉首尾空白、不区分大小写的 true。空串或拼写错误视为关闭，未设置才沿用 `config.yaml`。设备地址、TLS 名称、基线摘要的环境变量仅含空白或为空时，沿用配置文件中的值。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
-- `microphone.enabled: true` 开启注册。显式 start 后，首个完整 PCM 包进入桥接队列才报告 running。10 秒内未入队时停止本方向并报错。输出端口声明 topic 和 format，DDS 发布类型为 audio_msgs/msg/AudioChunk。按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。设备未提供首个样本的采集时间，`AudioChunk.header.stamp` 保持默认零值，`capture_timestamp_trusted=false`。ASR 按时间未知处理，不能用于 `sound_direction` 唤醒方向对齐。桥接队列丢弃等待超过 200 毫秒的包。过载时下游会听到间断，每个过期包对应 40 毫秒的缺口。启用验收需在目标 Core 实测并记录首包和停止用时、最大排队时长 `bridge_max_queue_wait_ms`（含过期包）、丢包总数 `bridge_queue_dropped` 及其中的过期数 `bridge_queue_expired`。停止时撤销发布代次，清空半包，不保存录音。等待正在执行的 DDS 发布最多 0.5 秒，这是防止子进程失联后无限阻塞的估算值，`bridge_max_lock_wait_ms` 另记本次启停申请发布锁的最长等待（含超时），成功重启时重置。若返回 `worker_stop_timeout`，说明 19 秒内线程仍未退出，应确认会话关闭和恢复回读。显式停止成功会清除卡片此前的启动错误。
+- `microphone.enabled: true` 开启注册。显式 start 后，首个完整 PCM 包进入桥接队列才报告 running。10 秒内未入队时停止本方向并报错。输出端口声明 topic 和 format，DDS 发布类型为 audio_msgs/msg/AudioChunk。按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。设备未提供首个样本的采集时间，`AudioChunk.header.stamp` 保持默认零值，`capture_timestamp_trusted=false`。ASR 按时间未知处理，不能用于 `sound_direction` 唤醒方向对齐。
+
+桥接队列的 200 ms 上限是防止积压的估值。旧版两轮最长等待为 39 和 32 ms，未覆盖目标负载。超过上限就丢弃该包。过载时下游会听到间断，每个过期包对应 40 毫秒的缺口。启用验收需在目标 Core 实测并记录首包和停止用时、最大排队时长 `bridge_max_queue_wait_ms`（含过期包）、丢包总数 `bridge_queue_dropped` 及其中的过期数 `bridge_queue_expired`。停止时撤销发布代次，清空半包，不保存录音。
+
+启停时最多等 0.5 秒取得 DDS 发布锁，避免子进程失联后无限阻塞。这是故障等待预算，未按现场时延标定。超时会报告 `core_publication_unconfirmed`。`bridge_max_lock_wait_ms` 另记本次启停申请发布锁的最长等待（含超时），成功重启时重置。若返回 `worker_stop_timeout`，说明 19 秒内线程仍未退出，应确认会话关闭和恢复回读。显式停止成功会清除卡片此前的启动错误。
 
 [Core 认证中间件](https://github.com/4paradigm/phanthymotus/blob/a1ca849/agent-core/src/auth.py#L107-L126)在启用认证时只允许来自同机的 Driver 向 `/api/acp/complete` 提交回执。`acp_notify` 能校验证书并向具名地址发送请求，远端证书不能替代同机授权。为避免开流后才发现请求被拒，音频仅支持同机部署。`AGENT_CORE_URL` 默认 `https://localhost:15678`，仅支持 localhost、127.0.0.1 或 [::1] 的 HTTP(S) 根地址。非回环地址即使配置了 CA 也拒绝开流。若为 HTTPS 显式提供 `AGENT_CORE_CA_CERT`，启动前检查 CA 能否加载。停止与恢复不依赖回调可达。
 
-耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。停止尚未完成时再次 stop 只返回当前 stopping 状态，不会再次清理或发出第二个 action_id。`info.last_completion` 记录最近一次异步结果及送达状态。麦克风（#928）和扬声器（#929）的 `x-resource` 都声明 `two_way_audio`，对应海康通道 1 的异步启停。Core 登记带 action_id 的异步启停及其资源，后续冲突的执行器会等待。传感器自身不等待该屏障。设备会话的互斥与释放由 Driver 内的 AudioSession 管理。若终态丢失，同通道或未声明资源的执行器可能等待超时，多个等待预算可累加。底盘 `base` 和导航 `base/map` 与音频不冲突。
+耗时超过 1.5 秒的启停返回 action_id 和 starting 或 stopping。MCP 响应写出后，Driver 通过 ACP 报告终态。停止尚未完成时再次 stop 只返回当前 stopping 状态，不会再次清理或发出第二个 action_id。`info.last_completion` 记录最近一次异步结果及送达状态。本镜像的音频工具只有 `microphone`。其 `x-resource` 声明 `two_way_audio`，对应海康通道 1 的异步启停。Core 登记带 action_id 的异步启停及其资源，后续冲突的执行器会等待。传感器自身不等待该屏障。设备会话的互斥与释放由 Driver 内的 AudioSession 管理。若终态丢失，同通道或未声明资源的执行器可能等待超时，多个等待预算可累加。底盘 `base` 和导航 `base/map` 与音频不冲突。
 
 麦克风首次开流按 6 次控制交换各 4 秒、首包 10 秒、失败清理 19 秒、等待响应写出 5 秒、回调与退避 10.5 秒估算，约 69 秒，Core 等待预算为 90 秒。这些预算不保证网络操作耗时上限，需结合现场数据调整。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
 
@@ -144,9 +148,9 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 仅将输入改为 MicIn，保持原输出和原始扬声器音量。历史设备对照中，LineIn 虽有 G.711 数据，RMS 仅 4.63，改用 MicIn 后为 421.37。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道并回读核对。只在尝试过临时配置写入时才写回原始 XML。目标与原配置一致时，全程不写通道配置。恢复未确认时禁止重开，排障后再次 stop 重试。
 
-**停止与恢复**  升级前先 stop，确认 `session_open=false` 且 `cleanup_failures` 为空。镜像通过 exec 将停止信号交给 Driver，先执行底盘停止回调，再释放音频，最后关闭共享节点。整机停止会通知所有音频线程，不经过 MCP 的 1.5 秒异步判断。单卡 stop 只停止本方向。流中断最多重试两次，间隔为 0.5 和 1 秒。
+**停止与恢复**  升级前先 stop，确认 `session_open=false` 且 `cleanup_failures` 为空。Driver 先执行底盘停止回调，再释放音频，最后关闭共享节点。整机停止会通知所有音频线程，不经过 MCP 的 1.5 秒异步判断。单卡 stop 只停止本方向。流中断最多重试两次，间隔为 0.5 和 1 秒。
 
-服务沿用主线的 30 秒停止宽限期。按每次请求可能有一次 Digest 重发估算，套接字超时不能保证总耗时上限。
+容器通过 exec 将 SIGTERM 交给整个 Driver，包括未注册麦克风的部署。服务沿用主线的 30 秒停止宽限期。按每次请求可能有一次 Digest 重发估算，套接字超时不能保证总耗时上限。
 
 - 启动时每次控制请求连接和读取共用 2 秒，连接最多 1 秒、读取最多 1.5 秒。停止在等卡锁前发出取消，当前一步结束后即回滚，不再发起新的开流步骤。当前一步按 4 秒估算。
 - 最后一个线程退出后关闭通道、读取配置、按需写回、再次回读。每步请求预算 750 ms，按此前单卡正常停止少于 400 ms 估算，需在目标镜像实测。仅当回读与本次临时配置的全部字段匹配时才写回原始 XML。原值已恢复则跳过写入，发现其他配置、重复字段或无法回读时禁止写入。

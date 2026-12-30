@@ -127,6 +127,9 @@ class HikvisionMicrophonePlugin(AudioActions):
                         return {**self._info(), "state": "error"}
                     return result
                 if cancelled.wait(.02):
+                    # Driver stop already cancelled the worker and will join it after we release the card lock.
+                    if self.audio.driver_stopped.is_set():
+                        return {"state": "error", "error": "Driver is stopping"}
                     return self._stop()
                 if time.monotonic() >= deadline:
                     stopped = self._stop()

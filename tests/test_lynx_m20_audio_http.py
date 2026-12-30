@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -233,14 +234,17 @@ class AudioTests(unittest.TestCase):
         self.assertFalse(self.session.stop(self.direction)["session_open"])
         self.assertEqual(2, self.cam.operations.count(hw.CHANNEL))
 
-    def test_worker_stop_timeout(self):
+    def test_driver_stop_during_first_packet_wait_joins_once(self):
         release = threading.Event()
         self.addCleanup(release.set)
-        blocked = Mock(side_effect=lambda *_: release.wait(2))
-        self.session.start(self.direction, blocked)
-        wait_for(lambda: blocked.called)
-        with patch("deep_robotics.lynx_m20.audio_session.WORKER_JOIN_TIMEOUT", .01):
-            self.assertEqual("worker_stop_timeout", self.session.stop(self.direction)["last_error"])
+        with (ThreadPoolExecutor(1) as pool, patch("deep_robotics.lynx_m20.audio_session.WORKER_JOIN_TIMEOUT", .05),
+              patch("deep_robotics.lynx_m20.hikvision_capture.capture", side_effect=lambda *_: release.wait(3)) as stream,
+              patch.object(self.session, "stop", wraps=self.session.stop) as stop):
+            start = pool.submit(self.call, "microphone", "start")
+            wait_for(lambda: stream.called)
+            self.assertEqual("worker_stop_timeout", self.plugins["microphone"].stop()["last_error"])
+            stop.assert_called_once_with("rx")
+            self.assertEqual("Driver is stopping", start.result()["error"])
 
     def test_capture_timeout(self):
         self.cam.chunks = Mock(return_value=iter(()))
