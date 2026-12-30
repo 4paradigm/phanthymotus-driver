@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build.sh — 构建硬件驱动镜像并推送到镜像仓库
 #
-# 用法：bash build.sh [--mirror tuna|tencent|none] [--no-cache] [driver_dir...]
+# 用法：bash build.sh [--mirror tuna|tencent|none] [--no-cache] [--arch arm64|amd64] [driver_dir...]
 #   不传参数时显示交互式多选框
 #   直接传目录名时跳过选择（CI 用）
 #
@@ -21,15 +21,33 @@ fi
 # ── 解析参数 ──────────────────────────────────────────────────────────────
 MIRROR="${MIRROR:-}"
 NO_CACHE=""
+CPU_ARCH="arm64"
+ARCH_SPECIFIED=false
 REMAINING_ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --mirror) MIRROR="$2"; shift 2 ;;
         --no-cache) NO_CACHE="--no-cache"; shift ;;
+        --arch)
+            if [[ $# -lt 2 ]]; then echo "Missing --arch value (arm64|amd64)" >&2; exit 1; fi
+            if ${ARCH_SPECIFIED}; then echo "Specify --arch only once" >&2; exit 1; fi
+            ARCH_SPECIFIED=true; CPU_ARCH="$2"; shift 2 ;;
+        --arch=*)
+            if ${ARCH_SPECIFIED}; then echo "Specify --arch only once" >&2; exit 1; fi
+            ARCH_SPECIFIED=true; CPU_ARCH="${1#--arch=}"; shift ;;
         *) REMAINING_ARGS+=("$1"); shift ;;
     esac
 done
 set -- "${REMAINING_ARGS[@]+"${REMAINING_ARGS[@]}"}"
+case "${CPU_ARCH}" in
+    arm64) ;;
+    amd64)
+        if [[ $# -ne 1 || "$1" != "agilex/piper" ]]; then
+            echo "amd64 is currently supported only for the explicit target agilex/piper" >&2
+            exit 1
+        fi ;;
+    *) echo "Unsupported CPU architecture: ${CPU_ARCH} (arm64|amd64)" >&2; exit 1 ;;
+esac
 
 # ── 镜像源选择 ────────────────────────────────────────────────────────────
 select_mirror() {
@@ -68,9 +86,10 @@ select_mirror() {
 }
 
 # If registry not configured, build locally only
-PUSH_ENABLED=true
-if [ -z "${REGISTRY:-}" ] || [ -z "${REGISTRY_USER:-}" ] || [ -z "${REGISTRY_PASSWORD:-}" ] || [ -z "${IMAGE_NAMESPACE:-}" ]; then
-    echo "[info] Registry not configured — building locally only (no push)."
+PUSH_ENABLED="${PUSH_ENABLED:-true}"
+case "${PUSH_ENABLED}" in true|false) ;; *) echo "Invalid PUSH_ENABLED" >&2; exit 1;; esac
+if ! ${PUSH_ENABLED} || [ -z "${REGISTRY:-}" ] || [ -z "${REGISTRY_USER:-}" ] || [ -z "${REGISTRY_PASSWORD:-}" ] || [ -z "${IMAGE_NAMESPACE:-}" ]; then
+    echo "[info] Registry publication disabled or not configured — building locally only (no push)."
     PUSH_ENABLED=false
     REGISTRY="${REGISTRY:-local}"
     IMAGE_NAMESPACE="${IMAGE_NAMESPACE:-phanthy-motus/drivers}"
@@ -160,13 +179,15 @@ if [ ${#DRIVER_DIRS[@]} -eq 0 ]; then
 fi
 
 # ── 选择要构建的驱动 ────────────────────────────────────────────────────────
-declare -a SELECTED_INDICES
+SELECTED_INDICES=()
 
 if [ $# -gt 0 ]; then
     # 直接传目录参数（CI 模式）
     for arg in "$@"; do
         for i in "${!DRIVER_DIRS[@]}"; do
-            if [[ "${DRIVER_DIRS[$i]}" == *"${arg}"* ]]; then
+            if [[ "${CPU_ARCH}" == "amd64" && "${DRIVER_DIRS[$i]}" == "${SCRIPT_DIR}/${arg}/" ]]; then
+                SELECTED_INDICES+=("$i")
+            elif [[ "${CPU_ARCH}" == "arm64" && "${DRIVER_DIRS[$i]}" == *"${arg}"* ]]; then
                 SELECTED_INDICES+=("$i")
             fi
         done
@@ -233,6 +254,7 @@ fi
 
 if [ ${#SELECTED_INDICES[@]} -eq 0 ]; then
     echo "未选择任何驱动，退出。"
+    if [[ "${CPU_ARCH}" == "amd64" ]]; then exit 1; fi
     exit 0
 fi
 
@@ -249,6 +271,13 @@ done
 DATE="$(date +%y%m%d)"
 COMMIT="$(git -C "${SCRIPT_DIR}" rev-parse --short=7 HEAD 2>/dev/null || echo "local")"
 TAG="release.${DATE}.${COMMIT}"
+if [[ "${CPU_ARCH}" == "amd64" ]]; then
+    TAG="${TAG}-amd64"
+    if ${PUSH_ENABLED} && [[ -z "${RESOURCE_CENTER_API_KEY:-}" ]]; then
+        echo "AMD64 publication requires RESOURCE_CENTER_API_KEY for registration" >&2
+        exit 1
+    fi
+fi
 
 echo ""
 echo "版本 tag：${TAG}"
@@ -262,18 +291,30 @@ fi
 
 select_mirror
 
-# ARM64 hosts (including Apple Silicon Docker Desktop) build linux/arm64
-# natively. Registering binfmt there is unnecessary and may fail because
-# Docker Desktop does not expose /proc/sys/fs/binfmt_misc/register.
+# Register emulation only when the selected target is not native.
 HOST_ARCH="$(uname -m)"
-if [ "${HOST_ARCH}" != "arm64" ] && [ "${HOST_ARCH}" != "aarch64" ]; then
-    docker run --privileged --rm "${BINFMT_IMAGE}" --install arm64
+case "${HOST_ARCH}" in
+    aarch64|arm64) HOST_CPU="arm64" ;;
+    x86_64|amd64) HOST_CPU="amd64" ;;
+    *) HOST_CPU="" ;;
+esac
+if [[ "${HOST_CPU}" != "${CPU_ARCH}" ]]; then
+    docker run --privileged --rm "${BINFMT_IMAGE}" --install "${CPU_ARCH}"
 else
-    echo "[info] Native ${HOST_ARCH} host — skipping ARM64 binfmt setup."
+    echo "[info] Native ${HOST_ARCH} host — skipping ${CPU_ARCH} binfmt setup."
 fi
 
 # ── 构建 ──────────────────────────────────────────────────────────────────
 declare -a BUILT_INDICES
+CLEANUP_CTX=""
+RC_RESPONSE=""
+PUSH_LOG_FILE=""
+cleanup_build() {
+    if [[ -n "${CLEANUP_CTX}" ]]; then rm -rf -- "${CLEANUP_CTX}"; fi
+    if [[ -n "${RC_RESPONSE}" ]]; then rm -f -- "${RC_RESPONSE}"; fi
+    if [[ -n "${PUSH_LOG_FILE}" ]]; then rm -f -- "${PUSH_LOG_FILE}"; fi
+}
+trap cleanup_build EXIT
 
 for idx in "${SELECTED_INDICES[@]}"; do
     dir="${DRIVER_DIRS[$idx]}"
@@ -317,16 +358,51 @@ for idx in "${SELECTED_INDICES[@]}"; do
     # Use the builder selected by the active Docker context. Docker Desktop
     # commonly names it desktop-linux; forcing `default` crosses contexts and
     # fails before the build starts.
+    BUILD_ARGS=()
+    OUTPUT_ARG="$(${PUSH_ENABLED} && echo "--push" || echo "--output=type=docker")"
+    if [[ "${CPU_ARCH}" == "amd64" ]]; then
+        # Reuse the pinned base selection from the PiPER local-build path.
+        ROS_BASE_IMAGE="$(PIPER_BUILD_PLATFORM=linux/amd64 bash "${dir}build-local.sh" --print-base-image)"
+        BUILD_ARGS+=(--build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}")
+        PIPER_APT_HOST="${PIPER_APT_MIRROR:-}"
+        if [[ -z "${PIPER_APT_HOST}" && "${MIRROR}" == "tuna" ]]; then PIPER_APT_HOST="mirrors.tuna.tsinghua.edu.cn"; fi
+        if [[ -n "${PIPER_APT_HOST}" ]]; then BUILD_ARGS+=(--build-arg "PIPER_APT_MIRROR=${PIPER_APT_HOST}"); fi
+        if [[ -n "${PIPER_ROS_APT_MIRROR:-}" ]]; then BUILD_ARGS+=(--build-arg "PIPER_ROS_APT_MIRROR=${PIPER_ROS_APT_MIRROR}"); fi
+        if [[ -n "${PIPER_SDK_URL:-}" ]]; then
+            if [[ "${PIPER_SDK_URL}" != https://* || "${PIPER_SDK_URL}" == *"#"* ]]; then echo "PiPER SDK override requires HTTPS without a fragment" >&2; exit 1; fi
+            BUILD_ARGS+=(--build-arg "PIPER_SDK_URL=${PIPER_SDK_URL}")
+        fi
+        OUTPUT_ARG="--output=type=docker"
+    fi
     docker buildx build \
-        --platform linux/arm64 \
+        --platform "linux/${CPU_ARCH}" \
         ${NO_CACHE} \
         --build-arg "PYPI_MIRROR=${PYPI_MIRROR}" \
+        "${BUILD_ARGS[@]}" \
         --file "${dir}Dockerfile" \
         --tag "${FULL_IMAGE}" \
-        $(${PUSH_ENABLED} && echo "--push" || echo "--output=type=docker") \
+        "${OUTPUT_ARG}" \
         "${BUILD_CTX}"
 
-    [ -n "${CLEANUP_CTX}" ] && rm -rf "${CLEANUP_CTX}"
+    if [[ "${CPU_ARCH}" == "amd64" ]]; then
+        ACTUAL_PLATFORM="$(docker image inspect "${FULL_IMAGE}" --format '{{.Os}}/{{.Architecture}}')"
+        if [[ "${ACTUAL_PLATFORM}" != "linux/amd64" ]]; then
+            echo "Refusing to publish ${FULL_IMAGE}: expected linux/amd64, got ${ACTUAL_PLATFORM}" >&2
+            exit 1
+        fi
+        if ${PUSH_ENABLED}; then
+            PUSH_LOG_FILE="$(mktemp)"
+            docker push "${FULL_IMAGE}" | tee "${PUSH_LOG_FILE}"
+            PUSH_DIGEST="$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "${PUSH_LOG_FILE}" | tail -1)"
+            rm -f -- "${PUSH_LOG_FILE}"; PUSH_LOG_FILE=""
+            if [[ -z "${PUSH_DIGEST}" ]]; then echo "No published digest returned; refusing registration" >&2; exit 1; fi
+            REMOTE_DIGEST="$(docker buildx imagetools inspect "${FULL_IMAGE}" | awk '$1 == "Digest:" && !seen {print $2; seen=1}')"
+            if [[ "${REMOTE_DIGEST}" != "${PUSH_DIGEST}" ]]; then echo "Published digest mismatch; refusing registration" >&2; exit 1; fi
+            echo "Verified registry digest: ${REMOTE_DIGEST}"
+        fi
+    fi
+
+    if [[ -n "${CLEANUP_CTX}" ]]; then rm -rf -- "${CLEANUP_CTX}"; CLEANUP_CTX=""; fi
 
     BUILT_INDICES+=("${idx}")
     echo "完成：${FULL_IMAGE}"
@@ -363,8 +439,8 @@ if ${PUSH_ENABLED} && [ -n "${RESOURCE_CENTER_API_KEY:-}" ]; then
             FULL_IMAGE="${REGISTRY}/${IMAGE_NAMESPACE}/${hw_provider}/${hw_model}:${TAG}"
 
             # 架构 facet（resource-center 据此过滤目录，见 resource-center/lib/arch.ts）。
-            # driver 是普通 ROS 容器，没有 L4T / CUDA base，所以不绑定加速器；镜像统一
-            # --platform linux/arm64 构建。将来某个 driver 真需要 Jetson，从它的
+            # driver 是普通 ROS 容器，没有 L4T / CUDA base，所以不绑定加速器；镜像使用所选 CPU 架构构建。
+            # 将来某个 driver 真需要 Jetson，从它的
             # driver.yaml 读一个 acc_arch 覆盖这里即可。
             payload="{
   \"imageRef\": \"${FULL_IMAGE}\",
@@ -372,7 +448,7 @@ if ${PUSH_ENABLED} && [ -n "${RESOURCE_CENTER_API_KEY:-}" ]; then
   \"tag\": \"${TAG}\",
   \"category\": \"${cat}\",
   \"acc_arch\": \"agnostic\",
-  \"cpu_arch\": \"arm64\",
+  \"cpu_arch\": \"${CPU_ARCH}\",
   \"hardware_provider\": \"${hw_provider}\",
   \"hardware_model\": \"${hw_model}\",
   \"name\": \"${name}\",
@@ -381,13 +457,16 @@ if ${PUSH_ENABLED} && [ -n "${RESOURCE_CENTER_API_KEY:-}" ]; then
   \"cards\": ${cards}
 }"
 
-            http_code=$(curl -s -o /tmp/rc_register_resp.json -w "%{http_code}" \
+            RC_RESPONSE="$(mktemp)"
+            http_code=$(curl -s -o "${RC_RESPONSE}" -w "%{http_code}" \
                 -X POST "${RESOURCE_CENTER_URL}/api/admin/register" \
                 -H "x-api-key: ${RESOURCE_CENTER_API_KEY}" \
                 -H "Content-Type: application/json" \
                 -d "${payload}")
 
-            resp="$(cat /tmp/rc_register_resp.json)"
+            resp="$(cat "${RC_RESPONSE}")"
+            rm -f -- "${RC_RESPONSE}"
+            RC_RESPONSE=""
             if [ "${http_code}" = "200" ] || [ "${http_code}" = "201" ]; then
                 echo "  ✓ ${name}"
                 echo "    imageRef : ${FULL_IMAGE}"
@@ -397,9 +476,14 @@ if ${PUSH_ENABLED} && [ -n "${RESOURCE_CENTER_API_KEY:-}" ]; then
                 echo "    response : ${resp}"
             else
                 echo "  ✗ ${name} 注册失败 (HTTP ${http_code}): ${resp}"
+                if [[ "${CPU_ARCH}" == "amd64" ]]; then exit 1; fi
             fi
         done
     else
         echo "跳过同步。"
+        if [[ "${CPU_ARCH}" == "amd64" ]]; then
+            echo "AMD64 image pushed but not registered" >&2
+            exit 1
+        fi
     fi
 fi
