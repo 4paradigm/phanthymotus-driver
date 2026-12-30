@@ -37,7 +37,8 @@ class HikvisionMicrophonePlugin(AudioActions):
             "stop": ([], "Stop capture"),
             "info": ([], "Capture status"),
         }, {})
-        # Capture and playback reconfigure the same physical channel at start/stop.
+        # Core registers pending sensor IDs for conflicting actuators, but
+        # sensors do not wait on that barrier. AudioSession owns the channel.
         schema["x-resource"] = "two_way_audio"
         schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
         return tool(self.PREFIX, "sensor", "Opt-in HIKMICRO microphone. Start to publish Core PCM.",
@@ -53,7 +54,7 @@ class HikvisionMicrophonePlugin(AudioActions):
         return self._open(cancelled)
 
     def _info(self):
-        result = self.audio.info()
+        result = self.audio.info("rx")
         with self._counts_lock:
             captured, dropped = self.capture_chunks, self.partial_frames_dropped
         if result["state"] == "running" and not captured:
@@ -120,7 +121,7 @@ class HikvisionMicrophonePlugin(AudioActions):
 
             if not self._set_publishing(True):
                 return {**self._info(), "state": "error"}
-            state = self.audio.start(publish, cancelled=cancelled, on_failure=failed)["state"]
+            state = self.audio.start("rx", publish, cancelled=cancelled, on_failure=failed)["state"]
             deadline = time.monotonic() + FIRST_CHUNK_TIMEOUT
             while state in ("starting", "running", "reconnecting"):
                 with self._counts_lock:
@@ -133,7 +134,7 @@ class HikvisionMicrophonePlugin(AudioActions):
                     stopped = self.stop(cancel_pending=False)
                     self.error = stopped.get("last_error") or "first audio chunk timed out"
                     return {**stopped, "state": "error", "last_error": self.error}
-                state = self.audio.info()["state"]
+                state = self.audio.info("rx")["state"]
             self._set_publishing(False)
             result = self._info()
             if result["state"] == "stopping" or result.get("session_error"):
@@ -146,16 +147,14 @@ class HikvisionMicrophonePlugin(AudioActions):
 
     def stop(self, *, cancel_pending=True):
         if cancel_pending:
-            with self._start_intent_lock:
-                self._driver_stopped = True
-                self._start_cancel.set()
+            self._shutdown()
         if self.config_error:
             return {"state": "idle"}
         with self.lock:
             try:
                 confirmed = self._set_publishing(False)
             finally:
-                result = self.audio.stop()
+                result = self.audio.stop("rx")
             # A timed-out worker can still hold its accumulator. Detach it
             # without clearing a live buffer or counting an unconfirmed drop.
             if result.get("last_error") != "worker_stop_timeout":

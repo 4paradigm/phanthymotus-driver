@@ -1140,9 +1140,11 @@ def _register_audio(plugins, nodes, namespace, config):
     audio = None
     if settings is not None:
         try:
-            from deep_robotics.lynx_m20.hikvision_audio import AudioSession, HikvisionTransport
+            from deep_robotics.lynx_m20.audio_session import AudioSession
+            from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
 
-            audio = AudioSession(HikvisionTransport(settings))
+            transport = HikvisionTransport(settings, capture=True, playback=False)
+            audio = AudioSession(transport)
         except Exception as exc:
             # Keep enabled cards discoverable even if their transport cannot load.
             logging.getLogger(__name__).warning("Audio backend unavailable (%s)", type(exc).__name__)
