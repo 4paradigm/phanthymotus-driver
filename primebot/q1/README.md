@@ -584,6 +584,8 @@ to leave for `leave_s` first, so a group counts as one visit. The card does not 
 It stays silent while the Q1 walks or plays a gesture and for `quiet_s` afterwards. A new event
 makes Core reconsider the current turn, which drops motion steps that are still queued. This uses
 the walking state from `loco_state`. When that state is unavailable, the Q1 counts as standing still.
+A gesture mode counts as a gesture for at most 60 seconds, because the Q1 stays in it until it is
+switched back. Calling `watch` ends that at once.
 
 | Action | Use |
 |---|---|

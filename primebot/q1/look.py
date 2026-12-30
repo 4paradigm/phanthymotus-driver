@@ -15,6 +15,9 @@ from common.vendor_runtime import action_schema, tool
 # The Q1 walks in other modes too, which `is_moving` covers. These two play a
 # gesture on the spot.
 GESTURE_MODES = {"BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER"}
+# The Q1 stays in the mode after the gesture until something switches it back, so
+# the mode alone stops counting as movement after longer than any gesture takes.
+GESTURE_S = 60.0
 # Estimates for VOP at 5 frames per second, not calibrated on the robot.
 LOST_S = 1.0  # A person missing for longer is a new one.
 MIN_FRAMES = 3
@@ -164,6 +167,8 @@ class LookCard:
         self.node = self.publisher = self.topic = None
         self.watching = True
         self.moving = False
+        self.moved_at = self.gesture_since = -math.inf
+        self.gesture_mode = None
         self.received_at = None
         self.problem = None
         self.events = 0
@@ -186,8 +191,8 @@ class LookCard:
                    schema, topic_in=[self.INPUT], topic_out=self.output),
             "configSchema": {"type": "object", "properties": {
                 key: {"type": "number", "minimum": low, "maximum": high,
-                      "default": default, "description": label}
-                for key, (default, low, high, label) in SETTINGS.items()}},
+                      "default": self.watcher.config[key], "description": label}
+                for key, (_, low, high, label) in SETTINGS.items()}},
         }
 
     def start(self):
@@ -239,12 +244,23 @@ class LookCard:
                 print(f"[q1] look: {problem}", flush=True)
             self.problem = problem
 
+    def _is_moving(self, now):
+        motion = self.read_motion()
+        mode = motion.get("mode")
+        if mode not in GESTURE_MODES:
+            self.gesture_mode = None
+        elif mode != self.gesture_mode:
+            self.gesture_mode, self.gesture_since = mode, now
+        if motion.get("is_moving"):
+            self.moved_at = now
+            return True
+        return self.gesture_mode is not None and now - self.gesture_since < GESTURE_S
+
     def _observe(self, frame, now):
         seen = people(frame, self.watcher.config["min_confidence"])
         self.received_at = now
         self.problem = "vop 没有输出人框，请打开它的 publish_bbox" if seen is None else None
-        motion = self.read_motion()
-        self.moving = bool(motion.get("is_moving")) or motion.get("mode") in GESTURE_MODES
+        self.moving = self._is_moving(now)
         arrival = self.watcher.update(seen or [], now, self.moving)
         if arrival is None:
             return
@@ -298,6 +314,11 @@ class LookCard:
                     return {"state": "error", "error": "look 还没启动，请先在画布上启动"}
                 if action == "watch":
                     self.watcher.told = False
+                    # Whoever asks for visitors is done with gestures: a mode that is still
+                    # set was left over. Only real movement keeps its quiet time.
+                    self.gesture_since = -math.inf
+                    self.watcher.quiet_until = min(self.watcher.quiet_until,
+                                                   self.moved_at + self.watcher.config["quiet_s"])
                 self.watching = action == "watch"
                 return {"state": "running", "watching": self.watching}
             elif action not in ("info", self.PREFIX):

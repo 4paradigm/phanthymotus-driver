@@ -5,6 +5,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.vendor_runtime import DriverBundle, DualDomainROS2
@@ -234,6 +235,34 @@ class CardTest(unittest.TestCase):
         self.assertEqual(self.received, [])
         self.motion = {"is_moving": False, "mode": "BIPED_WALK_RUN"}
         self.assertTrue(self.visitor(5, lambda: self.received))
+
+    def test_a_mode_left_over_from_a_gesture_does_not_silence_watch(self):
+        self.motion = {"is_moving": False, "mode": "BIPED_CUSTOM_UPPER"}
+        self.start()
+        self.call("pause")
+        self.card.watcher.config["quiet_s"] = 60.0
+        self.visitor(0.8)
+        self.call("watch")
+        self.assertTrue(self.visitor(5, lambda: self.received))
+
+    def test_watch_keeps_the_quiet_time_after_a_walk(self):
+        self.motion = {"is_moving": True, "mode": "BIPED_CUSTOM_UPPER"}
+        self.start()
+        self.card.watcher.config["quiet_s"] = 60.0
+        self.visitor(0.5)
+        self.motion = {"is_moving": False, "mode": "BIPED_CUSTOM_UPPER"}
+        self.visitor(0.3)
+        self.call("watch")
+        self.visitor(1.5)
+        self.assertEqual(self.received, [])
+
+    def test_a_gesture_mode_that_never_ends_counts_as_standing(self):
+        self.motion = {"is_moving": False, "mode": "BIPED_CUSTOM_UPPER"}
+        with patch("look.GESTURE_S", 1.5):
+            self.start()
+            self.visitor(0.8)
+            self.assertEqual(self.received, [])
+            self.assertTrue(self.visitor(5, lambda: self.received))
 
     def test_bad_messages_do_not_stop_the_card(self):
         self.start()
