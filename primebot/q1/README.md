@@ -481,6 +481,23 @@ both arms are clear and emergency stop is available, run `draw_right_circle` wit
 Use `pause` to stop. Check `info.last_run.closure` for measured sweep and endpoint
 error, and `info.last_error` for interruptions.
 
+The standalone action requires stationary `BIPED_WALK_RUN` and fresh body IMU
+feedback. The driver plans before takeover, holds the pre-entry joint targets
+for 1–2 seconds while the arms settle, then varies only the four right-arm
+targets. The Q1 controller still switches upper-body mode. If the body leans,
+stop testing and check the trace before retrying. The driver aborts on a
+roll/pitch change above 2° or a combined tilt above 5°. These are software
+limits for this demo. They cannot prevent a balance shift during mode changes.
+
+`circle_trace` records the settling, drawing and closing phases. During drawing,
+`actual_m` uses the fixed starting waist angles to isolate right-arm motion.
+`actual_pelvis_m` uses measured waist angles. Both positions come from joint
+feedback and forward kinematics. Check `last_run.peak_tilt_deg` and
+`last_run.sent_count` for the current attempt. Completion requires the measured
+arm sweep and a stable return within 2 mm in both frames. The reference is the
+settled start of the circle. The initial `acquiring` response only acknowledges
+the request.
+
 The Q1 planner uses position-only IK, minimum-jerk timing and zero-phase smoothing
 from [ActuCore PR #544](https://github.com/4paradigm/phanthymotus/pull/544)
 and the measured arc start and singularity-aware damping from

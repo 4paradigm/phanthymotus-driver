@@ -1,19 +1,22 @@
 """ActuCore joint-position stream for the Q1's two four-axis arms."""
 import json
+import math
+from collections import deque
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from threading import Event, Lock, RLock, Thread
+from threading import Event, RLock, Thread
 import time
 
 from common.control.sink import ControlSink, Verdict
 from common.teleop_contract import unique_json_pairs
 from common.vendor_runtime import action_schema, tool
+from imu_source import FULL_IMU, imu_quaternion, roll_pitch_yaw
 from teleop_kinematics import (
     BASE_LINK, DUAL_ARM_INDICES, DUAL_ARM_JOINTS, Q1ArmKinematics, UPPER_BODY_JOINTS, WAIST_INDICES,
 )
-from teleop_robot import UpperBodyTeleopBackend
-from waist import RATE_HZ as VENDOR_RATE_HZ
+from teleop_robot import CUSTOM_UPPER_MODE, UpperBodyTeleopBackend
+from waist import MC_FRESH_S, RATE_HZ as VENDOR_RATE_HZ, WALK
 
 RATE_HZ = 30
 MAX_SPEED = 0.25
@@ -25,14 +28,64 @@ WAIT_FOR_TRAJECTORY_S = 8
 MAX_WAIT_FOR_TRAJECTORY_S = 25
 OWNER = "joint_servo"
 JOINT_STREAM_SOURCE = "primebot:q1_ik"
+# Conservative bounds for the standalone demonstration, in radians.
+MAX_ENTRY_TILT = math.radians(5)
+MAX_TILT_CHANGE = math.radians(2)
+MAX_WAIST_DRIFT = 0.01
+MAX_LEFT_DRIFT = 0.02
 
 
 class JointServoVendorBackend(UpperBodyTeleopBackend):
     """Use the joint_command firmware format under the existing teleop reservation."""
 
-    def __init__(self, motion, wait_for_state):
+    def __init__(self, motion, wait_for_state, imu):
         super().__init__(motion, wait_for_state)
         self._stream = {"sequence": 0, "pose": None}
+        self._imu = imu
+        self._entry_rp = None
+        self._tilt = {}
+
+    def _attitude(self):
+        sample = self._imu.get(FULL_IMU)
+        if sample and 0 <= time.monotonic() - sample[0] <= 0.25:
+            quat = imu_quaternion(FULL_IMU, sample[1])
+            if quat is not None:
+                return roll_pitch_yaw(quat)[:2]
+        raise RuntimeError("机身 IMU 姿态不可用或已过期")
+
+    def _check_tilt(self):
+        rp = self._attitude()
+        delta = math.dist(rp, self._entry_rp)
+        peak = max(math.degrees(delta), self._tilt.get("peak_tilt_deg", 0.0))
+        self._tilt = {"entry_rp_rad": self._entry_rp, "body_rp_rad": rp,
+                      "tilt_change_deg": math.degrees(delta), "peak_tilt_deg": peak}
+        if math.hypot(*rp) > MAX_ENTRY_TILT or delta > MAX_TILT_CHANGE:
+            raise RuntimeError("机身倾斜超限，已停止画圆")
+
+    def _switch_mode(self, mode_desc, mode_code, timeout_s=8.0, *, check_cancel=None):
+        def watch_entry():
+            if check_cancel is not None:
+                check_cancel()
+            self._check_tilt()
+
+        monitor = self._entry_rp is not None and mode_desc == CUSTOM_UPPER_MODE
+        return super()._switch_mode(mode_desc, mode_code, timeout_s,
+                                    check_cancel=watch_entry if monitor else check_cancel)
+
+    def acquire(self, *, circle=False, **options):
+        if not self.active:
+            self._entry_rp = None
+            self._tilt = {}
+            if circle:
+                try:
+                    self._motion.custom_state((WALK[0],), MC_FRESH_S)
+                    rp = self._attitude()
+                    if math.hypot(*rp) > MAX_ENTRY_TILT:
+                        raise RuntimeError("机身倾斜超过 5°，未接管上肢")
+                    self._entry_rp = rp
+                except (RuntimeError, ValueError) as exc:
+                    return {"ok": False, "error": str(exc)}
+        return {**super().acquire(**options), **self._tilt}
 
     def command(self, payload):
         if payload.get("owner") != OWNER:
@@ -42,6 +95,8 @@ class JointServoVendorBackend(UpperBodyTeleopBackend):
                 if not self._authority:
                     raise RuntimeError("上肢控制权已释放")
                 self._check_standing(require_custom_upper=True)
+                if self._entry_rp is not None:
+                    self._check_tilt()
                 positions = (*payload["waist_position"], *payload["arm_position"])
                 pose = dict(zip(UPPER_BODY_JOINTS, positions, strict=True))
                 if not self._pub.get_subscription_count():
@@ -54,9 +109,9 @@ class JointServoVendorBackend(UpperBodyTeleopBackend):
                 self._stream["pose"] = pose
                 self._motion.publish_upper(self._pub, self._stream)
                 self._lease_deadline = now + self._lease_seconds
-                return {"ok": True}
+                return {"ok": True, **self._tilt}
             except (KeyError, TypeError, ValueError, RuntimeError) as exc:
-                return {"ok": False, "error": str(exc)}
+                return {"ok": False, "error": str(exc), **self._tilt}
 
 
 def _servo_session(transport, send, motion, light, *, acquire_cancel):
@@ -65,7 +120,7 @@ def _servo_session(transport, send, motion, light, *, acquire_cancel):
     def wait_for_state(delay):
         transport.rclpy.spin_once(transport.node, timeout_sec=delay)
 
-    backend = JointServoVendorBackend(motion, wait_for_state) if motion is not None else None
+    backend = JointServoVendorBackend(motion, wait_for_state, transport.imu) if motion is not None else None
     return TeleopLinkSession(transport, send, motion, light, backend, acquire_cancel=acquire_cancel)
 
 
@@ -154,7 +209,7 @@ class JointServoCard:
         schema = action_schema({
             "start": (["input_topic"], "可选订阅 IK 输出，独立画圆无需话题"),
             "enable": (["confirm", "wait_for_ik_s"], "现场确认后启用双臂执行"),
-            "draw_right_circle": (["confirm"], "独立执行右腕水平画圆一圈，半径 6 毫米"),
+            "draw_right_circle": (["confirm"], "站稳后单独执行右腕水平画圆，半径 6 毫米，机身倾斜超限会中止"),
             "preview_right_circle": ([], "只检查当前姿态和画圆轨迹，不接管电机"),
             "circle_trace": ([], "读取最近一次单卡画圆的逐帧目标和实测关节角"),
             "pause": ([], "停止执行并释放上肢控制权"),
@@ -280,18 +335,24 @@ class JointServoCard:
             self._topic = ""
         return self._info()
 
-    def _preview_circle(self):
-        from q1_ik import RADIUS_M, plan_circle
+    def _prepare_circle(self):
+        import numpy as np
+        from q1_ik import plan_circle
 
         if self._enabled or not self._model.from_urdf:
-            return {"ok": False, "error": "请在伺服空闲且 Q1 URDF 已加载时预检"}
+            raise ValueError("请在伺服空闲且 Q1 URDF 已加载时预检")
+        waist, arms = self._positions()
+        return np.asarray(waist + arms), plan_circle(self._model, arms[4:], waist, Event())
+
+    def _preview_circle(self):
+        from q1_ik import RADIUS_M
+
         try:
-            waist, arms = self._positions()
-            path = plan_circle(self._model, arms[4:], waist, Event())
+            held, path = self._prepare_circle()
         except (ValueError, RuntimeError) as exc:
             return {"ok": False, "error": str(exc)}
         return {"ok": True, "radius_m": RADIUS_M, "steps": len(path),
-                "duration_s": round(len(path) / RATE_HZ, 2), "start_rad": list(arms[4:])}
+                "duration_s": round(len(path) / RATE_HZ, 2), "start_rad": held[6:].tolist()}
 
     def _enable(self, args, *, circle=False):
         if args.get("confirm") is not True:
@@ -305,10 +366,10 @@ class JointServoCard:
             return {"state": "error", "message": "wait_for_ik_s 必须在 8 至 25 秒之间"}
         if self._worker is not None and self._worker.is_alive():
             return {"state": "error", "message": "执行已经启用或正在释放控制权"}
-        if circle:
-            preview = self._preview_circle()
-            if not preview["ok"]:
-                return {"state": "error", "message": preview["error"]}
+        try:
+            prepared = self._prepare_circle() if circle else None
+        except (ValueError, RuntimeError) as exc:
+            return {"state": "error", "message": str(exc)}
         with self._lock:
             self._packet = None
             self._circle = circle
@@ -319,7 +380,7 @@ class JointServoCard:
             self._run_status = {"phase": "acquiring", "action": "draw_right_circle" if circle else "enable"}
             self._wait_for_trajectory_s = wait_s
             self._cancel = Event()
-        self._worker = Thread(target=self._run, args=(self._cancel,), name="q1-joint-servo", daemon=True)
+        self._worker = Thread(target=self._run, args=(self._cancel, prepared), name="q1-joint-servo", daemon=True)
         self._worker.start()
         return self._info()
 
@@ -342,29 +403,39 @@ class JointServoCard:
             if self._enabled and not self._circle:
                 self._packet = msg.data
 
-    def _positions(self):
-        positions, error, _ = self._read_joints()
-        if positions is None or error is not None:
+    def _observation(self):
+        positions, error, age = self._read_joints()
+        if positions is None or error is not None or age is None or not 0 <= age * 1000 < MAX_OBS_AGE_MS:
             raise RuntimeError(error or "Q1 关节反馈不可用")
         upper = tuple(positions[i] for i in WAIST_INDICES + DUAL_ARM_INDICES)
         for name, value in zip(UPPER_BODY_JOINTS, upper):
             lower, upper_bound = self._limits[name]
             if not lower <= value <= upper_bound:
                 raise RuntimeError(f"实测关节超限：{name}")
+        return upper, age
+
+    def _positions(self):
+        upper, _ = self._observation()
         return upper[:2], upper[2:]
 
-    def _run(self, cancel):
+    def _run(self, cancel, prepared=None):
         acquired = False
         reason = "failed"
         try:
-            self._positions()
+            current, _ = self._observation()
+            if prepared is not None and max(abs(a - b) for a, b in zip(current, prepared[0])) > 0.005:
+                raise RuntimeError("预检后起点已变化，未接管上肢")
             acquired = True  # A timed-out acquire may still need owner-scoped cleanup.
-            reply = self._link.acquire(cancel)
+            reply = self._link.acquire(cancel, circle=True) if prepared is not None else self._link.acquire(cancel)
+            if prepared is not None and "body_rp_rad" in reply:
+                with self._lock:
+                    self._run_status.update(entry_rp_rad=reply["entry_rp_rad"], body_rp_rad=reply["body_rp_rad"],
+                                            peak_tilt_deg=reply["peak_tilt_deg"])
             if not reply.get("ok"):
                 raise RuntimeError(reply.get("error") or "上肢接管失败")
             with self._lock:
                 self._authority = True
-            reason = self._draw_circle(cancel) if self._circle else self._stream(cancel)
+            reason = self._draw_circle(cancel, prepared) if prepared is not None else self._stream(cancel)
         except Exception as exc:
             if not cancel.is_set():
                 with self._lock:
@@ -376,8 +447,10 @@ class JointServoCard:
                 if acquired:
                     reply = self._link.release()
                     if not reply.get("ok"):
+                        reason = "release_failed"
                         with self._lock:
-                            self._last_error = reply.get("error") or "上肢释放失败"
+                            failure = reply.get("error") or "上肢释放失败"
+                            self._last_error = f"{self._last_error}，{failure}" if self._last_error else failure
             finally:
                 with self._lock:
                     self._authority = False
@@ -386,46 +459,94 @@ class JointServoCard:
                     self._run_status = {**(self._run_status or {}), "phase": "ended",
                                         "reason": reason}
 
-    def _draw_circle(self, cancel):
+    def _circle_frames(self, cancel, prepared):
         import numpy as np
-        from q1_ik import circle_steps
+        from q1_ik import START_DRIFT_RAD, circle_steps
 
-        # The local planner supplies 30 Hz targets. Keep the same guarded
-        # vendor transport and 100 Hz cadence used by the external stream.
+        held, _ = prepared
+
         def sample():
-            waist, arms = self._positions()
+            upper, age = self._observation()
             with self._lock:
-                self._last_measured = list(arms)
-            return np.asarray(waist + arms), 0.0
+                self._last_measured = list(upper[2:])
+            measured = np.asarray(upper)
+            if np.max(np.abs(measured[:2] - held[:2])) > MAX_WAIST_DRIFT:
+                raise RuntimeError("画圆期间腰部偏移超限")
+            if np.max(np.abs(measured[2:6] - held[2:6])) > MAX_LEFT_DRIFT:
+                raise RuntimeError("画圆期间左臂偏移超限")
+            return measured, age
 
-        with self._lock:
-            self._run_status = {"phase": "planning", "action": "draw_right_circle"}
-        frames = circle_steps(self._model, sample, cancel, lambda: not cancel.is_set(), track_progress=True)
-        previous = None
-        for waist, target, _, closure, point in frames:
+        # Hold all ten pre-entry targets through the controller's initial
+        # transient. Do not count this motion towards the circle.
+        recent = deque(maxlen=RATE_HZ // 3)
+        origin = self._model.fk_arm("right", held[6:], waist=held[:2])["position"]
+        for i in range(2 * RATE_HZ):
+            if cancel.is_set():
+                return
+            measured, age = sample()
+            if np.max(np.abs(measured - held)) > START_DRIFT_RAD:
+                raise RuntimeError("接管后上肢偏移超限，已取消画圆")
+            recent.append(measured)
+            if i >= RATE_HZ and np.max(np.ptp(recent, axis=0)) <= 0.002:
+                break
+            actual = self._model.fk_arm("right", measured[6:], waist=measured[:2])["position"]
+            yield held[:2], held[2:], age, None, {
+                "phase": "settling", "frame_index": i, "waiting": True,
+                "waist_rad": measured[:2].tolist(), "actual_rad": measured[6:].tolist(),
+                "target_rad": held[6:].tolist(), "command_rad": held[6:].tolist(),
+                "actual_m": actual, "actual_pelvis_m": actual, "target_m": origin, "command_m": origin,
+                "error_m": math.dist(actual, origin),
+            }
+        else:
+            raise RuntimeError("接管后上肢未稳定，已取消画圆")
+        yield from circle_steps(self._model, sample, cancel, lambda: not cancel.is_set(), prepared=prepared)
+
+    def _draw_circle(self, cancel, prepared):
+        from q1_ik import CLOSE_TIMEOUT_FRAMES, MAX_DURATION_S
+
+        previous = prepared[0][2:]
+        next_send = time.monotonic()
+        end = next_send + 2 + MAX_DURATION_S + CLOSE_TIMEOUT_FRAMES / RATE_HZ
+        sent_count = 0
+        for waist, target, age, closure, point in self._circle_frames(cancel, prepared):
             tick = time.monotonic()
-            with self._lock:
-                self._circle_trace.append(dict(point, stamp_ms=time.time_ns() // 1_000_000))
-            if previous is not None and max(abs(a - b) for a, b in zip(previous, target)) > MAX_SPEED / RATE_HZ:
+            if tick >= end:
+                raise RuntimeError("画圆总时长超限，已停止")
+            if max(abs(a - b) for a, b in zip(previous, target)) > MAX_SPEED / RATE_HZ:
                 raise RuntimeError("画圆指令超过关节速度限制")
             next_frame = tick + 1 / RATE_HZ
-            deadline = tick + 0.09
-            while time.monotonic() < next_frame and not cancel.is_set():
+            deadline = tick + min(0.09, MAX_OBS_AGE_MS / 1000 - age)
+            stamp = time.time_ns() // 1_000_000
+            attitude = {}
+            while next_send < next_frame and not cancel.is_set():
+                if cancel.wait(max(0, next_send - time.monotonic())):
+                    return "paused"
                 sent = time.monotonic()
                 reply = self._send(cancel, deadline, tuple(waist), tuple(target))
+                if "body_rp_rad" in reply:
+                    attitude = {k: reply[k] for k in ("entry_rp_rad", "body_rp_rad", "tilt_change_deg", "peak_tilt_deg")}
                 if not reply.get("ok"):
                     if cancel.is_set():
                         return "paused"
+                    with self._lock:
+                        self._run_status = {**self._run_status, **attitude, "sent_count": sent_count}
+                        self._circle_trace.append(dict(point, stamp_ms=stamp, **attitude, error=reply.get("error")))
                     raise RuntimeError(reply.get("error") or "画圆指令下发超时")
                 with self._lock:
                     self._applied += 1
                     self._last_target = list(target)
-                    self._run_status = {"action": "draw_right_circle", "phase": point["phase"],
-                                        "frame_index": point["frame_index"], "waiting": point["waiting"],
-                                        "error_m": point["error_m"],
-                                        "closure": closure, "actual_m": point["actual_m"],
-                                        "target_m": point["target_m"]}
-                cancel.wait(max(0, min(next_frame, sent + 1 / VENDOR_RATE_HZ) - time.monotonic()))
+                sent_count += 1
+                next_send = sent + 1 / VENDOR_RATE_HZ
+            with self._lock:
+                self._circle_trace.append(dict(point, stamp_ms=stamp, observation_ms=stamp - math.ceil(age * 1000),
+                                               **attitude, sent_count=sent_count))
+                self._run_status = {"action": "draw_right_circle", "phase": point["phase"],
+                                    "frame_index": point["frame_index"], "waiting": point["waiting"],
+                                    "error_m": point["error_m"], "sent_count": sent_count,
+                                    **attitude,
+                                    "closure": closure, "actual_m": point["actual_m"],
+                                    "target_m": point["target_m"]}
+            cancel.wait(max(0, next_frame - time.monotonic()))
             previous = target
         return "paused" if cancel.is_set() else "circle_complete"
 

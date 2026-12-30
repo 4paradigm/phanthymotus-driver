@@ -93,15 +93,24 @@ def plan_circle(model, right, waist, cancelled):
     return frames.tolist()
 
 
-def circle_steps(model, feedback, cancel, valid, *, track_progress=False):
+def circle_steps(model, feedback, cancel, valid, *, prepared=None):
     """Share the same path, tracking checks and closure test across both execution modes."""
     start, _ = feedback()
-    waist, left, right = start[:2], start[2:6], start[6:]
-    frames = plan_circle(model, right, waist, cancel)
+    if prepared is None:
+        held = start
+        frames = plan_circle(model, start[6:], start[:2], cancel)
+    else:
+        # Standalone control has already held the pre-entry command until the
+        # arm settled. Measure motion relative to that loaded equilibrium.
+        held, frames = prepared
+    waist, left, right = held[:2], held[2:6], held[6:]
+    bias = start[6:] - right
     measured, _ = feedback()
-    if np.max(np.abs(measured - start)) > START_DRIFT_RAD:
+    if np.max(np.abs(measured - held)) > START_DRIFT_RAD or np.max(np.abs(start - held)) > START_DRIFT_RAD:
         raise ValueError("规划期间关节起点已变化")
-    origin = model.fk_arm("right", right, waist=waist)["position"]
+    origin = model.fk_arm("right", start[6:], waist=waist)["position"]
+    pelvis_origin = model.fk_arm("right", start[6:], waist=start[:2])["position"]
+    nominal_origin = model.fk_arm("right", right, waist=waist)["position"]
     previous = right
     trim = np.zeros_like(right)
     stable = 0
@@ -120,9 +129,18 @@ def circle_steps(model, feedback, cancel, valid, *, track_progress=False):
         if np.max(np.abs(measured[6:] - previous)) > 0.08:
             raise ValueError("右臂跟随误差超过 0.08 rad")
         closing = index >= len(frames)
-        goal = right if closing else frames[index]
-        actual = model.fk_arm("right", measured[6:], waist=measured[:2])["position"]
+        nominal = right if closing else np.asarray(frames[index])
+        goal = nominal + bias
+        # A waist rotation cannot count as progress of the right arm. Keep
+        # the pelvis measurement as a separate diagnostic in standalone mode.
+        pelvis = model.fk_arm("right", measured[6:], waist=measured[:2])["position"]
+        actual = pelvis if prepared is None else model.fk_arm("right", measured[6:], waist=waist)["position"]
         target = model.fk_arm("right", goal, waist=waist)["position"]
+        if prepared is not None:
+            planned = model.fk_arm("right", nominal, waist=waist)["position"]
+            if (np.any(goal < lower) or np.any(goal > upper)
+                    or math.dist(np.subtract(target, origin), np.subtract(planned, nominal_origin)) > POSITION_TOLERANCE_M):
+                raise ValueError("稳定后的右腕起点与预检轨迹不一致")
         error = math.dist(target, actual)
         radial_x = actual[0] - origin[0]
         radial_y = actual[1] - origin[1] + RADIUS_M
@@ -132,30 +150,31 @@ def circle_steps(model, feedback, cancel, valid, *, track_progress=False):
             last_angle = angle
         if not closing:
             max_drawing_error = max(max_drawing_error, error)
-            if track_progress and error > 0.0025:
+            if prepared is not None and error > 0.0025:
                 stalled += 1
                 if stalled > RATE_HZ:
                     raise ValueError("右腕连续 1 秒未跟上目标，已停止画圆")
             else:
                 stalled = 0
         if closing:
-            stable = stable + 1 if error <= CLOSE_TOLERANCE_M else 0
+            pelvis_error = math.dist(pelvis, pelvis_origin)
+            stable = stable + 1 if max(error, pelvis_error) <= CLOSE_TOLERANCE_M else 0
         step = CLOSE_TRIM_SPEED_RAD_S / RATE_HZ
-        if (closing and not stable) or stalled:
+        if (closing and error > CLOSE_TOLERANCE_M) or stalled > RATE_HZ // 5:
             # Correct only while holding a waypoint, using the same bounded
             # joint trim as the return phase.
-            trim += np.clip((np.asarray(goal) - measured[6:]) * 0.15, -step, step)
+            trim += np.clip((goal - measured[6:]) * 0.15, -step, step)
             trim = np.clip(trim, -CLOSE_TRIM_LIMIT_RAD, CLOSE_TRIM_LIMIT_RAD)
-            trim = np.clip(np.asarray(goal) + trim, lower, upper) - goal
-        elif not closing:
+        elif not closing and not stalled:
             trim -= np.clip(trim, -step, step)
-            trim = np.clip(np.asarray(goal) + trim, lower, upper) - goal
-        frame = np.asarray(goal) + trim
+        trim = np.clip(nominal + trim, lower, upper) - nominal
+        frame = nominal + trim
         command = model.fk_arm("right", frame, waist=waist)
-        if track_progress and (np.max(np.abs(frame - right)) > MAX_JOINT_TRAVEL_RAD
-                               or math.dist(command["position"], target) > 0.006
-                               or any(p[1] > command["chain_points"][0][1] - 0.03
-                                      for p in command["chain_points"][3:])):
+        if prepared is not None and (np.max(np.abs(frame - right)) > MAX_JOINT_TRAVEL_RAD
+                                     or math.dist(command["position"], planned) > RADIUS_M
+                                     or math.dist(command["position"], target) > RADIUS_M
+                                     or any(p[1] > command["chain_points"][0][1] - 0.03
+                                            for p in command["chain_points"][3:])):
             raise ValueError("画圆跟随补偿超出安全范围")
         if closing and (math.dist(command["position"], origin) > 0.012
                         or command["position"][1] > command["chain_points"][0][1] - 0.05):
@@ -164,11 +183,13 @@ def circle_steps(model, feedback, cancel, valid, *, track_progress=False):
         if closing:
             closure = {"ok": stable >= CLOSE_SETTLE_FRAMES and sweep >= math.tau - 0.4,
                        "error_m": error, "sweep_deg": math.degrees(sweep),
+                       "pelvis_error_m": pelvis_error,
                        "max_drawing_error_m": max_drawing_error,
                        "start_m": origin, "actual_m": actual}
         yield waist, left.tolist() + frame.tolist(), age, closure, {
             "phase": "closing" if closing else "drawing", "target_m": target,
             "command_m": command["position"], "actual_m": actual, "error_m": error,
+            "actual_pelvis_m": pelvis, "waist_rad": measured[:2].tolist(),
             "target_rad": list(goal), "actual_rad": measured[6:].tolist(),
             "command_rad": frame.tolist(), "frame_index": index, "waiting": bool(stalled),
         }

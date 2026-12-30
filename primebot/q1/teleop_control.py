@@ -177,8 +177,10 @@ class Q1TeleopLinkClient:
             return {"available": False, "reason": res.get("message") or res.get("state")}
         return {"available": False, "reason": "运控仲裁状态不可读"}
 
-    def acquire(self, cancelled=None) -> dict:
+    def acquire(self, cancelled=None, *, circle=False) -> dict:
         args = {**self._owner, "timeout_ms": self._source_timeout_ms}
+        if circle:
+            args["circle"] = True
         return self._link.request("teleop", ("acquire", args), 10.0, cancelled=cancelled)
 
     def send_command(self, payload: dict, send_guard) -> dict:

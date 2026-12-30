@@ -54,6 +54,8 @@ class TeleopLinkSession(LinkSession):
                     result = {"ok": False, "error": "loco 显式移动指令正在执行"}
                 else:
                     options = {"timeout_ms": args.get("timeout_ms", 500), "deadline": deadline}
+                    if owner == "joint_servo" and args.get("circle") is True:
+                        options["circle"] = True
                     if self._acquire_cancel is not None:
                         options["cancelled"] = self._acquire_cancel
                     result = self.teleop.acquire(**options)
