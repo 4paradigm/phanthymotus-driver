@@ -47,9 +47,7 @@ class TestDirectDock:
         tcp.recv.side_effect = reply
         self.bms = Mock(subscribed=True, stale_after_s=3)
         settings = yaml.safe_load(Path(device.__file__).with_name("config.yaml").read_text(encoding="utf8"))
-        # Motion scenarios deliberately opt in; shipped configuration is read-only.
-        self.defaults = settings["auto_charge"]
-        self.configure_cards({**self.defaults, "enabled": True, "current_sign": 1}, self.bms)
+        self.configure_cards(settings["auto_charge"], self.bms)
         self.nodes.publish_motion_event, self.nodes.stop_velocity = Mock(), Mock()
         self.nodes.native.request(100, 100)
         yield
@@ -81,7 +79,7 @@ class TestDirectDock:
     @pytest.mark.parametrize("charge", [1, 2, 3])
     def test_external_charge_blocks_base_writes_but_never_stops_or_queries(self, charge, enabled):
         if not enabled:
-            self.configure_cards(self.defaults)
+            self.configure_cards({"enabled": False, "current_sign": 0})
         self.basic["Charge"] = charge
         self.nodes.native.request(100, 100)  # No timer tick yet.
         for card, action in (("motion", "stand"), ("navigation", "goal"), ("navigation", "localize"),
@@ -97,8 +95,10 @@ class TestDirectDock:
         assert self.request.call_args_list == [call(1007, 1, {}), call(1004, 1, {}), call(2, 22, {"MotionParam": 2})]
 
     @pytest.mark.parametrize("action,transport", [("axis", "native"), ("velocity", "native"), ("velocity", "ros2")])
-    def test_external_dock_stops_a_running_stream_in_default_config(self, action, transport):
-        self.configure_cards(self.defaults)
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_external_dock_stops_a_running_stream(self, action, transport, enabled):
+        if not enabled:
+            self.configure_cards({"enabled": False, "current_sign": 0})
         self.nodes.config = {"topics": {"nav_cmd": "/NAV_CMD"}}
         self.nodes._motion_shutdown = False
         frames = []
@@ -125,8 +125,8 @@ class TestDirectDock:
             worker.join(1)
 
     @pytest.mark.parametrize("transport", ["native", "ros2"])
-    def test_default_pro_legacy_exit_requires_fresh_feedback_without_a_timer(self, transport):
-        self.configure_cards(self.defaults)
+    def test_disabled_pro_legacy_exit_requires_fresh_feedback_without_a_timer(self, transport):
+        self.configure_cards({"enabled": False, "current_sign": 0})
         self.nodes.config = {"topics": {"charge": "/CHARGE"}}
         self.nodes.charge_pub = Mock()
         self.basic["Charge"] = 2

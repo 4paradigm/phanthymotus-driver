@@ -159,7 +159,11 @@ M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动
 
 ## M20 Pro 桩前自动充电
 
-设置 `M20_MODEL_VARIANT=pro` 后，内置配置默认停用 `auto_charge`（`enabled: false`、`current_sign: 0`），卡片仍可发现并只读查询状态。启用前须逐台验证充电电流极性、现场监督及独占控制条件，再在本机受控配置中显式设置 `auto_charge.enabled: true` 和 `current_sign: 1`（正向充电）或 `-1`（负向充电），重启驱动。未校准的 `0` 不允许进桩。此前正向电流仅在团队一台 M20 Pro 上测得，不可推广至其他设备。部署和启动不会发出进桩指令；动作仍须逐次现场确认及底盘检查，确认字段无法独立验证操作员身份。Pro 的 `charging.start_charging`（TCP 和 ROS 2）与 `auto_charge.dock` 共用确认和底盘检查，均须显式传 `confirm_at_dock=true`。该卡与电池卡共用一个 BMS 订阅，隐藏电池卡仍可确认充电。订阅失败时，自动充电卡会提示故障，禁止进桩，退桩和恢复操作仍需通过反馈检查。
+设置 `M20_MODEL_VARIANT=pro` 后，镜像内置配置默认启用 `auto_charge`（`enabled: true`、`current_sign: 1`）。打开卡片即可选择 `status`、`dock`、`cancel`、`reset` 和 `rearm`。部署或打开卡片不会自动进桩或起立。若只显示 `status`，请核对实际运行的镜像以及 `CONFIG_PATH` 指向的配置文件。显式停用的配置仍然生效。
+
+部署前须逐台核实 BMS 充电电流极性。正向电流仅在团队一台 M20 Pro 上测得，负向充电的设备须设置 `current_sign: -1`。`current_sign: 0` 会阻止进桩。若无法确认极性、现场监督或独占控制，请在部署前设置 `auto_charge.enabled: false`。动作仍须通过底盘检查，确认参数无法独立验证操作员身份。
+
+Pro 的 `charging.start_charging`（TCP 和 ROS 2）与 `auto_charge.dock` 共用确认和底盘检查，均须显式传 `confirm_at_dock=true`。该卡与电池卡共用一个 BMS 订阅，隐藏电池卡仍可确认充电。订阅失败时，自动充电卡会提示故障，禁止进桩，退桩和恢复操作仍需通过反馈检查。
 
 关闭 `auto_charge.enabled` 或 `basic_server.enabled` 时，Pro 的 `auto_charge` 仍在 `base` 分组，仅提供只读 `status` 查看停用原因和启用方法，不发布状态话题。此时旧卡 `charging` 仅提供退桩，直接调用进桩或复位也会被拒绝。运动卡仍独立发送原厂软急停，直充控制器不设置本地软急停锁存。Standard 不注册直充卡，旧卡仅提供退桩。
 

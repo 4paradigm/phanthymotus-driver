@@ -161,7 +161,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual({"enabled": False, "current_sign": 0}, config["auto_charge"])
+        self.assertEqual({"enabled": True, "current_sign": 1}, config["auto_charge"])
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
         removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
@@ -175,9 +175,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        for variant, opt_in in (("standard", False), ("pro", False), ("pro", True)):
-            cfg = {**config, "auto_charge": {"enabled": True, "current_sign": 1}} if opt_in else config
-            with self.subTest(variant=variant, opt_in=opt_in):
+        disabled = {**config, "auto_charge": {"enabled": False, "current_sign": 0}}
+        for variant, cfg, direct in (("standard", config, False), ("pro", config, True), ("pro", disabled, False)):
+            with self.subTest(variant=variant, direct=direct):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103", enabled=True)
                 native.report.return_value = (None, None)
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
@@ -192,7 +192,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         extra = {"odometry", "navigation", "gas_sensor", "auto_charge"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         charging_schema = next(c["inputSchema"] for c in cards if c["name"] == "charging")
-                        self.assertEqual({"start_charging", "stop_charging", "reset"} if opt_in else {"stop_charging"},
+                        self.assertEqual({"start_charging", "stop_charging", "reset"} if direct else {"stop_charging"},
                                          set(charging_schema["properties"]["action"]["enum"]))
                         if variant == "standard":
                             for action in ("start_charging", "reset"):
@@ -237,12 +237,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                             sock.assert_not_called()
                                         continue
                                     if name == "auto_charge":
-                                        self.assertEqual(opt_in, nodes.charging.enabled)
-                                        self.assertEqual(nodes.charging.sign, int(opt_in))
+                                        self.assertEqual(direct, nodes.charging.enabled)
+                                        self.assertEqual(nodes.charging.sign, int(direct))
                                         params = card["inputSchema"]["x-action-params"]
-                                        if opt_in:
-                                            self.assertIn("confirm_at_dock", params["dock"]["params"])
-                                            self.assertIn("confirm", params["reset"]["params"])
+                                        if direct:
+                                            actions = {"status", "dock", "cancel", "reset", "rearm"}
+                                            self.assertEqual(actions, set(params))
+                                            self.assertEqual(actions, set(card["inputSchema"]["properties"]["action"]["enum"]))
+                                            self.assertIn(f"{base}/auto_charge/state", topics)
+                                            for action, flag in (("dock", "confirm_at_dock"), ("reset", "confirm"),
+                                                                 ("rearm", "confirm")):
+                                                self.assertIn(flag, params[action]["params"])
+                                                self.assertIn(flag, params[action]["required"])
                                         else:
                                             self.assertEqual({"status"}, set(params))
                                             self.assertFalse(bundle.dispatch(name, {"action": "status"})["ready"])
