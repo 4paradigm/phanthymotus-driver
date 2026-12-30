@@ -1127,12 +1127,13 @@ class M20ProNavigationPlugin:
 
 
 def _register_audio(plugins, nodes, config):
-    if not nodes.is_pro:
-        return
     from deep_robotics.lynx_m20.audio_common import AudioConfigError, card_enabled, device_config
 
     speaker = card_enabled(config, "speaker")
     if not speaker:
+        return
+    if not nodes.is_pro:
+        logging.getLogger(__name__).warning("Skipping optional audio on standard M20 (requires Pro)")
         return
     from deep_robotics.lynx_m20.speaker import HikvisionSpeakerPlugin
 

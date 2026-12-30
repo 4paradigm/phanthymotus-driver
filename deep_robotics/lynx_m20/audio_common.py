@@ -38,9 +38,13 @@ def _audio_options(section, prefix, *keys):
     options = dict(section)
     for key in keys:
         value = os.environ.get(f"M20_{prefix.upper()}_{key.upper()}")
-        if value is not None:
-            value = value.strip()
-            options[key] = value.lower() == "true" if key in ("exclusive", "enabled") else value
+        if value is None:
+            continue
+        value = value.strip()
+        if key in ("exclusive", "enabled"):
+            options[key] = value.lower() == "true"  # A blank permission always disables.
+        elif value:
+            options[key] = value
     return options
 
 

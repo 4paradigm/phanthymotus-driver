@@ -1,8 +1,6 @@
 """M20 audio over a synthetic Digest camera and local Core IPC queues."""
 
-import hashlib
 import io
-import json
 import os
 from pathlib import Path
 from queue import Queue
@@ -10,9 +8,9 @@ import ssl
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
-import xml.etree.ElementTree as ET
+from unittest.mock import ANY, Mock, patch
 
 import requests
 from urllib3.response import HTTPResponse
@@ -23,7 +21,7 @@ from deep_robotics.lynx_m20 import audio_common as audio, device, domain_bridge 
 from deep_robotics.lynx_m20.speaker import AUDIO_EOF_MAGIC
 
 DRIVER = Path(device.__file__).parent
-CARDS = ("speaker",)
+CARDS = {"speaker": (["mouth", "two_way_audio"], 120)}
 PARAMS = {"speaker": {"input_topic": "/speech"}}
 ORIGINAL = (b"<TwoWayAudioChannel><enabled>false</enabled><audioCompressionType>G.711ulaw</audioCompressionType>"
             b"<audioInputType>LineIn</audioInputType><audioOutputType>LineOut</audioOutputType>"
@@ -38,12 +36,8 @@ def wait_for(condition):
         time.sleep(.01)
 
 
-class Camera:
-    profile = ORIGINAL
+class Camera(SimpleNamespace):
     session = b'<TwoWayAudioSession xmlns="urn:device"><sessionId>1</sessionId></TwoWayAudioSession>'
-
-    def __init__(self):
-        self.operations, self.frames = [], []
 
     def send(self, request, **kwargs):
         r = requests.Response()
@@ -58,7 +52,7 @@ class Camera:
                     hw.CHANNEL + "/capabilities": b'<Caps><audioInputType opt="MicIn"/><audioOutputType opt="Speaker"/></Caps>',
                     hw.CHANNEL: self.profile}[path]
         elif path == hw.CHANNEL + "/audioData":
-            self.headers = request.headers
+            self.framing = request.headers["Content-Length"], request.headers.get("Transfer-Encoding")
             self.frames.extend(request.body)
         else:
             self.operations.append(path)
@@ -74,10 +68,11 @@ class AudioTests(unittest.TestCase):
         self.cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.cfg.update(battery={"enabled": False}, gas_sensor={"enabled": False})
         self.nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
-        self.cam = Camera()
+        self.cam = Camera(profile=ORIGINAL, operations=[], frames=[])
         modules = {"audio_msgs.msg": Mock(AudioChunk=Mock),
                    "rclpy.serialization": Mock(serialize_message=str, deserialize_message=lambda b, cls: b)}
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("M20_", "AGENT_CORE_"))}
+        clean.update(M20_AUDIO_HOST=" ", M20_AUDIO_TLS_SERVER_NAME="", M20_AUDIO_BASELINE_SHA256=" ")
         for p in (patch.dict(os.environ, clean, clear=True), patch.dict(sys.modules, modules),
                   patch.object(hw, "credentials_from_config", return_value=("offline", "test-only")),
                   patch.object(requests.adapters.HTTPAdapter, "send", self.cam.send)):
@@ -90,12 +85,11 @@ class AudioTests(unittest.TestCase):
 
     def connect(self):
         self.cfg["audio"]["hikvision"].update(host="127.0.0.1", tls_server_name="device.test", exclusive=True)
-        for name in CARDS:
-            self.cfg[name]["enabled"] = True
+        self.cfg.update({name: {"enabled": True} for name in CARDS})
         self.bundle = DriverBundle(self.cards())
         self.addCleanup(self.bundle.stop_all)
         session, = {p.audio for p in self.bundle.plugins}
-        return session.transport
+        return session
 
     def call(self, name, action, **args):
         return self.bundle.dispatch(name, {"action": action, **args})
@@ -110,20 +104,22 @@ class AudioTests(unittest.TestCase):
         self.assertEqual("60s", service["stop_grace_period"])
         self.assertTrue(any(isinstance(v, dict) and v["target"] == "/run/secrets/hikvision" and v["read_only"]
                             for v in service["volumes"]))
-        for name in CARDS:
+        for name, (resource, timeout) in CARDS.items():
             self.cfg.pop(name)
             self.assertEqual({}, self.cards())
             flag = f"M20_{name.upper()}_ENABLED"
             self.assertIn(flag, service["environment"])
-            self.cfg[name] = {"enabled": True}
-            for pro, value, expected in [(True, " TRUE ", [name]), (False, "true", []), (True, "false", [])]:
-                self.nodes.is_pro = pro
-                with patch.dict(os.environ, {flag: value}):
-                    self.assertEqual(expected, list(self.cards()))
-            self.cfg[name] = {"enabled": False}
+            with patch.dict(os.environ, {flag: " TRUE "}):
+                schema = self.cards()[name].get_tool()["inputSchema"]
+                self.assertEqual(resource, schema["x-resource"])
+                self.assertEqual({"actions": ["start", "stop"], "timeout": timeout}, schema["x-completion"])
+                with patch.object(self.nodes, "is_pro", False), self.assertLogs(device.__name__, "WARNING"):
+                    self.assertFalse(self.cards())
+            with patch.dict(self.cfg, {name: {"enabled": True}}), patch.dict(os.environ, {flag: "false"}):
+                self.assertFalse(self.cards())
 
     def test_authorization_before_io(self):
-        transport = self.connect()
+        transport = self.connect().transport
         with patch.dict(os.environ, AGENT_CORE_URL="https://core.test", AGENT_CORE_CA_CERT=requests.certs.where()):
             for name in CARDS:
                 self.assertEqual("error", self.call(name, "start", **PARAMS.get(name, {}))["state"])
@@ -141,18 +137,17 @@ class AudioTests(unittest.TestCase):
         name, = CARDS
         for _ in range(2):
             self.cam.operations.clear()
-            self.start(name)
-            self.start(name)
+            for _ in range(2):
+                self.start(name)
             self.progress(name)
-            self.assertEqual("idle", self.call(name, "stop")["state"])
-            self.assertEqual("idle", self.call(name, "stop")["state"])
+            self.assertEqual(["idle", "idle"], [self.call(name, "stop")["state"] for _ in range(2)])
             self.assertEqual([hw.CHANNEL, hw.CHANNEL+"/open", hw.CHANNEL+"/close", hw.CHANNEL], self.cam.operations)
             self.assertEqual(ORIGINAL, self.cam.profile)
             self.assertFalse(any(self.call(n, "info")["session_open"] for n in CARDS))
 
     def test_async_completion_waits_for_mcp_response(self):
-        transport = self.connect()
-        name, release, begin = CARDS[0], threading.Event(), transport.open
+        transport = self.connect().transport
+        name, release, begin = next(iter(CARDS)), threading.Event(), transport.open
         with (patch.object(audio, "SYNC_WAIT", 0), patch.object(audio, "acp_notify", return_value=True) as send,
               patch.object(transport, "open", side_effect=lambda cancel: release.wait(2) and begin(cancel))):
             action = self.call(name, "start", **PARAMS.get(name, {}))["action_id"]
@@ -161,60 +156,55 @@ class AudioTests(unittest.TestCase):
             send.assert_not_called()
             self.bundle.action_response_sent(action)
             wait_for(lambda: self.call(name, "info").get("last_completion"))
-            self.assertEqual((action, "completed"), send.call_args.args[:2])
-            send.assert_called_once()
+            send.assert_called_once_with(action, "completed", ANY, name, retries=2, verify_hostname=True)
 
     def progress(self, name):
         receive = self.nodes.core.create_subscription.call_args.args[2]
         before = len(self.cam.frames)
         receive(Mock(format=audio.FORMAT, data=b"\x00\x10" * 320))
         wait_for(lambda: b"\xaf" * 160 in self.cam.frames[before:])
-        self.assertEqual("0", self.cam.headers["Content-Length"])
-        self.assertNotIn("Transfer-Encoding", self.cam.headers)
+        self.assertEqual(("0", None), self.cam.framing)
 
     def test_gain_eof_and_stale_input(self):
         self.connect()
-        def speaker(action, **args):
-            return self.call("speaker", action, **args)
-        self.assertEqual("idle", speaker("start")["state"])
-        self.assertEqual("error", speaker("start", input_topic="bad")["state"])
+        self.assertEqual("idle", self.call("speaker", "start")["state"])
+        self.assertEqual("error", self.call("speaker", "start", input_topic="bad")["state"])
         self.assertFalse(self.cam.operations)
         self.start("speaker")
         old = self.nodes.core.create_subscription.call_args.args[2]
-        speaker("start", input_topic="/new")
+        self.call("speaker", "start", input_topic="/new")
         receive = self.nodes.core.create_subscription.call_args.args[2]
         old(Mock(format=audio.FORMAT, data=b"x"))
         receive(Mock(format=audio.FORMAT, data=AUDIO_EOF_MAGIC))
         for value in (-1, 101, True):
-            self.assertEqual("error", speaker("set_volume", volume=value)["state"])
-        speaker("set_volume", volume=0)
-        self.assertEqual(0, speaker("get_volume")["volume"])
+            self.assertEqual("error", self.call("speaker", "set_volume", volume=value)["state"])
+        self.call("speaker", "set_volume", volume=0)
+        self.assertEqual(0, self.call("speaker", "get_volume")["volume"])
         receive(Mock(format=audio.FORMAT, data=b"\x00\x10" * 320))
-        wait_for(lambda: speaker("info")["frames_written"] >= 1)
-        self.assertEqual(0, speaker("info")["chunks_rejected"])
+        wait_for(lambda: self.call("speaker", "info")["frames_written"] >= 1)
+        self.assertEqual(0, self.call("speaker", "info")["chunks_rejected"])
         self.assertEqual({b"\xff" * 160}, set(self.cam.frames))
-        speaker("set_volume", volume=100)
+        self.call("speaker", "set_volume", volume=100)
         self.progress("speaker")
 
-    def test_unconfirmed_profile_is_never_adopted(self):
-        transport = self.connect()
+    def test_unconfirmed_profile_and_open_rollback(self):
+        session = self.connect()
+        device_io = session.transport
+        direction = next(iter(device_io.profiles))
         self.cam.profile = approved = ORIGINAL.replace(b"LineIn", b"MicIn").replace(b"LineOut", b"Speaker")
-        self.assertRaisesRegex(ValueError, "baseline", transport.open)
-        fields = {n.tag: n.text for n in ET.fromstring(approved)}
-        transport.config["baseline_sha256"] = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
-        transport.open()
-        self.cam.profile = ORIGINAL
-        self.assertRaisesRegex(OSError, "restore", transport.close)
-        self.cam.profile = approved
-        transport.close()
-        self.assertEqual([hw.CHANNEL+"/open", hw.CHANNEL+"/close"], self.cam.operations)
-        self.assertIsNone(transport.original)
-
-    def test_invalid_open_rolls_back(self):
+        self.assertRaisesRegex(ValueError, "baseline", device_io.open)
+        # Digest of the five synthetic fields above.
+        device_io.config["baseline_sha256"] = "8bb6f7b3ff2b551841fa97b9977344ef55e9eec1609b824c8c72685169b47edb"
         self.cam.session = self.cam.session.replace(b">1<", b"><")
-        self.assertRaises(OSError, self.connect().open)
-        self.assertEqual(ORIGINAL, self.cam.profile)
-        self.assertEqual([hw.CHANNEL, hw.CHANNEL+"/open", hw.CHANNEL+"/close", hw.CHANNEL], self.cam.operations)
+        with patch.object(device_io, "close", side_effect=OSError):
+            self.assertRaises(OSError, session.start, direction, Mock())
+        self.assertEqual("open_rollback_unconfirmed", session.info(direction)["session_error"])
+        self.cam.profile = ORIGINAL
+        self.assertTrue(session.stop(direction)["session_open"])
+        self.cam.profile = approved
+        session.request_cleanup_retry()
+        self.assertFalse(session.stop(direction)["session_open"])
+        self.assertEqual([hw.CHANNEL+"/open", hw.CHANNEL+"/close"], self.cam.operations)
 
     def test_subscription_generation_age_and_unknown_removal(self):
         core, received = bridge.CoreBridge(__file__), []

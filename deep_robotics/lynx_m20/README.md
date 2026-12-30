@@ -72,7 +72,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 音频默认关闭。当前提交的实测数据以 PR 里与该提交对应的官方 ARM64 镜像、现场回执和恢复读数为准。[扬声器 #929](https://github.com/4paradigm/phanthymotus-driver/pull/929) 核对写入帧数、现场听感、末次 HTTP 应答、停止后缓冲和音量回读。
 
-**此前版本的验收记录（2026-12-30）**  [`release.261230.b3ac2d6`](https://github.com/4paradigm/phanthymotus-driver/pull/929#issuecomment-8206971018) 连续写入 175 帧，现场确认两声提示正常，静默重启无旧帧，两轮 HTTP 200。播放队列最长等待 163 ms，限值 800 ms。独立的 DDS 进程队列只允许 200 ms，负载高时应另查 `bridge_queue_dropped`，不能用播放排队时间推算 DDS 余量。每轮停止后均独立核对通道 1 的 8 个原始字段。后续修改须对新镜像重新验收，不能沿用这些数字。
+**此前版本的验收记录（2026-12-30）**  扬声器 `49ff6a4` 播放队列最长等待 97 ms，限值 800 ms。独立的 DDS 队列限值为 200 ms，需另查 `bridge_queue_dropped`。更换镜像须按[现场验收清单](acceptance/hikvision-audio.md)重新核验。
 
 在 M20 Pro 上使用提交 `78cb6635` 的驱动，通过 Agent Core 监控 WebSocket 只读采样 10 秒，前后雷达各收到 101 帧，每帧 10,000 个有效点，状态收到 11 帧。统计可能包含连接时的缓存帧。该结果仅覆盖当时的传感器数据流，后续退出和故障恢复修改需单独验证。
 
@@ -131,7 +131,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 6. 可通过 `M20_AUDIO_SPEAKER_VOLUME` 指定临时硬件音量，填 0 至 70 的十进制整数。未设置时采用镜像默认值 50，格式错误或越界时拒绝开流。
 7. 重部署后核对 MCP 工具清单和原有 Pro 卡片。已注册的卡通过 `info` 返回后端或桥接初始化错误。若显式启用后仍缺卡，检查 Driver 注册日志中的 `Skipping optional audio` 及镜像版本，保持停用并回滚。
 
-开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
+注册和独占开关只接受去掉首尾空白、不区分大小写的 true。空串或拼写错误视为关闭，未设置才沿用 `config.yaml`。设备地址、TLS 名称、基线摘要的环境变量仅含空白或为空时，沿用配置文件中的值。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
 - `speaker.enabled: true` 开启注册。画布未连线时，省略 input_topic 的 start 只返回当前状态，不打开通道或中断已有播放。显式传入空值或无效主题时报错。播放需提供绝对 input_topic，接收 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，兼容 pcm_16k_16bit_mono）。仅对 audio/pcm-16k 识别公司 TTS 的 AUDIO_EOF_MAGIC，忽略该结束包并继续订阅。set_volume / get_volume 设置和读取软件增益，范围 0 至 100%，0 静音，默认 100%。成功返回 `state=ready` 和 `volume`，不改写硬件音量。桥接输入丢弃在本机跨进程队列等待超过 200 毫秒的块。该计时从桥接进程接收时开始，不含上游延迟。订阅变更期间需等子进程确认，若此时上游已开始播报，等待过久可能丢失开头。先确认新订阅就绪再发送。播放队列最多 40 帧（800 毫秒），发送计数不能证明实际发声。订阅明确被拒时可在排障后再次 start。回执超时、序号不匹配或退订未确认时，检查 restart_required，确认设备恢复后经批准重启 Driver。
 
@@ -141,7 +141,7 @@ Core 的 `/api/acp/complete` 只接受同机 Driver 回调。`AGENT_CORE_URL` �
 
 扬声器切换话题按旧流退出 20 秒、6 次控制交换各 4 秒、失败清理 20 秒、两次订阅变更各 3 秒、等待响应写出 5 秒、回调与退避 10.5 秒估算，约 86 秒。Core 等待预算为 120 秒，另留出两轮完整关闭、恢复和回读的时间（每轮按 3 次交换各 4 秒估算）及调度余量。这些预算不保证网络操作耗时上限，需结合现场数据调整。若 `delivered=false`，先核对 `info` 的设备状态和帧计数，排查 Core 证书与连接。通道占用或基线错误按下文人工核对，勿盲目重试。
 
-未经授权保持关闭。开流前检查型号、通道 disabled 和 G.711 μ-law。disabled 不能证明独占，须先确认无人使用。缺省仅允许 LineIn/LineOut。其他配置须由管理员在确认无遗留会话后预先核准，显式传入 `M20_AUDIO_BASELINE_SHA256`。用核准的通道 1 XML 直接子元素的本地名和去掉首尾空白的文本（空文本取空串）组成字典 `fields`，取 `hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()`。设置后所有字段必须匹配，空值也拒绝开流。不要从启动时的现场值自动生成。
+未经授权保持关闭。开流前检查型号、通道 disabled 和 G.711 μ-law。disabled 不能证明独占，须先确认无人使用。缺省仅允许 LineIn/LineOut。其他配置须由管理员在确认无遗留会话后预先核准，显式传入 `M20_AUDIO_BASELINE_SHA256`。用核准的通道 1 XML 直接子元素的本地名和去掉首尾空白的文本（空文本取空串）组成字典 `fields`，取 `hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()`。非空摘要必须与全部字段匹配，格式错误拒绝开流。不要从启动时的现场值自动生成。
 
 保留原输入，只将输出切换为 Speaker 并写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道并回读核对。只在尝试过临时配置写入时才写回原始 XML。目标与原配置一致时，全程不写通道配置。恢复未确认时禁止重开，排障后再次 stop 重试。
 
