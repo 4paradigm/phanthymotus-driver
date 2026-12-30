@@ -6,25 +6,31 @@ RUN . /opt/ros/humble/setup.sh && colcon build --merge-install --install-base /o
 
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
-# The base image has gcc but no ssh. Use a temporary source list for the
-# install so /etc/apt is never rewritten. The base image's own mirror is used
-# unless UBUNTU_MIRROR is explicitly supplied. The long-term place for ssh and
-# the mirror choice is the base image.
+# The base image has gcc but no ssh. Download openssh-client and its
+# dependencies, then unpack the .deb files without running their maintainer
+# scripts: under the CI's arm64 QEMU, libc-bin's ldconfig trigger segfaults on
+# the arm64 binaries. Use a temporary source list so /etc/apt is never
+# rewritten. The base image's own mirror is used unless UBUNTU_MIRROR is
+# explicitly supplied. Move this to the base image once it ships ssh.
 ARG UBUNTU_MIRROR=
 RUN set -eu; \
-    if [ "$(dpkg-query -W -f='${Status}' openssh-client 2>/dev/null || true)" != "install ok installed" ]; then \
+    if ! command -v ssh >/dev/null 2>&1 || ! command -v ssh-keyscan >/dev/null 2>&1; then \
         cp /etc/apt/sources.list /tmp/ubuntu.sources.list; \
         if [ -n "${UBUNTU_MIRROR}" ]; then \
             sed -i "s#https*://mirrors[.]tencentyun[.]com/ubuntu-ports#${UBUNTU_MIRROR}#g" /tmp/ubuntu.sources.list; \
         fi; \
-        mkdir -p /tmp/apt-sources-empty; \
+        mkdir -p /tmp/apt-sources-empty /tmp/sshdebs; \
         apt-get -o Dir::Etc::sourcelist=/tmp/ubuntu.sources.list \
                 -o Dir::Etc::sourceparts=/tmp/apt-sources-empty update; \
         apt-get -o Dir::Etc::sourcelist=/tmp/ubuntu.sources.list \
                 -o Dir::Etc::sourceparts=/tmp/apt-sources-empty \
-                install -y --no-install-recommends openssh-client; \
-        rm -rf /tmp/ubuntu.sources.list /tmp/apt-sources-empty /var/lib/apt/lists/*; \
-    fi
+                install -y --no-install-recommends --no-upgrade --download-only \
+                -o Dir::Cache::archives=/tmp/sshdebs openssh-client; \
+        for deb in /tmp/sshdebs/*.deb; do dpkg-deb -x "$deb" /; done; \
+        rm -rf /tmp/ubuntu.sources.list /tmp/apt-sources-empty /tmp/sshdebs /var/lib/apt/lists/*; \
+    fi; \
+    command -v ssh >/dev/null; command -v ssh-keygen >/dev/null; \
+    command -v ssh-keyscan >/dev/null; ssh -V
 COPY --from=audio-builder /opt/cruzr-y1-audio/ /opt/cruzr-y1-audio/
 
 WORKDIR /work
