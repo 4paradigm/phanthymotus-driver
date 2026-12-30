@@ -61,6 +61,7 @@ class CoreBridge:
         # One counter per writer keeps status independent of child locks.
         self._audio_in_dropped = None
         self._input_rejected = 0
+        self._input_stats_lock = threading.Lock()
 
     def prepare_audio_input(self):
         """Allocate playback IPC only for the enabled speaker, before spawn."""
@@ -171,16 +172,19 @@ class CoreBridge:
             with self._sub_lock:
                 item = self._subscription
                 age_ms = (time.monotonic() - queued_at) * 1000
-                if item is None or item[0] != token or age_ms > AUDIO_IPC_MAX_AGE_MS:
-                    self._input_rejected += 1
-                    continue
-                try:
-                    item[2](deserialize_message(encoded, item[1]))
-                except Exception:
-                    self._input_rejected += 1
+                if item is not None and item[0] == token and age_ms <= AUDIO_IPC_MAX_AGE_MS:
+                    try:
+                        item[2](deserialize_message(encoded, item[1]))
+                        continue
+                    except Exception:
+                        pass
+            with self._input_stats_lock:
+                self._input_rejected += 1
 
     def audio_in_dropped(self):
-        return self._audio_in_dropped.value + self._input_rejected if self._audio_in_dropped is not None else 0
+        # Status must not block on _sub_lock during a DDS subscription handshake.
+        with self._input_stats_lock:
+            return self._audio_in_dropped.value + self._input_rejected if self._audio_in_dropped is not None else 0
 
     def start(self):
         if self._worker is not None or self._stop.is_set():
@@ -295,6 +299,7 @@ def _publish_core(profile, domain, lanes, stop, ready,
 
     rclpy.init(domain_id=domain)
     node = Node("lynx_m20_driver_core")
+    executor = None
     try:
         publishers = []
         for pending, topic, type_name, depth, failed in lanes:
@@ -302,6 +307,10 @@ def _publish_core(profile, domain, lanes, stop, ready,
             # Preserve the existing integer-depth (reliable) publisher QoS.
             publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), topic, failed))
         active = None
+        if commands is not None:
+            # This spawned child owns its Core context and its single-threaded executor.
+            executor = rclpy.get_global_executor()
+            executor.add_node(node)
         ready.set()
         while not stop.is_set():
             if commands is not None:
@@ -316,7 +325,7 @@ def _publish_core(profile, domain, lanes, stop, ready,
                         ok = None  # No confirmation. Parent must stop and require restart.
                     enqueue_sample(replies, (*command[:2], ok), latest_only=False)
                 if active is not None:
-                    rclpy.spin_once(node, timeout_sec=0.0)
+                    executor.spin_once(timeout_sec=0.005)
             for pending, msg_type, publisher, topic, failed in publishers:
                 try:
                     data = pending.get_nowait()
@@ -329,9 +338,12 @@ def _publish_core(profile, domain, lanes, stop, ready,
                     if not failed.value:
                         print(f"[dds-bridge] {topic} publish failed ({type(exc).__name__})", flush=True)
                     failed.value = True
-            stop.wait(0.005)
+            if active is None:
+                stop.wait(0.005)
     finally:
         try:
+            if executor is not None:
+                executor.remove_node(node)
             node.destroy_node()
         finally:
             if rclpy.ok():

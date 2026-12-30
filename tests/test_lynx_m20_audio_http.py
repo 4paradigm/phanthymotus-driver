@@ -184,10 +184,9 @@ class AudioTests(unittest.TestCase):
             self.assertEqual(ORIGINAL, self.cam.profile)
 
     def test_stop_during_open_waits_for_mcp_response(self):
-        name = self.name
         with patch.object(audio, "SYNC_WAIT", 0), patch.object(audio, "acp_notify", return_value=True) as send:
-            self.cam.on_open = lambda: self.bundle.action_response_sent(self.call(name, "stop")["action_id"])
-            action = self.call(name, "start", **PARAMS.get(name, {}))["action_id"]
+            self.cam.on_open = lambda: self.bundle.action_response_sent(self.call(self.name, "stop")["action_id"])
+            action = self.call(self.name, "start", **PARAMS.get(self.name, {}))["action_id"]
             wait_for(lambda: send.called)
             self.assertEqual("completed", send.call_args.args[1])
             self.bundle.action_response_sent(action)
@@ -224,7 +223,9 @@ class AudioTests(unittest.TestCase):
                 for op in ("get_volume", "set_volume"):
                     self.assertEqual("error", self.call("speaker", op, volume=0)["state"])
             wait_for(lambda: self.call("speaker", "info").get("last_completion"))
-        self.assertEqual({"state": "ready", "volume": 100}, self.call("speaker", "get_volume"))
+        status = self.call("speaker", "get_volume")
+        self.assertIn(status["playback_state"], audio.ACTIVE)
+        self.assertEqual(("ready", 100), (status["state"], status["volume"]))
 
     def test_playback_buffer_limits_and_eof(self):
         queue = self.plugins["speaker"]._output
@@ -238,7 +239,7 @@ class AudioTests(unittest.TestCase):
             self.assertIsNone(queue._frame())
         self.assertEqual((41, 40), (queue.info()["frames_dropped"], queue.info()["frames_expired"]))
 
-    def test_source_change_mute_and_failure_cleanup(self):
+    def test_source_change_mute_reconnect_and_certificate_failure(self):
         self.assertEqual("idle", self.call("speaker", "start")["state"])
         self.assertEqual("error", self.call("speaker", "start", input_topic="bad")["state"])
         self.start("speaker")
@@ -246,15 +247,17 @@ class AudioTests(unittest.TestCase):
         self.call("speaker", "start", input_topic="/new")
         receive = self.nodes.core.create_subscription.call_args.args[2]
         old(Mock(format=audio.FORMAT, data=b"x"))
-        self.assertEqual({"state": "ready", "volume": 0}, self.call("speaker", "set_volume", volume=0))
+        self.assertEqual(0, self.call("speaker", "set_volume", volume=0)["volume"])
         receive(Mock(format=audio.FORMAT, data=b"\x00\x10" * 320))
         wait_for(lambda: self.call("speaker", "info")["frames_written"] >= 1)
         self.assertEqual(0, self.call("speaker", "info")["chunks_rejected"])
         self.assertEqual({b"\xff" * 160}, set(self.cam.frames))
-        with patch.object(self.plugins["speaker"]._output, "_frame", side_effect=RuntimeError):
+        with patch.object(self.plugins["speaker"]._output, "_frame", side_effect=[
+                requests.exceptions.SSLError("EOF"), requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED")]):
             wait_for(lambda: self.nodes.core.destroy_subscription.call_count == 2)
-        self.assertEqual("error", self.call("speaker", "info")["state"])
-        self.assertFalse(self.call("speaker", "info")["restart_required"])
+        info = self.call("speaker", "info")
+        self.assertEqual(("error", 1, "SSLError"), (info["state"], info["reconnect_attempts"], info["last_error"]))
+        self.assertFalse(info["restart_required"])
         self.start("speaker")
 
     def test_unconfirmed_profile_and_open_rollback(self):

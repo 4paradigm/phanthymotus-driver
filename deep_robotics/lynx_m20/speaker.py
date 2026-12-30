@@ -57,7 +57,8 @@ class HikvisionSpeakerPlugin(AudioActions):
                 if type(value) is not int or not 0 <= value <= 100:
                     return {"state": "error", "error": "volume must be an integer from 0 to 100"}
                 self._output.set_volume(value)
-            return {"state": "ready", "volume": self._output.info()["volume"]}
+            return {"state": "ready", "volume": self._output.info()["volume"],
+                    "playback_state": self.audio.info("tx")["state"]}
 
     def _bridge_drops(self):
         count = getattr(self.nodes.core, "audio_in_dropped", None)
@@ -97,6 +98,8 @@ class HikvisionSpeakerPlugin(AudioActions):
                 output.offer(bytes(msg.data), msg.format)
 
         def failed():
+            # Under _lifecycle the worker was removed before notification.
+            # A stop that already selected it for join set cancel and suppresses this callback.
             with self.lock:
                 if self._output is output:
                     self._unsubscribe()

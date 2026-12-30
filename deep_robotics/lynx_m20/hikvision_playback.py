@@ -60,11 +60,11 @@ def pcm_to_ulaw(pcm, *, volume=100):
         raise ValueError("expected 20 ms Core PCM frame")
     if volume == 0:
         return b"\xff" * WIRE_BYTES
-    # A two-sample average is a minimal speech downsampler with limited alias rejection.
-    mono = ((left + right) // 2 for left, right in struct.iter_unpack("<hh", pcm))
+    # Decimate 16 kHz mono to 8 kHz by averaging adjacent samples (limited alias rejection).
+    decimated = ((first + second) // 2 for first, second in struct.iter_unpack("<hh", pcm))
     if volume != 100:
-        mono = (int(sample * volume / 100) for sample in mono)
-    return bytes(map(_encode, mono))
+        decimated = (int(sample * volume / 100) for sample in decimated)
+    return bytes(map(_encode, decimated))
 
 
 class Playback:
