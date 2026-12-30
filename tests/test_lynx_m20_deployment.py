@@ -177,7 +177,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertIn("/MOTION_INFO", [call.args[1] for call in robot.create_subscription.call_args_list])
                         self.assertEqual(1, topics.count(f"{base}/state/joints"))
                         self.assertNotIn(f"{base}/joints", topics)
-                        with patch.object(nodes, "stop_velocity") as safe_stop, patch("threading.Thread"):
+                        fake_thread = SimpleNamespace(start=lambda: None, is_alive=lambda: False,
+                                                      join=lambda timeout: None)
+                        with patch.object(nodes, "stop_velocity") as safe_stop, patch("threading.Thread", return_value=fake_thread):
                             for card in cards:
                                 name = card["name"]
                                 with self.subTest(card=name):

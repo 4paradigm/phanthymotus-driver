@@ -51,7 +51,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - Standard 和 Pro 默认注册 `camera_front`、`camera_rear`，注册和查询均不拉流。画布启动对应卡片后才运行 FFmpeg。可在 `config.yaml` 中设置 `enabled: false` 隐藏单路，也可用优先级更高的环境变量 `M20_CAMERA_FRONT_ENABLED`、`M20_CAMERA_REAR_ENABLED` 分别控制注册。
 - H.265 RTSP 接入时等待首个关键帧，等比缩放补边到 480×360 JPEG，最高 30 FPS，不补帧。出帧后遇到 FFmpeg 错误或连续 5 秒未收到新帧时重连。
 - M20 Pro 实测（`release.261230.d775508`，4 核 GOS）：在容器内独立启动两路相机插件，各运行一个 FFmpeg 进程。首帧后连续采样 180 秒，前后平均 28.48 / 28.29 FPS。按 JPEG 边界检查并序列化 ROS 消息后计数，未经过 DDS 或浏览器。同期 20 次 Docker CPU 采样平均 251.55%，峰值 275.46%（单核为 100%），GOS `soc-thermal` 最高 49 °C。数据包含驱动原有负载。
-- 上述镜像使用 `-xerror`。另用同机 FFmpeg 9.0.2 去掉该参数后，前后各做两次 4 秒取流，四次均输出 480×360 JPEG，其中三次接入时报告缺少参考帧并自行恢复。运行中丢参考帧的重连路径另由离线测试覆盖。
+- 基线镜像的取流测试曾使用 `-xerror`。本次修复移除该参数，允许解码器在缺少参考帧时继续等待后续关键帧。stderr 只记录诊断，只有管道停止或超过 5 秒没有新帧时才重连。FFmpeg 9.0.2 离线验证了 15/25/30/50/60 FPS 输入，3 秒输出分别为 45/75/90/90/90 帧，轻微时间戳抖动不会触发额外丢帧。
 - 旧画布请先启用对应相机，再将 `video1`、`video2` 分别改绑前后相机的 `image/jpeg` 话题。直接取 RTSP 地址使用 `read` 的 `source_url` 和 `source_format`。`info` 返回 `motus.camera/1`（视场角未知），实际出帧状态见 `stream_state`。移除设备状态查询卡后，驱动不再主动查询 `1002:5`，因此不声明相机电源状态。
 - **兼容性变更** 为避免把厂商协议查询当作独立传感器流，移除 `native_motion_status`、`native_device_status`、`native_basic_status`。这些卡仅按需查询，与关节、电池和聚合状态的部分信息重叠。旧画布需移除相应卡片，按需改用 `joints`、`battery` 或 `state`。`state.basic_server.reports` 仅含已收到的缓存，无法替代原有的实时查询。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。

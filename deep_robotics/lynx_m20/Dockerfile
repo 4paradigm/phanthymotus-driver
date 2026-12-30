@@ -14,13 +14,14 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds && \
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
 WORKDIR /work
-COPY common/ /work/common/
+COPY common/requirements.media.lock common/ffmpeg.py /work/common/
 RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
         -i ${PYPI_MIRROR} -r common/requirements.media.lock && \
     ffmpeg="$(python3 -c 'from common.ffmpeg import ffmpeg_executable; print(ffmpeg_executable())')" && \
     "$ffmpeg" -hide_banner -decoders | grep -Eq '^[[:space:]]*V[^ ]* +hevc ' && \
     "$ffmpeg" -hide_banner -h demuxer=rtsp | grep -q -- '-timeout ' && \
     "$ffmpeg" -nostdin -v error -f lavfi -i color=size=16x16 -frames:v 1 -fps_mode vfr -c:v mjpeg -f image2pipe - >/dev/null
+COPY common/ /work/common/
 COPY main.py device.py basic_server.py camera.py rtsp_jpeg.py domain_bridge.py m20_model.py battery.py battery_plugin.py gas_sensor.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
 COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/

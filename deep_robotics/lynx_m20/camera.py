@@ -8,10 +8,9 @@ from contextlib import ExitStack
 from subprocess import PIPE, Popen
 
 from common.camera_info import build as camera_info
-from common.mjpeg import jpeg_frames
 from common.snapshot_archive import terminate_process
 from common.vendor_runtime import tool
-from deep_robotics.lynx_m20.rtsp_jpeg import rtsp_jpeg_command
+from deep_robotics.lynx_m20.rtsp_jpeg import latest_jpeg_frames, rtsp_jpeg_command
 
 WIDTH, HEIGHT = 480, 360
 
@@ -59,23 +58,23 @@ class M20CameraPlugin:
             if action == "start" and not (self._thread and self._thread.is_alive()):
                 self._startup_deadline = time.monotonic() + self.STARTUP_SECONDS
                 self._last_frame_at = self._last_error = self._publish_failure = None
+                self._stream_logged = False
                 self._stop.clear()
                 self._thread = threading.Thread(target=self._run, name=f"m20-{self.PREFIX}", daemon=True)
                 self._thread.start()
             stream, details = self._status()
-        if stream == "stopping" and action == "start":
+        if stream == "stopping" and action in ("start", "stop"):
             details["error"] = "相机仍在停止"
-        state = "error" if "error" in details else self.LIFECYCLE_STATES.get(action, stream)
+        state = "error" if "error" in details else self.LIFECYCLE_STATES.get(action, "ready")
         result = dict(details, state=state, stream_state=stream, topic_out=self.topic_out)
         if action == "info":
             result["camera_info"] = self.camera_info
         elif action not in ("start", "stop"):
-            result.update(source_url=self.url, source_format="video/h265")
+            result.update(url=self.url, format="video/h265", source_url=self.url, source_format="video/h265")
         return result
 
     def _run(self):
-        self._retries = 0
-        previous_error = None
+        last_retry_log = 0.0
         while not self._stop.is_set():
             try:
                 with ExitStack() as stack:
@@ -90,42 +89,41 @@ class M20CameraPlugin:
                 error = (str(exc) or type(exc).__name__).replace(self.url, "RTSP")[:180]
             with self._lock:
                 self._process, self._last_error = None, error
-            self._retries = self._retries + 1 if error == previous_error else 1
-            previous_error = error
-            if not self._stop.is_set() and (self._retries == 1 or self._retries % 60 == 0):
-                print(f"[{self.PREFIX}] reconnecting ({self._retries}): {error!r}", flush=True)
+            now = time.monotonic()
+            if not self._stop.is_set() and (not last_retry_log or now - last_retry_log >= 60):
+                print(f"[{self.PREFIX}] reconnecting: {error!r}", flush=True)
+                last_retry_log = now
             if self._stop.wait(1):
                 return
 
     def _read_pipe(self, proc):
         # Joining mid-GOP can produce decoder errors before the first keyframe.
-        pipes, startup_error = [proc.stderr, proc.stdout], self.STREAM_LOST
+        pipes, error = [proc.stderr, proc.stdout], None
         startup = time.monotonic() + self.STARTUP_SECONDS
         while not self._stop.is_set():
             last = self._last_frame_at
             if time.monotonic() >= (startup if last is None else last + self.STALE_SECONDS):
-                raise TimeoutError(startup_error if last is None else self.STREAM_LOST)
+                raise TimeoutError(error or self.STREAM_LOST)
+            if not pipes:
+                break
             ready, _, _ = select.select(pipes, [], [], 0.25)
             if proc.stderr in ready:
                 data = proc.stderr.read(65536)
                 if not data:
                     pipes.remove(proc.stderr)
                 elif data.strip():
-                    # With -loglevel error, reconnect before publishing suspect frames.
+                    # FFmpeg may recover at the next keyframe. Only a stalled pipe restarts.
                     error = data.decode(errors="replace").strip().splitlines()[0].rsplit("] ", 1)[-1]
-                    if last is not None:
-                        raise ValueError(error)
-                    startup_error = error
             if proc.stdout in ready:
                 if not (data := proc.stdout.read(65536)):
                     break
+                error = None
                 yield data
-        if self._last_frame_at is None and not self._stop.is_set():
-            raise ValueError(startup_error)
+        if error and self._last_frame_at is None and not self._stop.is_set():
+            raise ValueError(error)
 
     def _publish_frames(self, chunks):
-        stable_since = None
-        for frame in jpeg_frames(chunks, latest_only=True):
+        for frame in latest_jpeg_frames(chunks):
             if self._stop.is_set():
                 return
             image = self._image_type(format="jpeg", data=array("B", frame))
@@ -136,25 +134,23 @@ class M20CameraPlugin:
             except Exception as exc:
                 failure = str(exc) or type(exc).__name__
             now = time.monotonic()
-            # A single frame between disconnects does not end a retry streak.
-            if failure:
-                stable_since = None
-            elif stable_since is None:
-                stable_since = now
-            announce = self._last_frame_at is None and not self._retries
-            if self._retries and stable_since is not None and now - stable_since >= self.STALE_SECONDS:
-                self._retries, announce = 0, True
-            if announce or bool(failure) != bool(self._publish_failure):
-                status = f"publish failed: {failure[:180]!r}" if failure else "streaming"
-                print(f"[{self.PREFIX}] {status}", flush=True)
+            if not self._stream_logged:
+                print(f"[{self.PREFIX}] streaming", flush=True)
+                self._stream_logged = True
+            if failure and not self._publish_failure:
+                print(f"[{self.PREFIX}] publish failed: {failure[:180]!r}", flush=True)
             with self._lock:
                 self._last_frame_at, self._last_error, self._publish_failure = now, None, failure
 
     def _status(self):
         if self._stop.is_set():
             return ("stopping" if self._thread and self._thread.is_alive() else "idle"), {}
-        if failure := self.core.errors().get(self.topic) or self._publish_failure:
-            return "publish_error", {"error": failure}
+        failure = self.core.errors().get(self.topic)
+        # A previous session's DDS error stays latched until the next publish.
+        if failure == "publish_failed" and self._last_frame_at is None:
+            failure = None
+        if failure or self._publish_failure:
+            return "publish_error", {"error": failure or self._publish_failure}
         now = time.monotonic()
         if self._last_frame_at is not None:
             age = now - self._last_frame_at

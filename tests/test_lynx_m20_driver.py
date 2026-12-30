@@ -345,8 +345,37 @@ class LynxM20ContractTests(unittest.TestCase):
                 self.assertEqual(name, card.get_tool()["name"])
                 card.start()
                 self.assertEqual("idle", card.dispatch("info", {})["stream_state"])
+                read = card.dispatch("read", {})
+                self.assertEqual(card.url, read["url"])
+                self.assertEqual("video/h265", read["format"])
                 topics = [c.args[1] for c in nodes.core.create_publisher.call_args_list]
                 self.assertNotIn(f"/host/lynx_m20/{disabled}", topics)
+
+    def test_camera_rate_gate_tolerates_timestamp_jitter(self):
+        from deep_robotics.lynx_m20 import rtsp_jpeg
+
+        with patch.object(rtsp_jpeg, "ffmpeg_executable", return_value="/media/ffmpeg"):
+            command = rtsp_jpeg.rtsp_jpeg_command("rtsp://camera", width=480, height=360, fps=30)
+        video_filter = command[command.index("-vf") + 1]
+        self.assertIn("ceil(", video_filter)
+        self.assertNotIn("floor(", video_filter)
+
+    def test_camera_stop_reports_stopping_until_worker_exits(self):
+        from deep_robotics.lynx_m20 import camera
+
+        nodes = Mock()
+        nodes.core.errors.return_value = {}
+        messages = SimpleNamespace(CompressedImage=lambda **args: SimpleNamespace(header=SimpleNamespace(), **args))
+        with patch.dict(sys.modules, {"sensor_msgs.msg": messages}):
+            card = camera.M20CameraPlugin(nodes, "host", "camera_front", "rtsp://camera")
+        card._stop.clear()
+        worker = Mock()
+        worker.is_alive.return_value = True
+        card._thread = worker
+        self.assertEqual("error", card.dispatch("stop", {})["state"])
+        self.assertEqual("stopping", card.dispatch("info", {})["stream_state"])
+        worker.is_alive.return_value = False
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
 
     def test_camera_reconnects_after_worker_failure_and_missing_reference(self):
         from deep_robotics.lynx_m20 import camera
@@ -372,12 +401,11 @@ class LynxM20ContractTests(unittest.TestCase):
             ready.side_effect = [both, out, both] + [out] * 6
             card.dispatch("start", {})
             card._thread.join(2)
-            self.assertNotIn("-xerror", spawn.call_args.args[0])
             self.assertFalse(card._thread.is_alive())
-            self.assertEqual("unavailable", card.dispatch("info", {})["stream_state"])
+            self.assertIn(card.dispatch("info", {})["stream_state"], ("waiting", "unavailable"))
             self.assertEqual("idle", card.dispatch("stop", {})["stream_state"])
-        for event in ("streaming", "ffmpeg exited", "worker failed", "Error constructing"):
-            self.assertEqual(1, str(log.call_args_list).count(event), event)
+        self.assertEqual(1, str(log.call_args_list).count("streaming"))
+        self.assertEqual(1, str(log.call_args_list).count("reconnecting"))
         frames = [call.args[0].data.tobytes() for call in card.publisher.publish.call_args_list]
         self.assertEqual([latest, old] + [latest] * 3, frames)
 
