@@ -2,6 +2,33 @@
 
 本 Driver 依据供应商《山猫 M20 开发指南》（适用系统版本 V1.1.8）实现。
 
+### M20 Pro 独立建图 Card（map_building）
+
+与 navigation / patrol_task / charging 独立：仅管理 NOS 的建图会话，不发送底盘运动、
+导航目标、充电或自动漫游指令。操作员负责遥控采集与现场安全。
+
+- 默认关闭；仅在 model_variant=pro 且 map_building.enabled=true 时注册。
+- 配置 NOS 地址、专用身份密钥和已独立核验的 known_hosts，只读挂载；SSH 强制
+  BatchMode、IdentitiesOnly、StrictHostKeyChecking。需管理员在 NOS 为专用身份设置
+  最小权限、非交互 sudo（仅经审计的 drmap mapping / stop_mapping）。不保存密码，
+  不修改远端账户或 sudoers，不接受来自 Card 参数的任意命令。
+- begin(name, activate, operator_confirmed=true)：要求现场独占、机器人静止站立、
+  常规模式、无急停/休眠/充电、导航空闲、真实新鲜状态；名字必须唯一。
+  activate=false 使用当前 M20 Pro 传统 drmap 的 -b 选项；true 明确许可完成后激活新图。
+  不支持 M20s 新版命令语法，实际固件选项应由操作员核验。
+- 现场人员遥控走完闭环，静止后 save(operator_confirmed=true)。
+  status 核验 mapping/localization 状态与新目录内非空 full_cloud.pcd、
+  occ_grid.pgm、occ_grid.yaml；激活状态也必须符合请求。未证实即 unconfirmed，
+  不自动重试、不删除地图、不停止外部建图、不在生命周期 stop 时擅自保存。
+- 仅当前 Driver 进程发起的可确认会话可保存；重启后外部会话必须由现场人员使用
+  官方方法收尾。启用前需确认不存在其他控制方，建图期间禁止其他 Card 导航或移动，
+  人工遥控除外；现有 navigation 的 goal/localize 也会检查建图状态；本卡没有跨进程独占能力。
+
+官方接口：https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/mapping/
+本卡使用的底层 M20 Pro CLI 已在独立的现场手动流程验证：21 个关键帧，保存后
+mapping.service inactive / localization.service active，点云和栅格产物存在；
+这是底层流程证据，不代表本 Card 或最终镜像完成真机验收。
+
 ## 固定版本构建依赖
 
 镜像构建不会在容器内访问 GitHub，也不会执行 `git clone`。仓库已包含固定版本的官方 `deep-robotics-msg` ZIP，无需手动下载：

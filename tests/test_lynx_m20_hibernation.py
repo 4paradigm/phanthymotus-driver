@@ -46,7 +46,7 @@ class HibernateCardTests(unittest.TestCase):
         self.motion = {"state": 4, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
         self.nodes = Mock(native=self.native, is_pro=False,
                           chassis_command_lock=threading.Lock(), sleep_interlock=False,
-                          sleep_state_known=True)
+                          sleep_state_known=True, mapping=None)
         self.nodes.run_motion.side_effect = lambda *args, **kwargs: device.M20Nodes.run_motion(
             self.nodes, *args, **kwargs,
         )

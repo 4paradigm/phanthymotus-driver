@@ -21,6 +21,13 @@ gas_sensor:
   udp_port: 8686
   # Single relay receiver: authorize only after on-site exclusive confirmation.
   allow_exclusive_registration: false
+# Disabled by default; opt in only after NOS credential provisioning.
+map_building:
+  enabled: false
+  host: "10.21.31.106"
+  user: "user"
+  identity_file: "/run/secrets/m20-nos-key"
+  known_hosts: "/run/secrets/m20-nos-known-hosts"
 battery:
   enabled: true
   stale_after_s: 3.0
