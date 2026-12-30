@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from common.vendor_runtime import action_schema, jsonable, tool
+from vision_capture import VisionCapturePlugin
 
 
 SERVICE_TIMEOUT = 10.0
@@ -326,7 +327,8 @@ class VideoSharedMemoryReader:
 def _jpeg_from_frame(payload: bytes, metadata: dict) -> bytes:
     """Convert one SDK raw frame to JPEG using only documented metadata."""
     if payload.startswith(b"\xff\xd8\xff"):
-        return payload
+        eoi = payload.rfind(b"\xff\xd9")
+        return payload[:eoi + 2] if eoi >= 2 else payload
     from PIL import Image
 
     width = int(metadata.get("width", 0))
@@ -1567,7 +1569,7 @@ class EyeCameraPlugin:
         self._frame_ready = threading.Event()
         self._frame_condition = threading.Condition()
         self._latest_jpeg = None
-        self._frame_sequence = 0
+        self._latest_frame_monotonic = None
         self._frames = 0
         self._last_error = ""
         self._reader = None
@@ -1647,7 +1649,8 @@ class EyeCameraPlugin:
                 raise RuntimeError(reader_error or self._last_error or
                                    f"no valid JPEG frames received from {self.source_topic} "
                                    "or an eye-identified U1 video stream")
-            self.running = True
+            with self._frame_condition:
+                self.running = True
             self._last_error = ""
         except Exception as exc:
             self._last_error = str(exc)[:256]
@@ -1664,7 +1667,10 @@ class EyeCameraPlugin:
                 except Exception as close_exc:
                     self._last_error = f"{self._last_error}; stream close failed: {str(close_exc)[:128]}"[:256]
                 self._video_open = False
-            self.running = False
+            with self._frame_condition:
+                self.running = False
+                self._latest_jpeg = None
+                self._latest_frame_monotonic = None
         return self._state()
 
     def stop(self):
@@ -1682,10 +1688,20 @@ class EyeCameraPlugin:
                 self._last_error = str(exc)[:256]
             else:
                 self._video_open = False
-        self.running = False
+        with self._frame_condition:
+            self.running = False
+            self._latest_jpeg = None
+            self._latest_frame_monotonic = None
         return self._state()
 
+    def latest_frame(self) -> tuple[bool, tuple[float, bytes] | None]:
+        with self._frame_condition:
+            if not self.running or self._latest_frame_monotonic is None:
+                return self.running, None
+            return True, (self._latest_frame_monotonic, self._latest_jpeg)
+
     def _on_shared_frame(self, payload: bytes, metadata: dict, timestamp_ns: int):
+        received = time.monotonic()
         if not isinstance(metadata, dict):
             return
         labels = " ".join(str(metadata.get(key, "")) for key in (
@@ -1695,11 +1711,11 @@ class EyeCameraPlugin:
         has_right = "right" in labels
         if has_left == has_right or (self.eye == "left") != has_left:
             return
-        self._enqueue_frame(payload, metadata, timestamp_ns)
+        self._enqueue_frame(payload, metadata, timestamp_ns, received)
 
-    def _enqueue_frame(self, payload: bytes, metadata: dict, timestamp_ns: int):
+    def _enqueue_frame(self, payload: bytes, metadata: dict, timestamp_ns: int, received: float):
         """Keep only the newest frame so conversion never creates latency."""
-        item = (payload, dict(metadata), timestamp_ns)
+        item = (payload, dict(metadata), timestamp_ns, received)
         try:
             self._frame_queue.put_nowait(item)
         except queue.Full:
@@ -1715,10 +1731,10 @@ class EyeCameraPlugin:
     def _process_frames(self):
         while not self._frame_worker_stop.is_set():
             try:
-                payload, metadata, timestamp_ns = self._frame_queue.get(timeout=0.1)
+                payload, metadata, timestamp_ns, received = self._frame_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
-            self._publish_frame(payload, metadata, timestamp_ns)
+            self._publish_frame(payload, metadata, timestamp_ns, received)
 
     def _stop_frame_worker(self):
         worker = self._frame_worker
@@ -1733,7 +1749,7 @@ class EyeCameraPlugin:
             except queue.Empty:
                 break
 
-    def _publish_frame(self, payload: bytes, metadata: dict, timestamp_ns: int):
+    def _publish_frame(self, payload: bytes, metadata: dict, timestamp_ns: int, received: float):
         try:
             jpeg = _jpeg_from_frame(payload, metadata)
             message = self.nodes.CompressedImage()
@@ -1748,8 +1764,13 @@ class EyeCameraPlugin:
             self._metadata = dict(metadata)
             self._last_error = ""
             with self._frame_condition:
+                if self._frame_worker_stop.is_set():
+                    return
+                # When the raw frame reached the driver, before copying, queueing
+                # and JPEG conversion. This is not the sensor capture time;
+                # vendor timestamp_ns is wall-clock.
+                self._latest_frame_monotonic = received
                 self._latest_jpeg = jpeg
-                self._frame_sequence += 1
                 self._frames += 1
                 self._frame_condition.notify_all()
             self._frame_ready.set()
@@ -1760,6 +1781,7 @@ class EyeCameraPlugin:
 
     def _on_frame(self, frame):
         """Compatibility adapter for tests and deployments exposing Image6m."""
+        received = time.monotonic()
         header = getattr(frame, "header", None)
         metadata = {"width": int(frame.width), "height": int(frame.height),
                     "step": int(frame.step), "encoding": _message_text(frame.encoding),
@@ -1771,24 +1793,9 @@ class EyeCameraPlugin:
         if self._frame_worker is None:
             # Preserve the direct callback contract used by ROS-free tests and
             # by callers that feed a frame before card start.
-            self._publish_frame(payload, metadata, timestamp)
+            self._publish_frame(payload, metadata, timestamp, received)
         else:
-            self._enqueue_frame(payload, metadata, timestamp)
-
-    def wait_for_jpeg(self, after_sequence=None, timeout_s=5.0):
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
-        with self._frame_condition:
-            baseline = self._frame_sequence if after_sequence is None else after_sequence
-            while self._latest_jpeg is None or self._frame_sequence <= baseline:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None, self._frame_sequence
-                self._frame_condition.wait(timeout=remaining)
-            return self._latest_jpeg, self._frame_sequence
-
-    def frame_sequence(self):
-        with self._frame_condition:
-            return self._frame_sequence
+            self._enqueue_frame(payload, metadata, timestamp, received)
 
     def _state(self):
         result = {
@@ -2122,5 +2129,6 @@ def build_plugins(config: dict, namespace: str, ros) -> list:
                ExpressionPlugin(audio, motion_catalog, catalog_available),
                HeadPlugin(audio, motion_catalog, catalog_available),
                SystemControlsPlugin(nodes),
-               camera_left, camera_right]
+               camera_left, camera_right,
+               VisionCapturePlugin({"camera_left": camera_left, "camera_right": camera_right})]
     return plugins

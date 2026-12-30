@@ -9,12 +9,29 @@ import os
 import struct
 import threading
 import tempfile
+import time
 import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from contextlib import redirect_stdout
 from unittest import mock
+
+_HERE = Path(__file__).resolve()
+for _idx in (1, 3):
+    if _idx < len(_HERE.parents):
+        _candidate = str(_HERE.parents[_idx])
+        if _candidate not in sys.path:
+            sys.path.append(_candidate)
+
+
+def _driver_file(*parts: str) -> Path:
+    """Resolve driver config/deploy files locally and inside the container image."""
+    for base in (_HERE.parents[1], Path("/work"), Path("/")):
+        candidate = base.joinpath(*parts)
+        if candidate.exists():
+            return candidate
+    return _HERE.parents[1].joinpath(*parts)
 
 
 def _install_stubs():
@@ -216,7 +233,7 @@ class U1CardContractTests(unittest.TestCase):
     def test_audio_device_domain_matches_vendor_adapter_runtime(self):
         import yaml
 
-        config = yaml.safe_load(Path(__file__).with_name("config.yaml").read_text())
+        config = yaml.safe_load(_driver_file("config.yaml").read_text())
         self.assertEqual(config["ros"]["robot_domain_id"], 20)
         self.assertEqual(config["ros"]["audio_device_domain_id"], 2)
 
@@ -246,7 +263,7 @@ class U1CardContractTests(unittest.TestCase):
             self.assertIsNone(root.find("./Domain/Tracing/OutputFile"))
 
     def test_deployment_shares_vendor_runtime_ipc(self):
-        service = Path(__file__).with_name("deploy") / "service.yml"
+        service = _driver_file("deploy", "service.yml")
         text = service.read_text()
         self.assertIn("/tmp/robo/ipc:/tmp/robo/ipc", text)
         self.assertIn("/dev/shm:/dev/shm", text)
@@ -267,7 +284,7 @@ class U1CardContractTests(unittest.TestCase):
         self.assertEqual(struct.unpack("<4h", normalized), (0, 333, 666, 1000))
 
     def test_u1_cyclonedds_config_matches_official_sdk_runtime(self):
-        config = Path(__file__).with_name("config.yaml").read_text(encoding="utf-8")
+        config = _driver_file("config.yaml").read_text(encoding="utf-8")
         self.assertIn("robot_domain_id: 20", config)
         self.assertIn('robot_interface: "lo"', config)
         self.assertIn("NetworkInterface name='lo'", config)
@@ -492,7 +509,7 @@ class U1CardContractTests(unittest.TestCase):
         prefixes = [plugin.PREFIX for plugin in plugins]
         self.assertEqual(prefixes, [
             "lifecycle", "mic", "speaker", "tts", "expression", "head", "system_controls",
-            "camera_left", "camera_right",
+            "camera_left", "camera_right", "vision_capture",
         ])
         self.assertEqual(len(prefixes), len(set(prefixes)))
         for plugin in plugins:
@@ -1183,9 +1200,18 @@ class U1CardContractTests(unittest.TestCase):
                 "/sensor/camera/left_eye/color/raw",
                 "/sensor/camera/right_eye/color/raw",
             ])
+            before_running, before_frame = left.latest_frame()
+            self.assertTrue(before_running)
+            self.assertIsNotNone(before_frame)
             left._on_shared_frame(b"\xff\xd8\xffjpeg", {"frame_id": "left_eye"}, 7)
             right._on_shared_frame(b"\xff\xd8\xffjpeg", {"frame_id": "left_eye"}, 7)
-            self.assertIsNotNone(left.wait_for_jpeg(after_sequence=1, timeout_s=1.0)[0])
+            deadline = time.monotonic() + 1.0
+            while left._frames < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            after_running, after_frame = left.latest_frame()
+            self.assertTrue(after_running)
+            self.assertIsNotNone(after_frame)
+            self.assertGreaterEqual(after_frame[0], before_frame[0])
             self.assertEqual(left._frames, 2)
             self.assertEqual(right._frames, 1)
             left.stop()
