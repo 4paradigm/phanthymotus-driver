@@ -81,12 +81,15 @@ def tls_settings(cfg):
 
 
 def _callback_error():
-    # Track agent-core/src/auth.py::auth_middleware for /api/acp/complete.
-    # TLS identity alone does not authorize a tokenless remote callback.
+    # Audio runs with a co-located Core only. acp_notify also supports remote
+    # HTTPS and other loopback addresses, neither of which this deployment uses.
     try:
         core = urlsplit(os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
-        if (core.hostname not in ("localhost", "127.0.0.1", "::1") or core.scheme not in ("http", "https")
-                or core.port == 0 or core.username is not None or core.path.strip("/") or core.query or core.fragment):
+        host = core.netloc.lower()
+        if core.port:
+            host = host.rsplit(":", 1)[0]
+        if (host not in ("localhost", "127.0.0.1", "[::1]") or core.scheme not in ("http", "https")
+                or core.path.strip("/") or core.query or core.fragment):
             return "audio completion requires a local Agent Core URL"
         ca = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
         if core.scheme == "https" and ca:
