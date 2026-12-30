@@ -1,6 +1,7 @@
 """Process-isolated bidirectional Core DDS with bounded per-topic queues."""
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import os
 import re
@@ -13,6 +14,11 @@ from types import SimpleNamespace
 
 # Estimate: two 100 ms TTS chunks. Verify queue age on the deployed Core.
 AUDIO_IPC_MAX_AGE_MS = 200
+
+
+def _log_audio_drop(count, reason):
+    if count == 1 or count % 100 == 0:
+        logging.getLogger(__name__).warning("[dds-bridge] audio input drop reason=%s count=%d", reason, count)
 
 
 def valid_audio_topic(topic):
@@ -173,14 +179,20 @@ class CoreBridge:
             with self._sub_lock:
                 item = self._subscription
                 age_ms = (time.monotonic() - queued_at) * 1000
-                if item is not None and item[0] == token and age_ms <= AUDIO_IPC_MAX_AGE_MS:
+                if item is None or item[0] != token:
+                    reason = "stale_subscription"
+                elif age_ms > AUDIO_IPC_MAX_AGE_MS:
+                    reason = "expired"
+                else:
                     try:
                         item[2](deserialize_message(encoded, item[1]))
                         continue
                     except Exception:
-                        pass
+                        reason = "delivery_failed"
             with self._input_stats_lock:
                 self._input_rejected += 1
+                count = self._input_rejected
+            _log_audio_drop(count, reason)
 
     def audio_in_dropped(self):
         # Status must not block on _sub_lock during a DDS subscription handshake.
@@ -268,11 +280,15 @@ def _audio_command(node, active, command, audio_in, dropped):
     from rclpy.serialization import serialize_message
 
     def forward(message):
-        if len(message.data) <= 6400:
+        if len(message.data) > 6400:
+            reason = "oversize"
+        else:
             sample = (token, time.monotonic(), serialize_message(message))
             if enqueue_sample(audio_in, sample, latest_only=False):
                 return
+            reason = "queue_full"
         dropped.value += 1
+        _log_audio_drop(dropped.value, reason)
 
     qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
     handle = node.create_subscription(AudioChunk, topic, forward, qos)
