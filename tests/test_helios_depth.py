@@ -92,17 +92,21 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
         return json.loads(result.stdout)["services"]["rokae-helios"]
 
     monkeypatch.delenv("HELIOS_JOINT_MOVE_ENABLED", raising=False)
+    monkeypatch.delenv("HELIOS_ARM_SERVO_ENABLED", raising=False)
     defaults = resolve(base)
     assert defaults["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "1"
+    assert defaults["environment"]["HELIOS_ARM_SERVO_ENABLED"] == "0"
     default_sources = {mount["target"]: mount["source"] for mount in defaults["volumes"]}
     assert set(artifact_targets.values()) <= default_sources.keys()
     assert {target: default_sources[target] for target in artifact_targets.values()} == expected_sources
 
     monkeypatch.setenv("HELIOS_JOINT_MOVE_ENABLED", "1")
+    monkeypatch.setenv("HELIOS_ARM_SERVO_ENABLED", "1")
     base_without_logging = yaml.safe_load(base)
     del base_without_logging["services"]["rokae-helios"]["logging"]
     disabled = resolve(yaml.safe_dump(base_without_logging), "-f", str(deploy / "compose.no-arm-motion.yml"))
     assert disabled["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "0"
+    assert disabled["environment"]["HELIOS_ARM_SERVO_ENABLED"] == "0"
     # Only the three arm-specific binds are removed. Persistent data stays mounted.
     retained = {mount["target"]: mount["source"] for mount in disabled["volumes"]}
     assert retained == {target: source for target, source in default_sources.items()

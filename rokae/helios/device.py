@@ -29,13 +29,14 @@ class HeliosJoints:
             raise ValueError("publish_hz must not exceed 30; iNex feedback is approximately 10 Hz")
         self._default_url = os.getenv("HELIOS_STATE_URL") or config.get("state_url")
         self._on_state_url_change = on_state_url_change
+        self._state_url_pinned = False
         self.client = client or self._new_client(self._default_url)
         self.scope_client = scope_client or self._new_client(self.client.url, scope=True)
         # One output only: the skeleton message already carries per-joint q, dq
         # and torques, so a separate status topic would duplicate it.
         self._topics = [{"topic": f"/{namespace}/state/joints", "format": "sensor/skeleton"}]
         self._model_lock = threading.Lock()
-        self._model_url = None
+        self._model_client = None
         self._urdf = None
 
     def _new_client(self, url, *, scope=False):
@@ -95,6 +96,36 @@ class HeliosJoints:
                 self._node = None
             self._publishers = []
 
+    def pin_state_url(self, expected_url, *, client=None):
+        """Keep the model, feedback and command destination on the same robot."""
+        with self._lock:
+            if (self._state_url_pinned or self.client.url != expected_url
+                    or (client is not None and self.client is not client)):
+                raise RuntimeError("state endpoint changed or already in use by arm_servo")
+            self._state_url_pinned = True
+
+    def unpin_state_url(self):
+        with self._lock:
+            self._state_url_pinned = False
+
+    def model_xml(self) -> str:
+        # Serialize downloads without blocking feedback. A reconfiguration can
+        # replace the client, even if the URL later changes back to its old value.
+        with self._model_lock:
+            client = self.client
+            if self._model_client is not client:
+                model = fetch_model(client.url, self._config.get("connect_timeout_s", 3))
+                with self._lock:
+                    if self.client is not client:
+                        raise RuntimeError("state endpoint changed while reading model; retry")
+                    self._urdf, self._model_client = model, client
+            return self._urdf
+
+    def feedback_snapshot(self) -> dict:
+        """Internal use only. Never publish the state endpoint on the bus."""
+        client = self.client
+        return {**client.snapshot(), "state_url": client.url}
+
     def payload(self):
         snap = self.client.snapshot()
         scope = self.scope_client.snapshot()
@@ -109,6 +140,7 @@ class HeliosJoints:
                    "reconnecting": "连接中或已断线，正在重连", "waiting": "已连接，等待有效关节数据",
                    "stale": "关节数据过期", "invalid": "收到无效关节数据"}[snap["state"]]
         return {**snap, "joints": joints, "torque_status": torque_status, "message": message,
+                "stamp_ms": snap["received_at_ms"],
                 "timestamp_ms": int(time.time() * 1000), "angle_unit": "rad"}
 
     def _publish(self):
@@ -129,6 +161,8 @@ class HeliosJoints:
         url = validate_url(self._default_url if value == "default" else value)
         if url == self.client.url:
             return
+        if self._state_url_pinned:
+            raise RuntimeError("stop arm_servo before changing the state endpoint")
         replacement = (self._new_client(url), self._new_client(url, scope=True))
         running = self._running or start
         if running:
@@ -147,16 +181,7 @@ class HeliosJoints:
     def dispatch(self, action, args):
         name = args.get("_tool_name", action)
         if name == "model":
-            # A missing model must not prevent battery/joint subscriptions from starting.
-            # Separate lock keeps network reads out of the sensor lifecycle lock.
-            with self._model_lock:
-                url = self.client.url
-                if self._model_url != url:
-                    model = fetch_model(url, self._config.get("connect_timeout_s", 3))
-                    if self.client.url != url:
-                        raise RuntimeError("state endpoint changed while reading model; retry")
-                    self._urdf, self._model_url = model, url
-                return {"urdf": self._urdf, "display_name": "珞石 Helios-2.1"}
+            return {"urdf": self.model_xml(), "display_name": "珞石 Helios-2.1"}
         if name != "joints":
             return None
         if action in ("start", "config"):

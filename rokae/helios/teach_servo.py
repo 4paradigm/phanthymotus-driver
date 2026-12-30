@@ -23,6 +23,7 @@ class ServoPipe:
         self.proc = proc
         self.sent = 0
         self.velocity_limits = None
+        self.plan_modes = None
 
     async def reply(self, timeout):
         line = await asyncio.wait_for(self.proc.stdout.readline(), timeout)
@@ -65,6 +66,7 @@ async def native_servo(url, part, snapshot):
                                             for a, b in zip(ready[key], snapshot[key])):
                 raise RuntimeError("SDK 与 HMI 返回的单臂软限位不一致")
         pipe.velocity_limits = ready["velocity_deg_s"]
+        pipe.plan_modes = ready["plan_modes"]
         yield pipe
     finally:
         proc.stdin.close()
@@ -137,7 +139,8 @@ def serve(client, wire, part, params_path=Path("/opt/helios-inex-config/robot/mo
         low, high = values[3:10], values[10:17]
         tune = rpc("plan/get_servo_tune", wire.FMT_QUERY, part)
         velocities = servo_velocity_limits(params_path, part, tune)
-        print(json.dumps({"min_deg": low, "max_deg": high, "velocity_deg_s": velocities},
+        modes = [getattr(wire, key, None) for key in ("PLAN_MODE_SERVO_J", "PLAN_MODE_IDLE")]
+        print(json.dumps({"min_deg": low, "max_deg": high, "velocity_deg_s": velocities, "plan_modes": modes},
                          allow_nan=False), file=reply_stream, flush=True)
         while True:
             if armed and not select.select([sys.stdin], [], [], 0.25)[0]:
@@ -148,15 +151,23 @@ def serve(client, wire, part, params_path=Path("/opt/helios-inex-config/robot/mo
             command = json.loads(line)
             received += 1
             ack = {"ack": received}
+            # Live targets can expire while queued on stdin. Recorded playback
+            # retains the existing untimed list protocol.
+            deadline = None
+            if isinstance(command, dict):
+                deadline, command = command["deadline_ns"], command["command"]
+                if type(deadline) is not int or time.monotonic_ns() >= deadline:
+                    raise TimeoutError("ServoJ 指令已过期")
             if command == "disown":
                 armed = False
                 print(json.dumps({"ack": received}), file=reply_stream, flush=True)
                 break
-            if command == "start" and not armed:
-                armed = True  # A timed-out mode change can still have reached the controller.
-                data = rpc("robot/set_mode", wire.FMT_ROBOT_SET_MODE, part, wire.PLAN_MODE_SERVO_J, 0)
+            if command in ("start", "idle") and not armed:
+                armed = command == "start"  # A timed-out mode change can still have reached the controller.
+                mode = wire.PLAN_MODE_SERVO_J if armed else wire.PLAN_MODE_IDLE
+                data = rpc("robot/set_mode", wire.FMT_ROBOT_SET_MODE, part, mode, 0)
                 if any(decode_reply("robot/set_mode", wire.FMT_ROBOT_SET_MODE_REP, data)):
-                    raise RuntimeError("原厂拒绝切入 ServoJ")
+                    raise RuntimeError(f"原厂拒绝切换 ServoJ 规划模式 {mode}")
             elif command == "halt" and armed:
                 halt()
                 armed = False
@@ -166,6 +177,8 @@ def serve(client, wire, part, params_path=Path("/opt/helios-inex-config/robot/mo
                 sequence += 1
                 data = struct.pack(wire.FMT_SERVO_CMD, sequence, part, wire.PLAN_SERVO_CMD_J, 0,
                                    *([0.] * 12), *command, *([0.] * 7), PERIOD, 0., 0.)
+                if deadline is not None and time.monotonic_ns() >= deadline:
+                    raise TimeoutError("ServoJ 目标在发布前已过期")
                 if client.publish("plan/servo_cmd", data) != 0:
                     raise RuntimeError("ServoJ 目标发布失败")
                 ack["published_ns"] = time.monotonic_ns()

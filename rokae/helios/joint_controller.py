@@ -551,11 +551,24 @@ class InexJointController:
         """Host artefacts this backend is missing; empty when motion can run."""
         return [] if not self.native else missing_motion_artifacts()
 
-    def acquire(self, side, *, ready=True):
+    def _reserve(self, side):
         with self._owner:
             if self._side is not None:
                 raise RuntimeError(f"iNex session already in use by {self._side}")
             self._side = side
+
+    def reserve_servo(self):
+        """Reserve the same writer slot as arm_control/waist, without opening a second session."""
+        self._reserve("arm_servo")
+
+    def release_servo(self):
+        with self._owner:
+            if self._side != "arm_servo":
+                raise RuntimeError("arm_servo does not own the writer slot")
+            self._side = None
+
+    def acquire(self, side, *, ready=True):
+        self._reserve(side)
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="helios-inex", daemon=True)
         self._thread.start()

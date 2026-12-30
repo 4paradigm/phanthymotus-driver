@@ -117,11 +117,11 @@ class TeachSession:
                 raise TimeoutError("等待 iNex 新鲜状态超时")
             await self.receive(deadline - time.monotonic())
 
-    async def rpc(self, method, params):
+    async def rpc(self, method, params, *, timeout=3):
         self.serial += 1
         req_id = self.serial
         await self.socket.send_json({"jsonrpc": "2.0", "method": method, "params": params, "id": req_id})
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             msg = await self.receive(deadline - time.monotonic())
             if msg.get("id") != req_id:
