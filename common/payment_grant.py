@@ -154,27 +154,28 @@ class PaymentGrantVerifier:
                             )
 
         if not self._hmac_key:
-            # Dev-only symmetric fallback: ONLY load from explicit environment variables,
-            # NEVER probe default filesystem paths (so mounting a broader data dir can never
-            # silently grant a driver access to Core's dev HMAC signing key).
-            env_hmac = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY', '').strip()
-            if env_hmac:
-                self._hmac_key = env_hmac
-                print(
-                    f'[payment_grant] WARNING ({self._driver_name}): loaded dev-only symmetric '
-                    'HMAC key from MOTUS_PAYMENT_GRANT_HMAC_KEY; use Ed25519 public key in production.',
-                    flush=True,
-                )
-            else:
-                hmac_file = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE', '').strip()
-                if hmac_file and Path(hmac_file).is_file():
-                    self._hmac_key = Path(hmac_file).read_text(encoding='utf-8').strip()
+            # Dev-only symmetric fallback: ONLY load when MOTUS_PAYMENT_GRANT_ALG=hmac-sha256
+            # is explicitly opted in AND key is supplied via env (matching Agent Core's grant.py).
+            requested_alg = os.environ.get('MOTUS_PAYMENT_GRANT_ALG', '').strip().lower()
+            if requested_alg == 'hmac-sha256':
+                env_hmac = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY', '').strip()
+                if env_hmac:
+                    self._hmac_key = env_hmac
                     print(
                         f'[payment_grant] WARNING ({self._driver_name}): loaded dev-only symmetric '
-                        f'HMAC key from MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE={hmac_file}; '
-                        'use Ed25519 public key in production.',
+                        'HMAC key from MOTUS_PAYMENT_GRANT_HMAC_KEY; use Ed25519 public key in production.',
                         flush=True,
                     )
+                else:
+                    hmac_file = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE', '').strip()
+                    if hmac_file and Path(hmac_file).is_file():
+                        self._hmac_key = Path(hmac_file).read_text(encoding='utf-8').strip()
+                        print(
+                            f'[payment_grant] WARNING ({self._driver_name}): loaded dev-only symmetric '
+                            f'HMAC key from MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE={hmac_file}; '
+                            'use Ed25519 public key in production.',
+                            flush=True,
+                        )
 
     @property
     def configured(self) -> bool:

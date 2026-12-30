@@ -2583,9 +2583,11 @@ Use `common/payment_grant.py` (`PaymentGrantVerifier`) to verify Core-issued
 **Ed25519** `_payment_grant` tokens and persist a crash-safe anti-replay ledger
 under `/opt/phanthy-motus/data/grants`.
 
-- **Key isolation & default enforcement**: Mount **only** the read-only public key file
-  `/opt/phanthy-motus/data/commerce/public/grant_public.key` into the driver
-  container (`service.yml`), include `cryptography>=43.0` in the driver's
+- **Key isolation & default enforcement**: Mount **only** the read-only public key directory
+  `/opt/phanthy-motus/data/commerce/public:/opt/phanthy-motus/data/commerce/public:ro`
+  into the driver container (`service.yml`) with `MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE=/opt/phanthy-motus/data/commerce/public/grant_public.key`
+  (mounting the parent directory rather than a single file avoids Docker creating a phantom directory
+  if the driver starts before Agent Core writes `grant_public.key`), include `cryptography>=43.0` in the driver's
   `requirements.txt`, and default the driver's grant gate **closed**
   (e.g. `ARMCAFE_PAYMENT_REQUIRED=${ARMCAFE_PAYMENT_REQUIRED:-1}`; free/demo
   deployments opt out explicitly with `=0`). Never mount Core's private signing

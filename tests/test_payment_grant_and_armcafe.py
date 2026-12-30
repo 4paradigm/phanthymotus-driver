@@ -211,6 +211,7 @@ def test_payment_grant_verifier_security_and_anti_replay(tmp_path):
 def test_payment_grant_verifier_lazy_key_reload(tmp_path, monkeypatch):
     """Driver booting before Agent Core creates grant_hmac.key picks it up lazily on first verify."""
     key_file = tmp_path / 'grant_hmac.key'
+    monkeypatch.setenv('MOTUS_PAYMENT_GRANT_ALG', 'hmac-sha256')
     monkeypatch.setenv('MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE', str(key_file))
     verifier = PaymentGrantVerifier('armcafe', ledger_path=tmp_path / 'lazy_grants.json')
     assert verifier.configured is False
@@ -894,3 +895,75 @@ def test_env_typo_fails_closed_missing_locked_price_rejected_and_ledger_write_ro
     assert exc.value.code == 'ledger_write_failed'
     assert verifier.get_order_record('ord_disk_full') is None
     assert 'jti_disk_full' not in verifier._ledger['jtis']
+
+
+def test_expired_grant_returns_pre_dispatch_rejected_and_worker_finally_survives_ledger_error(tmp_path, monkeypatch):
+    """Expired grant via bundle.dispatch returns PRE_DISPATCH_REJECTED; worker finally ledger failure never wedges card."""
+    requester, _, created_orders = _make_fake_armcafe_requester()
+    hmac_key = 'armcafe_wedge_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12, 'order_poll_interval_s': 0.05}}
+    completions: list[tuple[str, str, dict]] = []
+    done = threading.Event()
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=requester),
+        notify=lambda aid, st, res: (completions.append((aid, st, res)), done.set()),
+        payment_required=True,
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+
+    quote = bundle.dispatch('coffee_maker', {
+        'action': 'quote',
+        'target_action': 'make_batch',
+        'params': {'items': [{'sku_id': '101', 'qty': 1}]},
+    })
+    priced = [{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+
+    # 1. Expired _payment_grant via full DriverBundle.dispatch -> structured PRE_DISPATCH_REJECTED
+    expired_grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_exp_bundle', jti='jti_exp_bundle',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800, iat=1000, exp=1100,
+    )
+    res_exp = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': expired_grant,
+        '_priced_items': priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_exp['error_code'] == 'PRE_DISPATCH_REJECTED'
+    assert res_exp['grant_error_code'] == 'expired'
+    assert created_orders == []
+
+    # 2. Valid grant starts brewing, then ledger update_order_record raises OSError inside worker finally:
+    # card MUST still clear _order_in_progress/_active_order and emit ACP completion!
+    valid_grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_survive_err', jti='jti_survive_err',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    res_ok = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': valid_grant,
+        '_priced_items': priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_ok['state'] == 'running'
+
+    def failing_update(*args, **kwargs):
+        raise OSError('read-only filesystem')
+
+    monkeypatch.setattr(verifier, 'update_order_record', failing_update)
+    plugin.response_sent(res_ok['action_id'])
+    assert done.wait(timeout=5.0), 'ACP completion was dropped after ledger write failure!'
+    assert completions[0][1] == 'completed'
+    assert plugin._order_in_progress is False
+    assert plugin._active_order is None

@@ -7,7 +7,7 @@ qarmbot-armcafe:
   volumes:
     - ${ARMCAFE_PRICES_HOST_DIR:-/opt/phanthy-motus/data/prices}:/opt/phanthy-motus/data/prices
     - ${ARMCAFE_GRANTS_HOST_DIR:-/opt/phanthy-motus/data/grants}:/opt/phanthy-motus/data/grants
-    - ${QARMBOT_COMMERCE_PUBLIC_DIR:-/opt/phanthy-motus/data/commerce/public}/grant_public.key:/opt/phanthy-motus/data/commerce/public/grant_public.key:ro
+    - ${QARMBOT_COMMERCE_PUBLIC_DIR:-/opt/phanthy-motus/data/commerce/public}:/opt/phanthy-motus/data/commerce/public:ro
     - ${ARMCAFE_UPLOAD_HOST_DIR:-/opt/phanthy-motus/data/armcafe_uploads}:${ARMCAFE_UPLOAD_DIR:-/opt/phanthy-motus/data/armcafe_uploads}:ro
     - ${QARMBOT_CA_DIR:-/opt/phanthy-motus/data/certs}/cert.pem:/opt/phanthy-motus/data/certs/cert.pem:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro

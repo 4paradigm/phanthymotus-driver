@@ -1531,7 +1531,23 @@ class CoffeePlugin:
             validate_acp_config()
 
         # Verify payment grant BEFORE touching cloud or acquiring busy lock.
-        grant_info, locked_prices_fen, dup_record = self._verify_payment_grant_for_make(args)
+        # For definitely-pre-dispatch grant rejections when a grant was supplied (expired,
+        # quote_hash_mismatch, invalid_format, tool_mismatch, alg_mismatch), return structured
+        # PRE_DISPATCH_REJECTED so Core immediately triggers DISPATCH_DEFINITELY_NOT_SENT
+        # instead of stalling in NEEDS_RECONCILIATION. Keep missing_grant / bad_signature /
+        # grant_replayed / ledger errors raising PaymentGrantError (fail closed).
+        try:
+            grant_info, locked_prices_fen, dup_record = self._verify_payment_grant_for_make(args)
+        except PaymentGrantError as exc:
+            if args.get("_payment_grant") is not None and exc.code in (
+                "expired", "quote_hash_mismatch", "invalid_format", "tool_mismatch", "alg_mismatch",
+            ):
+                return {
+                    "error": str(exc),
+                    "error_code": "PRE_DISPATCH_REJECTED",
+                    "grant_error_code": exc.code,
+                }
+            raise
         if dup_record is not None:
             return {
                 "state": "running" if dup_record.get("status") in ("reserved", "running") else dup_record.get("status", "completed"),
@@ -1753,12 +1769,20 @@ class CoffeePlugin:
                         result_payload["error"] = error_msg
                     if commerce_order_id:
                         cls_status = self._classify_outcomes_status(item_outcomes) if otd_uuids else "failed"
-                        self._grant_verifier.update_order_record(
-                            commerce_order_id,
-                            otd_states=dict(otd_states),
-                            item_outcomes=item_outcomes,
-                            status=cls_status,
-                        )
+                        try:
+                            self._grant_verifier.update_order_record(
+                                commerce_order_id,
+                                otd_states=dict(otd_states),
+                                item_outcomes=item_outcomes,
+                                status=cls_status,
+                            )
+                        except (PaymentGrantError, OSError) as exc:
+                            # Never let a ledger write failure wedge _order_in_progress or drop ACP completion.
+                            print(
+                                f"[armcafe] CRITICAL: failed to persist final grant ledger state for "
+                                f"order={commerce_order_id}: {type(exc).__name__}: {exc}",
+                                flush=True,
+                            )
                     with self._lock:
                         finished = dict(order_record)
                         finished["otd_states"] = dict(otd_states)
