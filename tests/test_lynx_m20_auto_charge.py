@@ -287,6 +287,78 @@ class TestDirectDock:
         native.close()
         assert native.report(1002, 6) == (None, push)
 
+    @pytest.mark.parametrize("late", [0, 1])
+    def test_default_cancel_recovers_unknown_only_after_new_idle(self, late):
+        self.configure_cards(self.defaults, self.bms)
+        self.run("dock")
+        self.now += 60
+        assert self.update(0)["phase"] == "unknown"
+        with pytest.raises(ValueError):
+            self.run("cancel", confirm=False)
+        assert self.run("cancel")["phase"] == "recovering"
+        assert self.controller.tick()["busy"]
+        result = self.update(late)
+        assert result["busy"] == bool(late)
+        assert result["phase"] == ("unknown" if late else "idle")
+        self.request.assert_called_once_with(2, 24, {"Charge": 1})
+
+    @pytest.mark.parametrize("charge", [1, 2, 3])
+    def test_exit_deadline_keeps_lock_until_explicit_cancel(self, charge):
+        self.configure_cards(self.defaults, self.bms)
+        self.basic["Charge"] = 2
+        self.run("cancel")
+        self.now += 58
+        assert self.update(charge)["phase"] in ("cancelled_request", "exiting")
+        result = self.update(charge)
+        assert result["phase"] == "unknown" and "退桩超时" in result["error"]
+        assert self.controller.tick()["busy"]
+        assert self.request.call_args_list == [EXIT]
+        self.run("cancel")
+        assert self.request.call_args_list == ([EXIT] if charge == 3 else [EXIT, EXIT])
+
+    def test_exit_timeout_survives_feedback_gap_and_needs_both_new_reports(self):
+        self.configure_cards(self.defaults, self.bms)
+        self.basic["Charge"] = 2
+        self.run("cancel")
+        self.now += 60
+        assert self.controller.tick()["phase"] == "unknown"
+        assert "退桩超时" in self.update(2)["error"]
+        assert self.update(0)["busy"]
+        self.run("cancel")
+        self.now += 1
+        self.nodes.native._remember(self.nodes.native.report(1002, 6)[1])
+        assert self.controller.tick()["phase"] == "recovering"
+        self.now += 4
+        assert self.controller.tick()["phase"] == "unknown"
+        assert self.update(0)["busy"]
+        self.run("cancel")
+        assert not self.update(0)["busy"]
+        assert self.request.call_args_list == [EXIT]
+
+    def test_external_exit_timeout_does_not_unlock_on_late_idle(self):
+        self.configure_cards(self.defaults, self.bms)
+        assert self.update(3)["phase"] == "exiting"
+        self.now += 60
+        assert self.update(3)["phase"] == "unknown"
+        assert self.update(0)["busy"]
+        self.run("cancel")
+        assert not self.update(0)["busy"]
+        self.request.assert_not_called()
+
+    def test_ambiguous_dock_recovery_requires_fresh_safe_feedback(self):
+        self.configure_cards(self.defaults, self.bms)
+        self.request.side_effect = TimeoutError()
+        with pytest.raises(RuntimeError):
+            self.run("dock")
+        with pytest.raises(RuntimeError):
+            self.run("cancel")
+        self.now += 1
+        self.run("cancel")
+        self.basic["HES"] = 1
+        assert self.update(0)["busy"]
+        assert self.update(0)["busy"]
+        self.request.assert_called_once()
+
     def test_dock_start_timeout_requires_confirmed_reset_and_fresh_idle(self):
         self.run("dock")
         self.now += 58

@@ -13,6 +13,7 @@ _CHARGING = ("charging", "evidence_lost")
 _IDLE = ("idle", "ended", "failed")
 _CONTROLLER_FRESH_S = 3
 _DOCK_START_TIMEOUT_S = 60
+_EXIT_TIMEOUT_S = 60
 _STOP_NOTICE = "画布 stop 不会停止底盘运动。需退桩时请先确认后方净空，再调用 cancel。"
 _NAV_INACTIVE = (0, 4)  # M20 NavStatus: idle or navigation completed.
 _ESTOP_ERROR = "stopped or E-stop active"
@@ -48,6 +49,7 @@ class ChargingController:
         self._stopped_at = None
         self.ready = self.dock_observed = False
         self.phase, self.attempt, self.raw = "idle", 0, {}
+        self._recover_at = None
         self._logged_phase = "idle"
         self._logged_charging = False
         self.sample = None, []
@@ -214,6 +216,11 @@ class ChargingController:
             raise RuntimeError("尚未收到上一条指令之后的新状态，未发送回充指令")
         if action != "reset" and (type(basic.get("Sleep")) is not int or basic["Sleep"] != 0):
             raise RuntimeError("docking and exit require fresh awake feedback")
+        if action == "recover":
+            if (charge != 0 or basic.get("Version") != "PRO"
+                    or type(basic.get("ControlUsageMode")) is not int or basic["ControlUsageMode"] not in (0, 1)
+                    or self._pending((2, 22), self.raw["1002/6"][0])):
+                raise RuntimeError("未确认底盘空闲，保持互锁")
         if action == "dock":
             blockers = self._dock_blockers(basic, charge)
             if blockers:
@@ -230,7 +237,7 @@ class ChargingController:
         value, pending, label = _COMMANDS[action]
         if self._check(action) == 3:
             self._resume_phase = None
-            self.phase, self.error, self.submitted_at = "exiting", None, None
+            self.phase, self.error, self.submitted_at = "exiting", None, self.clock()
             return
         sent = False
 
@@ -281,6 +288,13 @@ class ChargingController:
                 and sum(currents) * self.sign > 0)
 
     def _next_phase(self, activity):
+        if activity == "recovering":
+            with self._stop_lock:
+                self._check("recover")
+                if min(self.raw[k][0] for k in ("1002/6", "1002/7")) <= self._recover_at:
+                    return "recovering"
+                self._recover_at = self.error = None
+                return "idle"
         if activity == "unknown" and self._resume_phase is not None:
             # Re-run the original phase checks under the chassis lock. Never resend.
             self.phase, self._resume_phase, self.error = self._resume_phase, None, None
@@ -300,7 +314,13 @@ class ChargingController:
             raise RuntimeError(f"回充状态异常 (Status={nav}, Charge={charge})，请现场检查")
         if charge != 2:
             self._baseline = None
+        if charge and self.phase in _EXIT:
+            if self.raw["1002/6"][0] - self.submitted_at >= _EXIT_TIMEOUT_S:
+                raise RuntimeError(f"退桩超时（{_EXIT_TIMEOUT_S} 秒），保持互锁，不自动重发。请现场核实后确认 cancel")
         if charge == 3:
+            if self.phase not in _EXIT:
+                # External exit has no local acknowledgement. Start at its first report.
+                self.submitted_at = self.raw["1002/6"][0]
             return "exiting"
         if self.phase in _EXIT:
             if charge and self.phase == "exiting":
@@ -317,7 +337,7 @@ class ChargingController:
                 if self.raw["1002/6"][0] - self.submitted_at >= _DOCK_START_TIMEOUT_S:
                     raise RuntimeError(
                         f"{_DOCK_START_TIMEOUT_S} 秒内未观察到进桩，保持互锁。"
-                        "请现场检查控制器，若已进桩请确认后使用 cancel")
+                        "请现场核实后确认 cancel，空闲时仅复核互锁，在桩时请求退桩")
                 return self.phase
             if self.phase not in _CHARGING:
                 self.error = "机器人已回到空闲，充电未确认"
@@ -388,6 +408,8 @@ class ChargingController:
         if activity == "stale_external":
             issue = "stale charge feedback; chassis locked until fresh status"
             phase = "unknown"
+        if phase == "recovering":
+            result["message"] = "未发送运动指令，等待确认后的新底盘及导航空闲反馈"
         if activity == "pending":
             result["message"] = "已收到回充指令回执，等待机器人上报新状态"
         elif phase == "docking" and not self.dock_observed:
@@ -473,6 +495,8 @@ class ChargingController:
             raise RuntimeError(self.start_error or "auto_charge unavailable")
         if action == "reset" and args.get("confirm") is not True:
             raise ValueError("confirm=true required")
+        if self.phase == "recovering":
+            raise RuntimeError("正在核验底盘空闲，未发送指令")
         if not legacy_transport and self.estop.is_set():
             with self._stop_lock:
                 if self.phase not in (*_IDLE, "unknown"):
@@ -480,20 +504,29 @@ class ChargingController:
                 _, basic = self._rearm_feedback()
                 if action == "dock" and self._dock_blockers(basic, basic["Charge"]):
                     raise RuntimeError("请现场解除急停并手动起立，等待站立反馈")
-                if action == "cancel" and not basic["Charge"]:
+                if action == "cancel" and not basic["Charge"] and self.phase != "unknown":
                     raise RuntimeError("未检测到进桩或充电")
                 if action == "dock" and (self.submitted_at is not None or self._resume_phase is not None):
                     raise RuntimeError("上一条底盘指令未确认，请现场检查")
                 self.estop.clear()
                 try:
-                    self._check(action)
+                    self._check("recover" if action == "cancel" and not basic["Charge"] else action)
                 except Exception:
                     self.estop.set()
                     raise
                 self._stopped_at = None
-                if (self.phase == "unknown" and self.error == _ESTOP_ERROR
+                if (action == "dock" and self.phase == "unknown" and self.error == _ESTOP_ERROR
                         and self.submitted_at is None and self._resume_phase is None and not basic["Charge"]):
                     self.phase, self.error = "idle", None
+        if action == "cancel" and not legacy_transport and self.phase == "unknown":
+            with self._stop_lock:
+                if self._report(6, "BasicStatus").get("Charge") == 0:
+                    self._check("recover")
+                    if self._resume_phase is not None:
+                        raise RuntimeError("反馈刚恢复，请等待状态流核验原指令")
+                    self.error = None
+                    self.phase, self._recover_at = "recovering", self.clock()
+                    return self._state(self.phase)
         if self.phase in _EXIT or self.phase == "reset_request":
             raise RuntimeError("正在退桩或复位，未重复发送指令")
         if action == "dock":
@@ -528,7 +561,7 @@ class AutoCharge:
     def get_tool(self):
         schema = action_schema({
             "dock": (["confirm"], "桩前进桩。先手动起立，确认通道净空。受理后查看状态流。"),
-            "cancel": (["confirm"], "取消进桩或退桩。请先确认后方净空。"),
+            "cancel": (["confirm"], "取消进桩或退桩。异常且已空闲时仅复核互锁。请先确认底盘状态和后方净空。"),
         }, {"confirm": {"type": "boolean", "default": False,
                         "description": "确认现场有人监护、底盘无其他任务、急停已解除且运动区域安全"}})
         for entry in schema["x-action-params"].values():
