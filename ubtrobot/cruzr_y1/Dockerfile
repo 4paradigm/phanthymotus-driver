@@ -50,7 +50,7 @@ COPY deploy/ /deploy/
 COPY protocol/ /work/protocol/
 COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
 COPY resource/motion_presets.json /work/resource/motion_presets.json
-COPY resource/follow_runner.py resource/play_runner.py resource/home_runner.py resource/arm_link.c /work/resource/
+COPY resource/follow_runner.py resource/play_runner.py resource/home_runner.py resource/bias_runner.py resource/arm_link.c /work/resource/
 # The factory motion container is not guaranteed to keep gcc across image
 # updates. Build the small shared object here and ship it with the payload.
 RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /work/resource/arm_link.so \
