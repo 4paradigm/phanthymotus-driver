@@ -146,7 +146,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "gas_sensor", "body_spectrum"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
@@ -162,6 +162,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
                         topics = [call.args[1] for call in core.create_publisher.call_args_list]
+                        self.assertEqual(int(variant == "pro"), topics.count("/lynx_m20/body_spectrum/state"))
                         for name in ("lidar", "lidar_rear", "state", "imu"):
                             self.assertEqual(1, topics.count(f"{base}/{name}"), name)
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
@@ -234,13 +235,22 @@ class RuntimeIntegrationTests(unittest.TestCase):
         }
         for name, (failure, publisher_error) in failures.items():
             nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
-            nodes.core.create_publisher.return_value = None
-            nodes.core.create_publisher.side_effect = publisher_error
+            # The upstream fault injection targets the optional gas lane only;
+            # the independent spectrum lane still has a working publisher.
+            def create_publisher(message, topic, depth):
+                if topic == "/test/lynx_m20/gas_sensor":
+                    if publisher_error is not None:
+                        raise publisher_error
+                    return None
+                return Mock()
+
+            nodes.core.create_publisher.side_effect = create_publisher
             with (
                 self.subTest(failure=name),
                 patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": "true"}, clear=True),
                 patch.object(device, "M20Nodes", return_value=nodes),
                 failure,
+                patch.dict(sys.modules, string_module),
                 patch("socket.socket") as sock,
                 self.assertLogs(level="WARNING") as logs,
             ):
@@ -248,7 +258,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 bundle = DriverBundle(plugins)
                 names = {tool["name"] for tool in bundle.get_all_tools()}
                 self.assertNotIn("gas_sensor", names)
-                self.assertTrue({"state", "motion", "navigation"} <= names)
+                self.assertTrue({"state", "motion", "navigation", "body_spectrum"} <= names)
                 self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
                 nodes.core.start.assert_called_once()
                 nodes.close.assert_not_called()

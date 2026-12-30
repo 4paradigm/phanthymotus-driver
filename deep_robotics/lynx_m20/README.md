@@ -156,3 +156,46 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 `0.05 m/s` 是用于判断线速度静止的保守工程阈值，`0.05 rad/s` 是用于判断角速度静止的保守工程阈值。`2 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。M20 Pro 的导航状态 `0` 表示空闲、`4` 表示完成，`0x2300` 表示单点任务完成，`0x2302` 表示任务取消。来源是云深处 M20 导航任务接口。
 
 M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动互锁的代码变更仍应在 M20 Pro 上复测运动、导航与休眠之间的切换。仓库中的离线回归和协议回读测试也已通过。
+
+## M20 Pro body vibration spectrum
+
+Select `M20_MODEL_VARIANT=pro` (or `model_variant: pro`). Standard remains
+unchanged. The image supplies python3-numpy. The card subscribes directly to
+`topics.imu` (default `/IMU`, sensor_msgs/Imu, sensor-data QoS) in the robot
+domain. It works independently of the imu, lidar_imu and heading_hold tools.
+
+Call MCP tools/call with the following params to publish. Replace start with
+snapshot for the most recent result, stop to pause publishing or info for status.
+The native subscription stays active while publishing is paused.
+
+```json
+{"name":"body_spectrum","arguments":{"action":"start"}}
+```
+
+The Core topic `/lynx_m20/body_spectrum/state` carries JSON in std_msgs/String.
+Each valid half-open 2 s window advances 1 s. Fields include start_ns, end_ns
+(source stamps), frame_id, sample_rate_hz (uniform FFT grid), valid_ratio
+(occupied slots / expected slots), frequency_hz and psd.x/y/z in (m/s^2)^2/Hz.
+The PSD uses a Hann window and one-sided real FFT with 0.5 Hz bins.
+No fault classification is performed.
+
+Assumes ROS IMU axes and a sensor-to-world quaternion with world Z up.
+Subtract the expected stationary specific force (9.80665 m/s^2) in sensor
+coordinates. Unknown orientation or acceleration covariance sentinel (-1),
+invalid quaternion and nonfinite samples do not count. Below 95% coverage the
+window is rejected. Otherwise linearly resample, holding endpoints for missing
+edge samples. Duplicate stamps are ignored. Clock rollback, frame change or
+a gap of at least 1 s resets history. Snapshots are unavailable after rejection,
+reset or 2 s without a fresh result. Capacity is 8192 messages including the
+window boundary. Uniform upstream decimation cannot be identified from stamps
+alone.
+
+Before field use check mounting axes, gravity sign, quaternion availability,
+native rate and frame_id at rest. Compare stationary and known-frequency
+recordings, checking peak error within one bin and loss/rollback behavior.
+Use only frequencies below the observed Nyquist limit. Offline regression
+from the repository root:
+
+```sh
+python -X utf8 -m pytest -q tests/test_lynx_m20*.py
+```

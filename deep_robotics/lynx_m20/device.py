@@ -1157,6 +1157,10 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if nodes.is_pro:
+            from deep_robotics.lynx_m20.body_spectrum import SpectrumPlugin
+
+            plugins.append(SpectrumPlugin(nodes, config))
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
