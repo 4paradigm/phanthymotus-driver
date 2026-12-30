@@ -27,7 +27,7 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual(reply['state'], 'executing', reply)
         self.assertEqual(marked_strings(reply), [reply['action_id']])
         self.assertEqual((reply['speed'], reply['peak_speed_deg_s'], reply['pitch_peak_speed_deg_s']),
-                         ('fixed', 48., 40.))
+                         ('fixed', 96., 40.))
         self.bundle.action_response_sent(reply['action_id'])
         return reply['action_id']
 
@@ -97,13 +97,19 @@ class HeadGestureTests(unittest.TestCase):
             self.assertGreaterEqual(sent[i+1][0] - sent[i][0], .2)
 
     def test_nod_uses_downward_raw_pitch_and_returns_to_center(self):
-        positions = self.follow_motion('nod', cycles=1, nod_amplitude_deg=25)
+        with patch.object(gestures, 'segment_duration', wraps=gestures.segment_duration) as duration:
+            positions = self.follow_motion('nod', cycles=1, nod_amplitude_deg=25)
+        self.assertTrue(duration.call_args_list)
+        self.assertTrue(all(call.kwargs == {'fast_yaw': False} for call in duration.call_args_list))
         self.assertTrue(all(yaw == 0 and 0 <= pitch <= 25 for yaw, pitch in positions))
         self.assertAlmostEqual(max(pitch for _, pitch in positions), 25.)
 
     def test_shake_from_downward_pitch_finishes_centering_before_yaw(self):
         # A previous nod may have stopped well below the centre position.
-        poses = self.follow_motion('shake', start=(.62, 17.1), cycles=1, speed='high')
+        with patch.object(gestures, 'segment_duration', wraps=gestures.segment_duration) as duration:
+            poses = self.follow_motion('shake', start=(.62, 17.1), cycles=1, speed='high')
+        self.assertEqual([call.kwargs['fast_yaw'] for call in duration.call_args_list],
+                         [False, True, True, True])
         centred = poses.index([0., 0.])
         self.assertTrue(all(abs(yaw) <= .62 for yaw, _ in poses[:centred]))
         self.assertTrue(all(pitch == 0. for _, pitch in poses[centred:]))
@@ -184,7 +190,9 @@ class HeadGestureTests(unittest.TestCase):
         self.assertIn('time budget exceeded', self.callbacks[0][3]['reason'])
 
     def test_reset_interpolates_both_axes_from_feedback(self):
-        positions = self.follow_motion('reset', start=(2., -1.))
+        with patch.object(gestures, 'segment_duration', wraps=gestures.segment_duration) as duration:
+            positions = self.follow_motion('reset', start=(2., -1.))
+        self.assertEqual([call.kwargs for call in duration.call_args_list], [{'fast_yaw': False}])
         self.assertTrue(any(0 < yaw < 2 and -1 < pitch < 0 for yaw, pitch in positions))
 
     def test_saved_low_uses_medium_and_preserves_static_yaw_residual(self):
@@ -446,7 +454,7 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual([item['title'] for item in fields['action']['oneOf']],
                          ['Start', 'Info', 'Nod', 'Shake head', 'Scan', 'Reset', 'Stop'])
         info = self.call('head_gesture', 'info')
-        self.assertEqual((info['peak_speed_deg_s'], info['pitch_peak_speed_deg_s']), (48., 40.))
+        self.assertEqual((info['peak_speed_deg_s'], info['pitch_peak_speed_deg_s']), (96., 40.))
         self.assertIs(schema['x-is-dangerous'], True)
         self.assertIs(fields['confirm']['default'], False)
         for action, default in [('nod', 22), ('shake', 25), ('scan', 25)]:
@@ -638,9 +646,9 @@ class PlannerTests(unittest.TestCase):
                 elapsed = 0.
                 for target, hold in [(gestures.HOME, 0.)] + path:
                     for frame in gestures.segment(previous, target):
-                        self.assertLessEqual(abs(frame[0] - previous[0]), 48. * gestures.PERIOD + 1e-9)
+                        self.assertLessEqual(abs(frame[0] - previous[0]), 96. * gestures.PERIOD + 1e-9)
                         self.assertLessEqual(abs(frame[1] - previous[1]), 40. * gestures.PERIOD + 1e-9)
-                        self.assertLessEqual(gestures.distance(frame, previous), .48 + 1e-9)
+                        self.assertLessEqual(gestures.distance(frame, previous), .96 + 1e-9)
                         self.assertLessEqual(abs(frame[0]), 30)
                         self.assertLessEqual(abs(frame[1]), 25)
                         elapsed += gestures.PERIOD
@@ -661,19 +669,54 @@ class PlannerTests(unittest.TestCase):
         for goal in ((25., 0.), (0., 22.), (5., 0.), (0., .25), (-30., 25.)):
             with self.subTest(goal=goal):
                 duration = gestures.segment_duration(gestures.HOME, goal)
-                self.assertLessEqual(max(map(abs, goal)) * math.pi**2 / (2 * duration**2), 230.4 + 1e-9)
-        self.assertAlmostEqual(gestures.segment_duration(gestures.HOME, (25., 0.)), .82)
+                for delta, limit in zip(goal, (921.6, 230.4)):
+                    self.assertLessEqual(abs(delta) * math.pi**2 / (2 * duration**2), limit + 1e-9)
+        self.assertAlmostEqual(gestures.segment_duration(gestures.HOME, (25., 0.)), .41)
         self.assertAlmostEqual(gestures.segment_duration(gestures.HOME, (0., 22.)), .87)
+
+    def test_yaw_movement_time_halves_while_pitch_and_scan_holds_stay_the_same(self):
+        for action in ('shake', 'scan'):
+            path = [(gestures.HOME, 0.)] + gestures.plan(action, {'cycles': 2})
+            for (start, _), (target, hold) in zip(path, path[1:]):
+                duration = gestures.segment_duration(start, target)
+                with patch.object(gestures, 'PEAK_SPEED_DEG_S', 48.), \
+                        patch.object(gestures, 'YAW_ACCEL_DEG_S2', 230.4):
+                    old_duration = gestures.segment_duration(start, target)
+                self.assertLessEqual(abs(duration - old_duration / 2), gestures.PERIOD)
+                self.assertEqual(old_duration, gestures.segment_duration(start, target, fast_yaw=False))
+                self.assertEqual(hold, .8 if action == 'scan' and target != gestures.HOME else 0.)
+        for peak in (5., 22., 25.):
+            duration = gestures.segment_duration(gestures.HOME, (0., peak))
+            with patch.object(gestures, 'PEAK_SPEED_DEG_S', 48.), \
+                    patch.object(gestures, 'YAW_ACCEL_DEG_S2', 230.4):
+                self.assertEqual(duration, gestures.segment_duration(gestures.HOME, (0., peak)))
+
+    def test_mixed_yaw_pitch_steps_keep_each_axis_budget_even_after_late_feedback(self):
+        for start, target in (((-30., 25.), gestures.HOME), (gestures.HOME, (25., -25.))):
+            duration = gestures.segment_duration(start, target)
+            step_time = gestures.max_step_time(start, target, duration)
+            for advance in (.01, .02, .04):
+                elapsed, previous = 0., start
+                for _ in range(300):
+                    elapsed = gestures.paced_elapsed(elapsed, duration, advance, 1., step_time)
+                    pose = gestures.interpolate(start, target, elapsed, duration)
+                    for a, b, limit in zip(previous, pose, (.96, .8)):
+                        self.assertLessEqual(abs(b-a), limit + 1e-9)
+                    previous = pose
+                    if elapsed == duration:
+                        break
+                self.assertEqual(previous, target)
 
     def test_pacing_caps_angular_change_without_slowing_an_already_slow_tail(self):
         duration = gestures.segment_duration(gestures.HOME, (25., 0.))
         for phase in (0., .25, .5, .9, .99):
             elapsed = phase * duration
-            t = gestures.paced_elapsed(elapsed, duration, .02, .25)
+            step_time = gestures.max_step_time(gestures.HOME, (25., 0.), duration)
+            t = gestures.paced_elapsed(elapsed, duration, .02, .25, step_time)
             self.assertGreater(t, elapsed)
             self.assertLessEqual(t, min(duration, elapsed + .02))
             delta = math.cos(math.pi * elapsed / duration) - math.cos(math.pi * t / duration)
-            self.assertLessEqual(delta * 25 / 2, 48 * .02 * .25 + 1e-9)
+            self.assertLessEqual(delta * 25 / 2, min(.96, 96 * .02) * .25 + 1e-9)
             if phase == .99:
                 self.assertEqual(t, duration)
 
@@ -683,7 +726,8 @@ class PlannerTests(unittest.TestCase):
                 duration = gestures.segment_duration(gestures.HOME, peak)
                 elapsed, previous = 0., gestures.HOME
                 for _ in range(35):
-                    elapsed = gestures.paced_elapsed(elapsed, duration, .04, 1.)
+                    elapsed = gestures.paced_elapsed(elapsed, duration, .04, 1.,
+                                                     gestures.max_step_time(gestures.HOME, peak, duration))
                     pose = gestures.interpolate(gestures.HOME, peak, elapsed, duration)
                     self.assertLessEqual(gestures.distance(previous, pose), limit + 1e-9)
                     previous = pose

@@ -1866,7 +1866,9 @@ class HeadGesturePlugin(_KuavoPlugin):
                 amplitude = max(gestures.distance(command, gestures.HOME),
                                 gestures.distance(target, gestures.HOME))
                 origin = command
-                duration = gestures.segment_duration(origin, target)
+                fast_yaw = action in ('shake', 'scan') and not (index == 0 and target == gestures.HOME)
+                duration = gestures.segment_duration(origin, target, fast_yaw=fast_yaw)
+                step_time = gestures.max_step_time(origin, target, duration)
                 elapsed = 0.
                 waiting_since = None
                 while elapsed < duration:
@@ -1885,7 +1887,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                                    else min(now - sampled_at, gestures.MAX_ADVANCE_S))
                         margin = gestures.MAX_COMMAND_LEAD_DEG - gestures.RESIDUAL_LIMIT_DEG
                         rate_scale = min(1., max(0., (gestures.MAX_COMMAND_LEAD_DEG - error) / margin))
-                        candidate_elapsed = gestures.paced_elapsed(elapsed, duration, advance, rate_scale)
+                        candidate_elapsed = gestures.paced_elapsed(elapsed, duration, advance, rate_scale, step_time)
                         if math.isclose(candidate_elapsed, duration):
                             candidate_elapsed = duration
                         frame = gestures.interpolate(origin, target, candidate_elapsed, duration)
@@ -1913,7 +1915,9 @@ class HeadGesturePlugin(_KuavoPlugin):
                             metrics['max_frame_gap_ms'] = max(metrics['max_frame_gap_ms'], (finished - sent_at) * 1000)
                         after_hold = False
                         sampled_at = _gesture_frame_origin(now, finished, gestures.PERIOD)
-                        next_frame_at = sampled_at + gestures.PERIOD
+                        # Do not shorten the next interval after variable
+                        # feedback checks or transport serialization.
+                        next_frame_at = finished + gestures.PERIOD
                         elapsed, command, stamp = candidate_elapsed, frame, current
                         sent_at = finished
                 # Every peak and return still needs measured arrival. A final
