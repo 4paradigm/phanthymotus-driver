@@ -367,7 +367,8 @@ class PantherDevice:
         self._controller_poll_future = None
         self._node.create_timer(1.0, guarded("robot_state", self._poll_controllers))
         self._camera = PantherCameraRuntime(
-            self._node, self._bridge, config.get("plugins", {}).get("camera", {}), sensor_qos
+            self._node, self._bridge, config.get("plugins", {}).get("camera", {}), sensor_qos,
+            robot_description=lambda: self._urdf,
         )
         self._vision = VisionCapture(self._camera, config.get("plugins", {}).get("vision_capture", {}),
                                      _notify_completion)

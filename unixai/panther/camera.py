@@ -14,10 +14,29 @@ import threading
 import time
 import zlib
 from collections import deque
+from functools import lru_cache
 from uuid import uuid4
+from xml.etree import ElementTree
 
 from common.camera_info import build as build_camera_info
+from contracts import HEAD_YAW_JOINT, HEAD_PITCH_JOINT
 from spatial_inputs import CLOCK_ID, make_geometry, metric_depth, transform_matrix, imu_packet, stamp_ns, mount_offset_matrix
+
+
+@lru_cache(maxsize=2)
+def _head_joint_geometry(urdf):
+    """Read the live model's joint pivots and the axes used to encode its TF."""
+    joints = {joint.get("name"): joint for joint in ElementTree.fromstring(urdf).findall("joint")}
+    result = []
+    for name in (HEAD_YAW_JOINT, HEAD_PITCH_JOINT):
+        joint = joints[name]
+        origin = joint.find("origin")
+        xyz = [float(v) for v in origin.get("xyz", "0 0 0").split()]
+        rpy = [float(v) for v in origin.get("rpy", "0 0 0").split()]
+        axis = [float(v) for v in joint.find("axis").get("xyz").split()]
+        result.append((joint.find("parent").get("link"), joint.find("child").get("link"),
+                       mount_offset_matrix({"translation_m": xyz, "rpy_rad": rpy}), axis))
+    return tuple(result)
 
 
 class PantherCameraRuntime:
@@ -31,13 +50,14 @@ class PantherCameraRuntime:
     RGBD_MAX_SKEW_NS = 16_000_000
     _NSENTER = ("nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--")
 
-    def __init__(self, node, bridge, config: dict, sensor_qos):
+    def __init__(self, node, bridge, config: dict, sensor_qos, *, robot_description=None):
         from sensor_msgs.msg import Image, CameraInfo, Imu
         from tf2_ros import Buffer, TransformListener
 
         self._node = node
         self._bridge = bridge
         self._config = config
+        self._robot_description = robot_description
         self._active: set[str] = set()
         self._lock = threading.RLock()
         self._photo_ready = threading.Condition(self._lock)
@@ -453,6 +473,27 @@ class PantherCameraRuntime:
             raise ValueError("TF frames differ from request")
         return transform_matrix(result)
 
+    def _head_card_model_mount(self, parent, model_frame, message):
+        import math
+        import numpy as np
+
+        joints = _head_joint_geometry(self._robot_description())
+        mount = self._lookup_matrix(parent, joints[0][0], message)
+        # The head card uses positive-left yaw, then positive-down controller
+        # pitch (the position card's positive-up pitch has the opposite sign).
+        for (joint_parent, child, origin, axis), axis_index in zip(joints, (2, 1)):
+            live = self._lookup_matrix(joint_parent, child, message)
+            rotation = origin[:3, :3].T @ live[:3, :3]
+            skew = np.array([rotation[2, 1] - rotation[1, 2],
+                             rotation[0, 2] - rotation[2, 0],
+                             rotation[1, 0] - rotation[0, 1]])
+            axis = np.asarray(axis, dtype=float)
+            angle = math.atan2(float(skew @ (axis / np.linalg.norm(axis))), float(np.trace(rotation) - 1))
+            rpy = [0., 0., 0.]
+            rpy[axis_index] = angle
+            mount = mount @ origin @ mount_offset_matrix({"rpy_rad": rpy})
+        return mount @ self._lookup_matrix(joints[-1][1], model_frame, message)
+
     def _mount_packet(self, message, kind=None):
         packet = self.mount_declaration()
         packet.pop("topic")
@@ -469,8 +510,12 @@ class PantherCameraRuntime:
                     raise
                 # Compose only in this driver. No competing TF authority or
                 # changes to the host's robot_description/static TF tree.
-                body_from_model = self._lookup_matrix(
-                    packet["parent_frame"], estimate["model_frame"], message)
+                if getattr(self, "_robot_description", None) is not None:
+                    body_from_model = self._head_card_model_mount(
+                        packet["parent_frame"], estimate["model_frame"], message)
+                else:
+                    body_from_model = self._lookup_matrix(
+                        packet["parent_frame"], estimate["model_frame"], message)
                 source_from_optical = self._lookup_matrix(
                     estimate["source_frame"], message.header.frame_id, message)
                 matrix = body_from_model @ mount_offset_matrix(estimate) @ source_from_optical
