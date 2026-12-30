@@ -64,10 +64,11 @@ class TestDirectDock:
                                     device.M20ProNavigationPlugin(self.nodes), device.M20HibernatePlugin(self.nodes)])
 
     def run(self, action, **args):
-        if action == "dock":
-            args.setdefault("confirm_at_dock", True)
-        if action in ("dock", "cancel", "reset", "rearm"):
+        if action in ("dock", "cancel", "legacy_reset"):
             self.nodes.native.request(100, 100)
+            args.setdefault("confirm", True)
+        if action == "legacy_reset":
+            return self.bundle.dispatch("charging", {"action": "reset", **args})
         return self.bundle.dispatch("auto_charge", {"action": action, **args})
 
     def update(self, charge):
@@ -188,53 +189,72 @@ class TestDirectDock:
         self.request.assert_called_once_with(2, 24, {"Charge": 0})
         self.plugin.stop()
 
-    def test_card_configuration_is_explicit_and_does_not_move(self):
-        assert self.defaults == {"enabled": False, "current_sign": 0}
+    def test_two_action_contract(self):
         self.configure_cards(self.defaults, self.bms)
-        fields = self.plugin.get_tool()["inputSchema"]["x-action-params"]["configure"]
-        assert set(fields["params"]) == {"enabled", "current_sign", "confirm"}
-        settings = dict(enabled=True, current_sign=-1, confirm=True)
-        assert not self.run("start", **settings)["ready"]
-        for invalid in (dict(confirm=False), dict(current_sign=True), dict(current_sign=0), dict(enabled=1)):
+        schema = self.plugin.get_tool()["inputSchema"]
+        assert schema["properties"]["action"]["enum"] == ["dock", "cancel"]
+        assert schema["properties"]["confirm"]["type"] == "boolean"
+        for action in ("dock", "cancel"):
+            assert schema["x-action-params"][action]["required"] == ["confirm"]
+            for value in (False, 1, "True", "Q", None):
+                with pytest.raises(ValueError):
+                    self.plugin.dispatch(action, {"confirm": value})
             with pytest.raises(ValueError):
-                self.run("configure", **{**settings, **invalid})
-        with pytest.raises(RuntimeError):
-            self.run("dock")
-        result = self.run("configure", **settings)
-        assert result["enabled"] and result["current_sign"] == -1
+                self.plugin.dispatch(action, {})
+        for action in ("status", "configure", "rearm", "reset", "stand"):
+            with pytest.raises(ValueError):
+                self.plugin.dispatch(action, {"confirm": True})
         self.request.assert_not_called()
-        self.run("dock")
-        with pytest.raises(RuntimeError):
-            self.run("configure", enabled=False, confirm=True)
-        assert self.controller.enabled and self.controller.busy
+        self.plugin.dispatch("dock", {"confirm": True})
         assert self.request.call_args_list == [DOCK]
 
-    def test_disable_cannot_clear_estop_or_leave_dock_enabled(self):
-        self.run("configure", enabled=False, confirm=True)
-        assert self.run("status")["current_sign"] == 0
-        with pytest.raises(RuntimeError):
-            self.run("dock")
-        self.run("configure", enabled=True, current_sign=1, confirm=True)
+    @pytest.mark.parametrize("sign", [-1, 1])
+    def test_stream_learns_current_direction(self, sign):
+        self.configure_cards(self.defaults, self.bms)
+        self.controller.start_monitoring()
+        self.run("dock")
+        for capacity, current, phase in [(10, sign, "verifying"), (10, sign, "verifying"),
+                                         (10.1, sign, "charging"), (10.1, -sign, "evidence_lost")]:
+            self.bms.snapshot.return_value = dict(age_s=0, received_at_monotonic=self.now+1,
+                slot_count_issue=None, reported_slot_count=1,
+                slots=[dict(state="present", current_a=current, remaining_capacity_ah=capacity)])
+            assert self.update(2)["phase"] == phase
+
+    def test_cancel_after_estop_checks_new_reports_without_standing(self):
+        self.configure_cards(self.defaults, self.bms)
+        self.run("dock")
+        self.update(1)
         self.controller.latch_estop()
-        with pytest.raises(RuntimeError):
-            self.run("configure", enabled=False, confirm=True)
+        with pytest.raises(RuntimeError, match="E-stop"):
+            self.run("cancel")
         assert self.controller.estop.is_set()
+        self.now += 1
+        self.run("cancel")
+        assert self.request.call_args_list == [DOCK, EXIT]
+        assert not self.controller.estop.is_set()
+        assert not self.update(0)["busy"]
+
+    def test_explicit_deployment_disable_is_respected(self):
+        self.configure_cards({"enabled": False}, self.bms)
+        with pytest.raises(RuntimeError, match="disabled"):
+            self.run("dock")
         self.request.assert_not_called()
 
-    def test_canvas_actions_and_saved_start_parameters(self):
-        schema = self.bundle.get_all_tools()[0]["inputSchema"]
-        assert schema["x-resource"] == "base"
-        assert schema["x-is-dangerous"]
-        assert set(schema["properties"]["action"]["enum"]) == {"dock", "cancel", "reset", "rearm", "status", "configure"}
-        for action in ("dock", "reset", "rearm"):
-            with pytest.raises(ValueError):
-                self.bundle.dispatch("auto_charge", {"action": action})
-        for params in ({}, {"confirm_at_dock": True, "timeout": 180}, {"confirm": True}, {"x": 1, "y": 2, "yaw": 0}):
-            status = self.run("start", **params)
-            assert status["state"] == "ready" and status["phase"] == "idle"
-            assert not status["busy"] and status["attempt"] == 0
-        assert self.run("status")["phase"] == self.run("stop")["state"] == "idle"
+    def test_confirm_recovers_only_after_fresh_estop_release(self):
+        self.controller.latch_estop()
+        with pytest.raises(RuntimeError):
+            self.run("dock")
+        self.now += 1
+        self.basic["HES"] = 1
+        with pytest.raises(RuntimeError):
+            self.run("dock")
+        self.basic.update(HES=0, MotionState=4)
+        with pytest.raises(RuntimeError):
+            self.run("dock")
         self.request.assert_not_called()
+        self.basic["MotionState"] = 17
+        self.run("dock")
+        assert self.request.call_args_list == [DOCK]
 
     def test_legacy_schema_and_guards_do_not_depend_on_sibling_registration(self):
         legacy = self.bundle.plugins[1]
@@ -273,12 +293,12 @@ class TestDirectDock:
         assert self.update(0)["phase"] == "docking"
         status = self.update(0)
         assert status["phase"] == "unknown" and status["busy"]
-        assert "60" in status["error"] and "reset" in status["error"]
+        assert "60" in status["error"] and "现场" in status["error"]
         assert self.update(0)["phase"] == "unknown"
         with pytest.raises(ValueError):
-            self.run("reset", confirm=False)
+            self.run("legacy_reset", confirm=False)
         assert self.request.call_args_list == [DOCK]
-        self.run("reset", confirm=True)
+        self.run("legacy_reset", confirm=True)
         assert self.request.call_args_list == [DOCK, call(2, 24, {"Charge": 2})]
         assert self.controller.tick()["busy"]
         assert not self.update(0)["busy"]
@@ -301,7 +321,7 @@ class TestDirectDock:
         assert self.update(0)["phase"] == "unknown"
         assert self.update(1)["busy"]
         with pytest.raises(RuntimeError):
-            self.run("reset", confirm=True)
+            self.run("legacy_reset", confirm=True)
         assert self.request.call_args_list == [DOCK]
         self.run("cancel")
         assert self.request.call_args_list == [DOCK, EXIT]
@@ -328,93 +348,13 @@ class TestDirectDock:
             self.run("dock")
         self.request.side_effect = None
         with pytest.raises(RuntimeError):
-            self.run("reset", confirm=True)
+            self.run("legacy_reset", confirm=True)
         self.now += 1
-        self.run("reset", confirm=True)
+        self.run("legacy_reset", confirm=True)
         assert self.controller.busy
         assert not self.update(0)["busy"]
 
-    def test_external_stop_lying_never_commands_stand(self):
-        self.basic.update(MotionState=4, HES=0)
-        with pytest.raises(RuntimeError, match="MotionState=4"):
-            self.run("dock")
-        result = self.run("rearm", confirm=True)
-        assert not result["rearmed"] and not result["soft_estop_latched"]
-        assert "MotionState=4" in result["message"]
-        assert "17" in result["message"]
-        self.request.assert_not_called()
-
-    def test_no_latch_does_not_skip_hardware_stop(self):
-        self.basic["HES"] = 1
-        with pytest.raises(RuntimeError, match="HES=1"):
-            self.run("rearm", confirm=True)
-        self.request.assert_not_called()
-
-    def test_rearm_while_lying_still_requires_standing_feedback(self):
-        self.controller.latch_estop()
-        assert self.run("status")["soft_estop_latched"]
-        self.now += 1
-        self.basic["MotionState"] = 4
-        result = self.run("rearm", confirm=True)
-        assert result["rearmed"] and not result["soft_estop_latched"]
-        with pytest.raises(RuntimeError, match="MotionState=4"):
-            self.run("dock")
-        self.request.assert_not_called()
-        self.basic["MotionState"] = 17
-        self.run("dock")
-        assert self.request.call_args_list == [DOCK]
-
-    @pytest.mark.parametrize("state", [0, 3, 4])
-    @pytest.mark.parametrize("latched", [False, True])
-    def test_rearm_stand_waits_for_feedback(self, state, latched):
-        if latched:
-            self.controller.latch_estop()
-            self.now += 1
-        self.basic["MotionState"] = state
-        result = self.run("rearm", confirm=True, stand=True)
-        assert result["phase"] == "standing_up" and result["busy"]
-        assert not result["soft_estop_latched"]
-        with pytest.raises(RuntimeError):
-            self.run("rearm", confirm=True, stand=True)
-        with pytest.raises(RuntimeError):
-            self.run("dock")
-        self.basic["MotionState"] = 17
-        self.nodes.native.request(100, 100)
-        assert self.controller.tick()["busy"]
-        self.basic["MotionState"] = 1
-        assert self.update(0)["busy"]
-        self.basic["MotionState"] = 17
-        assert self.update(0)["phase"] == "idle"
-        assert self.request.call_args_list == [call(2, 22, {"MotionParam": 1})]
-        assert not self.run("rearm", confirm=True, stand=True)["stand_requested"]
-        self.run("dock")
-        assert self.request.call_args_list[-1] == DOCK
-
-    @pytest.mark.parametrize("key,value", [("MotionState", 2), ("MotionState", 1),
-        ("MotionState", False), ("Charge", 2), ("HES", 1), ("Sleep", 1),
-        ("Version", "STD"), ("ControlUsageMode", 2)])
-    def test_unsafe_rearm_stand_keeps_latch(self, key, value):
-        self.controller.latch_estop()
-        self.now += 1
-        self.basic.update(MotionState=4)
-        self.basic[key] = value
-        with pytest.raises(RuntimeError):
-            self.run("rearm", confirm=True, stand=True)
-        assert self.controller.estop.is_set()
-        self.request.assert_not_called()
-
-    def test_rearm_stand_ambiguous_ack(self):
-        self.basic["MotionState"] = 0
-        self.request.side_effect = TimeoutError("no reply")
-        with pytest.raises(RuntimeError):
-            self.run("rearm", confirm=True, stand=True)
-        assert self.controller.busy
-        with pytest.raises(RuntimeError):
-            self.run("rearm", confirm=True, stand=True)
-        self.request.assert_called_once()
-
-    @pytest.mark.parametrize("stand", [True, False])
-    def test_stop_lock_covers_native_write_but_not_ack(self, stand):
+    def test_stop_lock_covers_native_write_but_not_ack(self):
         tcp = self.nodes.native._tcp
         seen = []
         original = tcp.recv.side_effect
@@ -430,37 +370,8 @@ class TestDirectDock:
 
         tcp.sendall.side_effect = inspect_write
         tcp.recv.side_effect = inspect_recv
-        if stand:
-            self.basic["MotionState"] = 0
-            self.run("rearm", confirm=True, stand=True)
-        else:
-            self.run("dock")
+        self.run("dock")
         assert seen == [("send", True), ("recv", False)]
-
-    @pytest.mark.parametrize("fail_send", [True, False])
-    def test_stand_write_failure_or_stop_during_ack_remains_locked(self, fail_send):
-        self.basic["MotionState"] = 0
-        tcp = self.nodes.native._tcp
-        frames = []
-
-        def write(frame):
-            if decode_frame(frame)[1]["PatrolDevice"]["Type"] == 2:
-                frames.append(frame)
-                if fail_send:
-                    raise OSError("write failed")
-
-        def reply(*args):
-            assert not self.controller._stop_lock.locked()
-            self.controller.latch_estop()
-            return {"ErrorCode": 0}
-
-        tcp.sendall.side_effect = write
-        self.request.side_effect = reply
-        with pytest.raises(RuntimeError, match="起立未确认"):
-            self.run("rearm", confirm=True, stand=True)
-        assert len(frames) == 1 and not self.controller._stop_lock.locked()
-        assert self.controller.estop.is_set() == (not fail_send)
-        assert self.controller.phase == "unknown" and self.controller.busy
 
     def test_canvas_stop_warns_without_moving(self):
         self.run("dock")
@@ -476,49 +387,11 @@ class TestDirectDock:
         self.plugin._publish()
         topic = json.loads(self.plugin.publisher.publish.call_args.args[0].data)
         assert "reports" not in topic and "mode" not in topic and topic["phase"] == "docking"
-        status = self.run("status")
+        status = self.controller.status()
         assert "mode" not in status and status["reports"]["1002/6"]["raw"]["Items"]["BasicStatus"]
         with self.controller.lock:
             pending = self.controller.status(cached=True)
             assert pending["busy"] and pending["phase"] == "unknown" and "mode" not in pending
-
-    def test_estop_before_stand_write(self, monkeypatch):
-        self.basic["MotionState"] = 0
-        original = self.nodes.native.request
-
-        def interrupt(typ, cmd, *args, **kwargs):
-            if (typ, cmd) == (2, 22):
-                self.controller.latch_estop()
-            return original(typ, cmd, *args, **kwargs)
-
-        monkeypatch.setattr(self.nodes.native, "request", interrupt)
-        with pytest.raises(RuntimeError):
-            self.run("rearm", confirm=True, stand=True)
-        assert self.controller.estop.is_set()
-        self.request.assert_not_called()
-
-    @pytest.mark.parametrize("fault", ["timeout", "estop", "charge", "nav"])
-    def test_stand_interrupted(self, fault):
-        self.basic["MotionState"] = 0
-        self.run("rearm", confirm=True, stand=True)
-        if fault == "timeout":
-            self.now += 10
-        elif fault == "estop":
-            self.controller.latch_estop()
-        elif fault == "nav":
-            self.nav = 1
-        result = self.update(1 if fault == "charge" else 0)
-        assert result["phase"] == "unknown" and result["busy"]
-        self.request.assert_called_once()
-
-    def test_stand_confirmation_schema(self):
-        schema = self.plugin.get_tool()["inputSchema"]
-        assert "stand" in schema["x-action-params"]["rearm"]["params"]
-        assert schema["properties"]["stand"]["default"] is False
-        for args in ({"stand": True}, {"stand": 1, "confirm": True}):
-            with pytest.raises(ValueError):
-                self.run("rearm", **args)
-        self.request.assert_not_called()
 
     def test_navigation_complete_does_not_block_dock_or_exit(self):
         self.nav = 4
@@ -528,54 +401,12 @@ class TestDirectDock:
         assert self.update(0)["phase"] == "idle"
 
     def test_locked_status_preserves_fields(self):
-        status = self.run("status")
+        status = self.controller.status()
         with self.nodes.chassis_command_lock:
-            locked = self.run("status")
+            locked = self.controller.status()
         assert locked.keys() == status.keys()
         assert locked["busy"] and locked["reports"] == {}
         assert locked["battery_age_s"] is None
-
-    def test_rearm_refreshes_external_estop(self):
-        self.controller.latch_estop()
-        assert self.update(2)["phase"] == "unknown"
-        self.now += 1
-        result = self.run("rearm", confirm=True)
-        assert result["phase"] == "verifying" and result["busy"]
-        assert result["error"] is None
-
-    def test_rearm_preserves_interrupted_dock_lock(self):
-        self.run("dock")
-        self.controller.latch_estop()
-        assert self.update(1)["phase"] == "unknown"
-        self.now += 1
-        result = self.run("rearm", confirm=True)
-        assert result["busy"] and result["phase"] == "unknown"
-        assert not result["soft_estop_latched"] and "现场检查" in result["error"]
-        assert self.request.call_args_list == [DOCK]
-
-    def test_rearm_idle_after_external_estop(self):
-        self.controller.latch_estop()
-        self.update(2)
-        self.basic["Charge"] = 0
-        self.now += 1
-        result = self.run("rearm", confirm=True)
-        assert result["phase"] == "idle" and not result["busy"]
-        assert result["error"] is None
-
-    def test_rearm_before_exit(self):
-        self.basic["Charge"] = 2
-        self.bundle.dispatch("motion", {"action": "soft_estop"})
-        with pytest.raises(RuntimeError):
-            self.run("rearm", confirm=True)
-        self.now += 1
-        self.basic["HES"] = 1
-        with pytest.raises(RuntimeError):
-            self.run("rearm", confirm=True)
-        self.basic["HES"] = 0
-        self.run("rearm", confirm=True)
-        assert self.controller.busy
-        self.run("cancel")
-        assert self.request.call_args_list[-1] == EXIT
 
     def test_timer_restart_preserves_uncertain_write(self, monkeypatch):
         import sys
@@ -635,10 +466,10 @@ class TestDirectDock:
     ])
     def test_bms_invalid_slot_count_never_confirms_current(self, count, issue, expected):
         self.bms.snapshot.return_value = {
-            "age_s": 0.25, "reported_slot_count": count, "slot_count_issue": issue,
+            "age_s": 0.25, "received_at_monotonic": self.now - 0.25, "reported_slot_count": count, "slot_count_issue": issue,
             "slots": [{"state": "present", "current_a": 2.0}],
         }
-        assert self.controller._battery_sample() == (self.now - 0.25, expected)
+        assert self.controller._battery_sample()[:2] == (self.now - 0.25, expected)
 
     def test_bms_age_uses_source_threshold(self):
         self.bms.stale_after_s = 5
@@ -667,10 +498,10 @@ class TestDirectDock:
         assert set(schema["x-action-params"]) == {"stop_charging"}
         assert "confirm" not in schema["properties"]
         assert "confirm_at_dock" not in schema["properties"]
-        assert "auto_charge.status" in definition["description"]
+        assert "auto_charge" in definition["description"]
         self.bundle.dispatch("motion", {"action": "soft_estop"})
-        assert not self.controller.estop.is_set()
-        assert self.controller._stopped_at is None
+        assert self.controller.estop.is_set()
+        assert self.controller._stopped_at == self.now
         self.request.assert_called_once_with(2, 22, {"MotionParam": 2})
 
     def test_disabled_legacy_reset_cannot_fall_back_to_wire(self):
@@ -684,23 +515,12 @@ class TestDirectDock:
         assert self.controller.phase == "reset_request" and self.controller.busy
         assert not self.update(0)["busy"]
 
-    @pytest.mark.parametrize("native_enabled", [False, True])
-    def test_disabled_tool_visible_read_only(self, native_enabled):
-        self.nodes.native.enabled = native_enabled
-        card = AutoCharge(ChargingController(self.nodes, {"enabled": not native_enabled}), "test")
-        bundle = DriverBundle([card])
-        definition, = bundle.get_all_tools()
-        assert ("configure" in definition["inputSchema"]["properties"]["action"]["enum"]) == native_enabled
-        assert definition["inputSchema"]["x-resource"] == "base"
-        assert definition["inputSchema"]["x-is-dangerous"] is native_enabled
-        assert ("topic_out" in definition) == native_enabled
-        assert bundle.dispatch("auto_charge", {"action": "stop"})["state"] == "idle"
-        status = bundle.dispatch("auto_charge", {"action": "status"})
-        assert not status["ready"] and status["state"] == "disabled"
-        assert ("auto_charge.enabled" if native_enabled else "basic_server.enabled") in status["message"]
-        for action in ("start", "info"):
-            result = card.dispatch(action, {})
-            assert result["state"] == "ready" and not result["ready"]
+    def test_native_disabled_cannot_move(self):
+        self.nodes.native.enabled = False
+        for action in ("info", "start"):
+            assert self.run(action)["state"] == "ready"
+        with pytest.raises(RuntimeError):
+            self.run("dock")
         self.request.assert_not_called()
 
     @pytest.mark.parametrize("disconnect", [False, True])
@@ -711,11 +531,11 @@ class TestDirectDock:
             self.nodes.native.close()
         else:
             self.now += 4
-        state = self.run("status")
+        state = self.controller.status()
         assert state["busy"] and "stale" in state["error"]
         assert not self.update(0)["busy"]
 
-    @pytest.mark.parametrize("name", ["auto_charge", "charging"])
+    @pytest.mark.parametrize("name", ["charging"])
     def test_confirmed_reset_while_asleep(self, name):
         self.nodes.sleep_interlock = True
         self.basic["Sleep"] = 1
@@ -731,24 +551,21 @@ class TestDirectDock:
     def test_sleep_exemption_does_not_apply_to_movement(self, name, action):
         self.nodes.sleep_interlock = True
         with patch.object(self.nodes, "refresh_sleep_interlock"):
-            response = self.bundle.dispatch(name, {"action": action, "confirm_at_dock": True})
+            response = self.bundle.dispatch(name, {"action": action, "confirm" if name == "auto_charge" else "confirm_at_dock": True})
         assert response["reason"] == "sleep_not_cleared"
         self.request.assert_not_called()
 
-    def test_confirmation_schema(self):
-        tools = {x["name"]: x["inputSchema"] for x in self.bundle.get_all_tools()}
-        for name, dock in (("auto_charge", "dock"), ("charging", "start_charging")):
-            actions = tools[name]["x-action-params"]
-            assert actions[dock]["required"] == ["confirm_at_dock"]
-            assert actions["reset"]["required"] == ["confirm"]
-        assert tools["auto_charge"]["x-action-params"]["rearm"]["required"] == ["confirm"]
+    def test_legacy_confirmation_schema(self):
+        actions = self.bundle.plugins[1].get_tool()["inputSchema"]["x-action-params"]
+        assert actions["start_charging"]["required"] == ["confirm_at_dock"]
+        assert actions["reset"]["required"] == ["confirm"]
 
     @pytest.mark.parametrize("phase", ["charging", "cancelled_request"])
     def test_missing_report_still_publishes_locked_status(self, phase):
         self.controller.phase = phase
         self.controller.submitted_at = self.now
         self.controller.raw.clear()
-        state = self.run("status")
+        state = self.controller.status()
         assert state["busy"] and state["phase"] in ("evidence_lost", "cancelled_request")
 
     def test_first_charging_logged_once_per_session(self, capsys):
@@ -760,8 +577,8 @@ class TestDirectDock:
 
     def test_legacy_reset(self):
         with pytest.raises(ValueError):
-            self.run("reset", confirm=False)
-        self.run("reset", confirm=True)
+            self.run("legacy_reset", confirm=False)
+        self.run("legacy_reset", confirm=True)
         assert self.update(0)["phase"] == "idle"
         self.request.assert_called_once_with(2, 24, {"Charge": 2})
 
@@ -783,7 +600,7 @@ class TestDirectDock:
 
     @pytest.mark.parametrize("action", ["dock", "cancel"])
     @pytest.mark.parametrize("target,key,value", [
-        ("controller", "enabled", False), ("self", "nav", 1),
+        ("controller", "done", Mock(is_set=lambda: True)), ("self", "nav", 1),
         ("nodes", "_motion_command", "axis"),
         ("controller", "estop", Mock(is_set=lambda: True)),
     ])
@@ -798,7 +615,7 @@ class TestDirectDock:
     @pytest.mark.parametrize("sign", [1, -1])
     def test_direct_dock_without_map_or_completion_deadline(self, sign):
         self.controller.sign = sign
-        status = self.run("dock", confirm_at_dock=True)
+        status = self.run("dock")
         assert status["phase"] == "docking" and "mode" not in status
         self.now += 3600
         assert self.update(1)["phase"] == "docking"
@@ -808,7 +625,7 @@ class TestDirectDock:
         self.controller.sample = self.now, [2.0 * sign, -0.3 * sign]
         assert self.update(2)["phase"] == "charging"
         self.now += 4
-        assert self.run("status")["phase"] == self.update(2)["phase"] == "evidence_lost"
+        assert self.controller.status()["phase"] == self.update(2)["phase"] == "evidence_lost"
         self.controller.sample = self.now, [1.5 * sign]
         assert self.update(2)["phase"] == "charging"
         assert self.update(5)["phase"] == "unknown"
@@ -827,14 +644,14 @@ class TestDirectDock:
         if legacy_exit:
             reply = self.bundle.dispatch("charging", {"action": "stop_charging"})
             assert reply["PatrolDevice"]["Items"]["ErrorCode"] == 0
-            result = self.run("status")
+            result = self.controller.status()
         else:
             result = self.run("cancel")
         assert result["phase"] == "cancelled_request" and result["busy"]
         assert "已受理" in result["message"]
         self.basic["Charge"] = 0
         self.controller.tick()
-        assert self.controller.busy and "等待机器人上报新状态" in self.run("status")["message"]
+        assert self.controller.busy and "等待机器人上报新状态" in self.controller.status()["message"]
         assert f"Charge={charge}" in self.update(charge)["message"]
         with pytest.raises(RuntimeError, match="未重复"):
             if legacy_exit:
@@ -875,7 +692,7 @@ class TestDirectDock:
 
     @pytest.mark.parametrize("missing", [6, 7])
     @pytest.mark.parametrize("card,action", [("auto_charge", "cancel"), ("charging", "stop_charging"),
-                                              ("auto_charge", "reset"), ("charging", "reset")])
+                                              ("charging", "reset")])
     def test_stale_feedback_explains_exit_and_reset_block(self, card, action, missing):
         self.update(0 if action == "reset" else 2)
         self.now += 4
@@ -890,7 +707,7 @@ class TestDirectDock:
         self.basic["Sleep"] = 1
         self.update(2)
         with pytest.raises(RuntimeError, match="awake"):
-            self.bundle.dispatch(card, {"action": action})
+            self.bundle.dispatch(card, {"action": action, "confirm": True})
         self.request.assert_not_called()
 
     @pytest.mark.parametrize("charge,hes", [(0, 0), (4, 0), (5, 0), (True, 0), (None, 0), (6, 0), (2, 1), (2, False)])
@@ -898,7 +715,7 @@ class TestDirectDock:
         self.basic.update(Charge=charge, HES=hes)
         with pytest.raises(RuntimeError, match="Charge|E-stop"):
             self.run("cancel")
-        assert self.run("status")["error"]
+        assert self.controller.status()["error"]
         self.request.assert_not_called()
 
     def test_wait_for_post_start_report(self):
@@ -970,7 +787,7 @@ class TestDirectDock:
         assert not self.update(0)["busy"]
         assert self.request.call_args_list == [DOCK]
 
-    @pytest.mark.parametrize("action", ["cancel", "reset"])
+    @pytest.mark.parametrize("action", ["cancel", "legacy_reset"])
     def test_confirmed_recovery_waits_for_idle_after_gap(self, action):
         self.basic["Charge"] = 2 if action == "cancel" else 0
         self.run(action, confirm=True)

@@ -146,6 +146,7 @@ class BatteryMonitor:
             **status,
             "topic": self.topic,
             "received_at_unix_s": self.received_at_unix_s,
+            "received_at_monotonic": self.received_at_monotonic,
             "source_stamp": self.source_stamp.copy() if self.source_stamp is not None else None,
             "slots": slots,
             "summary": _summary(slots),

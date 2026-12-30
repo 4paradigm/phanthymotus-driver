@@ -814,7 +814,7 @@ class M20ChargePlugin:
             if self.controller is None:
                 description += "；Standard 未提供已验证的进桩及复位保护检查，暂仅支持退出充电。"
             else:
-                description += "；Pro 自动充电未启用，进桩与复位不可用。请查询 auto_charge.status 了解启用条件。"
+                description += "；Pro 自动充电未启用，进桩与复位不可用。请使用 auto_charge 并逐次确认。"
         schema = action_schema(
             actions,
             {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},

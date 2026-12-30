@@ -161,7 +161,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual({"enabled": False, "current_sign": 0}, config["auto_charge"])
+        self.assertEqual({"legacy_enabled": False}, config["auto_charge"])
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
         removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
@@ -240,19 +240,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                         self.assertEqual(direct, nodes.charging.enabled)
                                         self.assertEqual(nodes.charging.sign, int(direct))
                                         params = card["inputSchema"]["x-action-params"]
-                                        if direct:
-                                            actions = {"status", "configure", "dock", "cancel", "reset", "rearm"}
-                                            self.assertEqual(actions, set(params))
-                                            self.assertEqual(actions, set(card["inputSchema"]["properties"]["action"]["enum"]))
-                                            self.assertIn(f"{base}/auto_charge/state", topics)
-                                            for action, flag in (("dock", "confirm_at_dock"), ("reset", "confirm"),
-                                                                 ("rearm", "confirm")):
-                                                self.assertIn(flag, params[action]["params"])
-                                                self.assertIn(flag, params[action]["required"])
-                                        else:
-                                            self.assertIn("configure", params)
-                                            self.assertFalse(bundle.dispatch(name, {"action": "status"})["ready"])
-                                            self.assertIn(f"{base}/auto_charge/state", topics)
+                                        self.assertEqual({"dock", "cancel"}, set(params))
+                                        self.assertIn(f"{base}/auto_charge/state", topics)
+                                        for entry in params.values():
+                                            self.assertEqual(["confirm"], entry["required"])
                                         continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
