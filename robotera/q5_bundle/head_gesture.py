@@ -149,10 +149,10 @@ def _build_frames(action: str, current: dict[str, float], cycles: int,
 class Plugin:
     """Guarded semantic head-gesture actuator sharing Q5's BodyCommandRouter."""
 
-    def __init__(self, plugin_config: dict, namespace: str, executor, client):
+    def __init__(self, plugin_config: dict, namespace: str, executor, client, router=None):
         del namespace
         self._client = client
-        self._router = _get_body_router(client, executor)
+        self._router = router if router is not None else _get_body_router(client, executor)
         self._node = None
         self._activate_client = None
         if _HAS_ROS2 and executor is not None:
@@ -541,12 +541,7 @@ class Plugin:
                     "MOTION_IN_PROGRESS",
                     "A head gesture is already active; call cancel before starting another",
                 )
-            servo = getattr(self._client, "q5_head_servo", None)
-            acquired = (
-                servo.handover_to_head_card(CARD)
-                if servo is not None and hasattr(servo, "handover_to_head_card")
-                else self._router.acquire(CARD)
-            )
+            acquired = self._router.acquire_head(CARD)
             if not acquired:
                 return _failure(
                     "COMMAND_IN_PROGRESS",
@@ -627,5 +622,5 @@ class Plugin:
         }
 
 
-def make_plugin(plugin_config, namespace, executor, client):
-    return Plugin(plugin_config, namespace, executor, client)
+def make_plugin(plugin_config, namespace, executor, client, router=None):
+    return Plugin(plugin_config, namespace, executor, client, router=router)

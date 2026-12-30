@@ -40,9 +40,9 @@ def _number(value, field):
 
 
 class Plugin:
-    def __init__(self, plugin_config, namespace, executor, client):
+    def __init__(self, plugin_config, namespace, executor, client, router=None):
         self._client = client
-        self._router = get_router(client, executor)
+        self._router = router if router is not None else get_router(client, executor)
         self._max_step = float(plugin_config.get("max_step_rad", 0.025))
         self._rate = float(plugin_config.get("publish_rate_hz", 20.0))
         self._hold_repetitions = int(plugin_config.get("hold_repetitions", 3))
@@ -180,8 +180,7 @@ class Plugin:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return _failure("MOTION_IN_PROGRESS", "A head adjustment is already active; call stop first")
-            servo = getattr(self._client, "q5_head_servo", None)
-            acquired = servo.handover_to_head_control() if servo is not None else self._router.acquire(CARD)
+            acquired = self._router.acquire_head(CARD)
             if not acquired:
                 return _failure("COMMAND_IN_PROGRESS", "Could not safely take control of the head",
                                 status=self._router.status())
@@ -213,5 +212,5 @@ class Plugin:
         self._stop("driver_shutdown")
 
 
-def make_plugin(plugin_config, namespace, executor, client):
-    return Plugin(plugin_config, namespace, executor, client)
+def make_plugin(plugin_config, namespace, executor, client, router=None):
+    return Plugin(plugin_config, namespace, executor, client, router=router)

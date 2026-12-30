@@ -112,21 +112,35 @@ def test_explicit_head_move_pauses_stream_until_explicit_resume(rig, loading):
     assert servo.dispatch("resume", {})["ok"]
 
 
-def test_feedback_loss_during_handover_releases_head(rig, monkeypatch):
+def test_feedback_loss_during_handover_releases_head(rig):
     servo = rig.make(False)
-    point = head_control.Plugin({}, "test", None, servo._client)
+    assert not hasattr(servo._client, "q5_head_servo")
+    point = head_control.Plugin({}, "test", None, servo._client, router=rig.router)
     assert servo.dispatch("start", WIRE)["ok"]
-    handover = servo.handover_to_head_control
+    handover = servo.handover_to_head_card
 
-    def lose_feedback():
-        acquired = handover()
-        monkeypatch.setattr(servo._client, "snapshot", lambda: {"fresh": False})
+    def lose_feedback(card):
+        acquired = handover(card)
+        servo._client.snapshot = lambda: {"fresh": False}
         return acquired
 
-    monkeypatch.setattr(servo, "handover_to_head_control", lose_feedback)
+    rig.router.register_head_handover(lose_feedback)
     result = point.dispatch("neck_yaw", {"neck_yaw_rad": 0.1})
     assert result["code"] == "JOINT_STATE_UNAVAILABLE"
     assert rig.router.owner is None and not rig.router.messages
+
+
+def test_router_acquire_head_hands_over_to_head_gesture_without_client_lookup(rig):
+    servo = rig.make(False)
+    assert not hasattr(servo._client, "q5_head_servo")
+    assert servo.dispatch("start", WIRE)["ok"]
+    rig.tick(servo, [0] * 5 + [0.1])
+    assert rig.router.owner == "head_servo"
+    assert rig.router.acquire_head("head_gesture") is True
+    assert servo.dispatch("info", {})["state"] == "paused"
+    assert rig.router.owner == "head_gesture"
+    rig.router.release("head_gesture")
+    assert rig.router.owner is None
 
 
 @pytest.mark.parametrize("failure", ["hold", "unsubscribe"])

@@ -59,6 +59,9 @@ class _FakeRouter:
             self._owner = owner
             return True
 
+    def acquire_head(self, owner: str) -> bool:
+        return self.acquire(owner)
+
     def release(self, owner: str) -> None:
         with self._lock:
             self.release_calls.append(owner)

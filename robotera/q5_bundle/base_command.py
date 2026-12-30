@@ -261,7 +261,6 @@ class BaseCommandRouter:
         self.driver = driver if driver is not None else _SubprocDriver(
             self.publish_rate, self.stop_repetitions, self.frame_id, enabled=enabled,
         )
-        self._io_lock = threading.Lock()
         self._lock = threading.Lock()
         self._owner: str | None = None
         self._cancel_callbacks: dict[str, object] = {}
@@ -322,25 +321,24 @@ class BaseCommandRouter:
             paused_servo = self.pause_servo_for_explicit(f"{caller}.cancel", brake=True)
         return other or ("loco_servo" if paused_servo else None)
 
+    # _SubprocDriver serializes lifecycle start internally and pushes commands
+    # onto a thread-safe multiprocessing.Queue ordered by the child scheduler,
+    # so callers (both direct self._driver and router methods) need no extra IO lock.
     def start(self) -> bool:
-        with self._io_lock:
-            return bool(self.driver.start())
+        return bool(self.driver.start())
 
     def move(self, linear_x: float, angular_z: float, duration_s: float) -> bool:
-        with self._io_lock:
-            return bool(self.driver.move(linear_x, angular_z, duration_s))
+        return bool(self.driver.move(linear_x, angular_z, duration_s))
 
     def stream_velocity(self, linear_x: float, angular_z: float, lease_s: float) -> bool:
         """Send one bounded-lease continuous velocity command to Q5."""
         if (isinstance(lease_s, bool) or not isinstance(lease_s, (int, float))
                 or not math.isfinite(lease_s) or lease_s <= 0.0):
             raise ValueError("stream_velocity requires a positive finite lease_s")
-        with self._io_lock:
-            return bool(self.driver.move(float(linear_x), float(angular_z), float(lease_s)))
+        return bool(self.driver.move(float(linear_x), float(angular_z), float(lease_s)))
 
     def stop(self) -> bool:
-        with self._io_lock:
-            return bool(self.driver.stop())
+        return bool(self.driver.stop())
 
     def get_status(self) -> dict:
         return dict(self.driver.get_status())

@@ -35,6 +35,7 @@ class BodyCommandRouter:
         self._lock = threading.Lock()
         self._owner = None
         self._head_owner = None
+        self._head_handover = None
         if _HAS_ROS2 and executor is not None:
             try:
                 self._node = Node(NODE)
@@ -67,6 +68,19 @@ class BodyCommandRouter:
                 "head_owner": head_owner,
                 "same_name_publisher_count": same_name_count,
                 "topic": TOPIC, "publisher_node": NODE}
+
+    def register_head_handover(self, callback) -> None:
+        """Register the head-stream handover invoked before explicit neck moves."""
+        with self._lock:
+            self._head_handover = callback
+
+    def acquire_head(self, owner: str) -> bool:
+        """Acquire the neck lease, pausing a registered head stream first if active."""
+        with self._lock:
+            handover = self._head_handover
+        if callable(handover):
+            return bool(handover(owner))
+        return self.acquire(owner)
 
     def acquire(self, owner: str) -> bool:
         with self._lock:

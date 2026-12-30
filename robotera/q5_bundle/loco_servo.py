@@ -70,6 +70,7 @@ MAX_OBS_AGE_MS = PRESET_MAX_OBS_AGE_MS[DEFAULT_SPEED_PRESET]
 MAX_TTL_MS = 600
 FUTURE_TOLERANCE_MS = 50
 DEFAULT_COMMAND_LEASE_S = PRESET_COMMAND_LEASE_S[DEFAULT_SPEED_PRESET]
+LIFECYCLE_MAX_AGE_S = 2.5
 
 # Conservative chosen software acceleration caps (not hardware maximums
 # measured on Q5; chosen so a policy cannot kick the chassis and verified for
@@ -968,9 +969,15 @@ class Plugin:
         if not self._require_fsm_ready:
             return ""
         lifecycle = getattr(self._client, "get_lifecycle_state", None)
-        state = lifecycle() if callable(lifecycle) else "unknown"
+        if callable(lifecycle):
+            try:
+                state = lifecycle(max_age_s=LIFECYCLE_MAX_AGE_S)
+            except TypeError:
+                state = lifecycle()
+        else:
+            state = "unknown"
         if state != "active":
-            return f"Q5 motion_manager lifecycle={state}（需要 active）"
+            return f"Q5 motion_manager lifecycle={state}（需要新鲜的 active，≤{LIFECYCLE_MAX_AGE_S:g}s）"
         ready, fsm = q5_is_control_ready(self._client)
         if not ready:
             return (

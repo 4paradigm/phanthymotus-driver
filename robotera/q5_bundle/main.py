@@ -71,6 +71,8 @@ def _resolve_namespace(cfg: dict) -> str:
 
 # Cards that drive the base through the shared BaseCommandRouter (base_command.py).
 BASE_CARDS = ("base_drive", "loco_relative_move", "loco_servo")
+# Cards that share the neck lease and handover through BodyCommandRouter (body_command.py).
+HEAD_CARDS = ("head_servo", "head_control", "head_gesture")
 
 
 class Q5Bundle:
@@ -102,6 +104,14 @@ class Q5Bundle:
                 )
             except Exception as e:
                 print(f"[bundle] 共享 base router 初始化失败: {e}", flush=True)
+        body_router = None
+        if any(isinstance(pc.get(c), dict) and pc[c].get("enabled") for c in HEAD_CARDS):
+            try:
+                from body_command import get_router as get_body_router
+
+                body_router = get_body_router(client, executor)
+            except Exception as e:
+                print(f"[bundle] 共享 body router 初始化失败: {e}", flush=True)
         for card, conf in pc.items():
             if not (isinstance(conf, dict) and conf.get("enabled")):
                 continue
@@ -110,7 +120,12 @@ class Q5Bundle:
                 continue
             try:
                 mod = importlib.import_module(card)
-                extra = {"router": router} if card in BASE_CARDS else {}
+                if card in BASE_CARDS:
+                    extra = {"router": router}
+                elif card in HEAD_CARDS and body_router is not None:
+                    extra = {"router": body_router}
+                else:
+                    extra = {}
                 self._plugins.append(mod.make_plugin(conf, namespace, executor, client, **extra))
             except Exception as e:
                 print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)

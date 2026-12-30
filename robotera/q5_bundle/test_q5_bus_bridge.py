@@ -201,7 +201,7 @@ class Q5BusBridgeTests(unittest.TestCase):
                 {"topic": "/q5/mic/audio", "format": "audio/pcm-16k"},
             ],
         }, {
-            "name": "loco_state", "type": "sensor", "topic_out": [
+            "name": "loco_state", "type": "sensor", "x-direct-dds": True, "topic_out": [
                 {"topic": "/q5/loco/state", "format": "data/json"},
                 {"topic": "/q5/state/odom", "format": "state/odom"},
             ],
@@ -210,6 +210,15 @@ class Q5BusBridgeTests(unittest.TestCase):
                 {"topic": "/q5/state/laser_scan/points", "format": "sensor/pointcloud"},
             ],
         }]), {})
+
+        # A future sensor tool without x-direct-dds is not silently excluded just
+        # because it also declares a state/odom port.
+        self.assertEqual(q5_bus_bridge.select_sensor_tools([{
+            "name": "custom_odom", "type": "sensor", "topic_out": [
+                {"topic": "/q5/custom/state", "format": "data/json"},
+                {"topic": "/q5/custom/odom", "format": "state/odom"},
+            ],
+        }]), {"custom_odom": ["/q5/custom/state"]})
 
     def test_mcp_envelope_parser_returns_data_not_protocol_envelope(self):
         response = {

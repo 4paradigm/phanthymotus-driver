@@ -239,6 +239,9 @@ class Plugin:
                 "additionalProperties": False,
             },
             "topic_out": self._topic_out(),
+            # Ports are pushed directly onto Domain 42 by q5_media_bridge;
+            # exclude from q5_bus_bridge's MCP polling loop to prevent duplicates.
+            "x-direct-dds": True,
         }
 
     def start(self):

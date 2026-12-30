@@ -76,12 +76,14 @@ class FakeQ5Client:
         self,
         *,
         lifecycle: str = "active",
+        lifecycle_age_s: float = 0.2,
         fsm_state: int = 4,
         fsm_fresh: bool = True,
         joint_fresh: bool = True,
         with_bridge: bool = True,
     ):
         self.lifecycle = lifecycle
+        self.lifecycle_age_s = lifecycle_age_s
         self.fsm_state = fsm_state
         self.fsm_fresh = fsm_fresh
         self.joint_fresh = joint_fresh
@@ -94,7 +96,9 @@ class FakeQ5Client:
             self.clear_velocity_input = self._clear_velocity_input
             self.pop_velocity_commands = self._pop_velocity_commands
 
-    def get_lifecycle_state(self) -> str:
+    def get_lifecycle_state(self, *, max_age_s: float | None = None) -> str:
+        if max_age_s is not None and self.lifecycle_age_s > max_age_s:
+            return "unknown"
         return self.lifecycle
 
     def sensor_snapshot(self, name: str) -> dict:
@@ -462,6 +466,27 @@ def test_config_disabling_dry_run_pauses_instead_of_moving_silently():
         stops_before = driver.stops
         assert card.dispatch("config", {"dry_run": True})["ok"] is True
         assert driver.stops > stops_before
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_stale_lifecycle_refuses_physical_output_and_brakes():
+    """Cached lifecycle='active' older than LIFECYCLE_MAX_AGE_S must fail closed."""
+    card, client, driver, _, mono, wall = _make_card(dry_run=False)
+    try:
+        card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+
+        # Simulate /motion_manager/get_state going silent past LIFECYCLE_MAX_AGE_S.
+        client.lifecycle_age_s = loco_servo.LIFECYCLE_MAX_AGE_S + 1.0
+        stops_before = driver.stops
+        mono[0] += 100
+        wall[0] += 100
+        client.push_velocity(_twist_msg([0.06, 0, 0, 0, 0, 0], seq=2, stamp_ms=wall[0]))
+        assert _wait_until(lambda: card.dispatch("info", {})["refused"] >= 1)
+        assert driver.stops > stops_before
+        assert "lifecycle=unknown" in card.dispatch("info", {})["readiness_problem"]
     finally:
         card.dispatch("stop", {})
 

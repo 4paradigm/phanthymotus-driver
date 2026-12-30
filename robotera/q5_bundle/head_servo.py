@@ -148,10 +148,10 @@ class _RobotInterlocks:
 
 
 class Plugin:
-    def __init__(self, config, namespace, executor, client):
+    def __init__(self, config, namespace, executor, client, router=None):
         self._client = client
         self._executor = executor
-        self._router = get_router(client, executor)
+        self._router = router if router is not None else get_router(client, executor)
         self._bridge = getattr(client, "head_servo_bridge", None)
         self._dry_run = config.get("dry_run", True)
         self._signs = (config.get("pitch_sign", 1), config.get("yaw_sign", 1))
@@ -208,8 +208,9 @@ class Plugin:
         self._counts = dict(received=0, published=0, dry_run=0, holds=0, malformed=0)
         self._reason = ""
         self._last_verdict = None
-        # Both plugins share this client, independent of registration order.
-        self._client.q5_head_servo = self
+        # Register the declared head handover on the shared BodyCommandRouter
+        # so explicit neck cards never discover head_servo via mutable client state.
+        self._router.register_head_handover(self.handover_to_head_card)
 
     def handover_to_head_card(self, card: str) -> bool:
         # README_dev.md: explicit actions pause the stream first. Serialize
@@ -675,5 +676,5 @@ class Plugin:
                     self._deactivate("error" if self._state == "loading" else "paused")
 
 
-def make_plugin(config, namespace, executor, client):
-    return Plugin(config, namespace, executor, client)
+def make_plugin(config, namespace, executor, client, router=None):
+    return Plugin(config, namespace, executor, client, router=router)
