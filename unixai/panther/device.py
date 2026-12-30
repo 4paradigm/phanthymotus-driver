@@ -57,7 +57,7 @@ from common.snapshot_archive import AdmittedAction, CompletionGate
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
 from panther_media import VisionCapture
-from spatial_inputs import odom_pose, stamp_ns
+from spatial_inputs import filter_laser_speckles, odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
@@ -68,6 +68,8 @@ HEAD_GESTURE_RESPONSE_BARRIER_S = 5.0
 # 3.5 s tolerates 2 missed polls so a healthy 20 Hz gesture does not abort,
 # while an inactive controller ignores setpoints and still fails closed <= 3.5 s.
 HEAD_GESTURE_CONTROLLER_CACHE_MAX_AGE_S = 3.5
+# Front scanner cadence is 100 ms. Skip temporal checks across dropped scans.
+LASER_MAX_SCAN_GAP_NS = 110_000_000
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -163,6 +165,10 @@ class PantherDevice:
     # Defaults for a device that has not subscribed to scans yet; __init__ sets
     # the real per-instance values and nothing mutates these.
     _laser_source = None
+    _laser_filter_enabled = False
+    _laser_previous = None
+    _laser_filtered_total = 0
+    _laser_filter_stats = None
     # Replaced as a whole by _on_robot_description, never mutated in place, so a
     # scan callback can read it without a lock.
     _laser_mounts: dict = {}
@@ -203,6 +209,7 @@ class PantherDevice:
         self._callback_errors: dict[str, dict] = {}
         self._laser_lock = threading.Lock()
         laser = config.get("plugins", {}).get("laser_scan", {})
+        self._laser_filter_enabled = laser.get("filter_self_edge_speckles") is True
         # Prefer the merged scan; fall back to the front lidar on units where
         # the merger publishes nothing.
         self._laser_topics = tuple(laser.get("topics", ("/scan", "/lidar_front/scan")))
@@ -617,20 +624,42 @@ class PantherDevice:
             if topic != preferred:
                 return
             self._laser_source = topic
-        self._on_laser(msg)
+            # Keep source selection and the previous raw scan in the same order.
+            self._on_laser(msg)
 
     def _on_laser(self, msg) -> None:
-        self._put("laser_scan", msg)
-        now = time.monotonic()
+        now = self._put("laser_scan", msg)
         with self._lock:
-            if now - self._last_card_publish.get("laser_scan", -math.inf) < 0.2:
-                return
-            self._last_card_publish["laser_scan"] = now
+            publish = now - self._last_card_publish.get("laser_scan", -math.inf) >= 0.2
+        if not publish and not self._laser_filter_enabled:
+            return
 
         # Chosen from this message's own frame_id, never from state another
         # scan callback can change while this one runs.
         mount = self._laser_mounts.get(msg.header.frame_id)
+        in_body = mount is not None or msg.header.frame_id == "base_link"
+        previous = self._laser_previous
+        self._laser_previous = None
         points = project_laser_scan(msg, mount)
+        if self._laser_filter_enabled and in_body:
+            key = (self._laser_source, msg.header.frame_id, mount)
+            stamp = stamp_ns(msg) if getattr(msg.header, "stamp", None) is not None else 0
+            if stamp > 0:
+                # Keep raw evidence even on scans skipped by the 5 Hz publisher.
+                self._laser_previous = (key, stamp, points)
+            if publish:
+                before = len(points)
+                if (previous and previous[0] == key
+                        and 0 < stamp - previous[1] <= LASER_MAX_SCAN_GAP_NS):
+                    points = filter_laser_speckles(points, previous[2])
+                removed = (before - len(points)) // XYZ_POINT_STEP
+                self._laser_filtered_total += removed
+                self._laser_filter_stats = {"stamp_ns": stamp, "removed": removed,
+                                            "removed_total": self._laser_filtered_total}
+        if not publish:
+            return
+        with self._lock:
+            self._last_card_publish["laser_scan"] = now
         cloud = self._laser_cloud_type()
         cloud.header = msg.header
         if mount is not None:
@@ -649,7 +678,7 @@ class PantherDevice:
         self._laser_cloud_pub.publish(cloud)
         # Core's packed XYZ stream has no per-frame header. Never mix sensor
         # coordinates into the base_link stream advertised to Navi.
-        if mount is not None or msg.header.frame_id == "base_link":
+        if in_body:
             self._bridge.publish("laser_scan", points)
 
     def _publish_odom_window(self) -> None:
@@ -894,6 +923,8 @@ class PantherDevice:
             if not mounted and frame in self._laser_mount_errors:
                 cloud["mount_error"] = self._laser_mount_errors[frame]
             ready = mounted or frame == "base_link"
+            if ready and self._laser_filter_enabled:
+                cloud["last_cloud_filter"] = self._laser_filter_stats
             if not ready:
                 cloud.setdefault("mount_error", "unknown scan frame: " + frame)
             return {"available": ready, **self._laser_payload(msg, received, self._laser_source or "/scan"),

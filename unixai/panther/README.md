@@ -427,6 +427,20 @@ nominal geometry, not a measured calibration. The filter uses the same central
 0.30 × 0.28 m region as controlled_spatial. Verify actual coverage and self
 returns on the target chassis before relying on obstacle avoidance.
 
+With `plugins.laser_scan.filter_self_edge_speckles` enabled, the driver checks
+only the 10 mm strip immediately outside that box in `base_link`. It drops a
+point only when no other return lies within 30 mm in the current scan and no
+return lies within 80 mm in the preceding raw scan. Both scans must contain
+returns beyond the strip. The first scan, changes of source or mount, gaps over
+110 ms and non-increasing timestamps bypass filtering. A new single-beam
+obstacle in the strip can therefore be missed on its first publication.
+Persistent echoes and points farther from the chassis remain visible.
+
+The ROS and Core point clouds use the same filtered data. Native scan topics
+and the card's `info` ranges stay raw. `data.last_cloud_filter` reports the
+published scan's `stamp_ns`, number of points `removed` and `removed_total`
+since startup. Set the flag to `false` to bypass this step.
+
 The first camera card started on the canvas reuses an already-active host
 `panther_orbbec.service` without taking ownership. Otherwise it creates a
 uniquely named host transient unit through `nsenter + systemd-run`, using the

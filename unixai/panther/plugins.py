@@ -33,6 +33,7 @@ from contracts import (
     odom_interface,
 )
 from panther_media import ENCODE_TIMEOUT_S, MAX_DURATION_S
+from spatial_inputs import LASER_SELF_FILTER_BOX
 
 
 ARM_JOINT_TITLES = (
@@ -110,7 +111,7 @@ class LaserScanPlugin(SensorPlugin):
             "points_topic": result["topic_out"][0]["topic"],
             "frame_id": "base_link",
             "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "urdf"},
-            "self_filter_box": {"front": 0.15, "rear": 0.15, "half_width": 0.14},
+            "self_filter_box": dict(LASER_SELF_FILTER_BOX),
             "rate_hz": 5.0,
         }
         return result

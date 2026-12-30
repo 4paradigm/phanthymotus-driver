@@ -15,6 +15,8 @@ plugins:
   odom: {enabled: true}
   laser_scan:
     enabled: true
+    # Suppress only isolated single-scan speckles at the chassis self-box edge.
+    filter_self_edge_speckles: true
     # Prefer the robot's fused scan; also support units with only a front scanner.
     topics: ["/scan", "/lidar_front/scan"]
     # Scan frame_id -> fixed joint base_link -> that frame in the robot's live
