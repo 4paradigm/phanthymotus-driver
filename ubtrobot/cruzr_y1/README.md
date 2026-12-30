@@ -113,7 +113,7 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 - `drive_calls` 统计发往 worker 的速度请求，包含刷新。`accepted` 只计成功回执，`applied` 只计成功的新运动帧。`rejected / expired / refused / rpc_errors` 分别跟踪输入拒绝、时效问题、后端拒绝和调用异常。时效拒绝也可能计入输入拒绝。`stop_calls` 是停车请求次数。
 - `last_command` 包含序号、观测及指令时间、接收时间、处理时间、排队耗时和限幅前后速度。`step_clamped` 表示共享限步生效，`vector_scaled` 表示合速约束生效。`last_drive` 显示最近一次请求、是否刷新、回执和往返时间。两者按 `seq` 关联。`stop_reason` 记录最近一次归零原因。若 10 Hz 时观测已过 420 ms，只剩 80 ms，下一帧到来前仍应停车。此时先排查上游延迟和时钟偏差。
 - `measured` 是最近一条有效的 `motus.odom/1` 机身速度，未知轴为 null。缺少有效反馈或样本超过 500 ms 时整项为 null。按时间戳对齐时检查 `clock_verified`。空跑拟输出、厂商接受和实车运动是三项独立证据。
-- `loco_state` 按共享的 `resolve_stamp_ms` 选择时间。原厂时钟可用且与外挂板相差不超过 2 秒时，`stamp_source=robot`。缺少有效时间或偏差过大时，`stamp_source=received`，使用外挂板首次收到该帧的时间。`vendor.timing` 保留原始采集时间和接收时间，`vendor.stamp_reason` 说明回退原因。接收时间无法反映上游传输延迟。
+- 原厂 ROS 里程计未验证时钟同步时，`loco_state` 始终以外挂板读取进程首次收帧时间发布 `stamp_ms`（`vendor.stamp_source=received`），即使两端时差小于 2 秒。`vendor.timing` 保留原始 ROS 时间、首收时间及偏差，`vendor.stamp_reason` 说明选择原因。首收时间无法反映上游采集和传输耗时。
 - 里程计 500 ms 有效期同时受选用的时间戳和本机首收时间约束。读缓存、查询底盘状态或再次收到同一帧都不能延长有效期。速度指令和看门狗沿用原有时限。
 - 030 的原厂 `/odom` 平移速度在多次不同航向的测试中与里程计坐标下的位移方向一致。随附配置选用 `plugins.loco_state.ros_twist_frame: odom`，只对原厂 ROS `odom → base_link` 反馈按同帧姿态反向旋转一次，保留原始数据和角速度。错误坐标系、缺失速度或无效姿态会阻止该帧输出。其他已报告机身速度的固件选 `body`，旧配置缺省也沿用 `body`。通过 `loco_state.info.twist_conversion` 核对。
 - 在 `loco_state.info.odom_clock`、相机 `metadata.timing`、雷达 `latest.timing` 查看 `stamp_skew_ms`（接收减源时间）。`source_offset_large` 表示绝对偏差超过 2 秒，`source_unverified` 表示偏差小但未校时，`receipt_only` 表示仅知道接收时间。跨板接收时延包含在偏差中。驱动保留原始 ROS 时间，不校准板卡时钟，也不把未经验证的源时间声明成 `host_realtime`。
@@ -264,7 +264,7 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 
 工具发现和 `info` 均提供与话题对应的 `odom_interface`、`scan_interface`。导航启动后可核对 `navi.info.odom_timing.interface.topic` 是否为当前连接的里程计话题。若接口为空，说明本次启动没有取得声明。驱动不把 500 ms 有效期冒充实测传输延迟上限。当前点云格式不带时间戳，Navi 仍按收到点云的时间计龄，驱动不会擅自平移点云或更改时钟。
 
-`odom_interface.vendor.stamp_policy` 在工具发现和运行时保持一致，声明首选机器人时钟、回退到接收时间及允许的时钟偏差。`timing.stamp_source` 是查询时的快照，首帧前默认 `received`，有数据后跟随最新样本。缓存工具声明的客户端应逐帧读取 `vendor.stamp_source`，也可以在 `info.odom_clock` 查看最近一次选择及回退原因。
+`odom_interface.vendor.stamp_policy.unverified_ros=received` 声明未校时 ROS 里程计的首收时间策略。若 ROS 时钟已经验证，过期或来自未来的采样时间仍会被拒绝，即使偏差超过 2 秒也不会用较新的接收时间替换它。旧版同步读取接口沿用 `resolve_stamp_ms` 的选时规则。有效期仍为 500 ms。`timing.stamp_source` 是查询时的快照，首帧前默认 `received`，有数据后跟随最新样本。缓存工具声明的客户端应逐帧读取 `vendor.stamp_source`，也可以在 `info.odom_clock` 查看最近一次选择及回退原因。
 
 雷达 `info.latest` 和第二口 JSON 提供下列诊断字段。它们仅用于复盘，缺失时不影响近点保留。
 
@@ -296,6 +296,8 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 车身过滤后仍有有效点时，卡片发布剩余点云，包括只剩 6 米以外回波的帧。远近分类交给 Navi。原始扫描没有有效点时报告 `lidar_no_valid_returns`，有效点全部被车身过滤时报告 `lidar_no_returns_after_self_filter`。这两种情况都不发送空点云，恢复有效观测后自动继续发布。
 
 点云发布和 `info` 的过期判断均从读取进程首次收到该帧时计时，取 `external_ros.max_age_s` 和 600 ms 中较短的时限。随附配置的通用读取时限为 1 秒，雷达点云使用 600 ms。序列化与进程间传输消耗同一份时间预算。
+
+有效扫描到达时若点云发布器不可用，`laser_scan.info` 返回 `state=error` 和 `lidar_points_publisher_unavailable`。原生扫描和 JSON 预览继续，旧点云时效清空。若初始化中途失败，重试启动时只补建缺失的发布器。成功发布新点云后状态恢复为 `running`。
 
 ## ext_mic / speaker 主机桥
 

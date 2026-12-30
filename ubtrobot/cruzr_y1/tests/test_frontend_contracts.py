@@ -326,18 +326,58 @@ class FrontendContracts(unittest.TestCase):
 
     def test_preview_only_scan_clears_previous_cloud_timing(self):
         card, scan = self.laser_card()
+        card._running = True
         card._publish(scan)
-        self.assertIsNotNone(card._scan_timing)
+        self.assertEqual('running', card.dispatch('info', {})['state'])
         publisher = card._points_publisher
         card._points_publisher = None
         card._publish(scan)
-        self.assertIsNone(card._scan_timing)
+        info = card.dispatch('info', {})
+        self.assertEqual('error', info['state'])
+        self.assertEqual('lidar_points_publisher_unavailable', info['message'])
+        self.assertIsNone(info['age_s'])
+        self.assertEqual(1, info['clouds_published'])
+        self.assertEqual(0, info['latest']['published_points'])
+        self.assertIsNone(info['latest']['points_frame_id'])
         publisher.publish.assert_called_once()
+        self.assertEqual(2, card._publisher.publish.call_count)
         self.assertEqual(2, card._json_publisher.publish.call_count)
         card._points_publisher = publisher
         card._publish(scan)
-        self.assertIsNotNone(card._scan_timing)
+        recovered = card.dispatch('info', {})
+        self.assertEqual('running', recovered['state'])
+        self.assertNotIn('message', recovered)
+        self.assertIsNotNone(recovered['age_s'])
         self.assertEqual(2, publisher.publish.call_count)
+
+    def test_missing_points_publisher_preserves_scan_errors(self):
+        card, scan = self.laser_card()
+        card._points_publisher = None
+        for bad, reason in ((dict(scan, mount_to_base=None), 'lidar_tf_unavailable'),
+                            (dict(scan, ranges=[None]), 'lidar_no_valid_returns'),
+                            (dict(scan, scan_deadline=-1.), 'lidar_scan_stale')):
+            with self.subTest(reason=reason):
+                card._publish(bad)
+                self.assertEqual(reason, card.dispatch('info', {})['message'])
+
+    def test_laser_ros_setup_retries_only_missing_publisher(self):
+        card, _ = self.laser_card()
+        card._ros2 = Mock()
+        card._publisher = card._json_publisher = card._points_publisher = None
+        node, native, preview, cloud = Mock(), Mock(), Mock(), Mock()
+        node.create_publisher.side_effect = [native, preview, RuntimeError('DDS failed'), cloud]
+        with patch.dict(sys.modules, {
+            'rclpy.node': Obj(Node=Mock(return_value=node)),
+            'rclpy.qos': Obj(QoSProfile=Mock(), ReliabilityPolicy=Obj(BEST_EFFORT=1)),
+        }):
+            with self.assertRaisesRegex(RuntimeError, 'DDS failed'):
+                card._ensure_ros()
+            card._ensure_ros()
+            card._ensure_ros()
+        card._ros2.executor_core.add_node.assert_called_once_with(node)
+        self.assertEqual([card._topic, card._json_topic, card._points_topic, card._points_topic],
+                         [call.args[1] for call in node.create_publisher.call_args_list])
+        self.assertIs(cloud, card._points_publisher)
 
     def test_cloud_and_info_share_original_scan_deadline(self):
         from telemetry import source_timing

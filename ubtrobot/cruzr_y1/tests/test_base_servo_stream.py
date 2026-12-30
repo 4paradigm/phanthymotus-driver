@@ -479,6 +479,19 @@ class ServoTests(unittest.TestCase):
         self.activate(dry=True)
         receipt = 1_798_192_800_000
         source = 1_777_322_907_311_000_000
+        self._check_reader_stamp_and_feedback(receipt, source)
+
+    def test_odom_clock_one_second_behind_does_not_drop_servo_feedback(self):
+        self.activate(dry=True)
+        receipt = 1_798_192_800_000
+        self._check_reader_stamp_and_feedback(receipt, (receipt - 1000) * 10**6)
+
+    def test_odom_clock_one_second_ahead_does_not_drop_servo_feedback(self):
+        self.activate(dry=True)
+        receipt = 1_798_192_800_000
+        self._check_reader_stamp_and_feedback(receipt, (receipt + 1000) * 10**6)
+
+    def _check_reader_stamp_and_feedback(self, receipt, source):
         reader = SnapshotBackend(clock=lambda: 1000. + self.ms / 1000)
         sample = {'header': {'stamp': {'sec': source//10**9, 'nanosec': source%10**9}},
                   'twist': {'twist': {'linear': {'x': .05, 'y': -.01}, 'angular': {'z': 0.}}}}

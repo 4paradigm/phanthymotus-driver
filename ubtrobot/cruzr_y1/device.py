@@ -937,21 +937,26 @@ class LidarSensorPlugin:
     def _ensure_ros(self):
         if self._ros2 is None or self._ros2.ctx_core is None:
             raise RuntimeError("lidar_core_ros_context_unavailable")
-        if self._publisher is not None:
+        if (self._publisher is not None and self._json_publisher is not None
+                and self._points_publisher is not None):
             return
         from rclpy.node import Node
         from sensor_msgs.msg import LaserScan
         from std_msgs.msg import String, UInt8MultiArray
         from rclpy.qos import QoSProfile, ReliabilityPolicy
 
-        self._node = Node("cruzr_y1_lidar", namespace=self._namespace,
-                          context=self._ros2.ctx_core)
-        self._ros2.executor_core.add_node(self._node)
+        # A previous start may have created only the preview publishers.
+        if self._node is None:
+            node = Node("cruzr_y1_lidar", namespace=self._namespace, context=self._ros2.ctx_core)
+            self._ros2.executor_core.add_node(node)
+            self._node = node
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        self._publisher = self._node.create_publisher(LaserScan, self._topic, qos)
-        self._json_publisher = self._node.create_publisher(String, self._json_topic, qos)
-        self._points_publisher = self._node.create_publisher(
-            UInt8MultiArray, self._points_topic, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        if self._publisher is None:
+            self._publisher = self._node.create_publisher(LaserScan, self._topic, qos)
+        if self._json_publisher is None:
+            self._json_publisher = self._node.create_publisher(String, self._json_topic, qos)
+        if self._points_publisher is None:
+            self._points_publisher = self._node.create_publisher(UInt8MultiArray, self._points_topic, qos)
 
     def start(self):
         with self._lock:
@@ -1051,11 +1056,13 @@ class LidarSensorPlugin:
             error = str(exc)
         if not error and not payload["valid_points"]:
             error = "lidar_no_valid_returns"
+        if not error and self._points_publisher is None:
+            error = "lidar_points_publisher_unavailable"
         self_filter = None
         proximity = None
         published = 0
         received = deadline = None
-        if not error and self._points_publisher is not None:
+        if not error:
             from std_msgs.msg import UInt8MultiArray
             from array import array
             self_filter = LaserSelfFilter(self._self_filter_enabled)

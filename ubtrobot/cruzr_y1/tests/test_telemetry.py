@@ -108,12 +108,75 @@ class TimingTests(unittest.TestCase):
                     self.assertEqual(source, card._state()['odom_interface']['timing']['stamp_source'])
                     self.assertFalse(sample['vendor']['timing']['clock_mapping']['verified'])
 
+    def test_ros_odom_unverified_clock_uses_reader_receipt_across_skew_boundary(self):
+        receipt = 1_798_192_800_000
+        worker = MappingWorker({})
+        card = LocoStatePlugin({}, 'test', worker, None)
+        with patch('cards.time') as clock:
+            for seq, offset in enumerate((-2001, -2000, -501, -500, -1, 0, 1, 500, 501, 2000, 2001)):
+                with self.subTest(source_minus_receipt_ms=offset):
+                    source_ns = (receipt + offset) * 1_000_000
+                    timing = source_timing({'source_stamp_ns': source_ns},
+                                           receipt * 1_000_000, receipt_monotonic_s=10.)
+                    worker.replies['chassis.odometry'] = {
+                        'timestamp': seq, 'source': 'ros-adapter', 'timing': timing}
+                    clock.time_ns.return_value = (receipt + 125) * 1_000_000
+                    clock.monotonic.return_value = 10.125
+                    card._last = sample = card._read()
+                    self.assertEqual(receipt, sample['stamp_ms'])
+                    self.assertEqual('received', sample['vendor']['stamp_source'])
+                    self.assertEqual(-offset, sample['vendor']['stamp_skew_ms'])
+                    self.assertEqual(source_ns, sample['vendor']['timing']['source_stamp_ns'])
+                    self.assertEqual('received', card.get_tool()['odom_interface']['timing']['stamp_source'])
+                    self.assertIsNone(card._read())
+
+    def test_ros_odom_clock_offset_never_renews_old_receipt_at_publish(self):
+        receipt = 1_798_192_800_000
+        timing = source_timing({'source_stamp_ns': (receipt + 900) * 1_000_000},
+                               receipt * 1_000_000, receipt_monotonic_s=10.)
+        worker = MappingWorker({'chassis.odometry': {'source': 'ros-adapter', 'timing': timing}})
+        card = LocoStatePlugin({}, 'test', worker, None)
+        card._publisher = Mock()
+        with patch('cards.time') as clock, patch('device._JsonSensorPlugin._make_message'):
+            clock.time_ns.return_value = (receipt + 500) * 1_000_000
+            clock.monotonic.return_value = 10.5
+            sample = card._read()
+            card._publish_payload(sample)
+            for wall_age_ms, monotonic_age_s in ((501, .5), (500, .501), (-1, .1), (100, -.01)):
+                with self.subTest(wall_ms=wall_age_ms, mono_s=monotonic_age_s):
+                    clock.time_ns.return_value = (receipt + wall_age_ms) * 1_000_000
+                    clock.monotonic.return_value = 10. + monotonic_age_s
+                    with self.assertRaisesRegex(ValueError, 'odom_stale_or_future'):
+                        card._publish_payload(sample)
+            card._publisher.publish.assert_called_once()
+
+    def test_ros_odom_verified_clock_still_rejects_stale_and_future_measurements(self):
+        receipt = 1_798_192_800_000
+        with patch('cards.time') as clock:
+            clock.time_ns.return_value = receipt * 1_000_000
+            clock.monotonic.return_value = 10.
+            for age in (35, 501, -1, 2001, -2001):
+                with self.subTest(age_ms=age):
+                    timing = source_timing({'source_stamp_ns': (receipt - age) * 1_000_000},
+                                           receipt * 1_000_000, receipt_monotonic_s=10.)
+                    timing['clock_mapping'] = {'verified': True}
+                    worker = MappingWorker({'chassis.odometry': {'source': 'ros-adapter', 'timing': timing}})
+                    card = LocoStatePlugin({}, 'test', worker, None)
+                    if age == 35:
+                        sample = card._read()
+                        self.assertEqual('robot', sample['vendor']['stamp_source'])
+                        self.assertEqual(receipt - age, sample['stamp_ms'])
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'odom_stale_or_future'):
+                            card._read()
+
     def test_odom_clock_fallback_keeps_policy_and_discovery_snapshots_intact(self):
         from common.odom import parse_interface
         worker = MappingWorker({})
         card = LocoStatePlugin({}, 'test', worker, None)
         initial = card.get_tool()['odom_interface']
-        self.assertEqual({'preferred': 'robot', 'fallback': 'received', 'max_skew_ms': 2000},
+        self.assertEqual({'preferred': 'robot', 'fallback': 'received', 'max_skew_ms': 2000,
+                          'unverified_ros': 'received'},
                          initial['vendor']['stamp_policy'])
         with patch('cards.time') as clock:
             clock.monotonic.return_value = 10.
