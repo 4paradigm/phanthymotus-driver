@@ -255,9 +255,28 @@ def test_waypoint_timeout_prevents_later_motion_and_runs_cleanup(monkeypatch, ti
             cancelled.set()
 
     timed_session.move.side_effect = stalled
-    with pytest.raises(TimeoutError, match="头部动作超时"):
+    with pytest.raises(TimeoutError, match="头部动作超时") as error:
         asyncio.run(driver.execute([((25, 0), 0), ((0, 0), 0)], 25, threading.Event()))
+    assert "实测 [0, 0]°" in str(error.value)
     assert cancelled.is_set()
+    timed_session.move.assert_awaited_once()
+    timed_session.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["missing", "malformed", "overflow"])
+def test_waypoint_timeout_survives_unreadable_feedback(timed_session, case):
+    session = InexHeadSession(Mock(), threading.Event())
+    if case != "missing":
+        frame = feedback()[head.JOINT]
+        frame["pos"]["head"][0] = None if case == "malformed" else 10**400
+        session.state[head.JOINT] = (time.monotonic(), frame)
+    timed_session.head_angles_deg.side_effect = session.head_angles_deg
+    timed_session.move.side_effect = TimeoutError("start reply timeout")
+
+    with pytest.raises(TimeoutError, match="头部动作超时（时限") as error:
+        asyncio.run(enabled_driver().execute([((25, 0), 0), ((0, 0), 0)], 25, threading.Event()))
+    assert "目标 (25, 0)°，实测 未知" in str(error.value)
+    assert "start reply timeout" in str(error.value)
     timed_session.move.assert_awaited_once()
     timed_session.close.assert_awaited_once()
 
@@ -396,6 +415,8 @@ def test_head_uses_shared_state_url(monkeypatch):
     monkeypatch.delenv("CONFIG_PATH", raising=False)
     monkeypatch.delenv("HELIOS_STATE_URL", raising=False)
     config = load_config(head.__file__)
+    assert HeliosHead(config).url == config["state_url"]
+    monkeypatch.setenv("HELIOS_STATE_URL", "")
     assert HeliosHead(config).url == config["state_url"]
 
     override = "wss://hmi.test:9443/ws"

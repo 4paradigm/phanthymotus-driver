@@ -644,7 +644,7 @@ class HeliosHead:
 
     def __init__(self, config, *, motion_gate=None):
         self.motion_gate = motion_gate
-        self.url = validate_url(os.getenv("HELIOS_STATE_URL", config["state_url"]))
+        self.url = validate_url(os.getenv("HELIOS_STATE_URL") or config["state_url"])
         self.motion_enabled = DEFAULT_HEAD_CONTROL_ENABLED
         self.lock = threading.Lock()
         self.cancelled = None
@@ -972,9 +972,13 @@ class HeliosHead:
                             if await asyncio.wait_for(session.move(list(target), speed_deg_s), move_s):
                                 moved = True
                         except (asyncio.TimeoutError, TimeoutError) as exc:
-                            actual = [round(angle, 2) for angle in session.head_angles_deg()]
+                            try:
+                                angles = [round(angle, 2) for angle in session.head_angles_deg()]
+                                actual = f"{angles}°"
+                            except (KeyError, RuntimeError, OverflowError):
+                                actual = "未知"
                             raise TimeoutError(
-                                f"头部动作超时（时限 {move_s:.2f} 秒）。目标 {target}°，实测 {actual}°。{exc}"
+                                f"头部动作超时（时限 {move_s:.2f} 秒）。目标 {target}°，实测 {actual}。{exc}"
                             ) from exc
                         if hold:
                             remaining = sequence_deadline - time.monotonic()
