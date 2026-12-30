@@ -172,18 +172,17 @@ class VelocityStream:
             sent = command.get('stamp_ms')
             if received < changed_at or not finite(sent) or sent <= changed_wall:
                 return self.reject('before_base_servo_config')
-        # Sink 先限步后检查硬上限。提前拒绝越界原值，避免被小步长掩盖或覆盖合法待发帧。
         x, y, _, _, _, yaw = values
         if self.settings['rotate_only']:
             x = y = 0.
         elif not self.limits[1]:
             y = 0.
-        for axis, value, cap in (('vx', x, self.limits[0]), ('vy', y, self.limits[1]),
-                                 ('wz', yaw, self.limits[5])):
-            if abs(value) > cap:
-                self.navi.observe(command, received, stamp,
-                                  {'axis': axis, 'requested': value, 'limit': cap})
-                return self.reject(f'{axis}_outside_limits')
+        # 在合速缩放和替换待发帧前，按公共模块的轴限位检查启用轴的原始请求。
+        violation = self.sink.check_raw_bounds((x, y, 0., 0., 0., yaw))
+        if violation is not None:
+            self.navi.observe(command, received, stamp, {
+                'axis': violation.axis, 'requested': violation.value, 'limit': violation.upper})
+            return self.reject(f'{violation.axis}_outside_limits')
         x, y = _scale(x, y, self.limits[0])
         entry = (command, received, stamp, [x, y, 0., 0., 0., yaw])
         # 有效零速不排队。过期的显式停车只触发本地保护，不赋予过期指令控制权。

@@ -99,6 +99,14 @@ class Verdict(str, Enum):
 _NOT_APPLIED = (Verdict.DROPPED, Verdict.REJECTED, Verdict.ABORTED)
 
 
+@dataclass(frozen=True)
+class BoundViolation:
+    axis: str
+    value: float
+    lower: float
+    upper: float
+
+
 @dataclass
 class Outcome:
     verdict: Verdict
@@ -259,6 +267,19 @@ class ControlSink:
         self.counters: dict[str, int] = {}
 
     # ── public API ───────────────────────────────────────────────────────────
+
+    def check_raw_bounds(self, values: list[float] | tuple[float, ...]) -> BoundViolation | None:
+        """Check the original target before scaling or replacing a queued frame.
+
+        Return the first lower/upper violation without changing admission,
+        counters, deadlines or the step baseline. Callers must still submit
+        the selected frame for the full check chain.
+        """
+        if not isinstance(values, (list, tuple)) or len(values) != self.descriptor.dof:
+            raise ValueError("values must match descriptor.dof")
+        if not all(_finite_number(value) for value in values):
+            raise ValueError("values must be finite numbers")
+        return self._bound_violation(values)
 
     def submit(self, message: dict) -> Outcome:
         """Run one command through the chain. Calls `apply` only if it passes."""
@@ -683,16 +704,8 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
-        """5. Physical limits. Reject the whole command; never clamp to the bound.
-
-        The opposite of step clamping, and deliberately so. Clamping to a joint
-        limit produces a trajectory that is neither what the policy asked for
-        nor anything anyone has validated: the policy believes the robot reached
-        A, it is actually parked at bound B, and every command after that is
-        built on a false premise. Refusing hands the situation to the watchdog,
-        which holds — a state the policy can at least observe.
-        """
+    def _bound_violation(self, values: list[float] | tuple[float, ...]) -> BoundViolation | None:
+        """Shared axis bounds for both raw requests and step-limited outputs."""
         for i, value in enumerate(values):
             if i in self._advisory_indices:
                 continue             # 不执行的维，限位无从谈起
@@ -706,11 +719,26 @@ class ControlSink:
                 continue
             lo, hi = self.descriptor.lower[i], self.descriptor.upper[i]
             if value < lo or value > hi:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[i]} at {value} outside "
-                    f"[{lo}, {hi}]",
-                )
+                return BoundViolation(self.descriptor.joint_names[i], value, lo, hi)
+        return None
+
+    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+        """5. Physical limits. Reject the whole command; never clamp to the bound.
+
+        The opposite of step clamping, and deliberately so. Clamping to a joint
+        limit produces a trajectory that is neither what the policy asked for
+        nor anything anyone has validated: the policy believes the robot reached
+        A, it is actually parked at bound B, and every command after that is
+        built on a false premise. Refusing hands the situation to the watchdog,
+        which holds — a state the policy can at least observe.
+        """
+        violation = self._bound_violation(values)
+        if violation is not None:
+            return Outcome(
+                Verdict.REJECTED,
+                f"{violation.axis} at {violation.value} outside "
+                f"[{violation.lower}, {violation.upper}]",
+            )
 
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:

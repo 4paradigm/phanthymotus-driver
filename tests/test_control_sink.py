@@ -33,7 +33,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from common.control import ControlSink, Verdict, parse_descriptor  # noqa: E402
+from common.control import BoundViolation, ControlSink, Verdict, parse_descriptor  # noqa: E402
 from common.control.descriptor import DescriptorError  # noqa: E402
 
 
@@ -648,6 +648,42 @@ def test_step_within_limit_is_untouched():
 
 # ── 5. hard limits ───────────────────────────────────────────────────────────
 
+def test_raw_bounds_report_first_axis_and_follow_reconfiguration():
+    raw = _twist_descriptor()
+    raw["limits"].update(lower=[-.2, -.4], upper=[.3, .5])
+    sink = make_sink(FakeClock(), Recorder(), raw)
+    assert sink.check_raw_bounds((-.2, .5)) is None
+    assert sink.check_raw_bounds([.3, -.4]) is None
+    assert sink.check_raw_bounds([-.21, .6]) == BoundViolation("vx", -.21, -.2, .3)
+    assert sink.check_raw_bounds([.3, .6]) == BoundViolation("wz", .6, -.4, .5)
+    raw["limits"]["upper"][0] = .1
+    sink.reconfigure(raw)
+    assert sink.check_raw_bounds([.3, 0]) == BoundViolation("vx", .3, -.2, .1)
+
+
+def test_raw_bounds_do_not_apply_claim_or_extend_a_command():
+    clock, apply, holds = FakeClock(), Recorder(), []
+    sink = make_sink(clock, apply, _twist_descriptor(), on_watchdog=lambda: holds.append(True))
+    sink.submit(message(clock, [.2, 0], mode="twist", seq=7))
+    clock.advance(199)
+    before = sink.stats()
+    assert sink.check_raw_bounds([2, 0]) == BoundViolation("vx", 2, -1, 1)
+    assert sink.check_raw_bounds([.8, 0]) is None
+    assert sink.stats() == before and len(apply.calls) == 1
+    clock.advance(1)
+    sink.tick()
+    assert holds == [True]
+    assert sink.submit(message(clock, [.8, 0], mode="twist", seq=8)).verdict is Verdict.CLAMPED
+    assert apply.last == pytest.approx((.3, 0))
+
+
+@pytest.mark.parametrize("values", [None, [0], [0, 0, 0], [True, 0], [math.nan, 0], [0, math.inf]])
+def test_raw_bounds_require_a_complete_finite_vector(values):
+    sink = make_sink(FakeClock(), Recorder(), _twist_descriptor())
+    with pytest.raises(ValueError):
+        sink.check_raw_bounds(values)
+
+
 def test_out_of_bounds_command_is_rejected_whole_not_clamped_to_the_bound():
     """Clamping to a joint limit invents a trajectory nobody validated."""
     clock, apply = FakeClock(), Recorder()
@@ -1151,6 +1187,7 @@ def test_a_quaternion_component_is_not_checked_against_position_bounds():
     raw["limits"]["upper"] = [0.01, 0.01, 0.01, 0.95, 0.95, 0.95, 0.95, 2.0]
     sink = make_sink(clock, recorder, raw)
 
+    assert sink.check_raw_bounds(identity_pose()) is None
     assert sink.submit(eef_message(clock, identity_pose())).applied
 
     # 而位置的限位照旧生效 —— 步长钳位先把 0.5 削到 0.05，仍然在界外。
@@ -1276,6 +1313,7 @@ def test_a_value_outside_an_advisory_limit_does_not_reject_the_command():
     """整组用例的核心：真机上就是这一条把整条管线挡在门外的。"""
     clock, apply = FakeClock(), Recorder()
     sink = make_sink(clock, apply, parse_descriptor(advisory_descriptor()))
+    assert sink.check_raw_bounds([0.0, 99.0]) is None
     outcome = sink.submit(message(clock, [0.0, 99.0]))
     assert outcome.verdict is Verdict.APPLIED
     assert apply.last[0] == 0.0

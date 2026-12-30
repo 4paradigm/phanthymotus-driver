@@ -667,6 +667,35 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(3, self.card.stream.counts['rejected'])
         self.assertEqual(.03, self.writes[-1][2]['velocity']['linear_x'])
 
+    def test_shared_bounds_reject_reverse_before_scaling_or_replacing_forward(self):
+        self.activate()
+        stream = self.card.stream
+        self.send(1, x=.12)
+        with patch.object(stream.sink, 'check_raw_bounds', wraps=stream.sink.check_raw_bounds) as check:
+            self.send(2, x=-.8)
+            check.assert_called_once_with((-.8, 0, 0, 0, 0, 0))
+        self.assertEqual(1, stream.pending[0]['seq'])
+        self.assertEqual(0, stream.counts['coalesced'])
+        self.assertEqual('vx_outside_limits', stream.last['reason'])
+        self.assertEqual({'axis': 'vx', 'requested': -.8, 'limit': .3, 'seq': 2,
+                          'received_ms': 1_000_000_000}, self.call('info')['last_navi_limit_violation'])
+        self.card._tick()
+        self.assertEqual(.03, self.writes[-1][2]['velocity']['linear_x'])
+
+    def test_repeated_overspeed_cannot_start_or_extend_motion(self):
+        self.activate(max_vy=.15, wz_limit=.2)
+        self.send(1, x=.1)
+        self.card._tick()
+        for seq in range(2, 14):
+            self.ms += 50
+            self.send(seq, x=0, y=0, w=.4)
+            self.card._tick()
+        self.assertEqual(12, self.card.stream.counts['rejected'])
+        self.assertEqual(1, self.card.stream.counts['applied'])
+        self.assertEqual(1, self.card.stream.counts['stop_calls'])
+        self.assertEqual('Stop', self.writes[-1][1])
+        self.assertFalse(any(self.card.stream.output))
+
     def test_navi_periodic_echo_retains_mismatch_until_accepted_matching_frame(self):
         self.activate(dry=True)
         source = 'mcp__actucore__navi'
