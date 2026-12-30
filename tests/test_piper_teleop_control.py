@@ -18,14 +18,25 @@ from common.vendor_runtime import DriverBundle
 from test_piper_intent import IntentDriver
 
 
+def _mock_input_ros(monkeypatch):
+    node = Mock()
+    for name in ('rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs', 'std_msgs.msg'):
+        monkeypatch.setitem(sys.modules, name, Mock(Node=Mock(return_value=node)))
+    ros = SimpleNamespace(ctx_core=object(), executor_core=Mock(), publisher=Mock())
+    ros.status = Mock(input_error=None)
+    monkeypatch.setattr(pad, 'RosPublisher', Mock(return_value=ros.status))
+    ros.input_executor = Mock()
+    ros.input_executor.spin_once.side_effect = lambda timeout_sec: time.sleep(.001)
+    monkeypatch.setitem(sys.modules, 'rclpy.executors',
+                        SimpleNamespace(SingleThreadedExecutor=lambda context: ros.input_executor))
+    return node, ros
+
+
 def _make_input_env(monkeypatch, extra_teleop=None):
     config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
     config['teleop_control'].update(enabled=True)
     config['teleop_control'].update(extra_teleop or {})
-    node = Mock()
-    for name in ('rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs', 'std_msgs.msg'):
-        monkeypatch.setitem(sys.modules, name, Mock(Node=Mock(return_value=node)))
-    ros = SimpleNamespace(ctx_core=object(), executor_core=Mock())
+    node, ros = _mock_input_ros(monkeypatch)
     card = pad.TeleopControl(ros, config)
     bundle = DriverBundle([card])
     bundle.start_all()
@@ -81,7 +92,8 @@ def input_env(monkeypatch):
     bundle.stop_all()
     node.create_publisher.assert_not_called()
     node.destroy_node.assert_called_once()
-    ros.executor_core.remove_node.assert_called_once_with(node)
+    ros.executor_core.add_node.assert_not_called()
+    ros.input_executor.remove_node.assert_called_once_with(node)
 
 
 def test_workspace_base_top_m_configuration_and_validation():
@@ -406,10 +418,7 @@ def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True, *, async_a
     if extra_teleop:
         teleop_cfg.update(extra_teleop)
     config = {**config, 'data_dir': tmp.name, 'async_actions': async_actions, 'teleop_control': teleop_cfg}
-    node = Mock()
-    for name in ('rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs', 'std_msgs.msg'):
-        monkeypatch.setitem(sys.modules, name, Mock(Node=Mock(return_value=node)))
-    ros = SimpleNamespace(ctx_core=object(), executor_core=Mock(), publisher=Mock())
+    node, ros = _mock_input_ros(monkeypatch)
     monkeypatch.setenv('PIPER_MOTION_ENABLED', '1' if motion_enabled else '0')
     plugins = build_plugins(config, 'agilex', ros)
     runtime = plugins[0]
@@ -820,7 +829,7 @@ def test_teaching_exit_is_explicit_and_only_on_teleop(monkeypatch):
             env.bundle.dispatch(pad.NAME, args)
         env.feed(False)
         env.clock.return_value += pad.MAX_AGE + 1
-        with pytest.raises(RuntimeError, match='fresh'):
+        with pytest.raises(RuntimeError, match='input is stale'):
             env.bundle.dispatch(pad.NAME, args)
         env.feed(False)
         env.runtime.motion_enabled = False
@@ -918,7 +927,7 @@ def test_hardware_arm_requires_confirmations_permission_and_idle_gate(monkeypatc
             env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
 
         env.runtime.motion_enabled = True
-        with pytest.raises(RuntimeError, match='Release both deadman buttons'):
+        with pytest.raises(RuntimeError, match='No connected gamepad frame'):
             env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
 
         env.feed(False)
@@ -1557,7 +1566,7 @@ def test_receive_ignores_input_while_disarming_and_dispatch_rejects_extra_args(m
     finally:
         bundle.stop_all()
         node.destroy_node.assert_called_once()
-        ros.executor_core.remove_node.assert_called_once_with(node)
+        ros.input_executor.remove_node.assert_called_once_with(node)
 
 
 def test_hardware_step_clamp_syncs_target_without_windup(monkeypatch):
@@ -2677,6 +2686,156 @@ def test_gamepad_card_ignores_valid_extensions_only(input_env):
     assert feed(False, buttons_override={'mute': 1})['input_state'] == 'invalid_input'
 
 
+@pytest.mark.parametrize('config', [{}, DUAL])
+def test_status_stream_one_per_card_independent_of_input_and_can(monkeypatch, config):
+    env = _make_hw_env(monkeypatch, config, motion_enabled=False)
+    try:
+        primary = env.card.left if config else env.card
+        spec = env.card.get_tool()
+        expected = [{'topic': '/agilex/piper/teleop_status', 'format': 'data/json'}]
+        assert spec['type'] == 'actuator' and spec['topic_out'] == expected
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['topic_out'] == expected
+        pad.RosPublisher.assert_called_once()
+        ros, _, output, period, tick = pad.RosPublisher.call_args.args
+        assert output == expected and period == .5 and pad.RosPublisher.call_args.kwargs['input_session']
+
+        def read():
+            tick()
+            fmt, frame = ros.status.publish.call_args.args
+            assert fmt == 'data/json'
+            return json.loads(json.dumps(frame, allow_nan=False))
+
+        assert '等待手柄' in read()['提示']
+        env.feed(False)
+        assert read()['运动许可'] == '关闭'
+        primary._input_session.error = 'Input executor stopped: InvalidHandle.'
+        assert '重启画布' in read()['提示']
+        primary._input_session.error = None
+        ros.status.publish.side_effect = RuntimeError('delivery failed')
+        tick()
+        assert primary.snapshot_info()['status_error'] == 'delivery failed'
+        ros.status.publish.side_effect = None
+        read()
+        assert primary.snapshot_info()['status_error'] is None
+        if config:
+            env.card.right._hw_reason = 'Joint 5 is outside its effective limits: 70.435 deg'
+            env.runtime.motion_enabled = True
+            assert '右臂上次 J5' in read()['提示']
+            env.card.right._hw_state = 'stop_unconfirmed'
+            env.clock.return_value += pad.MAX_AGE + 1
+            assert '右臂停止未确认' in read()['提示']
+        assert not env.sdk.calls
+        env.card.stop()
+        ros.status.close.assert_called_once()
+        count = ros.status.publish.call_count
+        tick()
+        assert ros.status.publish.call_count == count
+    finally:
+        env.cleanup()
+
+
+def test_status_dual_peer_interlock_and_historical_feedback(monkeypatch):
+    wall = [time.time()]
+    monkeypatch.setattr(time, 'time', lambda: wall[0])
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        left, right = _arm_settled_pair(monkeypatch, env, wall)
+        ros, _, _, _, tick = pad.RosPublisher.call_args.args
+        env.feed(True)
+        env.feed(True, {'dpad_y': 1})
+        left.step()
+        tick()
+        data = ros.status.publish.call_args.args[1]
+        assert data['操作输入'] == '左臂' and '松开' not in data['提示']
+        assert data['左臂']['J6 微调请求'] == 1
+        assert data['左臂']['反馈'] == '当前' and len(data['左臂']['关节 J1–J6 °']) == 6
+        env.card.left.guards = ['joint_limit_guard']
+        env.card.left.limited_joints = ['J6']
+        tick()
+        assert '软限位 J6' in ros.status.publish.call_args.args[1]['提示']
+        env.feed(False)
+        env.card.dispatch('disarm', {})
+        tick()
+        after = ros.status.publish.call_args.args[1]
+        assert after['左臂']['反馈'] == '历史' and after['左臂']['当前保护'] is None
+        assert after['左臂'].keys() == data['左臂'].keys()
+    finally:
+        env.cleanup()
+
+
+def test_shutdown_timeout_rejects_rebind_until_cleanup_finishes(monkeypatch):
+    bundle, _, _, node, ros = _make_input_env(monkeypatch)
+    card = bundle.plugins[0]
+    try:
+        session = card._input_session
+        with monkeypatch.context() as forced:
+            forced.setattr(session.thread, 'is_alive', lambda: True)
+            with pytest.raises(RuntimeError, match='cleanup not confirmed'):
+                card.stop()
+            assert card.snapshot_info()['state'] == 'stopping'
+            node.destroy_node.assert_not_called()
+            ros.input_executor.remove_node.assert_not_called()
+            with pytest.raises(RuntimeError, match='cleanup not confirmed'):
+                card.dispatch('start', {'input_topic': '/new/piper/gamepad'})
+        card.stop()
+        assert card.snapshot_info()['state'] == 'idle'
+        node.destroy_node.assert_called_once()
+    finally:
+        bundle.stop_all()
+
+
+def test_input_session_rebind_rejects_old_callbacks_and_keys(monkeypatch):
+    bundle, feed, _, node, ros = _make_input_env(monkeypatch)
+    card = bundle.plugins[0]
+    try:
+        feed(False, {'dpad_y': 1})
+        with pytest.raises(RuntimeError, match='Center the D-pad'):
+            card.require_released_input()
+        for i in range(5):
+            old = node.create_subscription.call_args.args[2]
+            bundle.dispatch(pad.NAME, {'action': 'stop'})
+            node.destroy_node.assert_called_once()
+            with pytest.raises(RuntimeError, match='No gamepad topic'):
+                card.require_released_input()
+            node = Mock()
+            sys.modules['rclpy.node'].Node.return_value = node
+            bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': f'/new_{i}/piper/gamepad'})
+            old(SimpleNamespace(data='invalid'))
+            assert card.input_state == 'waiting'
+            feed, _ = _gamepad_feed(monkeypatch, bundle, node, card.clock)
+            assert feed(False)['input_state'] == 'ready'
+    finally:
+        bundle.stop_all()
+    assert ros.input_executor.shutdown.call_count == 6
+    assert not ros.executor_core.mock_calls
+
+
+def test_gripper_release_before_and_during_tick_records_drop(monkeypatch):
+    env = _make_hw_env(monkeypatch, {'hardware_gripper_enabled': True})
+    try:
+        env.sdk.gripper_enabled = True
+        gate = _StepGate(monkeypatch, env.card)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, dict(action='arm', workspace_clear=True, take_control=True))
+        gate.wait_boundary()
+        env.feed(True, buttons_override={'square': True})
+        env.feed(False)
+        gate.step()
+        original = env.card._kin.step
+        def interrupted(*args, **kwargs):
+            env.feed(False)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(env.card._kin, 'step', interrupted)
+        env.feed(True, buttons_override={'circle': True})
+        gate.step()
+        events = env.card.snapshot_info()['recent_events']
+        assert [e['detail'] for e in events if e['event'] == 'gripper_dropped'] == [
+            'deadman released', 'activation lost before submission']
+        assert not env.sdk.calls
+    finally:
+        env.cleanup()
+
+
 def test_dual_start_attaches_right_before_executor_add_node(monkeypatch):
     tmp = tempfile.TemporaryDirectory()
     config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
@@ -2686,10 +2845,7 @@ def test_dual_start_attaches_right_before_executor_add_node(monkeypatch):
         'async_actions': False,
         'teleop_control': {**config['teleop_control'], 'enabled': True, **DUAL},
     }
-    node = Mock()
-    for name in ('rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs', 'std_msgs.msg'):
-        monkeypatch.setitem(sys.modules, name, Mock(Node=Mock(return_value=node)))
-    ros = SimpleNamespace(ctx_core=object(), executor_core=Mock(), publisher=Mock())
+    node, ros = _mock_input_ros(monkeypatch)
     monkeypatch.setenv('PIPER_MOTION_ENABLED', '0')
     plugins = build_plugins(config, 'agilex', ros)
     runtime, card = plugins[0], plugins[-1]
@@ -2702,7 +2858,7 @@ def test_dual_start_attaches_right_before_executor_add_node(monkeypatch):
             seen['right_state'] = card.right.input_state
             raise RuntimeError('add_node boom')
 
-        ros.executor_core.add_node.side_effect = fail_add
+        ros.input_executor.add_node.side_effect = fail_add
         with pytest.raises(RuntimeError, match='add_node boom'):
             bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad'})
         assert seen['right_node'] is seen['left_node'] is node
@@ -2714,7 +2870,7 @@ def test_dual_start_attaches_right_before_executor_add_node(monkeypatch):
             seen['ok_right_node'] = card.right.node
             seen['ok_right_state'] = card.right.input_state
 
-        ros.executor_core.add_node.side_effect = ok_add
+        ros.input_executor.add_node.side_effect = ok_add
         bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad'})
         assert seen['ok_right_node'] is node and seen['ok_right_state'] == 'waiting'
         assert card.left.node is node and card.right.node is node
@@ -2915,3 +3071,55 @@ def test_exit_teaching_post_switch_check_failure_reports_distinct_reason(monkeyp
         assert info['hold_error'] == info['hardware_reason']
     finally:
         env.cleanup()
+
+
+def test_armed_populates_initial_feedback_before_first_tick_status(monkeypatch):
+    from agilex.piper.monitor import teleop_status
+
+    env = _make_hw_env(monkeypatch)
+    try:
+        gate = _StepGate(monkeypatch, env.card)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        # Wait right at the start of the first tick, after _hw_state becomes 'armed'.
+        gate.wait_boundary()
+        info = env.card.snapshot_info()
+        assert info['hardware_state'] == 'armed'
+        assert info['limits'] is not None
+        assert info['joints_deg'] is not None
+        status = teleop_status({'单臂': info}, True)
+        assert '反馈缺失或过期' not in status['提示']
+        assert status['单臂']['反馈'] == '当前'
+    finally:
+        env.cleanup()
+
+
+def test_start_flushes_status_unavailable_and_uses_namespaced_ros_nodes(monkeypatch, capsys):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.card.stop()
+        pad.RosPublisher.reset_mock()
+        sys.modules['rclpy.node'].Node.reset_mock()
+        pad.RosPublisher.side_effect = RuntimeError('status bind boom')
+        env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/agilex/piper/gamepad'})
+        assert sys.modules['rclpy.node'].Node.call_args.args[0] == 'piper_gamepad_teleop_agilex'
+        assert pad.RosPublisher.call_args.args[1] == 'agilex/teleop_status'
+        assert '[teleop_control] status_unavailable status bind boom' in capsys.readouterr().out
+        assert env.card.snapshot_info()['status_error'] == 'status bind boom'
+        env.card.stop()
+        assert env.card.snapshot_info()['status_error'] is None
+    finally:
+        env.cleanup()
+
+
+def test_disarming_ignores_wrist_trim_and_clears_direction(input_env):
+    bundle, feed, _ = input_env
+    card = bundle.plugins[0]
+    assert feed(False)['input_state'] == 'ready'
+    assert feed(True)['input_state'] == 'active'
+    card._hw_state = 'disarming'
+    card._wrist_dir = 1
+    out = feed(True, {'dpad_y': 1})
+    assert out['wrist_direction'] == 0
+    assert card._wrist_dir == 0
+    assert out['twist'] == [0.0] * 6

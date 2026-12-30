@@ -27,6 +27,8 @@ MAX_GAMEPAD_AGE_NS = 150_000_000  # Engineering budget at 50 Hz, not a braking-d
 # PiPER consumes dpad_y for wrist alignment. Its sensor sets boost=False;
 # other producers may request momentary boost alongside the Triangle toggle.
 GAMEPAD_AXES = ("lx", "ly", "rx", "ry", "l2", "r2", "dpad_x", "dpad_y")
+# Keep the DualSense wire baseline compatible with #937. L3/R3, Options
+# and Create are reported by the sensor but do not authorize PiPER actions.
 GAMEPAD_BUTTONS = (
     "cross",
     "circle",

@@ -45,10 +45,10 @@ def usb(monkeypatch):
     monkeypatch.setattr(gamepad, 'os', os)
     monkeypatch.setattr(gamepad, '_open_reports', lambda event_fd: 11)
     monkeypatch.setattr(gamepad, '_report_sequence', lambda fd, prev: (prev + 1) % 256 if prev is not None else 0)
-    monkeypatch.setattr(gamepad, 'RosPublisher', Mock())
+    monkeypatch.setattr(gamepad, 'RosPublisher', Mock(return_value=Mock(input_error=None)))
     clock = Mock(return_value=NOW)
     monkeypatch.setattr(gamepad, 'monotonic_ns', clock)
-    card = gamepad.PiperGamepad(None, '/dev/input/event8')
+    card = gamepad.PiperGamepad(None, '/dev/input/event8', 'lab')
     return card, data, os, clock
 
 
@@ -60,10 +60,15 @@ def test_sensor_to_consumer_and_disconnect(usb, monkeypatch):
     receiver = teleop_control.TeleopControl(None, {})
     receiver.node = object()
     out = card.get_tool()['topic_out'][0]
+    assert out['topic'] == '/lab/piper/gamepad'
+    other = gamepad.PiperGamepad(None, card.device, 'other')
+    assert other.get_tool()['topic_out'][0]['topic'] == '/other/piper/gamepad'
     assert out['format'] == receiver.get_tool()['topic_in'][0]['format']
     card.start()
     os.open.assert_not_called()
     assert card.dispatch('start', {})['state'] == 'running'
+    assert gamepad.RosPublisher.call_args.kwargs['input_session']
+    assert gamepad.RosPublisher.call_args.args[2] == [out]
     tick = gamepad.RosPublisher.call_args.args[-1]
     published = card.publisher.publish
 
@@ -235,6 +240,20 @@ def test_no_stale_restart_and_short_ps_press(usb):
     card.stop()
 
 
+def test_failed_publisher_stop_blocks_restart_and_preserves_cleanup_handle(usb):
+    card, _, _, _ = usb
+    card.dispatch('start', {})
+    publisher = card.publisher
+    publisher.close.side_effect = [RuntimeError('cleanup not confirmed'), None]
+    with pytest.raises(RuntimeError, match='cleanup not confirmed'):
+        card.dispatch('stop', {})
+    assert card.dispatch('info', {})['state'] == 'error'
+    with pytest.raises(RuntimeError, match='Stop before'):
+        card.dispatch('start', {})
+    assert card.dispatch('stop', {})['state'] == 'idle'
+    assert publisher.close.call_count == 2
+
+
 def test_stop_closes_publisher_outside_lock_and_restart_advances_epoch(usb):
     import threading
 
@@ -286,3 +305,87 @@ def test_usb_report_timeout_is_independent_of_contract_max_age(usb, monkeypatch)
     assert 'USB report timeout' in card.error
     assert card.dispatch('info', {})['state'] == 'error'
     card.stop()
+
+
+def test_namespace_validation_and_namespaced_node_name(usb):
+    card, _, _, _ = usb
+    normalized = gamepad.PiperGamepad(None, card.device, '/lab/')
+    assert normalized.namespace == 'lab'
+    assert normalized.get_tool()['topic_out'][0]['topic'] == '/lab/piper/gamepad'
+    card.dispatch('start', {})
+    assert gamepad.RosPublisher.call_args.args[1] == 'lab/piper_gamepad'
+    card.stop()
+    for bad in ('', '/', 'bad-ns', '123', None):
+        with pytest.raises(ValueError, match='namespace'):
+            gamepad.PiperGamepad(None, card.device, bad)
+
+
+def test_stop_recovers_when_disconnect_publish_fails_and_prints_outside_lock(usb, monkeypatch, capsys):
+    import builtins
+    import threading
+
+    card, _, os, _ = usb
+    card.dispatch('start', {})
+    publisher = card.publisher
+    publisher.publish.side_effect = RuntimeError('publisher dead')
+    lock_free = []
+    real_print = builtins.print
+
+    def check_print(*args, **kwargs):
+        result = []
+
+        def probe():
+            acquired = card.lock.acquire(blocking=False)
+            if acquired:
+                card.lock.release()
+            result.append(acquired)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=1.0)
+        lock_free.append(result)
+        return real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'print', check_print)
+    info = card.dispatch('stop', {})
+    assert info['state'] == 'idle'
+    assert info['error'] is None
+    assert [call.args[0] for call in os.close.call_args_list] == [10, 11]
+    publisher.close.assert_called_once()
+    assert '[piper_gamepad] disconnect notification failed: publisher dead' in capsys.readouterr().out
+    assert lock_free == [[True]]
+    # Fresh start succeeds after dead-publisher stop recovery.
+    assert card.dispatch('start', {})['state'] == 'running'
+    card.stop()
+
+
+def test_info_does_not_block_behind_stop_close(usb):
+    import threading
+
+    card, _, _, _ = usb
+    card.dispatch('start', {})
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_close():
+        entered.set()
+        release.wait(2.0)
+
+    card.publisher.close.side_effect = slow_close
+    stopper = threading.Thread(target=card.dispatch, args=('stop', {}))
+    stopper.start()
+    try:
+        assert entered.wait(1.0)
+        info_holder = []
+
+        def query():
+            info_holder.append(card.dispatch('info', {}))
+
+        querier = threading.Thread(target=query)
+        querier.start()
+        querier.join(timeout=0.5)
+        assert not querier.is_alive()
+        assert info_holder and info_holder[0]['state'] == 'idle'
+    finally:
+        release.set()
+        stopper.join(timeout=2.0)
+    assert not stopper.is_alive()

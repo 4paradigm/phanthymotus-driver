@@ -61,7 +61,12 @@ per-device cgroup allow rules) therefore fails loudly with `EPERM` on `start`,
 even though `/dev:/dev:ro` is mounted.
 
 Connect **piper_gamepad** → **teleop_control**. Start with controls released.
-The sensor polls evdev at 50 Hz on `/piper/gamepad` and never opens CAN.
+The sensor polls evdev at 50 Hz on `/<namespace>/piper/gamepad` and never opens CAN.
+Set distinct `ROS_NAMESPACE` values for co-located drivers. Reconnect saved
+canvas links that still reference the former global `/piper/gamepad` topic.
+The sensor timer and teleop subscription each use a session-owned single-thread
+executor in the Core context. Stop invalidates callbacks, joins the spin thread and only then
+removes and destroys the node. A dual pair shares one subscription.
 Check axis signs, triggers, PS and L1/R1 disarmed with motion permission off
 before use. A held control need not generate evdev changes. Each published
 sample requires a new USB report sequence from that same controller. Missing
@@ -71,6 +76,23 @@ Start. A deadman released and re-pressed between samples inhibits activation
 without shutting down the sensor: release both, then press again. No Bluetooth
 or automatic reconnect. Disable the sensor
 and remove its device mapping when switching to an external publisher.
+
+### Monitor → teleop_status
+
+Start the connected **teleop_control** card; no extra card or Arm is required.
+Select **最新** on `/<namespace>/piper/teleop_status` (`data/json`, 2 Hz).
+The first cells show guidance, selected input (not proof of motion), permission
+and UTC update time. **If the timestamp stops advancing, the entire panel is
+historical**, even if it still says armed. Check the canvas and service logs.
+The monitor is advisory, never a stop mechanism.
+
+One stream covers both arms. The smallest signed margin is to a **soft**
+joint limit, not the effective hardware bound. Feedback is cached, not polled:
+after disarm or after 500 ms without a worker sample it is marked historical.
+A submitted hold is not proof of standstill. Check the site before attempting
+recovery; never restart to bypass a limit or unconfirmed stop. Status uses a
+separate Core-domain timer so a stopped input executor can still be reported.
+Check `info.status_error` (left arm in dual mode) for publication failures.
 
 ### Input lifecycle
 
@@ -173,7 +195,8 @@ idle samples are coalesced; the trace is not a fixed-duration recording.
 six-axis only. When requested, the gripper must already be enabled, healthy
 and reporting fresh feedback. Otherwise takeover fails before movement.
 A gripper feedback fault during control ends the session. Pending gripper
-commands are discarded on release; Disarm and Stop do not command the
+commands are discarded on release (`gripper_dropped` in recent events);
+Disarm and Stop do not command the
 gripper to open. Input faults during control are latched across incoming
 frames. Joint and gripper submissions
 recheck the deadman, input age and permission after feedback reads. Releasing

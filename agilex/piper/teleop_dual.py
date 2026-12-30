@@ -31,6 +31,9 @@ class _DualPeerLink:
     def require_motion_permission(self):
         self._peer().require_motion_permission()
 
+    def snapshot_info(self):
+        return self._peer().snapshot_info()
+
     def deliver_frame(self, frame, now):
         self._peer().ingest_validated_frame(frame, now)
 
@@ -122,6 +125,7 @@ class DualTeleopControl:
             states = {side: arm.snapshot_info() for side, arm in self.arms.items()}
             ready = all(s['settled_for_selection'] and s['input_state'] == 'ready' for s in states.values())
             return {'state': 'stopping' if self._stopping else states['left']['state'],
+                    'topic_out': states['left']['topic_out'],
                     'mode': 'dual', 'arms': states, 'ready_to_select': ready and not self._stopping}
 
     def _cancel(self):

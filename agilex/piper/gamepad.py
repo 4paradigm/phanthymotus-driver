@@ -13,12 +13,9 @@ from agilex.piper.monitor import RosPublisher
 from common.vendor_runtime import action_schema, tool
 
 NAME = 'piper_gamepad'
-TOPIC = '/piper/gamepad'
 # Device-side wired DualSense USB report liveness timeout, tuned independently
 # from common.teleop_contract.MAX_GAMEPAD_AGE_NS (consumer message-age budget).
 USB_REPORT_TIMEOUT_NS = 150_000_000
-OUTPUT = [{'port_id': 'gamepad', 'topic': TOPIC,
-           'format': wire.GAMEPAD_FORMAT, 'schema': wire.COMMAND_SCHEMA}]
 # Linux hid-generic sequential BTN_GAMEPAD mapping (NOT joydev indices or hid-playstation):
 # 0x130 BTN_SOUTH=square, 0x131 BTN_EAST=cross, 0x132 BTN_C=circle, 0x133 BTN_NORTH=triangle,
 # 0x134 BTN_WEST=l1, 0x135 BTN_Z=r1 (0x136 BTN_TL / 0x137 BTN_TR are digital L2/R2 on hid-generic),
@@ -133,11 +130,19 @@ def _sample(fd):
 
 
 class PiperGamepad:
-    def __init__(self, ros, device):
+    def __init__(self, ros, device, namespace):
         if not isinstance(device, str) or not re.fullmatch(r'/dev/input/event[0-9]+', device):
             raise ValueError('Set piper_gamepad.device to one /dev/input/eventN node.')
-        self.ros, self.device = ros, device
+        if not isinstance(namespace, str):
+            raise ValueError('piper_gamepad requires a valid ROS namespace.')
+        namespace = namespace.strip('/')
+        if not namespace or not all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', part) for part in namespace.split('/')):
+            raise ValueError('piper_gamepad requires a valid ROS namespace.')
+        self.ros, self.device, self.namespace = ros, device, namespace
+        self.output = [{'port_id': 'gamepad', 'topic': f'/{namespace}/piper/gamepad',
+                        'format': wire.GAMEPAD_FORMAT, 'schema': wire.COMMAND_SCHEMA}]
         self.lock = threading.RLock()
+        self.lifecycle = threading.Lock()
         self.publisher = self.fd = self.report_fd = self.error = None
         self.clock = wire.host_clock_id()
         self.epoch = self.sequence = 0
@@ -147,7 +152,7 @@ class PiperGamepad:
         return tool(NAME, 'sensor', 'Wired DualSense (hid-generic); input only, no CAN.',
                     action_schema({'start': ([], 'Start with controls released'),
                                    'stop': ([], 'Release device'), 'info': ([], 'Input status')}, {}),
-                    topic_out=OUTPUT)
+                    topic_out=self.output)
 
     def start(self):
         # Bundle startup must not open hardware.
@@ -166,7 +171,7 @@ class PiperGamepad:
             deadman_left=left, deadman_right=right, boost=False, axes=axes, buttons=buttons)
         self.publisher.publish(wire.GAMEPAD_FORMAT, frame)
 
-    def _disconnect(self):
+    def _disconnect(self, logs=None):
         fd, self.fd = self.fd, None
         report_fd, self.report_fd = self.report_fd, None
         if fd is not None:
@@ -176,14 +181,20 @@ class PiperGamepad:
                 if report_fd is not None:
                     os.close(report_fd)
             if self.publisher is not None:
-                self._publish(monotonic_ns(), dict.fromkeys(AXES.values(), 0.0),
-                              dict.fromkeys(KEYS.values(), False), False)
+                try:
+                    self._publish(monotonic_ns(), dict.fromkeys(AXES.values(), 0.0),
+                                  dict.fromkeys(KEYS.values(), False), False)
+                except Exception as error:
+                    if logs is None:
+                        raise
+                    logs.append(f'[{NAME}] disconnect notification failed: {error}')
 
     def _info(self):
-        return {'state': 'error' if self.error else 'running' if self.fd is not None else 'idle',
-                'error': self.error, 'device': self.device, 'sequence': self.sequence,
+        error = self.error or (self.publisher.input_error if self.publisher is not None else None)
+        return {'state': 'error' if error else 'running' if self.fd is not None else 'idle',
+                'error': error, 'device': self.device, 'sequence': self.sequence,
                 'release_required': self.fd is not None and self.release_required,
-                'topic_out': OUTPUT}
+                'topic_out': self.output}
 
     def _tick(self, epoch):
         logs = []
@@ -222,26 +233,38 @@ class PiperGamepad:
             print(line, flush=True)
 
     def stop(self):
-        publisher = None
-        try:
+        logs = []
+        with self.lifecycle:
+            try:
+                with self.lock:
+                    self._disconnect(logs)
+            finally:
+                for line in logs:
+                    print(line, flush=True)
+                # Never join a timer callback while holding its sampling lock.
+                with self.lock:
+                    publisher = self.publisher
+                if publisher is not None:
+                    try:
+                        publisher.close()
+                    except Exception:
+                        with self.lock:
+                            self.error = 'Gamepad cleanup not confirmed. Retry stop.'
+                        raise
+                with self.lock:
+                    self.publisher = self.error = None
             with self.lock:
-                try:
-                    self._disconnect()
-                finally:
-                    publisher, self.publisher = self.publisher, None
-                    self.error = None
-        finally:
-            if publisher is not None:
-                publisher.close()
+                return self._info()
 
     def dispatch(self, action, args):
         if action == 'stop':
-            self.stop()
+            return self.stop()
+        if action == 'info':
             with self.lock:
                 return self._info()
-        with self.lock:
+        with self.lifecycle, self.lock:
             if action == 'start':
-                if self.error:
+                if self.error or (self.publisher is not None and self.publisher.input_error):
                     raise RuntimeError('Stop before restarting the gamepad.')
                 if self.publisher is None:
                     self.fd = _open(self.device)
@@ -256,10 +279,11 @@ class PiperGamepad:
                         epoch = self.epoch = max(self.epoch + 1, now)
                         self.last_event = self.last_report = now
                         self.sequence = 0
-                        self.publisher = RosPublisher(self.ros, NAME, OUTPUT, 0.02, lambda: self._tick(epoch))
+                        self.publisher = RosPublisher(self.ros, f'{self.namespace}/{NAME}', self.output, 0.02,
+                                                      lambda: self._tick(epoch), input_session=True)
                     except BaseException:
                         self._disconnect()
                         raise
-            elif action != 'info':
+            else:
                 raise ValueError('Unsupported gamepad action.')
             return self._info()

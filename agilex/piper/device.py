@@ -287,7 +287,7 @@ def build_plugins(config, namespace, ros2):
     elif gamepad.get('enabled'):
         from agilex.piper.gamepad import PiperGamepad
         try:
-            plugins.append(PiperGamepad(ros2, gamepad.get('device')))
+            plugins.append(PiperGamepad(ros2, gamepad.get('device'), namespace))
         except ValueError as exc:
             print(f'[piper_gamepad] WARNING: {exc}', flush=True)
     try:

@@ -8,6 +8,7 @@ checks, and measured hold.
 from collections import deque
 import json
 import math
+import re
 import threading
 import time
 from time import monotonic_ns
@@ -16,7 +17,7 @@ import numpy as np
 
 from agilex.piper.completion import submit_action
 from agilex.piper.intent_motion import fresh
-from agilex.piper.monitor import fresh_gripper
+from agilex.piper.monitor import InputSession, RosPublisher, fresh_gripper, teleop_status
 from agilex.piper.teleop_kinematics import (
     TIP_OFFSET_Z_M, WORKSPACE_GUARDS, _PiperKinematics,
     _soft_bounds_rad, follows_pivot, line_origin, path_reference, workspace_margins, workspace_violation,
@@ -339,7 +340,16 @@ class TeleopControl:
         self.joint_margin_deg = _cfg_num(ws if 'joint_margin_deg' in ws else cfg,
                                          'joint_margin_deg', DEFAULT_JOINT_MARGIN_DEG, 0.0, 20.0)
         self._kin = _PiperKinematics(tip_offset_z_m=self.tip_offset_z_m)
-        self.node = None
+        self.node = self._input_session = None
+        self._status = self._status_error = None
+        self._status_topics = []
+        self._ros_namespace = ''
+        if runtime is not None:
+            prefix = runtime.topic.rsplit('/', 1)[0]
+            raw_ns = prefix.strip('/').removesuffix('/piper').strip('/')
+            self._ros_namespace = re.sub(r'[^A-Za-z0-9_]', '_', raw_ns).strip('_')
+            if self.deadman_side != 'right':
+                self._status_topics = [{'topic': prefix + '/teleop_status', 'format': 'data/json'}]
         self._hw_state = 'disarmed'
         self._hw_reason = None
         self._hw_hold_submitted = False
@@ -365,7 +375,7 @@ class TeleopControl:
         if detail is not None:
             entry['detail'] = _sanitize_log_text(detail, limit=200)
         self._events.append(entry)
-        if kind == 'guards' or kind.startswith('input_'):
+        if kind in ('guards', 'gripper_dropped') or kind.startswith('input_'):
             now = time.monotonic()
             last = self._last_input_print.get(kind)
             if last is not None and now - last < 1.0:
@@ -456,7 +466,7 @@ class TeleopControl:
             schema['x-completion'] = {'actions': ['exit_teaching_and_hold', 'disarm', 'stop'], 'timeout': 45}
         result = tool(NAME, 'actuator',
                       'Cartesian gamepad teleoperation (input-only on start; explicit arm for guarded CAN control).',
-                      schema, topic_in=[{'format': contract.GAMEPAD_FORMAT}])
+                      schema, topic_in=[{'format': contract.GAMEPAD_FORMAT}], topic_out=self._status_topics)
         result['title'] = 'Teleop Control'
         return result
 
@@ -467,37 +477,78 @@ class TeleopControl:
         # Bundle startup must not subscribe or open CAN before the canvas binds a topic.
         pass
 
+    def _publish_status(self, node):
+        # Never wait for the motion worker or publish DDS data under its lock.
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            publisher = self._status
+            if self.node is not node or publisher is None:
+                return
+            arms = {'单臂' if self.peer is None else '左臂': self.snapshot_info()}
+            if self.peer is not None:
+                arms['右臂'] = self.peer.snapshot_info()
+            enabled = self.runtime.motion_enabled
+        except Exception as exc:
+            self._status_error = _sanitize_log_text(exc)
+            return
+        finally:
+            self.lock.release()
+        try:
+            publisher.publish('data/json', teleop_status(arms, enabled))
+            status_error = None
+        except Exception as exc:
+            status_error = _sanitize_log_text(exc)
+        with self.lock:
+            if self._status is publisher:
+                self._status_error = status_error
+
     def _bind(self, topic):
         if self.shutdown_pending:
             raise RuntimeError('Teleop shutdown pending.')
         if not isinstance(topic, str) or not topic.strip():
             raise ValueError('Connect one gamepad input topic first.')
         if self.node is not None:
+            if self._input_session is not None and self._input_session.error:
+                raise RuntimeError(self._input_session.error)
             if self.topic == topic:
                 if self.peer is not None:
                     self.peer.attach_shared_input(self)
                 return
             raise RuntimeError('Stop before rebinding the gamepad.')
+        if self._input_session is not None or self._status is not None:
+            raise RuntimeError('Previous input cleanup not confirmed. Retry stop.')
         if not self.ros or self.ros.ctx_core is None:
             raise RuntimeError('Core ROS context is required to bind gamepad input.')
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import String
 
-        node = Node('piper_gamepad_teleop', context=self.ros.ctx_core)
+        node_name = f'piper_gamepad_teleop_{self._ros_namespace}' if self._ros_namespace else 'piper_gamepad_teleop'
+        node = Node(node_name, context=self.ros.ctx_core)
         try:
             node.create_subscription(String, topic, lambda msg: self._receive(node, msg.data),
                                      qos_profile_sensor_data)
             self.node, self.topic, self.input_state, self.input_error = node, topic, 'waiting', None
             if self.peer is not None:
                 self.peer.attach_shared_input(self)
-            self.ros.executor_core.add_node(node)
-        except Exception:
+            self._input_session = InputSession(self.ros, node)
+        except BaseException:
             self.node, self.topic, self.input_state, self.input_error = None, None, 'idle', None
             if self.peer is not None:
                 self.peer.detach_shared_input()
             node.destroy_node()
             raise
+        if self._status_topics:
+            try:
+                # Independent timer: a failed subscription must remain diagnosable.
+                status_ns = f'{self._ros_namespace}/teleop_status' if self._ros_namespace else 'teleop_status'
+                self._status = RosPublisher(self.ros, status_ns, self._status_topics, .5,
+                                            lambda: self._publish_status(node), input_session=True)
+                self._status_error = None
+            except Exception as exc:
+                self._status_error = _sanitize_log_text(exc)
+                self._queue_event_locked('status_unavailable', self._status_error)
 
     def _check_hw_active(self):
         if self._hw_cancel.is_set() or (self.runtime is not None and self.runtime.cancel.is_set()):
@@ -510,10 +561,20 @@ class TeleopControl:
 
     def require_released_input(self):
         with self.lock:
-            if (self.node is None or self.input_state != 'ready' or self.stamp is None
-                    or not 0 <= monotonic_ns() - self.stamp <= MAX_AGE
-                    or self.prev_buttons['l1'] or self.prev_buttons['r1']):
-                raise RuntimeError('Release both deadman buttons and wait for fresh input first.')
+            if self.node is None:
+                raise RuntimeError('No gamepad topic bound. Connect and start the input first.')
+            if self._input_session is not None and self._input_session.error:
+                raise RuntimeError(self._input_session.error)
+            if self.stamp is None:
+                raise RuntimeError(f'No connected gamepad frame received (input: {self.input_state}).')
+            if not 0 <= monotonic_ns() - self.stamp <= MAX_AGE:
+                raise RuntimeError('Gamepad input is stale. Check the publisher.')
+            if self.prev_buttons['l1'] or self.prev_buttons['r1']:
+                raise RuntimeError('Release both deadman buttons before takeover.')
+            if self.input_error == 'center_dpad_before_enable':
+                raise RuntimeError('Center the D-pad before takeover.')
+            if self.input_state != 'ready':
+                raise RuntimeError(f'Gamepad not ready (input: {self.input_state}).')
 
     def request_cancel(self):
         with self.lock:
@@ -842,10 +903,14 @@ class TeleopControl:
         period = 1.0 / self.hardware_rate_hz
 
         lo_deg, hi_deg = np.degrees(lo_rad), np.degrees(hi_rad)
+        feedback_q = tuple(initial.joints_deg)
+        measured_pos, measured_rot, pose, limits = self._feedback_geometry(feedback_q, lo_deg, hi_deg)
+        initial_at = time.monotonic()
         grip = self._read_gripper(driver) if self.hardware_gripper_enabled else None
         with self.lock:
             if self._hw_cancel.is_set() or self._input_fault:
                 raise RuntimeError(self._input_fault or 'Teleop hardware session cancelled.')
+            self.joints, self.pose, self._limits, self._feedback_at = feedback_q, pose, limits, initial_at
             if grip is not None:
                 self.width, self.gripper_closed = grip
             self.twist = (0.0,) * 6
@@ -854,7 +919,6 @@ class TeleopControl:
             self._queue_event_locked('armed', f'joints={[round(v, 2) for v in initial.joints_deg]}')
         self.flush_prints()
 
-        feedback_q = None
         attempted = False
         needs_release_hold = False
         submitted_epoch = None
@@ -892,8 +956,9 @@ class TeleopControl:
                 measured = checked_state(driver, ready=True)
                 # Snapshot measured geometry once per changed sample. The solver target
                 # can lead the encoders; never present it as physical feedback.
-                if measured.joints_deg != feedback_q:
-                    feedback_q = tuple(measured.joints_deg)
+                current_q = tuple(measured.joints_deg)
+                if current_q != feedback_q:
+                    feedback_q = current_q
                     measured_pos, measured_rot, pose, limits = self._feedback_geometry(feedback_q, lo_deg, hi_deg)
                 if self.hardware_gripper_enabled:
                     grip = self._read_gripper(driver)
@@ -926,6 +991,8 @@ class TeleopControl:
                     })
                     pending_grip = self._hw_pending_gripper
                     self._hw_pending_gripper = None
+                    if pending_grip is not None and card_state != 'active':
+                        self._queue_event_locked('gripper_dropped', card_state)
                 self.flush_prints()
 
                 if card_state in FATAL_INPUT_STATES or card_state == 'stale':
@@ -1077,6 +1144,8 @@ class TeleopControl:
                         with self.lock:
                             self._hw_state = 'streaming'
 
+                    if not still_live and pending_grip is not None:
+                        self.record_event('gripper_dropped', 'activation lost before submission')
                     if still_live and pending_grip is not None and self.hardware_gripper_enabled:
                         # A wide grasp can remain above half stroke after a close.
                         # Resolve toggle on the worker, after any in-flight command.
@@ -1135,6 +1204,7 @@ class TeleopControl:
             if self.peer is not None:
                 self.peer.request_cancel()
             self._hw_state = 'disarming'
+            self._drop_gripper('disarming')
             self._queue_event_locked(
                 'disarming',
                 f'reason={reason} frames={self._hw_applied} max_err={self._hw_max_tracking_err_deg:.2f}deg',
@@ -1168,17 +1238,31 @@ class TeleopControl:
                 raise RuntimeError('Teaching exit cancellation pending; check status before retrying.')
             if self._hw_thread is not None and self._hw_thread.is_alive():
                 raise RuntimeError('Teleop worker is still stopping; stop not confirmed.')
-            node, self.node = self.node, None
+            session = self._input_session
+            status = self._status
+            self.node = None
             self._reset()
+            if status is None:
+                self._status_error = None
             self._hw_cancel.clear()
             if was_unconfirmed and self._hw_state == 'stop_unconfirmed':
                 self._hw_state = 'disarmed'
                 self._hw_hold_error = None
-        if node is not None and not (self.peer is not None and self.deadman_side == 'right'):
-            try:
-                self.ros.executor_core.remove_node(node)
-            finally:
-                node.destroy_node()
+        try:
+            if session is not None:  # right peer never owns the shared subscription
+                session.close()
+                with self.lock:
+                    self._input_session = None
+        finally:
+            if status is not None:
+                status.close()
+                with self.lock:
+                    self._status = self._status_error = None
+
+    def _drop_gripper(self, reason):
+        if self._hw_pending_gripper is not None:
+            self._hw_pending_gripper = None
+            self._queue_event_locked('gripper_dropped', reason)
 
     def _block(self, reason, *, error=None):
         prev_state = self.input_state
@@ -1187,7 +1271,7 @@ class TeleopControl:
             self._hw_cancel.set()
         if prev_state == 'active':
             self._release_epoch += 1
-        self._hw_pending_gripper = None
+        self._drop_gripper(reason)
         self._wrist_dir = 0
         self._cartesian_used = False
         # A following neutral frame must not erase a fault between worker ticks.
@@ -1299,7 +1383,7 @@ class TeleopControl:
                 self._cartesian_used = False
                 if self.input_state == 'active':
                     self._release_epoch += 1
-                self._hw_pending_gripper = None
+                self._drop_gripper('deadman released')
                 self.released = True
                 self.input_state = 'ready'
                 self.twist = self._hw_target_twist = (0.0,) * 6
@@ -1316,6 +1400,11 @@ class TeleopControl:
                 if not self.is_settled() and self.input_state != 'active':
                     return self._block('release_required', error='waiting_for_arm_settle')
                 self._settled_stamp = None
+
+            if self._hw_state == 'disarming':
+                self._wrist_dir = 0
+                self.twist = self._hw_target_twist = (0.0,) * 6
+                return
 
             # One gesture per deadman press. A cancelled trim invalidates even
             # an in-flight submission via _block's release epoch and hold path.
@@ -1348,10 +1437,6 @@ class TeleopControl:
                 invert_x=self.invert_x,
                 invert_y=self.invert_y,
             )
-
-            if self._hw_state == 'disarming':
-                self.twist = self._hw_target_twist = (0.0,) * 6
-                return
 
             # Hardware mode: keep ROS callback strictly non-blocking; 20Hz worker performs IK & CAN writes.
             if self._hw_state in ('armed', 'streaming'):
@@ -1403,10 +1488,12 @@ class TeleopControl:
                 limits = {**self._limits, 'soft_margin_deg': self._limits['soft_margin_deg'].copy(),
                           'sample_age_ms': round(elapsed * 1000, 1)}
             info = {
-                'state': 'ready' if self.node is not None else 'idle',
+                'state': ('ready' if self.node is not None
+                          else 'stopping' if (self._input_session is not None or self._status is not None)
+                          else 'idle'),
                 'input_state': input_state,
                 'constraint_state': self._constraint_state(input_state),
-                'input_error': self.input_error,
+                'input_error': (self._input_session.error if self._input_session else None) or self.input_error,
                 'hardware_state': self._hw_state,
                 'hardware_reason': self._hw_reason,
                 'applied_frames': self._hw_applied,
@@ -1418,6 +1505,8 @@ class TeleopControl:
                 'deadman_side': self.deadman_side,
                 'can_interface': self.can_interface if self.runtime is not None else None,
                 'input_topic': self.topic,
+                'topic_out': self._status_topics,
+                'status_error': (self._status.input_error if self._status else None) or self._status_error,
                 'age_ms': None if age is None else age / 1e6,
                 'boost_active': self.boost_active and not stale,
                 'wrist_direction': self._wrist_dir if input_state == 'active' else 0,
@@ -1486,4 +1575,5 @@ class TeleopControl:
         if action == 'start':
             with self._hw_lifecycle, self.lock:
                 self._bind(args.get('input_topic'))
+            self.flush_prints()
         return self.snapshot_info()
