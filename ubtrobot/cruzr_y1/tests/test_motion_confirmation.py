@@ -8,11 +8,15 @@ from cards import BaseDrivePlugin, FactoryMotionPlugin, MotionGate
 from chest_panel import ChestPanelPlugin
 from controlled_spatial import ControlledSpatial
 from lift import LiftPlugin
+from teach import TeachCard
 
 
 class MotionConfirmationTests(unittest.TestCase):
     def cases(self):
         return [
+            (TeachCard, ('start_trajectory', {'name':'take','side':'left'})),
+            (TeachCard, ('play', {'name':'take'})),
+            (TeachCard, ('home', {})),
             (BaseDrivePlugin, ('move', {'duration':1})),
             (BaseDrivePlugin, ('move_relative', {'x':1,'y':0,'yaw':0})),
             (LiftPlugin, ('set_position', {'position_m':.1})),

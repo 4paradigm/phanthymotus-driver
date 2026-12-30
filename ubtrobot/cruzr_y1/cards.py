@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import math
+import os
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -167,11 +168,20 @@ class LocoStatePlugin(_JsonSensorPlugin):
         return out
 
 
+def _boot_id():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text(encoding='utf-8').strip() or None
+    except OSError:
+        return None
+
+
 class MotionGate:
     """Ownership is retained after uncertain physical outcomes until explicit stop."""
-    def __init__(self):
+    def __init__(self, factory_stale_path=None):
         self.lock = threading.RLock()
         self.owner = None
+        self.factory_stale_path = Path(factory_stale_path) if factory_stale_path else None
+        self.factory_planner_stale = False
 
     def claim(self, owner):
         with self.lock:
@@ -183,6 +193,71 @@ class MotionGate:
         with self.lock:
             if self.owner == owner:
                 self.owner = None
+
+    def mark_factory_planner_stale(self):
+        """Remember that direct arm command-buffer writes invalidated the factory planner."""
+        with self.lock:
+            self.factory_planner_stale = True
+            if self.factory_stale_path is None:
+                return
+            boot = _boot_id()
+            if boot is None:
+                return
+            try:
+                self.factory_stale_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self.factory_stale_path.with_name(self.factory_stale_path.name + '.tmp')
+                temporary.write_text(json.dumps({'boot_id': boot,
+                                              'reason': 'teach_direct_command_buffer'}),
+                                      encoding='utf-8')
+                os.replace(temporary, self.factory_stale_path)
+            except OSError:
+                print('[motion-gate] could not persist factory planner stale marker', flush=True)
+
+    def factory_planner_current(self):
+        """Whether factory motion may use the planner state after direct writes.
+
+        The marker is retained across driver restarts. A robot reboot (a new
+        kernel boot id) is treated as the explicit re-sync, because the factory
+        planner starts again from the current arm state.
+        """
+        with self.lock:
+            if self.factory_planner_stale:
+                return False
+            if self.factory_stale_path is None:
+                return True
+            try:
+                state = json.loads(self.factory_stale_path.read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                return True
+            except (OSError, ValueError):
+                return False
+            boot = _boot_id()
+            if boot is None:
+                return False
+            if isinstance(state, dict) and state.get('boot_id') == boot:
+                return False
+            try:
+                self.factory_stale_path.unlink()
+            except OSError:
+                return False
+            return True
+
+    def clear_factory_planner_stale(self):
+        with self.lock:
+            if self.factory_stale_path is not None:
+                try:
+                    self.factory_stale_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False
+            self.factory_planner_stale = False
+            return True
+
+    def require_factory_planner_current(self):
+        if not self.factory_planner_current():
+            raise ValueError('factory_planner_stale: restart the robot to re-synchronise '
+                             'the factory planner after direct teach commands')
 
 
 class BaseDrivePlugin:
@@ -660,6 +735,11 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
             selected=args.get(action+'_preset')
             if not isinstance(selected,str) or not any(p['id']==selected for p in category['presets']):
                 return {'state':'error','error':'select_preset_from_category:'+action}
+            if self.gate is not None:
+                try:
+                    self.gate.require_factory_planner_current()
+                except ValueError as exc:
+                    return {'state': 'error', 'error': str(exc)}
             return super().dispatch('execute',{'preset_id':selected,'confirm_motion':args.get('confirm_motion')})
         if action not in ('start', 'stop', 'cancel', 'action_status', 'info'):
             return {'state': 'error', 'error': 'unknown action:' + action}

@@ -1,9 +1,12 @@
 """Offline tests for the installed firmware adapters and canvas-only admission."""
 import base64
+import os
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from cards import FactoryMotionPlugin, MotionGate
 from canvas_lifecycle import CanvasCard
 from factory_ros import image_frame, joint_sample
 from firmware_rpc import FirmwareError
@@ -144,6 +147,84 @@ class NativeFactoryTests(unittest.TestCase):
         self.assertEqual(1, sum(c.args[2] == 'StartWorkflow' for c in rpc.call.call_args_list))
         with self.assertRaises(ValueError):
             skills.call('skills.stop', {'action_id': 'operator-workflow'})
+
+    def motion_rpc(self, **replies):
+        """A scheduler whose answers can be replaced by method name; an exception is raised."""
+        ids = iter(range(1, 100))
+        def call(board, service, method, args=None):
+            reply = replies.get(method)
+            if callable(reply):
+                reply = reply(args)
+            if isinstance(reply, Exception):
+                raise reply
+            if reply is not None:
+                return reply
+            return {'ListSkills': {'ok': {'value': [{'package_id': 'atomic', 'metadata': {'skill_id': 'Motion'}}]}},
+                    'InFlightWorkflowStatus': {'current_none': {}},
+                    'CreateWorkflow': {'ok': {'id': 'w%d' % next(ids)}} if method == 'CreateWorkflow' else None,
+                    }.get(method) or {}
+        rpc = Mock()
+        rpc.call.side_effect = call
+        return rpc, replies
+
+    def ask(self, skills, ident, task):
+        return skills.call('skills.start', {'action_id': ident, 'skill': 'Motion', 'instruction': {'actionId': task}})
+
+    def test_lost_outcome_blocks_subsequent_submissions(self):
+        for method in ('CreateWorkflow', 'StartWorkflow'):
+            with self.subTest(method=method):
+                rpc, replies = self.motion_rpc(**{method: TimeoutError('lost')})
+                skills = NativeSkills(rpc)
+                with self.assertRaises(TimeoutError):
+                    self.ask(skills, 'one', 'avatar/greetings')
+                self.assertEqual('unknown', skills.jobs['one']['state'])
+                del replies[method]
+                with self.assertRaisesRegex(RuntimeError, 'outcome_unknown'):
+                    self.ask(skills, 'two', 'avatar/greetings')
+
+    def test_only_the_schedulers_own_refusal_of_a_start_is_terminal(self):
+        for reason, state in (('start_workflow_error', 'failed'), ('transport_error', 'unknown'), (None, 'unknown')):
+            with self.subTest(reason=reason):
+                rpc, _ = self.motion_rpc(StartWorkflow=FirmwareError('firmware_error', reason))
+                skills = NativeSkills(rpc)
+                with self.assertRaises(FirmwareError):
+                    self.ask(skills, 'one', 'avatar/greetings')
+                self.assertEqual(state, skills.jobs['one']['state'])
+
+    def test_status_must_be_known_and_belong_to_the_workflow_asked_about(self):
+        rpc, replies = self.motion_rpc()
+        skills = NativeSkills(rpc)
+        self.ask(skills, 'one', 'avatar/greetings')
+        for status, error in (({'state': 'WORKFLOW_STATE_SUCCEEDED', 'workflow_id': 'w9'}, 'another_workflow'),
+                              ({'state': 11, 'workflow_id': 'w1'}, 'workflow_state_unknown:11')):
+            replies['ObserveWorkflowStatus'] = {'current': status}
+            with self.assertRaisesRegex(RuntimeError, error):
+                skills.call('skills.status', {'action_id': 'one'})
+            self.assertEqual('running', skills.jobs['one']['state'])
+        replies['ObserveWorkflowStatus'] = {'current': {'state': 'WORKFLOW_STATE_INTERRUPTED', 'workflow_id': 'w1'}}
+        self.assertEqual('interrupted', skills.call('skills.status', {'action_id': 'one'})['state'])
+        with self.assertRaisesRegex(RuntimeError, 'workflow_active'):
+            self.ask(skills, 'two', 'avatar/greetings')
+
+    def test_firmware_error_carries_its_reason_field(self):
+        try:
+            from firmware_rpc import FirmwareRpc
+            rpc = FirmwareRpc({'discovered': '127.0.0.1:1'})
+        except ImportError:
+            self.skipTest('grpc is not installed')
+        self.addCleanup(rpc.close)
+        name = 'rosa.behavior.grpc.WorkflowScheduler'
+        output = rpc.pool.FindServiceByName(name).methods_by_name['StartWorkflow'].output_type
+        for reason in ('start_workflow_error', 'transport_error'):
+            reply = rpc.factory.GetMessageClass(output)()
+            setattr(reply.error, reason, 1)
+            channel = Mock()
+            channel.unary_unary.return_value = lambda request, timeout: reply
+            rpc.channels['test'] = channel
+            with self.assertRaises(FirmwareError) as caught:
+                rpc.call('test', name, 'StartWorkflow', {'workflow_id': 'w1'})
+            self.assertEqual(reason, caught.exception.reason)
+        del rpc.channels['test']
 
     def test_canvas_stop_failure_keeps_admission_for_retry(self):
         original = Mock()
@@ -346,3 +427,22 @@ class NativeFactoryTests(unittest.TestCase):
             skills.call('skills.status', {'action_id': 'ambiguous'})
         with self.assertRaisesRegex(RuntimeError, 'outcome_unknown'):
             skills.call('skills.start', {'action_id': 'retry', 'skill': 'Navigation', 'instruction': {}})
+
+
+class PlannerStaleTests(unittest.TestCase):
+    def test_marker_survives_driver_restart_and_blocks_arm_gesture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'planner-stale.json')
+            with patch('cards._boot_id', return_value='boot-a'):
+                gate = MotionGate(path)
+                gate.mark_factory_planner_stale()
+                card = FactoryMotionPlugin({}, Mock(), gate)
+                reply = card.dispatch('posture', {'posture_preset': 'avatar_downward',
+                                                 'confirm_motion': True})
+                self.assertEqual('error', reply['state'])
+                self.assertIn('factory_planner_stale', reply['error'])
+                self.assertFalse(MotionGate(path).factory_planner_current())
+
+            with patch('cards._boot_id', return_value='boot-b'):
+                self.assertTrue(MotionGate(path).factory_planner_current())
+                self.assertFalse(os.path.exists(path))

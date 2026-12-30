@@ -25,7 +25,10 @@ class CanvasCard:
         with self.lock:
             if not self.started:
                 return {'state': 'idle'}
-        result = self.card.dispatch('stop', {})
+        # The process ends after this: a card whose stop goes on in the
+        # background can offer `shutdown` to wait longer for it.
+        shutdown = getattr(type(self.card), 'shutdown', None)
+        result = shutdown(self.card) if shutdown else self.card.dispatch('stop', {})
         if not isinstance(result, dict) or result.get('state') != 'error':
             with self.lock:
                 self.started = False

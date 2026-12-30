@@ -5,7 +5,7 @@
 ## 部署
 
 - Jetson `eno1` 使用未占用的 `192.168.1.x/24`，不在该口设置默认网关；现场使用 `.77`。互联网走另一接口。
-- 导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；正常驱动无需 SSH 私钥。SSH 仅供操作员维护，私钥留在 Jetson 用户 `~/.ssh/`，权限0600，不放镜像。
+- 导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；普通驱动无需 SSH 私钥，SSH 仅供操作员维护。`teach` 卡片例外：它从机器人宿主机的固定路径读取预置的板卡登录私钥，见下文 `teach` 节。
 - 使用 `deploy/service.yml`；MCP `http://localhost:15751/mcp`，**只监听127.0.0.1:15751**，不在eno1/Wi-Fi等LAN地址上接受直接MCP连接；同机host-network Core继续走localhost注册。父进程只加入 loopback DDS domain42；独立 reader 从 eno1/domain23 接收 `/odom`、`/imu`、`/scan`、可选 `/slam/pose`。
 - reader RPC `127.0.0.1:18748` 只允许本机；原生 gRPC 动态端口从 Registry 发现，rosbridge 位于 `.112:9090`。不向外网转发这些端口。
 - `CRUZR_Y1_ROBOT_INTERFACE/IP/DOMAIN`、`CRUZR_Y1_WORKER_URL` 可覆盖部署设置；源模型用 `plugins.model.urdf_path` 或 `CRUZR_Y1_URDF_PATH`，主进程与 reader 使用同一模型路径。
@@ -42,6 +42,18 @@
 153项中42项在下拉标注具体限制原因，执行前明确拒绝：维护/伺服/控制器操作、缺少参数接口的JSON动作、待确认兼容性的电动末端、规划示例及仿真命名项。另111项可映射原厂流程，不代表逐项实机验收或不依赖工位/视觉。x-preset-availability给出可执行状态与限制原因，驱动在占用MotionGate/创建线程之前校验。
 
 [完整预设用途目录](PRESET_CATALOG.md)。原industrial_action仍合并在本卡，长短边准备目标确实不同。home显示为“双臂平举”，底层avatar_home双臂零角目标不变，非标定。新增resource/motion_presets.json为约20KB文本，Docker仅复制该运行目录，无新增依赖；切勿只更新cards.py而漏掉该文件。
+
+### teach — 拖动示教与回放
+
+默认关闭，且当前不在 `driver.yaml` 的卡片清单中；阶段测试需要显式同时开启 `config.yaml` 的 `teach.enabled` 和 manifest，不能把默认镜像当作可直接示教的版本。所有会动臂的动作都必须传 `confirm_motion=true`。
+
+真机测试记录见 [TEACH_VERIFICATION.md](TEACH_VERIFICATION.md)。
+
+动作：`start_trajectory`（`side=left/right/both`，`joint=all/单关节`）、`stop_trajectory`、`play`、`home`、`calibrate_bias`（`side=left/right`）、`inspect_trajectory`、`list_trajectories`、`delete_trajectory`、`stop_motion`、`info`、`motor_diagnostics`。`start_trajectory` 在位置控制下随手推动并录制；`play` 和 `home` 在板端运行，直接写 `/dev/shm/shm_buffer_mc_*_arm_joint_command`，不经过原厂规划器。`calibrate_bias` 仅在没有手接触、工作区清空且单臂位于 home 时运行：把该臂肩 pitch 分步抬到约 60°（7.5° 间隔，共 9 点），逐点记录 `observer - effort` 的静态偏置并保存到 `bias_table.json`，然后回 home。follow 有标定表时按当前肩 pitch 插值；没有表时仍使用初始静止 bias 和旧的运动中重学路径。换负载或工装后应重新标定。`arm_link.so` 在驱动镜像构建时预编译，会话不再依赖 `walker-motion` 容器里的 `gcc`。
+
+板端链路：卡片经 SSH 以 `3rbadm@192.168.1.112` 登录，在 `walker-motion.manipulation_robot_app-*` 里用 `sudo -n docker exec` 运行 runner。板卡登录私钥由宿主机预置在 `/opt/phanthy-motus/data/cruzr_y1/board-login/ssh_key`（0600），`teach` 只读取该文件，卡片不再提供私钥配置项，也不回显、不写日志、不进镜像。`deploy/service.yml` 通过 `CRUZR_Y1_BOARD_LOGIN_DIR` 指定这个目录。首次连接通过 `ssh-keyscan` 记录板端主机公钥到同目录 `known_hosts`，之后校验；这是已知的 TOFU 决策，尚未与机器人侧指纹做带外核对。
+
+安全边界：这条路径会直接写厂家的命令缓冲区，绕过原厂规划器；急停/故障源检查、路径碰撞、腕部耦合、跟随误差、负载和心跳都会运行。物理急停已在真机验证，急停后需要重启板端运动栈恢复；板端会话 SIGTERM/SIGKILL 和低阈值 jam 也已验证，仍缺电机/控制器硬件故障注入和最终 50/20 物理 jam。runner 被 SIGKILL 后卡片会因无法确认停止而保留 arm，需要重启驱动恢复。follow 安全阈值已按 2026-12-30 的手推数据收紧，预测年龄上限为 1.5 s，细节见 `TEACH_VERIFICATION.md`；低阈值 jam 已触发 hold/resume，最终 50/20 路径由仿真覆盖。自身上升和手停下垂问题已由按姿态的 bias 标定表解决；当前实机表为 7.5° 间隔，正式表建议 5° 间隔并延长每点采样。任何 teach 直写动作结束后，驱动会标记 factory planner stale，重启 `walker-motion.manipulation_robot_app` 并等待它重新装载当前关节状态；成功后清 marker，失败才保留 marker 并让 `arm_gesture` 拒绝到机器人重启。原厂 `lead_through` 任务在当前 Y1（`avatar_v1`）上会被原厂实现以 `robot version is not supported` 拒绝，因此不提供该模式的卡片入口。
 
 ### lifting — 与 Panther 参数一致
 
@@ -123,7 +135,7 @@ Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用Com
 | joints | 按真实关节名展开position/velocity/effort/position_unit的data/json；同次测量另输出sensor/skeleton，未知值null |
 | battery / estop | 原生电池SoC/charging及急停反馈，未知单位不猜测 |
 
-estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveStatuses。任一来源急停触发时estop=true；没有触发但有未观测来源时estop=null、available=false，sources/unknown_sources明确列出覆盖范围，不把未知解释为解除。当前原生关节安全API仅发现升降，双臂安全反馈仍未知；ROS关节位置不能代替急停反馈。fault同样不把缺失值当false。该卡只读反馈，不等于整机安全认证或硬件急停通路。
+estop分别读取系统EStopControl、底盘Chassis、已发现关节的ObserveStatuses（当前只有升降）和两臂的 `arm_safety`。EStopControl 是整机（含双臂）的急停权威来源；两臂执行器反馈另报每臂的急停控制模式与电机故障。任一已观测来源急停触发时 estop=true；只有全部来源都可读且为清除时才为 false；来源缺失时不把未知解释为解除。fault 同样不把缺失值当 false；非零电机 `status`/`error_code`、首帧保留的错误和 ERROR 控制模式都按故障处理，EMERGENCY_STOP 控制模式按急停处理。ROS 关节位置不用于推断急停；执行器字段没有公开枚举，规则是保守的。该卡只读反馈，不等于整机安全认证或硬件急停通路，替换安全源后仍需真机急停/故障验证。
 | model | 镜像内真实URDF，见resource/README.md，不附大体积mesh |
 
 model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点；实时 skeleton 消息中 q 为米、手臂关节 q 为弧度。需要支持 prismatic 骨段和 URDF ZYX 旋转顺序的 Core（fix_joints_present）；不再将升降冻结为 fixed 快照或插入旋转补偿关节。升级后重新打开一次关节图加载原生模型，后续位置随实时消息更新，无需反复重载。

@@ -1015,6 +1015,8 @@ class BatterySensorPlugin(_JsonSensorPlugin):
 
 def build_plugins(config: dict, namespace: str, ros2):
     from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, FactoryMotionPlugin
+    from board_login import restart_arm_app
+    from teach import TeachCard
     from lift import LiftPlugin
     from chest_panel import ChestPanelPlugin
     from base_servo import BaseServoPlugin
@@ -1028,7 +1030,9 @@ def build_plugins(config: dict, namespace: str, ros2):
     worker_cfg = config.get('worker', {})
     worker = WorkerClient(os.environ.get('CRUZR_Y1_WORKER_URL', worker_cfg.get('url', 'http://127.0.0.1:18748')),
                           float(worker_cfg.get('timeout_s', 10)))
-    gate, model = MotionGate(), ModelPlugin(plugins.get('model', {}))
+    gate, model = MotionGate(os.environ.get(
+        'CRUZR_Y1_FACTORY_STALE_PATH',
+        '/opt/phanthy-motus/data/cruzr_y1/factory-planner-stale.json')), ModelPlugin(plugins.get('model', {}))
     cards = []
     if enabled('base_drive'):
         cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
@@ -1036,6 +1040,9 @@ def build_plugins(config: dict, namespace: str, ros2):
         cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
+    if enabled('teach'):
+        cards.append(TeachCard(plugins['teach'], worker, gate, urdf=model.urdf,
+                               resync_factory=restart_arm_app))
     if enabled('camera') or enabled('vision_capture'):
         camera = CameraCard(plugins.get('camera', {}), namespace, worker, ros2)
         if enabled('camera'):

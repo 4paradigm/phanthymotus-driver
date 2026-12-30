@@ -390,3 +390,11 @@ speaker发现两个可复现缺陷：_chunk争用生命周期/远端info锁，�
 发现系统com.android.soundrecorder并打开供用户手动录音。第一段4.09秒AAC44.1k单声道，解码mono16k峰9、AC RMS.99。用户随后明确再录13.49秒、对两个位置说话/轻敲并保存，文件Documents/Records/recording_20261205035059.m4a；逐秒AC RMS.74～3.49、峰最大45，系统路径也接近静音。该对照绕过driver、tinycap及RPC，说明当前所选交互板模拟输入没有正常采到现场声源，不是前端波形或驱动格式单独造成。仍不能区分接线/未启用硬件通路/麦克风接在另一模块，需确认实物接口或厂家输入定义，不能宣称已修复拾音。
 
 未改代码、增益、系统授权或原厂服务，无运动/播放测试。所有driver诊断录音副本已从Jetson /tmp删除，原始tinycap文件已删除，用户主动保存的两段系统录音保留在Android；录音停止、无tinycap/tinyplay进程，mic路由恢复OFF。未更改框架/前端。
+
+## 2026-12-29 双臂安全源的只读核对
+
+运控板只读发现：`ros2 topic list` 有 `/mc/avatar_hw/actuator_state`（14个臂电机，`status/control_mode/error_code` = `0/2/0`）、`/mc/left_arm/joint_command`、`/mc/right_arm/joint_command` 和 `/mc/manipulation/service_feedback`，没有独立的臂急停状态话题或 `JointControlService` 双臂条目；`GetJointIds` 仍只有 `joint-torso-lift`，给 `ObserveStatuses` 传臂关节名返回 `TRANSPORT_ERROR_INVALID_ARGUMENT`。`EStopControl` 的触发源枚举是整机级本地物理开关、无线开关、前后碰撞条、远程软件命令和内部安全检查；没有单独的双臂来源。
+
+当前实现把系统级 `EStopControl` 作为包含双臂的急停覆盖来源，并用两臂执行器反馈补充每臂的 `EMERGENCY_STOP` 控制模式（4）和故障信息（`status` 非零、`error_code` 非零、首帧保留错误或 ERROR 模式6）。执行器字段没有公开的状态枚举，这套映射是保守的额外阻断，不替代系统急停；系统源或 `arm_safety` 任一不可读时 `coverage_complete=false`，不会把未知当解除。ROS 关节位置不用于推断急停。
+
+只读现场状态为 EStopControl 未激活、14个臂电机 `0/2/0`；未操作物理急停，因此尚未验证按下急停时电机反馈和系统源的同时变化。卡片保持关闭，仍需在真机上做一次急停/故障验证后才能启用。
