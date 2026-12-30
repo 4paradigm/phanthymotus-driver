@@ -216,19 +216,18 @@ def _publish_core(profile, domain, lanes, stop, ready):
                 try:
                     if generation is None:
                         publisher.publish(deserialize_message(data, msg_type))
-                        failed.value = False
                     else:
                         token, queued_at, encoded = data
                         with generation.publishing:
-                            age_ms = round((time.monotonic() - queued_at) * 1000)
+                            age_ms = (time.monotonic() - queued_at) * 1000
                             if generation.epoch.value != token:
                                 continue
-                            generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
+                            generation.max_wait_ms.value = max(generation.max_wait_ms.value, round(age_ms))
                             if age_ms > AUDIO_IPC_MAX_AGE_MS:
                                 generation.expired.value += 1
                                 continue
                             publisher.publish(deserialize_message(encoded, msg_type))
-                            failed.value = False
+                    failed.value = False
                 except Exception as exc:
                     if not failed.value:
                         print(f"[dds-bridge] {topic} publish failed ({type(exc).__name__})", flush=True)

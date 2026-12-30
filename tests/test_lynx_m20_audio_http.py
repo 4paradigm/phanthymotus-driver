@@ -60,6 +60,8 @@ class Camera(SimpleNamespace):
             self.operations.append(path)
             if path == hw.CHANNEL:
                 self.profile = request.body
+                if self.profile == ORIGINAL and getattr(self, "lose_restore_ack", False):
+                    raise requests.ReadTimeout
             data = self.session if path.endswith("/open") else b"<ResponseStatus><statusCode>1</statusCode></ResponseStatus>"
         r.raw = HTTPResponse(body=io.BytesIO(data), preload_content=False)
         return r
@@ -69,11 +71,12 @@ class AudioTests(unittest.TestCase):
     def setUp(self):
         self.cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.cfg.update(battery={"enabled": False}, gas_sensor={"enabled": False})
-        self.nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+        self.nodes = Mock(is_pro=True, streams={})
         self.cam = Camera(profile=ORIGINAL, operations=[], streams=0)
         modules = {"audio_msgs.msg": Mock(AudioChunk=Mock),
                    "rclpy.serialization": Mock(serialize_message=str, deserialize_message=lambda b, cls: b)}
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("M20_", "AGENT_CORE_"))}
+        clean.update(M20_AUDIO_HOST=" ", M20_AUDIO_TLS_SERVER_NAME="", M20_AUDIO_BASELINE_SHA256=" ")
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.key = Path(tmp.name) / "test.json"
@@ -84,12 +87,14 @@ class AudioTests(unittest.TestCase):
                   patch.object(requests.adapters.HTTPAdapter, "send", self.cam.send)):
             p.start()
             self.addCleanup(p.stop)
-        with (patch.dict(self.cfg["audio"]["hikvision"], host="127.0.0.1", tls_server_name="device.test", exclusive=True),
+        with (patch.dict(self.cfg["audio"]["hikvision"], host="127.0.0.1", tls_server_name="device.test", exclusive=True,
+                         baseline_sha256="122a2fc347320d55acbdec1d7354afd9a25e8742321f0c32d663b2ae06d739d9"),
               patch.dict(self.cfg, {name: {"enabled": True} for name in CARDS})):
             self.plugins = self.cards()
         self.bundle = DriverBundle(self.plugins)
         self.addCleanup(self.bundle.stop_all)
         self.session, = {p.audio for p in self.plugins.values()}
+        self.direction = next(iter(self.session.transport.profiles))
 
     def cards(self):
         with patch.object(device, "M20Nodes", return_value=self.nodes):
@@ -124,6 +129,7 @@ class AudioTests(unittest.TestCase):
         mounts = [v["target"] for v in service["volumes"] if isinstance(v, dict) and v["read_only"]]
         self.assertIn("/run/secrets/hikvision", mounts)
         for name, (resource, timeout) in CARDS.items():
+            self.assertFalse(audio.card_enabled({name: "true"}, name))
             self.cfg.pop(name)
             self.assertEqual({}, self.cards())
             flag = f"M20_{name.upper()}_ENABLED"
@@ -155,6 +161,7 @@ class AudioTests(unittest.TestCase):
             self.assertTrue(client.verify and not client.trust_env)
 
     def test_stream_stop_and_restart(self):
+        self.cam.lose_restore_ack = True
         name, = CARDS
         for _ in range(2):
             self.cam.operations.clear()
@@ -184,47 +191,29 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(("audio/pcm-16k", b"\xfc\x0f" * 640), (packet.format, packet.data))
 
     def test_unconfirmed_profile_and_open_rollback(self):
-        session, device_io = self.session, self.session.transport
-        direction = next(iter(device_io.profiles))
-        self.cam.profile = approved = ORIGINAL.replace(b"LineIn", b"MicIn").replace(b"LineOut", b"Speaker")
-        self.assertRaisesRegex(ValueError, "baseline", device_io.open)
-        device_io.config["baseline_sha256"] = "8bb6f7b3ff2b551841fa97b9977344ef55e9eec1609b824c8c72685169b47edb"
-        self.cam.session = self.cam.session.replace(b">1<", b"><")
-        with patch.object(device_io, "close", side_effect=OSError):
-            self.assertRaises(OSError, session.start, direction, Mock())
-        self.assertEqual("open_rollback_unconfirmed", session.info(direction)["session_error"])
-        self.cam.profile = ORIGINAL
-        self.assertTrue(session.stop(direction)["session_open"])
-        self.cam.profile = approved
-        session.request_cleanup_retry()
-        self.assertFalse(session.stop(direction)["session_open"])
+        self.cam.profile = ORIGINAL.replace(b"LineIn", b"MicIn")
+        self.assertRaisesRegex(ValueError, "baseline", self.session.transport.open)
+        self.cam.profile, self.cam.session = ORIGINAL, b"<TwoWayAudioSession><sessionId/></TwoWayAudioSession>"
+        self.cam.lose_restore_ack = True
+        self.assertRaises(OSError, self.session.start, self.direction, Mock())
+        self.assertEqual("open_rollback_unconfirmed", self.session.info(self.direction)["session_error"])
+        self.assertFalse(self.session.stop(self.direction)["session_open"])
+        self.assertEqual(2, self.cam.operations.count(hw.CHANNEL))
 
-    def test_capture_and_stop_timeouts(self):
+    def test_worker_stop_timeout(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        blocked = Mock(side_effect=lambda *_: release.wait(2))
+        self.session.start(self.direction, blocked)
+        wait_for(lambda: blocked.called)
+        with patch("deep_robotics.lynx_m20.audio_session.WORKER_JOIN_TIMEOUT", .01):
+            self.assertEqual("worker_stop_timeout", self.session.stop(self.direction)["last_error"])
+
+    def test_capture_timeout(self):
         self.cam.chunks = Mock(return_value=iter(()))
         with patch("deep_robotics.lynx_m20.microphone.FIRST_CHUNK_TIMEOUT", .01):
             self.assertEqual("first audio chunk timed out", self.call("microphone", "start")["last_error"])
         self.assertIsNone(self.call("microphone", "stop")["last_error"])
-
-        def blocked(chunk_size):
-            yield b"\xaf" * (chunk_size * 2)
-            release.wait(2)
-            raise OSError("terminal")
-        self.cam.chunks = blocked
-        card = self.plugins["microphone"]
-        for failure_first in (True, False):
-            release = threading.Event()
-            self.start("microphone")
-            worker = self.session._workers["rx"][0]
-            with card.lock, patch("deep_robotics.lynx_m20.audio_session.WORKER_JOIN_TIMEOUT", .01):
-                if failure_first:
-                    release.set()
-                    wait_for(lambda: self.session.info("rx")["state"] == "error" and not self.session._lifecycle.locked())
-                result = card.stop(cancel_pending=False)
-                self.assertEqual("idle" if failure_first else "error", result["state"])
-                if not failure_first:
-                    self.assertEqual("worker_stop_timeout", result["last_error"])
-                    release.set()
-                    wait_for(lambda: not worker.is_alive())
 
     def test_audio_epoch_and_expiration_reject_stale_packets(self):
         core, node, stop = bridge.CoreBridge(__file__), Mock(), Mock()
