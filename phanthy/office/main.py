@@ -7,8 +7,7 @@ from http.server import ThreadingHTTPServer
 
 from common import logsafe
 from common.vendor_runtime import DriverBundle, load_config, start_registration
-from device import build_plugins
-from remote_screen import RemoteScreenPlugin
+from device import build_office_runtime
 from screen_http import make_office_handler
 
 DRIVER_ID = "phanthy-office-driver"
@@ -18,9 +17,8 @@ def main() -> None:
     logsafe.install()
     config = load_config(__file__)
     port = int(config["mcp_port"])
-    plugins = build_plugins(config)
+    plugins, screen_plugin = build_office_runtime(config)
     bundle = DriverBundle(plugins)
-    screen_plugin = next(p for p in plugins if isinstance(p, RemoteScreenPlugin))
     bundle.start_all()
     start_registration(port, config, DRIVER_ID)
     handler_cls = make_office_handler(

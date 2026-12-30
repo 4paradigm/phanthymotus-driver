@@ -15,8 +15,10 @@ speaker's hook carries none, the page shows a voice animation instead of the wor
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -293,6 +295,9 @@ class AvatarScreenPlugin:
         self._item: dict[str, str] | None = None
         self._order: dict[str, Any] | None = None
         self._order_clear_timer: threading.Timer | None = None
+        # Per-process unguessable token embedded ONLY in x-hooks params (never exposed to LLM)
+        # so prompt-injected or peer direct calls cannot forge payment QRs on the public TV.
+        self._hook_token = secrets.token_urlsafe(24)
         self._topics: list[str] = []
         self._tap: ConversationTap | None = None
         self._stop = threading.Event()
@@ -320,7 +325,13 @@ class AvatarScreenPlugin:
         # the LLM (README_dev § System Hooks; LLM can never forge payment QRs or paid states).
         schema["x-hooks"] = {
             **{hook: {"action": "agent_state", "params": {"hook_id": hook}} for hook in _HOOK_EVENTS},
-            **{hook: {"action": "order_overlay", "params": {"hook_id": hook}} for hook in _ORDER_HOOKS},
+            **{
+                hook: {
+                    "action": "order_overlay",
+                    "params": {"hook_id": hook, "_hook_token": self._hook_token},
+                }
+                for hook in _ORDER_HOOKS
+            },
         }
         definition = tool(
             self.PREFIX,
@@ -496,6 +507,13 @@ class AvatarScreenPlugin:
         timer.start()
 
     def _order_overlay(self, args: dict[str, Any]) -> dict[str, Any]:
+        supplied_token = str(args.get("_hook_token") or "")
+        if not supplied_token or not hmac.compare_digest(supplied_token, self._hook_token):
+            return {
+                "status": "error",
+                "code": "unauthorized_hook",
+                "error": "order_overlay requires a valid internal x-hooks token",
+            }
         hook_id = str(args.get("hook_id") or "")
         if hook_id not in _ORDER_HOOKS:
             return {"status": "error", "code": "bad_hook", "error": f"Unknown order hook: {hook_id}"}

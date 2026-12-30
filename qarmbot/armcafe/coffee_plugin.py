@@ -1519,6 +1519,19 @@ class CoffeePlugin:
         locked_prices = {str(it["item_key"]): int(it["unit_price_fen"]) for it in priced_items}
         return payment_grant, locked_prices, None
 
+    def _safe_release_unused_reservation(self, order_id: str | None, grant_jti: str | None) -> None:
+        """Best-effort release of an unused grant reservation; never wedge _order_in_progress on ledger I/O error."""
+        if not (order_id and grant_jti):
+            return
+        try:
+            self._grant_verifier.release_unused_reservation(order_id, grant_jti)
+        except (PaymentGrantError, OSError) as exc:
+            print(
+                f"[armcafe] CRITICAL: failed to release unused grant reservation for "
+                f"order={order_id}: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+
     def _start_make(self, args: dict[str, Any]) -> dict[str, Any]:
         corp_uuid = args.get("corp_uuid")
         equipment_id = parse_equipment_id(args.get("equipment_id"))
@@ -1564,19 +1577,24 @@ class CoffeePlugin:
         commerce_grant_jti = str(grant_info["jti"]) if grant_info else None
         fulfill_nonce = str(grant_info["fulfill_nonce"]) if grant_info else None
 
+        early_reject: tuple[str, str] | None = None
         with self._lock:
             if self._order_shutdown_event.is_set():
                 if commerce_order_id and commerce_grant_jti:
-                    self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
-                    return {"error": "coffee driver is shutting down", "error_code": "PRE_DISPATCH_UNAVAILABLE"}
-                raise RuntimeError("coffee driver is shutting down")
-            if self._order_in_progress or self._active_order is not None:
+                    early_reject = ("coffee driver is shutting down", "PRE_DISPATCH_UNAVAILABLE")
+                else:
+                    raise RuntimeError("coffee driver is shutting down")
+            elif self._order_in_progress or self._active_order is not None:
                 if commerce_order_id and commerce_grant_jti:
-                    self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
-                    return {"error": "coffee_maker already has an active order", "error_code": "PRE_DISPATCH_BUSY"}
-                raise CoffeeBusyError("coffee_maker already has an active order")
-            self._order_in_progress = True
-            self._in_flight_commerce_order_id = commerce_order_id
+                    early_reject = ("coffee_maker already has an active order", "PRE_DISPATCH_BUSY")
+                else:
+                    raise CoffeeBusyError("coffee_maker already has an active order")
+            else:
+                self._order_in_progress = True
+                self._in_flight_commerce_order_id = commerce_order_id
+        if early_reject is not None:
+            self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
+            return {"error": early_reject[0], "error_code": early_reject[1]}
 
         action_id: str | None = None
         pre_dispatch_phase = True
@@ -1587,10 +1605,10 @@ class CoffeePlugin:
             if busy_info["status"] != 200:
                 msg = f"coffee machine not ready: status={busy_info['status']} ({busy_info['status_label']})"
                 if commerce_order_id and commerce_grant_jti:
-                    self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
                     with self._lock:
                         self._order_in_progress = False
                         self._in_flight_commerce_order_id = None
+                    self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
                     code = "PRE_DISPATCH_BUSY" if busy_info["status"] == 423 else "PRE_DISPATCH_UNAVAILABLE"
                     return {"error": msg, "error_code": code}
                 raise CoffeeApiError(msg, code=busy_info["status"], payload=busy_info)
@@ -1605,10 +1623,10 @@ class CoffeePlugin:
                 )
             except ValueError as exc:
                 if commerce_order_id and commerce_grant_jti:
-                    self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
                     with self._lock:
                         self._order_in_progress = False
                         self._in_flight_commerce_order_id = None
+                    self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
                     return {"error": str(exc), "error_code": "PRE_DISPATCH_REJECTED"}
                 raise
             item_keys: list[str] = []
@@ -1833,14 +1851,14 @@ class CoffeePlugin:
                 **({"order_id": commerce_order_id} if commerce_order_id else {}),
             }
         except Exception:
-            if commerce_order_id and commerce_grant_jti and pre_dispatch_phase:
-                self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
             if action_id is not None:
                 self._completion_gate.close(action_id)
             with self._lock:
                 self._active_order = None
                 self._order_in_progress = False
                 self._in_flight_commerce_order_id = None
+            if pre_dispatch_phase:
+                self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
             raise
 
     def _start_try_make(self, args: dict[str, Any]) -> dict[str, Any]:

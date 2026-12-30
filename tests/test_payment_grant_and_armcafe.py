@@ -967,3 +967,100 @@ def test_expired_grant_returns_pre_dispatch_rejected_and_worker_finally_survives
     assert completions[0][1] == 'completed'
     assert plugin._order_in_progress is False
     assert plugin._active_order is None
+
+
+def test_release_unused_reservation_failure_never_wedges_order_in_progress(tmp_path, monkeypatch):
+    """Ledger write failures during release_unused_reservation must never wedge _order_in_progress."""
+    machine_state = {'busy_code': 423}
+    requester_base, _, _ = _make_fake_armcafe_requester()
+
+    def toggling_requester(url, payload, headers, timeout_s):
+        if '/isBusy' in url:
+            return {'code': 200, 'result': {'status': machine_state['busy_code'], 'message': 'busy'}}
+        return requester_base(url, payload, headers, timeout_s)
+
+    hmac_key = 'armcafe_release_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12, 'order_poll_interval_s': 0.05}}
+    done = threading.Event()
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=toggling_requester),
+        notify=lambda *a: done.set(),
+        payment_required=True,
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+
+    quote = bundle.dispatch('coffee_maker', {
+        'action': 'quote',
+        'target_action': 'make_batch',
+        'params': {'items': [{'sku_id': '101', 'qty': 1}]},
+    })
+    priced = [{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+
+    def failing_release(*args, **kwargs):
+        raise OSError('disk full on grants mount')
+
+    monkeypatch.setattr(verifier, 'release_unused_reservation', failing_release)
+
+    # 1. Machine busy (423) + release_unused_reservation OSError -> returns PRE_DISPATCH_BUSY and clears flag
+    g1 = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_rel_busy', jti='jti_rel_busy',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    res_busy = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': g1,
+        '_priced_items': priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_busy['error_code'] == 'PRE_DISPATCH_BUSY'
+    assert plugin._order_in_progress is False
+    assert plugin._in_flight_commerce_order_id is None
+
+    # 2. ValueError in _resolve_order_items (missing locked price) + release_unused_reservation OSError -> clears flag
+    machine_state['busy_code'] = 200
+    bad_priced = [{'item_key': 'item_other', 'sku_id': '999', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash_bad = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=bad_priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+    g2 = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_rel_val', jti='jti_rel_val',
+        tool='coffee_maker', quote_hash=qhash_bad, paid_fen=1800,
+    )
+    res_rej = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': g2,
+        '_priced_items': bad_priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_rej['error_code'] == 'PRE_DISPATCH_REJECTED'
+    assert plugin._order_in_progress is False
+
+    # 3. Subsequent valid order MUST NOT be wedged as busy!
+    g3 = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_rel_ok', jti='jti_rel_ok',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    res_ok = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': g3,
+        '_priced_items': priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_ok['state'] == 'running'
+    plugin.response_sent(res_ok['action_id'])
+    assert done.wait(timeout=5.0)
+    assert plugin._order_in_progress is False

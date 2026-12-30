@@ -288,32 +288,43 @@ class AvatarScreenTest(unittest.TestCase):
     # ── Payment & Order Overlay (PR #1100 x-hooks) ────────────────────────────
 
     def test_order_overlay_hooks_stream_qr_mask_and_auto_clear(self) -> None:
-        # 1. Declared via x-hooks ONLY — never exposed as an LLM action
+        # 1. Declared via x-hooks ONLY — never exposed as an LLM action; carries unguessable _hook_token
         schema = self.card.get_tool()["inputSchema"]
         self.assertNotIn("order_overlay", schema["properties"]["action"]["enum"])
+        upd_hook = schema["x-hooks"]["on_order_updated"]
+        cls_hook = schema["x-hooks"]["on_order_closed"]
+        self.assertEqual(upd_hook["action"], "order_overlay")
+        self.assertEqual(upd_hook["params"]["hook_id"], "on_order_updated")
+        hook_token = upd_hook["params"].get("_hook_token")
+        self.assertIsInstance(hook_token, str)
+        self.assertGreaterEqual(len(hook_token), 24)
+        self.assertEqual(cls_hook, {"action": "order_overlay", "params": {"hook_id": "on_order_closed", "_hook_token": hook_token}})
+
+        # 2. Missing or forged _hook_token rejected (driver-side belt against LLM forgery)
         self.assertEqual(
-            schema["x-hooks"]["on_order_updated"],
-            {"action": "order_overlay", "params": {"hook_id": "on_order_updated"}},
+            self.card.dispatch("order_overlay", {"hook_id": "on_order_updated", "order_id": "ord_1"})["code"],
+            "unauthorized_hook",
         )
         self.assertEqual(
-            schema["x-hooks"]["on_order_closed"],
-            {"action": "order_overlay", "params": {"hook_id": "on_order_closed"}},
+            self.card.dispatch("order_overlay", {"hook_id": "on_order_updated", "_hook_token": "forged", "order_id": "ord_1"})["code"],
+            "unauthorized_hook",
         )
 
-        # 2. Safe no-op when stopped; bad hook rejected
+        # 3. Safe no-op when stopped; bad hook rejected when token is valid
         self.assertEqual(
-            self.card.dispatch("order_overlay", {"hook_id": "on_order_updated", "order_id": "ord_1"}),
+            self.card.dispatch("order_overlay", {"hook_id": "on_order_updated", "_hook_token": hook_token, "order_id": "ord_1"}),
             {"state": "idle"},
         )
-        self.assertEqual(self.card.dispatch("order_overlay", {"hook_id": "bad"})["code"], "bad_hook")
+        self.assertEqual(self.card.dispatch("order_overlay", {"hook_id": "bad", "_hook_token": hook_token})["code"], "bad_hook")
 
-        # 3. Active screen receives AWAITING_PAYMENT QR -> PENDING_CHANGE_CONFIRM mask -> FULFILLED auto-clear
+        # 4. Active screen receives AWAITING_PAYMENT QR -> PENDING_CHANGE_CONFIRM mask -> FULFILLED auto-clear
         self.addCleanup(setattr, avatar_screen, "_TERMINAL_ORDER_HOLD_S", dict(avatar_screen._TERMINAL_ORDER_HOLD_S))
         avatar_screen._TERMINAL_ORDER_HOLD_S = {**avatar_screen._TERMINAL_ORDER_HOLD_S, "FULFILLED": 0.12}
         self.start_on_screen()
 
         res1 = self.card.dispatch("order_overlay", {
             "hook_id": "on_order_updated",
+            "_hook_token": hook_token,
             "order_id": "ord_tv_01",
             "display_code": "A01",
             "merchant_name": "Phanthy 智能咖啡吧",
@@ -334,6 +345,7 @@ class AvatarScreenTest(unittest.TestCase):
         # Voice modify / cancel mask
         self.card.dispatch("order_overlay", {
             "hook_id": "on_order_updated",
+            "_hook_token": hook_token,
             "order_id": "ord_tv_01",
             "display_code": "A01",
             "merchant_name": "Phanthy 智能咖啡吧",
@@ -347,6 +359,7 @@ class AvatarScreenTest(unittest.TestCase):
         # Terminal FULFILLED triggers auto-clear back to None
         self.card.dispatch("order_overlay", {
             "hook_id": "on_order_updated",
+            "_hook_token": hook_token,
             "order_id": "ord_tv_01",
             "display_code": "A01",
             "merchant_name": "Phanthy 智能咖啡吧",
@@ -366,6 +379,7 @@ class AvatarScreenTest(unittest.TestCase):
 
     def test_order_overlay_filters_by_order_tools_and_rejects_unsafe_qr_url(self) -> None:
         self.start_on_screen()
+        hook_token = self.card.get_tool()["inputSchema"]["x-hooks"]["on_order_updated"]["params"]["_hook_token"]
 
         # Configure TV to only display orders from qarmbot-armcafe / coffee_maker
         cfg_bad = self.card.dispatch("config", {"order_tools": "coffee_maker"})
@@ -375,6 +389,7 @@ class AvatarScreenTest(unittest.TestCase):
         # 1. Order from another room's device is ignored
         ignored = self.card.dispatch("order_overlay", {
             "hook_id": "on_order_updated",
+            "_hook_token": hook_token,
             "order_id": "ord_other_room",
             "mcp_id": "vending-hall-b",
             "tool_name": "snack_vending",
@@ -396,6 +411,7 @@ class AvatarScreenTest(unittest.TestCase):
         ):
             res_bad = self.card.dispatch("order_overlay", {
                 "hook_id": "on_order_updated",
+                "_hook_token": hook_token,
                 "order_id": "ord_bad_qr",
                 "mcp_id": "qarmbot-armcafe",
                 "tool_name": "coffee_maker",
@@ -409,6 +425,7 @@ class AvatarScreenTest(unittest.TestCase):
         # 3. Matching device with valid https / mockpay (when is_mock=True) succeeds
         ok_mock = self.card.dispatch("order_overlay", {
             "hook_id": "on_order_updated",
+            "_hook_token": hook_token,
             "order_id": "ord_ok_1",
             "mcp_id": "qarmbot-armcafe",
             "tool_name": "coffee_maker",

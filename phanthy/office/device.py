@@ -36,18 +36,24 @@ _NOT_DETECTED = "还没检测：填好前台电脑 IP、用户名和密码后，
 _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序（约 2–3 分钟），装好后再执行一次检测"}
 
 
-def build_plugins(config: dict) -> list:
+def build_office_runtime(config: dict) -> tuple[list, object]:
+    """Construct all office plugins and return `(plugins, remote_screen)` without type scanning."""
     from avatar_screen import AvatarScreenPlugin
     from remote_screen import RemoteScreenPlugin
 
     plugins_cfg = config.get("plugins", {})
     port = int(config.get("mcp_port", 15750))
     remote_screen = RemoteScreenPlugin(plugins_cfg.get("remote_screen", {}), port=port)
-    return [
+    plugins = [
         VisitorBadgePlugin(plugins_cfg.get("visitor_badge", {})),
         remote_screen,
         AvatarScreenPlugin(plugins_cfg.get("avatar_screen", {}), remote_screen.hub),
     ]
+    return plugins, remote_screen
+
+
+def build_plugins(config: dict) -> list:
+    return build_office_runtime(config)[0]
 
 
 class VisitorBadgePlugin:
