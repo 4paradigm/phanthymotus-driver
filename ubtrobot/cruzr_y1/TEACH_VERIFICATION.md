@@ -358,3 +358,6 @@ driver; the factory lead-through code was then removed from the teach card.
 - The card remains default-off in the image and is absent from
   `driver.yaml`; enabling it requires both the config flag and the manifest
   entry.
+- The board SSH host key is recorded on first use with `ssh-keyscan` and is
+  checked on later connections, but it has not been compared with an
+  out-of-band robot fingerprint.
