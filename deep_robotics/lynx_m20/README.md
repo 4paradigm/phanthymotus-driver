@@ -156,3 +156,49 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 `0.05 m/s` 是用于判断线速度静止的保守工程阈值，`0.05 rad/s` 是用于判断角速度静止的保守工程阈值。`2 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。M20 Pro 的导航状态 `0` 表示空闲、`4` 表示完成，`0x2300` 表示单点任务完成，`0x2302` 表示任务取消。来源是云深处 M20 导航任务接口。
 
 M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动互锁的代码变更仍应在 M20 Pro 上复测运动、导航与休眠之间的切换。仓库中的离线回归和协议回读测试也已通过。
+
+## Motion Primitives
+
+The standalone `motion_primitives` actuator card adds closed-loop relative
+motion on top of the existing `motion` card. It does not duplicate the native
+posture actions (`stand`, `lie`, `soft_estop`, `gait`), which remain in
+`motion`; the vendor interface provides no body-height, joint-position or
+attitude-trim command for this model, so none is invented here.
+
+- `move_distance`: `distance_m` (±10 m, non-zero) along the current heading,
+  closed on `/ODOM`; positive is forward, negative is backward. Requires the
+  Pro variant because the Standard variant has no odometry stream.
+- `turn_angle`: `angle_deg` (±180°, non-zero) in place, closed on the IMU yaw
+  (falls back to `/ODOM` yaw on Pro when the IMU orientation is invalid).
+- Shared optional parameters: `speed`/`rate` normalized axis strength
+  [0.05, 0.5] (not m/s or rad/s), `tolerance_m`/`tolerance_deg`,
+  `timeout_s` (1–60 s, default 20 s), `status` and `stop`.
+
+Safety and lifecycle:
+
+- The primitive needs a fresh standing motion state (`motion_state` 1 or 17),
+  a fresh pose sample and an inactive hard emergency stop before it starts.
+- Stream admission uses the driver-wide chassis lock and sleep interlock; a
+  busy chassis or unconfirmed wake state rejects the command before sending motion.
+- It owns the native axis stream (`Cmd=21`) exclusively: it refuses to start
+  when another motion stream is active, updates the stream in place, never
+  sends nonzero frames after stop, and treats a replaced or expired stream as
+  cancelled.
+- The control loop runs at 20 Hz. It slows down near the target, waits
+  0.25 s within tolerance before reporting completion, and stops on timeout,
+  hard emergency stop, stale pose feedback or 5 s without measurable progress.
+- `move_distance` is open-loop with respect to lateral drift: it projects the
+  odometry delta onto the initial heading and does not correct `Y` or `yaw`.
+  Do not run it concurrently with native navigation or a remote-controller
+  motion session; stop those first or use the `motion` card.
+- The two long actions declare `x-completion` and return `state: accepted`
+  with an `action_id`, then POST the terminal result to
+  `/api/acp/complete`; poll `status` only for diagnostics. Terminal states are
+  `completed`, `cancelled` or `error` (codes `TIMEOUT`, `HARD_ESTOP`,
+  `SENSOR_STALE`, `NO_PROGRESS`, `STREAM_PREEMPTED`, `INTERNAL_ERROR`).
+
+**Verification status:** controller math and stream ownership are covered by
+offline unit tests only. The `/ODOM` frame conventions, IMU sign, actual axis
+direction, speed scale, and completion tolerance have not been measured on the
+M20 Pro yet; verify them with a short distance and small angle on the robot
+before relying on the card. No image has been built for this change yet.

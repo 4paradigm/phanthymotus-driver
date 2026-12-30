@@ -28,6 +28,7 @@ cards:
   - { name: native_basic_status,   type: sensor }
   - { name: motion_events,         type: sensor }
   - { name: motion,                type: actuator }
+  - { name: motion_primitives,     type: actuator }
   - { name: charging,              type: actuator }
   - { name: hibernation,           type: actuator }
   - { name: lights,                type: actuator }
