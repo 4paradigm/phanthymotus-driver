@@ -49,11 +49,12 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
+- 可见光预览卡 `inspection_camera` 仅用于 M20 Pro 的选配 HIKMICRO，按需启用并向 Core 发布 JPEG。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
 ## 型号边界
 
-Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与其它 Driver 共用，任何 Compose 版本均可）。在 Pro 主机的该文件中追加 `M20_MODEL_VARIANT_DEFAULT=pro`，以后即可原样使用 Bot 的部署命令。显式设置的 `M20_MODEL_VARIANT` 优先于主机默认值，两者均未设置时使用驱动配置中的 `standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
+Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与其它 Driver 共用）。在 Pro 主机的该文件中追加 `M20_MODEL_VARIANT_DEFAULT=pro`，以后即可原样使用 Bot 的部署命令。显式设置的 `M20_MODEL_VARIANT` 优先于主机默认值，两者均未设置时使用驱动配置中的 `standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
@@ -114,6 +115,43 @@ source timestamps; `info` reports the stream status. Other BMS fields
 temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
+
+## inspection_camera 可见光预览
+
+M20 Pro 可选的 HIKMICRO 卡从 RTSP 102 取流，在 Core 域的 `/<ns>/lynx_m20/inspection_camera` 发布 `image/jpeg`。仅支持实时预览。原厂 `video1` 和 `video2` 地址查询保持不变。卡片默认关闭，按需注册到 MCP，注册失败时日志只记录阶段和异常类型，其他 Pro 工具仍可用。
+
+### 镜像内置解码器
+
+Standard 和 Pro 共用的 ARM64 镜像内置 PyAV 15.1.0。升级时使用随镜像发布的 `deploy/service.yml`，保留原有相机凭据和授权开关即可。机器人无需联网安装 PyAV，也无需挂载 wheel。旧版本留下的 `pyav-15.1.0-cp310` 目录不会被读取，可以保留供旧镜像回滚使用。
+
+云端构建按 `requirements.arm64.lock` 校验 CPython 3.10 ARM64 的 PyAV 和 PyYAML 安装包。构建阶段仅移除 Python 扩展的调试信息和非必需符号，保留配套的 libav 库。最终镜像须通过 PyYAML 解析、H.264 和 HEVC 解码器及 MJPEG 编码器检查。升级 Python 或依赖时需同步更新锁文件及 `requirements.txt`。
+
+共用镜像会增加所有 M20 的下载量和磁盘占用。[此前同类镜像的测量记录](https://github.com/4paradigm/phanthymotus-driver/pull/763#issuecomment-8193136142)显示，PyAV 安装后约占 81 MiB，Python 依赖层压缩后约 31 MiB。实际大小以对应版本的云端构建为准。Standard 和未启用预览的 Pro 不启动解码进程。仅预览子进程加载 PyAV，凭据通过标准输入传递，不写入命令行。
+
+### 部署与授权
+
+使用支持 `bind.create_host_path` 的 Compose v2 和标准 `deploy/service.yml`。未配置相机时允许创建空目录。启用前在宿主机目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`（root 所有，0700）放置 `m20_hikvision.json`（0600），包含 `username` 和 `password`。目录只读挂载到 `/run/secrets/hikvision`。拒绝符号链接，凭据不得写入 YAML、环境变量或 Git。
+
+RTSP 102 的 Digest 认证交换和视频均未加密。仅在获准明文传输的隔离机器人网络上，在宿主机 `/opt/phanthy-motus/.env` 中设置以下变量。
+
+```
+M20_MODEL_VARIANT=pro
+M20_INSPECTION_CAMERA_ENABLED=true
+M20_HIKVISION_ALLOW_INSECURE_RTSP=true
+```
+
+两个开关独立生效，去除首尾空白并忽略大小写后只有 `true` 表示开启。画布不能授权明文传输。要修改相机地址、端口或通道，请调整 `config.yaml` 的 `inspection_camera.host`、`rtsp_port`、`rtsp_channel_id`，在云端重新构建并按正式流程部署。
+
+### 操作与排障
+
+- `start` 启动预览。`info` 返回状态和脱敏错误。初始和正常停止后为 `idle`，`running` 包括重连期间。`ready` 表示最近 3 秒有帧提交到 Core 桥且该话题没有已知发布故障。
+- `config` 只接受 `preview_width`、`preview_height`、`target_fps`，默认上限 704×576、25 fps。按单调时钟限帧，等比缩小，宽高向下取偶数，最小 2 像素。配置或凭据预检失败会保留原流。改配置后等新帧到达，再从 `preview_dimensions` 和 `camera_info` 读取实际尺寸。相机 ID 固定为 `deeprobotics/lynx-m20/inspection_camera`，消息时间戳为主机发布时间，画面内时间来自相机。
+- `stop` 可取消启动，最多等待工作线程 2.5 秒。正常等待时为 `stopping`。若回收失败，查看 `info` 并再次停止，确认资源释放后再启动。
+- `PyAV decoder unavailable` 表示解码器缺失或加载失败，请核对所部署的镜像及其构建检查结果。若仍出现 `offline PyAV wheel missing`，请确认已更新镜像并重新创建驱动容器。`camera credentials unavailable` 需检查凭据挂载、权限及内容。
+- 断流、8 秒无帧或帧边界、尺寸异常时重新读取凭据并重连。重试间隔为 1、2、4、8 秒，之后保持 8 秒，收到有效帧后重置。按日志检查认证、通道、网络或编解码。
+- `preview publish failed` 只丢弃当前帧，保留连接。桥接进程报告 `publish_failed` 或 `worker_exited` 时也会清除就绪状态。`frames` 统计桥接队列接收的帧，`output_fps` 在重连后重新计算，`max_queue_age_s` 统计完整 JPEG 等待提交的最长时间。
+
+交付前在获准使用的 M20 Pro 上检查 `tools/list`、持续出帧、停止后解码进程归零、再次启动恢复画面，以及缺少凭据时里程计和导航仍可用。本机可按 `requirements.txt` 安装本机平台的依赖，运行编码单元测试。
 
 ## Lights
 
