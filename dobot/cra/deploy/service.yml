@@ -20,6 +20,8 @@ dobot-cra:
     - DOBOT_CONTROLLER_IP=${DOBOT_CONTROLLER_IP:-192.168.200.1}
     - DOBOT_FEEDBACK_PORT=${DOBOT_FEEDBACK_PORT:-30004}
     - DOBOT_MODEL_NAME=${DOBOT_MODEL_NAME:-}
+    # For a verified direct RS-485 installation also map ONE device (see README).
+    - DOBOT_GRIPPER_MOTION_ENABLED=${DOBOT_GRIPPER_MOTION_ENABLED:-0}
     - DOBOT_TEACH_DATA_DIR=/work/data/dobot-teach
   logging:
     driver: local

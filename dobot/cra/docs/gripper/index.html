@@ -629,7 +629,7 @@ dialog pre{font-size:12px;white-space:pre-wrap;word-break:break-word;line-height
   <div class="fields">
    <label>通信方式 *<select class="control" id="transport"><option>Modbus RTU · 离线模拟</option></select></label>
    <label>设备路径 *<input class="control" id="path" placeholder="/dev/serial/by-id/…" autocomplete="off"><span class="muted">示例为虚拟路径。实机须手动确认稳定路径与独占访问。</span></label>
-   <label class="third">站号 *<input class="control" id="station" type="number" min="1" max="255" step="1"></label>
+   <label class="third">站号 *<input class="control" id="station" type="number" min="1" max="247" step="1"></label>
    <label class="third">波特率 *<input class="control" id="baud" type="number" min="1" step="1"></label>
    <label class="third">串口格式 *<select class="control" id="format"><option>8N1</option><option>8E1</option><option>8O1</option></select></label>
   </div></fieldset>
@@ -658,9 +658,10 @@ dialog pre{font-size:12px;white-space:pre-wrap;word-break:break-word;line-height
 <script>
 'use strict';
 // DOMAIN_START
-const LIMITS={position:[0,1000,'目标位置'],speed:[1,100,'速度'],force:[20,100,'夹持力'],station:[1,255,'站号'],baud:[1,Number.MAX_SAFE_INTEGER,'波特率']};
+const LIMITS={position:[0,1000,'目标位置'],speed:[1,100,'速度'],force:[20,100,'夹持力'],station:[1,247,'站号'],baud:[1,Number.MAX_SAFE_INTEGER,'波特率']};
 function numberIssue(key,n){
  const [lo,hi,label]=LIMITS[key];
+ if(key==='baud'&&![9600,19200,38400,57600,115200].includes(n))return '支持 9600、19200、38400、57600 或 115200';
  if(!Number.isSafeInteger(n)||n<lo||n>hi)return key==='baud'?'波特率须为正整数':label+'须为 '+lo+'～'+hi+' 的整数';
  return '';
 }
@@ -676,7 +677,7 @@ function configIssue(c){
   if(['speed','force'].includes(key)&&!Object.hasOwn(c,key))continue;
   const error=numberIssue(key,c[key]);if(error)return [key,error];
  }
- if(typeof c.path!=='string'||!/^\/dev\/(?:serial\/(?:by-id|by-path)\/)?[A-Za-z0-9_:.-]+$/.test(c.path)||/(?:\/\.{1,2}|\/tty(?:USB|ACM)\d+)$/.test(c.path))return ['path','请填写稳定的 /dev/ 设备路径，例如 /dev/serial/by-id/SIM-ONLY'];
+ if(typeof c.path!=='string'||!/^\/dev\/(?:dobot-gripper|serial\/(?:by-id|by-path)\/[A-Za-z0-9_][A-Za-z0-9_.:+-]*)$/.test(c.path))return ['path','请填写稳定设备路径，例如 /dev/serial/by-id/SIM-ONLY'];
  if(!['8N1','8E1','8O1'].includes(c.format))return ['format','无效的模拟串口格式'];
  if(c.transport!=='Modbus RTU · 离线模拟')return ['transport','仅支持离线模拟'];
  return null;

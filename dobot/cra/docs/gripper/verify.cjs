@@ -52,8 +52,8 @@ test('拒绝系统动作入运动路径及主卡塞入额外字段',()=>{
  for(const a of [{action:'info'},{action:'start'},{action:'set'},{speed:50},{force:50}])deny(make('empty',a));
 });
 test('路径、站号、串口和传输方式校验',()=>{
- assert.equal(configIssue({...cfg,station:255}),null);
- for(const c of [{path:''},{path:'/dev/ttyUSB0'},{path:'/dev/../abc'},{station:0},{station:256},{station:true},{station:1.2},{baud:0},{baud:9600.5},{format:'8Q1'},{transport:'IO'}])deny(make('held',{},c));
+ assert.equal(configIssue({...cfg,station:247}),null);
+ for(const c of [{path:''},{path:'/dev/ttyUSB0'},{path:'/dev/mem'},{path:'/dev/../abc'},{station:0},{station:248},{station:true},{station:1.2},{baud:0},{baud:12345},{baud:9600.5},{format:'8Q1'},{transport:'IO'}])deny(make('held',{},c));
 });
 test('只有确认过的非空设定写入，力→速度→位置，各一次',()=>{
  for(const [c,seq] of [[{},'0x0103'],[{speed:10},'0x0104,0x0103'],[{force:30},'0x0101,0x0103'],[{force:30,speed:10},'0x0101,0x0104,0x0103']]){

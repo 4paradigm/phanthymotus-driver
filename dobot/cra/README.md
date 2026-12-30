@@ -1,7 +1,7 @@
-# Dobot CRA joints, joint_move and teach
+# Dobot CRA joints, joint_move, teach and gripper
 
-基于官方 V4 Python SDK 的 Jetson Docker 驱动。本版提供并列的 `joints`、`joint_move` 和 `teach`
-三张可见卡片，URDF 由后台 `model` 资源提供。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
+基于官方 V4 Python SDK 的 Jetson Docker 驱动，另支持独立串口直连大寰 PGIA-140-80-W。
+本版提供四张可见卡片和后台 `model` 资源。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
 
 ## 卡片
 
@@ -10,10 +10,20 @@
 | `joint_move` | actuator | 绝对/相对关节运动、停止、暂停及继续 |
 | `joints` | sensor | 六轴实际角度驱动的 CR3A 结构骨架、逐关节转角 JSON，以及共享连接配置 |
 | `teach` | actuator | 驱动控制的拖拽录制、按名称管理轨迹、到起点运动、ServoJ 流式回放及暂停/恢复 |
+| `gripper` | actuator | 单实例夹爪位置控制，区分到位未夹物、已夹住和物体掉落 |
 
 `model` 为渲染器内部读取的 resource，不是可见卡片。
 本版不注册 `safe_skin` 或 `safe_skin_control`，不发布安全皮肤 topic。
 升级后请移除画布中的旧安全皮肤卡片及连线；不会自动修改已有画布。
+
+## 夹爪
+
+仅实现 Jetson 通过 USB 转 RS-485 独占直连夹爪的 Modbus RTU 路径。无需新增服务端口。
+默认不映射串口且禁止运动。启动、保存配置均不访问夹爪，未连接夹爪时原有卡片仍可使用。
+接线、供电、固件、通信方式和方向尚待现场确认。详见[夹爪配置、操作与验收](docs/gripper/README.md)。
+
+夹爪与关节运动、示教互斥。夹爪中断只取消软件任务，不能保证物理停爪。
+开启 `DOBOT_GRIPPER_MOTION_ENABLED=1` 后，整个 CRA 服务的 MCP 入口只接受本机连接并拒绝浏览器 Origin。
 
 ## 关节输出
 
@@ -156,7 +166,8 @@ TLS 保持校验；停止在反馈或证书配置异常时仍可下发，但不�
 
 `teach` 与 `joint_move` 共用 Dashboard 连接、反馈服务和机械臂占用管理。
 录制、运动以及暂停的回放都保留机械臂占用；另一张卡不能插入新运动。
-任一卡片的暂停、继续、停止请求转交给当前占用者，并以实际调用卡片的名称发送 ACP 结果。
+这两张卡之间的暂停、继续、停止请求转交给当前机械臂任务，并以实际调用卡片的名称发送 ACP 结果。
+它们的 `stop_motion` 不会对夹爪生效。
 `info` 仅返回卡片说明，没有业务状态查询 action 或新增 sensor 输出。
 
 | action | 行为 |
@@ -282,6 +293,6 @@ J6 0→+3°→0 的跟随滞后约 92 ms，去滞后后 RMS 误差 0.027°，过
 
 早期版本录制目录中遗留的 `native.csv` 不再使用，delete_trajectory 时一并删除。不自动记录/回放 DO，也不改变工具负载设置。
 
-本次新增代码仅使用标准库，requirements.txt 与 SDK pin 不变。
+示教部分仅使用标准库和既有 SDK。夹爪的串口依赖为 pyserial 3.5。
 本地测试覆盖真实回环 TCP 的官方 SDK、1440 字节反馈、MCP HTTP、ACP、录制与 ServoJ 回放/暂停/继续/停止模拟；
 模拟器不代表控制器固件行为。

@@ -1,0 +1,6 @@
+# Optional overlay for a complete Compose project containing the dobot-cra service.
+# The operator supplies ONE verified host by-id/by-path device. No automatic selection.
+services:
+  dobot-cra:
+    devices:
+      - "${DOBOT_GRIPPER_DEVICE:?Set a dedicated stable host serial device}:/dev/dobot-gripper:rw"

@@ -15,12 +15,14 @@ if __package__:
     from .control import JOINT_LIMITS_DEG, RobotController
     from .completion import MotionCompletion
     from .teaching import Teaching
+    from .gripper import GripperPlugin
 else:
     from feedback import FeedbackClient, positive_number
     from model import JOINT_NAMES, model_resource, resolve_model
     from control import JOINT_LIMITS_DEG, RobotController
     from completion import MotionCompletion
     from teaching import Teaching
+    from gripper import GripperPlugin
 
 
 CARD_DESCRIPTIONS = {
@@ -203,7 +205,8 @@ class DobotSensors:
                 if action == "stop":
                     if name == "teach":
                         self.teach.shutdown()
-                    if self.control.ownership.owner is not None:
+                    # The independent RTU worker never uses the arm command socket.
+                    if self.control.ownership.owner not in (None, "gripper"):
                         raise RuntimeError("stop the active arm operation before closing the shared command connection")
                     self.control.close()
                 elif action == "start":
@@ -237,4 +240,5 @@ class DobotSensors:
 
 
 def build_plugins(config, namespace, ros2):
-    return [DobotSensors(config, namespace, ros2)]
+    sensors = DobotSensors(config, namespace, ros2)
+    return [sensors, GripperPlugin(sensors.control.ownership, config)]
