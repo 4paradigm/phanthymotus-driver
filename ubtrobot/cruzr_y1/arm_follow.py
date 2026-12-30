@@ -135,7 +135,6 @@ class ArmFollower:
         self.side = [0] * self.count
         self.turned = [-math.inf] * self.count
         self.stamp = self.predicted_at = self.angles_then = None
-        self.last_predicted = self.last_effort = None
         self.rest_angles = None
         self.bias_table = bias_table
         self.bias_offset = None
@@ -171,8 +170,6 @@ class ArmFollower:
         dt = 0.0 if self.stamp is None else stamp - self.stamp
         self.stamp = stamp
         load = [p - e for e, p in zip(effort, predicted)]
-        self.last_predicted = list(predicted)
-        self.last_effort = list(effort)
         if self.bias is None:
             return self._take_rest(load, angles)
         if self.bias_table is not None and self.bias_offset is not None:
