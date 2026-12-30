@@ -377,6 +377,7 @@ class WeighPlugin(MotionRunner):
             "RM75 视觉称重。read 读取状态，prepare 可选，仅检查准备状态。"
             "weigh 会运动，每次须获本次运动授权并显式传 confirm_motion=true。"
             "自动观察拍照、去皮、夹取、称量，回到抓取位姿松爪，采样补偿后回程，称重成功后合爪。无需另调 observe。"
+            "returned=true 仅表示机械臂已回程。松爪反馈只确认夹爪张开，不能据此确认物品已脱离。"
             "失败后报告原因，不自动调用 observe 或重试。若 recovery_required=true，停止派发动作并提示现场处理。"
             "收到 running 后下一步调用本卡 read 并原样传入 action_id，禁止重复抓取。"
             "仅在 read 返回相同 action_id、status=completed、valid=true 和顶层 mass_g 后播报一次。"
