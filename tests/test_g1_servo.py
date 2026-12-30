@@ -196,3 +196,24 @@ def test_disabling_grippers_really_declares_a_14_dof_card():
     assert sorted(without._descriptor.resources) == ["arm_l", "arm_r"]
     # 单位表也要跟着掉 —— 一个没有归一化维度的描述符不该还声明 normalized。
     assert "normalized" not in without._descriptor.units
+
+
+def test_sdk_takeover_precedes_input_and_stop_blends_out(monkeypatch):
+    card = _card(monkeypatch)
+    card._executor = object()
+    events = []
+    channel = card._channel
+    monkeypatch.setattr(channel, "open", lambda: events.append("open"))
+    monkeypatch.setattr(channel, "close", lambda: events.append("close"))
+
+    def ramp(start, end, seconds):
+        assert card._sink is None
+        events.append((start, end))
+        channel._weight = end
+
+    monkeypatch.setattr(card, "_ramp", ramp)
+    monkeypatch.setattr(card, "_open", lambda topic: servo.JointStream.takeover(channel, ramp))
+    assert card._start({"input_topic": "/joint"})["state"] == "running"
+    assert card._sink is not None
+    assert card._stop()["state"] == "stopped"
+    assert events == ["open", (0., 1.), (1., 0.), "close"]

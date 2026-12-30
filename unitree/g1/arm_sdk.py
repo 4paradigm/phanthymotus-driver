@@ -211,6 +211,35 @@ def detect_dex1(motor_state, timeout_s: float = DEX1_STATE_TIMEOUT_S) -> str:
     return "external" if seen else ""
 
 
+class JointStream:
+    """Shared SDK lifetime for joint cards. Callers serialize lifecycle changes."""
+
+    @staticmethod
+    def takeover(channel, ramp):
+        channel.open()
+        ramp(0., 1., TAKEOVER_S)
+
+    @staticmethod
+    def handback(channel, ramp, *, retryable, active=True):
+        try:
+            if active or channel.weight:
+                ramp(channel.weight, 0., HANDBACK_S)
+        except Exception:
+            # Explicit IK stop keeps the publisher alive for a retry.
+            if not retryable:
+                channel.close()
+            raise
+        channel.close()
+
+
+def ramp_weights(start, end, seconds):
+    """Shared takeover and handback curve. Callers perform each write and sleep."""
+    steps = max(1, int(seconds * RAMP_HZ))
+    for i in range(1, steps + 1):
+        weight = start + (end - start) * (i / steps)
+        yield weight * weight if end > start else weight
+
+
 class ArmSdkChannel:
     """一条 arm_sdk 发布链路，外加两只 Dex1。
 
@@ -564,6 +593,11 @@ class ArmSdkChannel:
         with self._lock:
             if self._arm_pub is None or self._message is None:
                 raise RuntimeError('arm_stream_not_open')
+            # The SDK reuses this message. Hold and handback must only reuse
+            # values from a write with a successful receipt.
+            previous_weight = self._weight
+            previous = [(self._message.motor_cmd[i].q, self._message.motor_cmd[i].tau)
+                        for i in self._driven_arm_ids]
             for i, motor_id in enumerate(self._driven_arm_ids):
                 cmd = self._message.motor_cmd[motor_id]
                 # G1_23 visible-follow hardware.py (2026-09-19): arm weak
@@ -575,8 +609,16 @@ class ArmSdkChannel:
                 if tau_ff is not None:
                     cmd.tau = float(tau_ff[i])
             self._weight = float(weight)
-            if self._write(self._message) is not True:
-                raise RuntimeError('arm_sdk_write_failed')
+            try:
+                if self._write(self._message) is not True:
+                    raise RuntimeError('arm_sdk_write_failed')
+            except Exception:
+                self._weight = previous_weight
+                self._message.motor_cmd[WEIGHT_MOTOR_ID].q = previous_weight
+                for motor_id, (q, tau) in zip(self._driven_arm_ids, previous):
+                    cmd = self._message.motor_cmd[motor_id]
+                    cmd.q, cmd.tau = q, tau
+                raise
             self._last_target = list(radians)
             return True
 
@@ -613,13 +655,8 @@ class ArmSdkChannel:
         publisher, message = self._arm_pub, self._message
         if publisher is None or message is None:
             return
-        steps = max(1, int(seconds * RAMP_HZ))
         period = 1.0 / RAMP_HZ
-        for i in range(1, steps + 1):
-            fraction = i / steps
-            weight = start + (end - start) * fraction
-            # 接管走平方曲线（前段更慢），交还走线性 —— 和官方例程一致。
-            blended = weight * weight if end > start else weight
+        for blended in ramp_weights(start, end, seconds):
             self._weight = max(0.0, min(1.0, blended))
             target = self._last_target
             if target is not None:

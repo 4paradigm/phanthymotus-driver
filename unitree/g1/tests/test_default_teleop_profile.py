@@ -29,6 +29,11 @@ def test_default_registration_and_packaged_geometry_are_complete():
     market = yaml.safe_load((DRIVER/'driver.yaml').read_text())
     assert {'name': 'teleop_control', 'type': 'actuator'} in market['cards']
     assert {'name': 'motion_speed_control', 'type': 'actuator'} in market['cards']
+    servo = config['plugins']['arm_servo']
+    assert servo == dict(enabled=True, model='g1_23')
+    assert config['plugins']['arm']['enabled'] is True
+    for name in ('arm', 'arm_servo', 'g1_teaching'):
+        assert {'name': name, 'type': 'actuator'} in market['cards']
     profile = json.loads(PROFILE.read_text())
     assert 'acceptance' not in profile and 'locked_joints' not in profile
     assert profile['runtime_baseline'] == 'fresh_low_state'

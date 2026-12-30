@@ -55,6 +55,7 @@ import time
 from common.control import ControlSink, Verdict, parse_descriptor
 
 from arm_sdk import (  # noqa: F401 —— 重新导出，测试与配置按 servo.X 引用它们
+    JointStream,
     ARM_MOTOR_IDS,
     ARM_SDK_TOPIC,
     DEX1_CMD_TOPICS,
@@ -299,28 +300,22 @@ class G1ServoPlugin:
             on_watchdog=self._hold,
             on_abort=self._hold,
         )
-        # 先登记再启动，这样一个并发的 stop 找得到它、取消得掉 —— 和这个项目里
-        # 每个持有实例状态的插件同一条规矩。
+        # Serialize takeover with stop. Do not expose a sink to ROS callbacks
+        # until the SDK has finished blending in at the measured position.
         with self._lock:
             if self._running:
                 return {"state": "error",
                         "message": f"已经在运行（{self._input_topic}）"}
-            self._sink = sink
             self._input_topic = topic
             self._running = True
             self._paused = False
-
-        try:
-            self._open(topic)
-        except Exception as exc:
-            with self._lock:
+            try:
+                self._open(topic)
+            except Exception as exc:
                 self._running = False
-                self._sink = None
-            return {"state": "error", "message": f"启动失败: {exc}"}
+                return {"state": "error", "message": f"启动失败: {exc}"}
+            self._sink = sink
 
-        # 接管：权重 0→1。**在这之前一条关节指令都没发过**，所以渐入期间手臂停在
-        # 内置控制器给它的位置上，不会先跳到一个目标再开始受控。
-        self._ramp(0.0, 1.0, TAKEOVER_S)
         print(f"[servo] streaming from {topic}", flush=True)
         return {"state": "running", "input": topic,
                 "control_interface": self._descriptor_raw}
@@ -347,14 +342,14 @@ class G1ServoPlugin:
                 return {"state": "idle"}
             self._running = False
             self._paused = False
-            sink, node = self._sink, self._sub_node
+            node = self._sub_node
             self._sink = None
             self._sub_node = None
 
         # 交还：权重 1→0，两秒。**同步等它跑完**再往下拆东西 —— 中途把发布器
         # 撤掉，权重就停在半路，而那是一个既不受我们控制也没完全交还的状态。
         try:
-            self._ramp(self._channel.weight, 0.0, HANDBACK_S)
+            JointStream.handback(self._channel, self._ramp, retryable=False)
         except Exception as exc:  # noqa: BLE001 —— 交还失败要说出来，但不能挡住清理
             print(f"[servo] handback failed: {exc}", flush=True)
 
@@ -364,8 +359,6 @@ class G1ServoPlugin:
                 node.destroy_node()
             except Exception:  # noqa: BLE001
                 pass
-        self._channel.close()
-        del sink
         return {"state": "stopped"}
 
     def _info(self):
@@ -401,7 +394,13 @@ class G1ServoPlugin:
         node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
         self._executor.add_node(node)
 
-        self._channel.open()
+        try:
+            JointStream.takeover(self._channel, self._ramp)
+        except Exception:
+            self._executor.remove_node(node)
+            node.destroy_node()
+            self._channel.close()
+            raise
         with self._lock:
             self._sub_node = node
 

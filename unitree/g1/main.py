@@ -88,6 +88,7 @@ class G1DeviceBundle:
         self._smart_motion = smart_motion
         plugins_cfg = cfg.get("plugins", {})
         self._waist = None
+        self._arm_ownership = None
         load_waist = plugins_cfg.get("waist", {}).get("enabled", False)
         self._low_state = None
         if (load_waist or plugins_cfg.get('state', {}).get('enabled', False)
@@ -206,6 +207,20 @@ class G1DeviceBundle:
             self._plugins.append(self._point_card)
             print("[bundle] LocoRelativeMovePlugin loaded (direct SDK)")
 
+        servos = []
+        if plugins_cfg.get("arm_servo", {}).get("enabled", False):
+            from arm_servo import G1ArmServo, validate_config
+            try:
+                validate_config(cfg)
+                fsm = loco_state.node.get_fsm if plugins_cfg.get("loco", {}).get("enabled") else None
+                self._arm_servo = G1ArmServo(plugins_cfg["arm_servo"], namespace, executor,
+                                             self._low_state, fsm)
+            except ValueError as exc:
+                print(f"[bundle] arm_servo disabled: {exc}", flush=True)
+            else:
+                self._plugins.append(self._arm_servo)
+                servos.append(self._arm_servo)
+
         arm_plugin = None
         if plugins_cfg.get("arm", {}).get("enabled", False):
             from device import ArmActionPlugin
@@ -229,7 +244,9 @@ class G1DeviceBundle:
             effective = dict(control_cfg)
             effective['servo_position'] = True
             stream = ArmStreamExecutor(effective, namespace, arm_client, low_state=self._low_state,
-                                       legacy_busy=lambda: self._waist is not None and self._waist.busy)
+                                       legacy_busy=lambda: ((self._waist is not None and self._waist.busy)
+                                                            or (self._arm_ownership is not None
+                                                                and self._arm_ownership.busy())))
             motion = MotionControl(dict(effective), stream)
             stream.motion_control = motion
             arm._stream = stream
@@ -244,10 +261,9 @@ class G1DeviceBundle:
             from playback_speed import PlaybackSpeedCard
             self._plugins.append(PlaybackSpeedCard(control))
 
-        # servo 默认**关闭**，和 arm 不同。arm 放的是厂商预设手势，经过内置控制器；
+        # servo 默认**关闭**。arm 放的是厂商预设手势，经过内置控制器；
         # servo 直接往 rt/arm_sdk 写关节指令，是这个驱动第一次驱动电机本身。
         # 一个默认开启的执行器卡片，等于容器一重启就可以被 start —— 开关留给人。
-        servos = []
         if plugins_cfg.get("servo", {}).get("enabled", False):
             from servo import G1ServoPlugin
             arm_servo = G1ServoPlugin(plugins_cfg["servo"], namespace, executor)
@@ -262,6 +278,10 @@ class G1DeviceBundle:
             servos.append(servo_eef)
             self._plugins.append(servo_eef)
             print("[bundle] G1ServoEefPlugin loaded")
+
+        if hasattr(self, "_arm_servo"):
+            from arm_servo import ArmOwnership
+            self._arm_ownership = ArmOwnership(self._arm_servo, arm_plugin, servos)
 
         if load_waist:
             if not plugins_cfg.get("loco", {}).get("enabled", False):
@@ -420,6 +440,12 @@ class G1DeviceBundle:
                         is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
                                    or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
+                    if interrupts_motion and hasattr(self, "_arm_servo"):
+                        owner = getattr(self, "_arm_ownership", None)
+                        paused = (owner.dispatch(self._arm_servo, "pause", {}) if owner
+                                  else self._arm_servo.dispatch("pause", {}))
+                        if paused and paused.get("state") == "error":
+                            print(f"[bundle] arm_servo interrupt failed: {paused}", flush=True)
                     waist_card = getattr(self, "_waist", None)
                     if waist_card and (interrupts_motion or
                                        tool_name in ("loco", "loco_relative_move") and action == "stop_move"):
@@ -432,6 +458,8 @@ class G1DeviceBundle:
                     try:
                         if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
                             result = point.dispatch_base(p, action, args)
+                        elif getattr(self, "_arm_ownership", None) is not None:
+                            result = self._arm_ownership.dispatch(p, action, args)
                         else:
                             result = p.dispatch(action, args)
                     finally:
@@ -542,10 +570,12 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
-                    if name in ('motion_control', 'teleop_control', 'g1_teaching', 'motion_speed_control'):
+                    arm_motion = name == 'arm_servo' and args.get('action') in (
+                        'start', 'config', 'confirm_takeover', 'resume', 'draw', 'follow_path')
+                    if arm_motion or name in ('motion_control', 'teleop_control', 'g1_teaching', 'motion_speed_control'):
                         import ipaddress
                         if self.headers.get('Origin') or not ipaddress.ip_address(self.client_address[0]).is_loopback:
-                            err(-32600, 'teleop control requires loopback')
+                            err(-32600, 'arm_servo requires loopback' if arm_motion else 'teleop control requires loopback')
                             return
                     result = _bundle.dispatch(name, args)
                     if result is None:
@@ -553,6 +583,11 @@ def make_handler():
                     else:
                         try:
                             ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                            # Never arm playback if writing the acceptance failed.
+                            if name == "arm_servo" and isinstance(result, dict) and result.get("action_id"):
+                                motion = getattr(getattr(_bundle, "_arm_servo", None), "motion", None)
+                                if motion is not None:
+                                    motion.response_sent(result["action_id"])
                         finally:
                             waist_card = getattr(_bundle, "_waist", None)
                             hook = getattr(waist_card, "response_sent", None)

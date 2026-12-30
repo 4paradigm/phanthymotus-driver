@@ -31,12 +31,44 @@ LOCKED_NAMES = tuple(f'{s}_{j}_joint' for s in ('left', 'right') for j in
 PROFILE = 'unitree_g1_23_dual_arm_relative_v1'
 
 
+def load_arm_profile(path, velocity=1., *, expected_sha256=None):
+    """Validate the G1_23 calibration and its URDF without claiming a controller."""
+    raw = Path(path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError('executor_calibration_mismatch')
+    p = json.loads(raw)
+    if p.get('schema') != 'motus.g1-calibration.v1' or p.get('profile_id') != PROFILE:
+        raise ValueError('g1_calibration_schema')
+    if p.get('arm_joint_names') != list(JOINT_NAMES): raise ValueError('g1_joint_order')
+    safety = p.get('safety', {})
+    modes = safety.get('allowed_fsm_ids', [safety.get('fsm_id')])
+    if not isinstance(modes, list) or not modes or any(type(v) is not int or v not in (500, 801) for v in modes):
+        raise ValueError('invalid_allowed_fsm_ids')
+    model_path = Path(p['urdf_path'])
+    if not model_path.is_absolute(): model_path = Path(path).parent/model_path
+    data = model_path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != p['urdf_sha256']: raise ValueError('calibration_model_changed')
+    joints = {j.attrib['name']: j for j in ET.fromstring(data).findall('joint')}
+    limits = [(float(joints[n].find('limit').attrib['lower']), float(joints[n].find('limit').attrib['upper'])) for n in JOINT_NAMES]
+    vmax = min(float(joints[n].find('limit').attrib['velocity']) for n in JOINT_NAMES)
+    effort = [float(joints[n].find('limit').attrib['effort']) for n in JOINT_NAMES]
+    if type(velocity) not in (int,float) or not math.isfinite(velocity) or not 0 < velocity <= vmax:
+        raise ValueError('joint_velocity_limit')
+    ff = p.get('feedforward_limit_nm')
+    if type(ff) in (int,float): ff = [ff]*10
+    torque = vector(ff, 10, 'feedforward_limit') if ff is not None else effort
+    if any(t <= 0 or t > e for t,e in zip(torque,effort)): raise ValueError('feedforward_limit')
+    return p, digest, model_path, limits, torque
+
+
 class GravityCompensation:
     """Private Pinocchio Data; RNEA(q_final, 0, 0), without CasADi/IK."""
     def __init__(self, profile, model_path):
         import numpy as np
         import pinocchio as pin
-        model = pin.buildModelFromUrdf(str(model_path))
+        # Read through Python so non-ASCII checkout paths also work on Windows.
+        model = pin.buildModelFromXML(Path(model_path).read_text(encoding="utf-8"))
         locked = profile['locked_joints']
         if set(locked) != set(LOCKED_NAMES):
             raise ValueError('g1_locked_joint_mapping')
@@ -129,32 +161,7 @@ class ArmStreamExecutor:
         with self.lock:
             if self.session_id or self._opening or self._legacy_pending or self._operation and self._operation['state']!='completed':
                 raise ValueError('calibration_requires_idle')
-        raw = Path(path).read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        if expected_sha256 is not None and digest != expected_sha256:
-            raise ValueError('executor_calibration_mismatch')
-        p = json.loads(raw)
-        if p.get('schema') != 'motus.g1-calibration.v1' or p.get('profile_id') != PROFILE:
-            raise ValueError('g1_calibration_schema')
-        if p.get('arm_joint_names') != list(JOINT_NAMES): raise ValueError('g1_joint_order')
-        safety = p.get('safety', {})
-        modes = safety.get('allowed_fsm_ids', [safety.get('fsm_id')])
-        if not isinstance(modes, list) or not modes or any(type(v) is not int or v not in (500, 801) for v in modes):
-            raise ValueError('invalid_allowed_fsm_ids')
-        model_path = Path(p['urdf_path'])
-        if not model_path.is_absolute(): model_path = Path(path).parent/model_path
-        data = model_path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != p['urdf_sha256']: raise ValueError('calibration_model_changed')
-        joints = {j.attrib['name']: j for j in ET.fromstring(data).findall('joint')}
-        limits = [(float(joints[n].find('limit').attrib['lower']), float(joints[n].find('limit').attrib['upper'])) for n in JOINT_NAMES]
-        vmax = min(float(joints[n].find('limit').attrib['velocity']) for n in JOINT_NAMES)
-        effort = [float(joints[n].find('limit').attrib['effort']) for n in JOINT_NAMES]
-        if type(velocity) not in (int,float) or not math.isfinite(velocity) or not 0 < velocity <= vmax:
-            raise ValueError('joint_velocity_limit')
-        ff = p.get('feedforward_limit_nm')
-        if type(ff) in (int,float): ff = [ff]*10
-        torque = vector(ff, 10, 'feedforward_limit') if ff is not None else effort
-        if any(t <= 0 or t > e for t,e in zip(torque,effort)): raise ValueError('feedforward_limit')
+        p, digest, model_path, limits, torque = load_arm_profile(path, velocity, expected_sha256=expected_sha256)
         gravity = None if self.cfg.get('servo_position') else self._gravity_override or GravityCompensation(p, model_path)
         with self.lock:
             if self.session_id or self._opening or self._legacy_pending or self._operation and self._operation['state']!='completed':

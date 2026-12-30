@@ -18,6 +18,7 @@
 | 双臂遥操 | `teleop_control` | 启用；接收设备输入，控制原厂 G1_23 固定假手双臂，提供对齐反馈及轨迹录制/回放；见[遥操使用说明](motion/README.md#使用) |
 | 网页录制技能 | `g1_teaching` | 复用双臂遥操的录制和回放；在原执行卡完成检查、录制、试运行并保存普通 Skill；见[录制技能说明](../../common/skill_workbench/README.md) |
 | 实时动作调速 | `motion_speed_control` | 调整正在执行的连续双臂示教轨迹，支持 0.5～2 倍速，实际范围受轨迹及关节限速约束 |
+| 双臂 IK | `arm_servo` | 默认注册并空跑，需现场使能。G1_23 可直接规划，G1_23 和 G1_29 均支持外部关节流 |
 | 连续控制 | `servo`、`servo_eef` | 关闭；分别接收关节目标和末端位姿目标，按需启用 |
 | 音频与灯光 | `mic`、`tts`、`speaker`、`led` | 启用；麦克风输入、文本播报、音频播放和 LED 控制 |
 | 视觉 | `camera_rgb`、`camera_depth`、`camera_distance`、`vision_capture` | 启用；RealSense 图像、距离、拍照和录像 |
@@ -26,6 +27,167 @@
 | 外接设备 | `ext_mic`、`ext_camera` | 启用；外接麦克风和相机 |
 
 旧 `slam` 插件默认关闭。独立 `motion_control` 卡片入口已移除；双臂遥操使用 `teleop_control`。旧配置显式启用 `motion_control` 时，驱动会报迁移错误。
+
+## 通用 IK 与 arm_servo
+
+### G1_23 独立双臂控制
+
+在画布上用 `remote_message` 的消息输出连接 `decision_core`，将它的绿色执行工具线接到 **`arm_servo`**。可以把同一台 G1 的 `joints` 连到 `arm_servo` 的 `sensor/skeleton` 输入口。省略该线时直接使用本机 LowState。独立模式无需安装 ActuCore IK。旧画布如果只显示一个输入口，先刷新驱动信息，重新添加卡片再接线。
+
+| 输入 | 处理方式 |
+|---|---|
+| 无数据输入 | 读取本机 LowState，独立规划 |
+| 本机 `/<namespace>/state/joints` | 使用具名关节反馈规划。执行时直接使用本机 LowState，收到新鲜的 joints 时继续交叉校验 |
+| 一个外部 `control/joint` | 保持原有流式执行，拒绝独立动作。支持 G1_23 和 G1_29 |
+
+一个项目只选一行。直接控制时不再接外部 IK 输出。默认启动为空跑，不接管双臂。建议先在此模式下核对下文的预览与现场条件。动作的 `preview=true` 只禁止本次轨迹下发，不改变项目接管状态。
+
+接入本机 `joints` 时，规划前和受理前都要求这份 10 Hz 反馈在 250 ms 内。执行时若 ROS 副本迟到，驱动仍逐帧检查原始 LowState 的 200 ms 时效、电机模式、角度和真机 FSM。仅使用原始反馈的帧数记在 `last_result.local_only_frames`。原始反馈过期或两路有效角度相差超过 0.1 rad 会暂停，动作结束也必须用新的原始反馈确认到位。此规则仅适用于本机独立规划，外部关节流的看门狗保持不变。外部流在通过 ControlSink 后仍需在命令 TTL 和源观测时限内完成反馈复核。真机写入前任一时限已到则拒绝该帧并暂停，保留上一次已成功下发的目标。
+
+独立回放提前计算当前实测姿态的自碰撞间隙。两臂共用一份时钟，偶发迟到时按原顺序顺延，不跳过轨迹点或突发补帧。迟到达到 100 ms 时，必须取得原定时刻之后的底层反馈并通过检查。单次检查超过 100 ms 会丢弃结果，最多重新检查一次。连续两帧严重迟到、写入间隔达到 250 ms、累计落后达到 5 秒或无法确认反馈时暂停。不会自动重启动作。
+
+`get_pose.last_result` 和 ACP 终态中的 `resyncs` 统计重新对齐时钟的严重迟到帧。`max_ms` 记录各阶段的最大毫秒数，包括唤醒延迟 `wake`、读反馈 `feedback`、碰撞检查 `clearance`、写入前迟到 `late`、相邻写入起始间隔 `gap` 和复核及下发 `apply`。每帧 SDK 写入耗时计入 30 Hz 周期预算。写入超过周期的三分之一时，下一次写入至少再等一个周期。`playback_hz` 是首末两帧提交间的平均频率，`sink_counters` 统计这次动作的公共检查结果。`max_ms.observation_age` 记录提交时用于碰撞复核的最大反馈年龄，`peak_tracking_rad` 记录目标与复核反馈之间的最大关节偏差。SDK 写入前还会重读并检查最新反馈。真机末帧后的 `endpoint` 给出误差最大的关节、目标角、实测角、检查时间和反馈年龄。`initial_error_rad` 与 `final_error_rad` 是该关节在首个及最后一个新样本的绝对误差。`measured_velocity_rad_s` 是同一末次采样中该关节的实测角速度，缺失或非有限值时为 null，便于区分仍在收敛和静止偏差。`samples` 只统计不同时间戳的新样本，`feedforward` 标明是否启用重力前馈。顶层 `final_error_rad` 保留原含义，未取得新反馈时为 null。
+
+1. 启动后在卡片选 `get_pose`。独立模式默认应看到 `standalone=true`、`dry_run=true`、`owns_arms=false`、`paused=false`。返回的 `position_m` 为固定假手的 URDF 质心，`wrist_position_m` 为原有手腕坐标，均使用躯干坐标系和米。图形依据假手质心规划，不控制手指和朝向。
+2. 在 `remote_message` 发送「左手画直径 20 厘米的圆，右手画边长 20 厘米的正方形，以 0.8 倍速同时连续画 2 圈，只预览」。智能体应只调用一次 `draw`。可选 `circle`、`square`、`triangle`、`heart`、`figure8`，默认左圆右方。上述指令对应下列参数。
+
+```json
+{"action":"draw","left":"circle","right":"square","size_cm":20,"speed_scale":0.8,"laps":2,"preview":true}
+```
+
+| 参数 | 范围 | 含义 |
+|---|---|---|
+| `size_cm` | 2–30，默认 8 | 两手共用的标称尺寸，圆用直径，正方形用边长，自定义轮廓用宽高中的较大值。三角、爱心和八字按外框宽高计算。大于 10 cm 时根据图形和大小将准备位向外调整 |
+| `left_size_cm`、`right_size_cm` | 各 2–30，可选 | 单独指定左手或右手的尺寸，未指定的一侧沿用 `size_cm` |
+| `speed_scale` | 0.5–2，默认 1 | 本次 `draw` 或 `follow_path` 的目标倍速，双臂同步。准备阶段保持原速，下一次调用独立设置 |
+| `laps` | 1–5 | `draw` 默认 3 圈，`follow_path` 默认 1 圈。开放路径只能执行一次 |
+
+预览或受理结果中，`speed_scale` 是请求值，`planned_speed_scale` 是按整帧计算的计划倍速。若 `speed_limited=true`，至少一侧关节限制了提速。闭合轨迹的 `lap_duration_s` 表示匀速阶段每圈的计划秒数，`duration_s` 包含准备和首尾缓动。预览不会发出本次动作，确认现场条件后再明确要求执行。
+
+例如发送「左手画直径 20 厘米的圆，右手画高宽均为 30 厘米的菱形，1.2 倍速同步画 2 圈，只预览」。智能体可将右手设为 `custom`，生成 `right_outline`。左手同理使用 `left_outline`。两手都能自定义。
+
+```json
+{"action":"draw","left":"circle","right":"custom","right_outline":[[0,0.5],[0.5,1],[1,0.5],[0.5,0]],"left_size_cm":20,"right_size_cm":30,"speed_scale":1.2,"laps":2,"preview":true}
+```
+
+每个轮廓按顺序传 3–16 个 `[向内, 向上]` 顶点，坐标取 0–1。向内指从对应手臂外侧向身体中线。卡片按比例缩放、自动闭合并圆滑过角，适合菱形、梯形、五角星等轮廓。起点由卡片选择。相邻点不能重复，所有点不能共线。两手沿各自轮廓同步走完每一圈。
+
+3. 其他动作由智能体给出成对的控制点，整条路径调用一次 `follow_path`。例如「先抬双臂到准备位，左手往左上方移动，右手向上移动，然后同时回到起点，只预览」。可直接用下列参数离线核对。
+
+```json
+{"action":"follow_path","origin":"ready","points_cm":[[0,0,0,0,0,0],[0,1,2,0,0,2],[0,0,0,0,0,0]],"preview":true}
+```
+
+每行按左 x、y、z 和右 x、y、z 排列。单位为厘米，相对各自起点，前、左、上为正。首行六个零，2–25 行，单手偏移半径至多 15 cm，分段细分后最多 60 段。画布文本框可直接粘贴二维 JSON 数组。默认从当前姿态开始。仅在允许先抬起双臂时指定 `origin=ready`，自然垂臂可能不满足起始间隙。回到零偏移的路径可指定 `laps`，开放路径只允许一次。样条会圆滑经过拐角，不能用于要求精确经过每个控制点的任务。
+
+独立规划使用 G1 现有 [motion](motion/) 中的 Pinocchio 数值模型。整组求解通过后使用同一个 30 Hz 时钟。五次 B 样条在圈间连续，首尾平滑加减速。调速时重新采样整条轨迹，保持下发频率。1 倍速以每圈 3.3 秒起算，按较大图形超过 10 cm 的部分每厘米增加 1 秒预算，再按双臂关节速度、加速度和加加速度约束延长。加速同样受这些约束，已经接近上限的图形可能无法进一步提速。
+
+含准备动作在内总时长上限为 100 秒。超时或任一侧不可达时拒绝整组，可减少圈数或尺寸后重新预览。轨迹为圆滑近似，实际运动范围会偏离标称尺寸。大图形需给双臂外展和转弯留足空间。模型间隙检查不包含外部障碍物，网格几何用近似碰撞体表示。
+
+`accepted` 表示规划通过，返回 `action_id`、帧数、总时长和闭合路径的单圈时长。用 `get_pose.last_result` 或 ACP 终态查看发出的帧数和结束原因。真机要求最后一次写入之后的新反馈在 750 ms 内达到最大关节误差 0.03 rad 以内。空跑的 `completed` 仅表示模拟执行结束。暂停、故障或停止会取消当前路径，恢复后需要新指令。完成后的普通新消息不会令空闲的独立卡片暂停。动作中断时保留暂停保护。动作启动与使能配置通过同机 Agent Core 调用。
+
+### 外部 IK 兼容模式
+
+使用 [ActuCore IK #544](https://github.com/4paradigm/phanthymotus/pull/544) 或 [#558](https://github.com/4paradigm/phanthymotus/pull/558) 时，保持 `joints → ik / spatial_action_sequence → arm_servo`，将工具线接到外部规划卡，控制流设为 30 Hz。不要再给 `arm_servo` 接第二路数据。
+
+### 接管和交权
+
+随包配置为 `enabled: true`、`model: g1_23`。每次启动都先空跑，真机接管需操作员手动确认。`dry_run` 表示当前运行状态。缺少 `state` 时驱动跳过这张卡，缺少 `loco` 时仍可空跑，但会拒绝接管。
+
+| model | 左臂 / 右臂电机编号 | IK 自动选择的末端 |
+|---|---|---|
+| `g1_23` | 15–19 / 22–26 | 左右 wrist_roll_rubber_hand |
+| `g1_29` | 15–21 / 22–28 | 左右 hand_palm_link |
+
+- `info.control_interface` 提供分组 `arm_l` 和 `arm_r`，角度单位为 rad。模型从 `/<namespace>/arm_servo/urdf` 获取，基座为 `torso_link`。不控制腰、腿或手指。29 自由度模型将没有反馈的手指固定在 URDF 零位，保留连杆。实际手型、工具和负载可能超出模型，碰撞检测不能覆盖这些差异。
+- 使用 #544 时，确认空跑模式生效后再启动测试项目，用 IK 的 `get_pose` 核对两臂。空跑测试可用 `{"action":"move_by","arm":"arm_l","dz":0.005}`，检查下游 `info` 中的 `accepted_frames`、`sink.counters` 和 `last_error`。5 轴手臂不保证能同时满足任意位置和姿态。空跑测试后先停止项目。
+
+**真机使能分两步，运行中无需编辑齿轮。** 每次接管前核对机型、活动范围、双臂空载、机器人稳定、人员远离、急停可用、FSM 500、其他控制源已交权且没有排队动作。
+
+1. 智能控制停止时，在左侧工具栏打开 `arm_servo` 齿轮，将「真机运动使能」选为 **Yes** 并保存。No 只允许空跑。运行中平台会锁定齿轮。
+2. 开启智能控制。G1_23 在画布卡片选择 `get_pose` 并执行，确认 `enable_motion=true`、`dry_run=true`、`owns_arms=false`。此时可 `preview=true` 预览轨迹。待确认时会拒绝实际画图请求，不排队、不重放。
+3. 现场再次确认安全后，在画布卡片的 **ACTION** 下拉框选 **Confirm Takeover of Both Arms (Real Robot)**（`confirm_takeover`），单击 **执行**。此操作会立即渐入接管。确认返回 `state=running`、`owns_arms=true`、`dry_run=false` 后再通过 `remote_message` 发新动作。切回 `get_pose` 可复核状态。已有暂停、正在执行、近 250 ms 仍有外部流输入或反馈不合格时拒绝接管。
+4. 结束时在可安全交权的条件下停止智能控制，确认 `owns_arms=false`。已保存的 Yes 可以保留，下次启动仍需手动确认。要改回 No，请在停止状态下保存。配置重放不会触发接管，重复确认也不会重开 SDK。
+
+**SSH 命令行可替代第 3 步**。仅限已在现场完成上述确认的操作员。在 G1 本机终端运行，默认驱动地址为 `http://127.0.0.1:15701/mcp`。先执行只读查询确认本次会话确实已启动且允许真机。若未授权，请停止智能控制后按第 1 步操作。
+
+```bash
+curl -fsS http://127.0.0.1:15701/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"arm_servo","arguments":{"action":"info"}}}'
+```
+
+**下条命令会请求实际接管双臂。** 画布已完成确认时无需再执行。请求超时或结果不明确时先查状态，不能盲目重发。
+
+```bash
+curl -fsS http://127.0.0.1:15701/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"arm_servo","arguments":{"action":"confirm_takeover"}}}'
+```
+
+接管动作不进入 `decision_core` 的工具列表。驱动拒绝带智能体追踪参数、来自非回环地址或带浏览器 Origin 的直接接管请求。画布经本机 Agent Core 转发。回环地址不能验证操作者身份，需要限制平台和 G1 本机访问权限。
+
+- 仅允许新鲜的 FSM 500，拒绝所有 801 子状态。手势、遥操、示教、其他手臂伺服及转腰卡可以保留注册，运行时互斥。手势后先用 `arm release`。默认启用遥操时，手势占用由共享流的 `ownership_held` 报告，覆盖 `_legacy_pending`。没有共享流时才由 `_gesture_owned` 记录手势占用。
+- 两种接线均直接使用 `common.control.ControlSink` 做时效检查、仲裁、单步限幅和硬限位检查。外部流发生限幅时，`arm_servo` 在写入回调中额外核对原始关节目标。若目的角越界，双臂均不下发，不推进已下发位置，也不刷新运动看门狗。仲裁已记录的序号不能重用。
+- 独立动作每次使用新实例，按真实反馈年龄、100 ms 指令有效期逐帧提交，若公共检查要限幅则拒绝整步并暂停，避免偏离预检路径。外部流启动和恢复从最后保持角限幅，超出单步范围的有效指令计入 `sink.counters.clamped`。仅随新帧前进，轨迹结束时可能尚未到位。跟踪误差超限、反馈失效、机型异常或写入失败会拒绝启动或暂停。`pause` 保留控制权，`resume` 重建订阅，`stop` 渐出交权。交权失败时检查机器人并重试 `stop`，不要切换控制源。
+- 独立动作完成后销毁该次检查实例，允许动作之间空闲。外部流收到过有效指令后，连续 250 ms 无有效帧进入 `holding`，停止发送新目标，下一条合法指令会自动恢复。连续 5 个超时周期进入 `stood_down`，保留控制权和序号历史，仅接受携带升级后新观测的合法指令恢复，避免空闲时突然交权。用 `info.state` 和容器日志查看保持、升级及恢复。结束使用请显式 `stop`。
+
+### G1_23 独立动作的重力前馈
+
+仅手动接管且未连接外部关节流时启用。接管前校验 [固定手配置](motion/body23_fixed_hand.json) 和模型摘要，用新鲜 LowState 固定腿部及腰偏航的姿态。复用 `arm_stream.GravityCompensation` 计算目标角的静态重力矩。接管期间随 SDK 权重渐入，位置增益保持原值。动作受理前检查整段轨迹的前馈，实际下发前逐帧重新验证力矩、反馈、取消状态和时限。使用同一 `rt/arm_sdk` 写入者，交权时保留最后有效力矩并渐出权重。外部流与 G1_29 仍走原位置输出。
+
+这一模型仅适用于匹配的 G1_23 固定假手、无外加负载的稳定站姿。模型或反馈不合格时拒绝接管。末帧后不追加偏置或补发关节目标。若收到 `arm endpoint not confirmed`，核对关节、模型、负载及首末误差，保留错误和暂停状态，先排查原因。
+
+### 参数依据与验证范围
+
+跟踪与时序阈值参考 30 Hz 目标下发频率和 10 Hz 关节话题周期估算，尚未逐关节、逐负载标定。
+
+| 参数 | 依据 |
+|---|---|
+| 单步 0.01 rad | 目标速度 0.3 rad/s 除以 30 Hz，首帧和恢复同样适用 |
+| 速度上限 0.6 rad/s | 取目标速度两倍，为调度抖动留出半周期余量。正时间差小于约 16.7 ms 的满步仍可能被拒绝 |
+| 逐轴重力前馈 | 采用固定手配置，每轴不超过 5 N·m，且不得超过该关节 URDF effort。非有限值或超限会拒绝，禁止截断后继续 |
+| 跟踪误差 0.1 rad | 相当于 10 个最大步长，为正常跟随滞后留出余量，同时限制目标持续领先实测位置。写入前任一关节超差即拒绝。回执的 `peak_tracking_rad` 使用碰撞复核时的反馈，写入前还会重新取样 |
+| 反馈 200 ms、FSM 500 ms | 反馈沿用 LowState 发布检查，约两个 10 Hz 周期。FSM 采用较宽的半秒状态更新窗口 |
+| 独立帧 TTL 100 ms | 从本帧复核开始计时，给读反馈、碰撞复核和调度留出 3 个下发周期，避免沿用过期计算结果。观测年龄从传感器采样时刻另计 |
+| 累计顺延 5 s | 占用 ACP 额外 10 s 预算的一半，余量用于到位与回执 |
+| 终点误差 0.03 rad | 停止推进目标后，将允许偏差收紧到 3 个最大步长。需在同一份新反馈中所有受控关节均达标。该条件不保证手部空间精度 |
+| 终点确认窗 750 ms | 留出 3 个看门狗周期等待机械收敛和末帧后的新反馈。只观察，不补发目标，超时仍未达标则报告失败 |
+| 观测时效、指令 TTL 上限、看门狗均 250 ms | 约 2.5 个关节发布周期，容纳一次更新延迟和传输抖动，同时限制断流等待时间。外部流按指令自身更短的期限执行，`ttl_ms > 250` 的帧直接拒绝 |
+
+2026-12-30，上海 009 号 G1_23 使用固定假手模型和重力前馈完成两次独立回放。下表取自 `86284558` 的驱动回执。两次终点最大误差都出现在 `left_shoulder_roll_joint`，均在末帧后的首个有效样本达标。第二次为 25 cm 左圆右方、同步两圈。回执没有逐轴跟踪峰值或实测负载数据，模型仅适用于无外加负载。
+
+| 动作 ID 后缀 | 下发帧数 | 跟踪峰值 rad | 碰撞复核最长耗时 ms | 最大下发间隔 ms | 最大观测年龄 ms | 终点确认耗时 ms | 终点误差 rad |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `c7824fccce7a` | 1724 | 0.05535 | 22.97 | 44.57 | 87 | 88.4 | 0.01785 |
+| `b0d5e10b612a` | 1409 | 0.03117 | 20.31 | 44.68 | 107 | 120.8 | 0.01987 |
+
+旧版 `34a7798c` 的两次 20 cm 左圆右方、同步两圈均发完计划帧。左肩在 720.2 和 736.4 ms 的最后有效样本仍分别相差 0.05617 和 0.05498 rad，均未通过终点确认。两版动作参数不同，无法据此确定偏差原因。这些记录只说明上述运行中判据的表现，未验证其他负载、G1_29 或外部流断流恢复。
+
+2026-12-29 上海 009 号 G1_23 使用 `release.261229.e11f1b8` 和 #544 真机联调。现场确认机械臂运动，左臂 3 次、右臂 6 次 `move_by` 和右臂 7 点往返 `execute_sequence` 均收到完成回执。Agent 会话发布和接收各 2,878 帧，其中 8 帧限幅。另有 21 次规划未收敛（含整圆）和 6 次参数错误。未测量跟踪精度。该记录仅覆盖上述版本，新版互斥、断流升级及异常交权仍需实机复测。
+
+### 规划与执行分工
+
+Agent Core 理解指令并选择图形或提供自定义路径点。G1 的 [arm_paths.py](motion/arm_paths.py) 在下发前完成双臂样条插值和统一定时。[arm_position.py](motion/arm_position.py) 在现有 Pinocchio 环境中使用模型的关节顺序、正运动学、雅可比和质量矩阵，双手只约束位置。保留实际腰腿观测参与碰撞检查。原遥操依旧使用带姿态目标和历史滤波的求解器，连续画图不跨请求复用滤波状态。[arm_playback.py](arm_playback.py) 只负责动作接口、预检调度、回放与回执。
+
+固定手 [间隙模型](motion/arm_clearance.py) 改编自 [Core 的碰撞几何](https://github.com/4paradigm/phanthymotus/blob/2bab1af72eb6bbf8612c7ad0ee45d3860d203888/actucore/plugins/motion_core/collision.py)，保留 [Apache-2.0 许可](motion/LICENSE)。使用 51 个胶囊和 1076 对检查，排除同一刚体与直接相邻刚体。预检、回放和末帧检查使用同一几何模型。模型升级需复核固定手质心、碰撞对和关节顺序。外部 IK 通过关节流独立接入。
+
+### 离线复测
+
+在具备镜像数值依赖（Pinocchio 4.1.0、NumPy 2.2.6 和 SciPy）的测试环境中，从驱动仓库根目录运行以下命令。仅在测试环境安装额外依赖，驱动镜像无需改动。
+
+```bash
+python -m pip install "pytest>=8" "PyYAML>=6"
+python -m pytest -q tests/test_g1_motion_core.py tests/test_g1_arm_ik.py tests/test_g1_arm_servo.py tests/test_control_sink.py
+
+# 额外回归 LED 和 Pico 反馈时，另起 pytest 进程以隔离模拟 ROS 模块。
+python -m pip install "jsonschema>=4.18" "aiohttp>=3.9"
+python -m pytest -q -rs tests/test_g1_led_cycle.py tests/test_pico_feedback.py tests/test_pico_feedback_dds.py
+```
+
+双臂测试使用真实 URDF 与求解器、模拟 SDK 和反馈，覆盖两种独立接线、画布参数、双臂同时运动、跨圈速度、不可达拒绝、暂停取消、末帧反馈及 MCP 回执。Pico 真实 DDS 测试还需按 [Pico 说明](../../pico/4ultra/README.md) 配置隔离的 ROS 2 环境，缺少 `rclpy` 时会跳过。离线结果无法验证真机跟随、智能体选工具或现场避障。
+
+现场验收需区分空跑与真机，记录版本、机型、现场观察、接管与交权、`action_id` 和最终回执。分别验证 `draw` 和 `follow_path` 的实测跟踪、帧间隔、模型间隙和到位误差。另测手势与遥操互斥、外部流短时和长时中断后恢复、暂停和停止。交权故障用隔离的模拟写入器验证，占用未清除时禁止启动其他控制源。
+
+在驱动仓库根目录运行 `python -m pytest -q tests/test_g1_arm_servo.py`。将 [ActuCore #544](https://github.com/4paradigm/phanthymotus/pull/544) 的仓库根目录加入 `PYTHONPATH` 并安装 NumPy 后，两个集成用例会加载真实 IK 插件。验证版本为 `9f5de5346e3ec022b271b97ed634d439f28f5ecc`。测试替代 ROS 传输与 ACP 回调，按理想跟随回填合成反馈，覆盖左右臂独立位移、另一臂保持和双臂同步。未连接 DDS 或实机。
 
 ## 转腰 `waist`
 
@@ -84,7 +246,7 @@
 | `loco`、`switch_mode`、`switch_mode_expert`、`loco_relative_move`、`controlled_spatial`、`spatial` | 允许读取、停止和不驱动机器人的生命周期动作。两种切换卡的急停入口（`switch_mode` 的 `emergency_stop`、`switch_mode_expert` 的 `fsm_id=0/1`）始终放行 | 等待底盘空闲、相对移动结束、其他动作调用返回 |
 | `loco_servo` | 可查询、暂停或停止，禁止启动与恢复 | 其余检查通过后自动暂停速度流 |
 | `arm`、遥操、示教 | 拒绝执行手势、交还和新的遥操认领 | 先结束遥操或示教。手势完成后仍占用时先用 `arm release` |
-| `servo`、`servo_eef` | 禁止启动与恢复 | 先用 `stop` 交还，暂停仍占用双臂 |
+| `arm_servo`（真机）、`servo`、`servo_eef` | 禁止启动与恢复 | 先用 `stop` 交还，暂停仍占用双臂 |
 
 `switch_mode` 的 `emergency_stop` 与 `switch_mode_expert` 显式传入 `fsm_id` 为 `0`（零力矩）或 `1`（阻尼）的急停入口在转动和保持期间都始终放行；`switch_mode_expert` 未传 `fsm_id` 或传入其他模式仍拒绝。`loco.stop_move`、`loco_relative_move.stop_move` 和 `smart_motion.interrupt_motion` 也会请求腰部回正。
 以后新增的卡只要声明会用到底盘、腰或手臂，腰部占用期间默认拒绝，只放行读取、暂停和停止。

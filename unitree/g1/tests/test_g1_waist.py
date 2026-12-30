@@ -1247,7 +1247,8 @@ class WaistTest(unittest.TestCase):
                 self.assertIs(cls.occupies_arms(NS(_running=True, _channel=NS(weight=0.0))), True)
                 self.assertIs(cls.occupies_arms(NS(_running=False, _channel=NS(weight=0.1))), True)
 
-        self.assertIs(arm_cls.occupies_arms(NS(_stream=None)), False)
+        self.assertIs(arm_cls.occupies_arms(NS(_stream=None, _gesture_owned=False)), False)
+        self.assertIs(arm_cls.occupies_arms(NS(_stream=None, _gesture_owned=True)), True)
         self.assertIs(arm_cls.observes_arm_sdk(NS(_stream=None)), False)
 
         idle_stream = NS(status=lambda: {"ownership_held": False}, observes_arm_sdk=False)

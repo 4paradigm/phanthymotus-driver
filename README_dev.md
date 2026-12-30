@@ -771,8 +771,15 @@ def _joints_tool(self) -> dict:
 
 **3. Joint data format (published on the topic)**
 
+For time-sensitive consumers such as IK, include the observation time in
+`stamp_ms` (Unix milliseconds). G1 subtracts the monotonic age of the
+LowState sample from the host wall clock. This preserves sample age through
+downsampling. Never substitute the time of JSON publication, a raw device
+tick or a monotonic counter. Consumers propagate this value as `obs_stamp_ms`.
+
 ```json
 {
+  "stamp_ms": 1798516101380,
   "joints": [
     {"idx": 0, "name": "FL_hip_joint", "q": 0.123, "dq": 0.45, "tau": 1.2},
     {"idx": 1, "name": "FL_thigh_joint", "q": -0.5, "dq": 0.0, "tau": 0.8}
@@ -1633,9 +1640,8 @@ Design rationale: `phanthymotus/docs/vla-integration.md` § "通用控制接口"
 
 A **URDF is not the descriptor** and cannot substitute for it. It carries no units,
 no control rate, no statement of whether you take absolute or incremental
-positions, and no normalisation range. Reference it from `urdf_ref` as a
-supplement for FK and collision geometry; do not derive the action interface
-from it.
+positions, and no normalisation range. Use the model for FK and collision
+geometry. Take the action interface from the descriptor.
 
 ### Descriptor
 
@@ -1652,18 +1658,44 @@ from it.
         "max_velocity": [...],                  # optional
         "max_delta_per_step": [...],            # optional
     },
-    "frame": "base_link",           # eef_pose / twist only
+    "frame": "base_link",           # eef_pose / twist, or optional IK base
     "end_effector": {"type": "gripper_2f", "range": [0.0, 0.09], "units": "m"},
     "rate": {"max_hz": 100, "expected_hz": 30, "watchdog_ms": 200,
              "max_obs_age_ms": 300},
     "force_torque": [30.0, 30.0, 30.0, 5.0, 5.0, 5.0],   # or null — REQUIRED either way
-    "urdf_ref": "mcp__<id>__model",
+    "urdf_ref": "mcp__<id>__model",  # optional MCP model tool
 }
 ```
 
 `force_torque` must be present **even as `null`**. `parse_descriptor` rejects a
 descriptor that omits it, because omitting it is how a robot ends up assumed to
 have a protection it does not have.
+
+#### Model discovery (`urdf_ref` and `urdf_topic`)
+
+`urdf_ref` names an MCP model tool. The optional `urdf_topic` extension
+names an absolute ROS 2 topic. Consumers that do not need the model can
+ignore both fields. [G1 arm_servo](unitree/g1/arm_servo.py) supplies only
+`urdf_topic`. On driver startup it publishes the configured model's complete
+URDF XML once on `/<namespace>/arm_servo/urdf`, in the `data` field of a
+`std_msgs/msg/String` message.
+Subscribe with reliable, transient-local QoS and depth 1 to receive the
+retained sample while the publisher is alive.
+
+Pass the connected actuator's `info` result field `control_interface` to the
+planner at startup. Read `urdf_topic` from that object, then match URDF joints
+and skeleton feedback by `joint_names` in descriptor order. G1 preserves the
+skeleton order and existing names, filling missing names by motor index 0–28.
+Reserved slots 29–34 may omit `name`.
+
+- [ActuCore IK #544](https://github.com/4paradigm/phanthymotus/blob/9f5de5346e3ec022b271b97ed634d439f28f5ecc/actucore/plugins/ik/plugin.py#L364-L438)
+  reads the topic when no explicit XML or model path is supplied. It uses
+  `frame` (G1 `torso_link`) as the default base and `groups` to select each
+  arm. Startup fails if no model arrives within 3 seconds or solver
+  initialization fails.
+- [ActuCore spatial #558](https://github.com/4paradigm/phanthymotus/blob/2bab1af72eb6bbf8612c7ad0ee45d3860d203888/actucore/plugins/spatial/plugin.py#L1345-L1377)
+  uses the descriptor topic unless configured to override it. If the model
+  fails to load before the ROS startup timeout, it returns `model_not_ready`.
 
 #### `groups` — 混合向量，以及 `advisory`
 

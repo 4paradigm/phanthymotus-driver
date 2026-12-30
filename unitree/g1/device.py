@@ -45,6 +45,7 @@ from audio_msgs.msg import AudioChunk
 
 from unitree_sdk2py.g1.audio.g1_audio_client import AudioClient
 from pointcloud_utils import gravity_align_inplace
+from g1_joints import skeleton
 import sport_mode_state as _SMS
 
 # ── 常量 ──────────────────────────────────────────────────────────────────────
@@ -2190,6 +2191,7 @@ class ArmActionPlugin:
         self._client = arm_client
         self._stream = None
         self._teleop_control = None
+        self._gesture_owned = False
 
     def get_tool(self) -> dict:
         tool = {
@@ -2237,7 +2239,7 @@ class ArmActionPlugin:
 
     def occupies_arms(self) -> bool:
         stream = self._stream
-        return bool(stream.status()["ownership_held"]) if stream is not None else False
+        return bool(stream.status()["ownership_held"]) if stream is not None else self._gesture_owned
 
     def observes_arm_sdk(self) -> bool:
         stream = self._stream
@@ -2277,10 +2279,17 @@ class ArmActionPlugin:
                 with self._stream.legacy():
                     ret = self._client.ExecuteAction(action_id)
             else:
+                previous = self._gesture_owned
+                # An exception leaves ownership uncertain and blocks other writers.
+                # An explicit nonzero SDK reply preserves the prior state.
+                self._gesture_owned = True
                 ret = self._client.ExecuteAction(action_id)
+                self._gesture_owned = (action_id != 99) if ret == 0 else previous
             return {"ret": ret, "action_id": action_id, "gesture": _ARM_ID_MAP.get(action_id, "unknown")}
         elif action == "release":
             ret = self._client.ExecuteAction(99)
+            if ret == 0:
+                self._gesture_owned = False
             return {"ret": ret, "action_id": 99, "gesture": "release arm"}
         return None
 
@@ -2336,9 +2345,10 @@ class _LowStateNode(Node):
                 or not 0 <= time.monotonic_ns()-sample.sampled_ns <= 200_000_000):
             return
         self._last_lowstate_sample = sample
-        self._on_state(sample.message)
+        age_ns = time.monotonic_ns() - sample.sampled_ns
+        self._on_state(sample.message, (time.time_ns() - age_ns) // 1_000_000)
 
-    def _on_state(self, msg) -> None:
+    def _on_state(self, msg, stamp_ms) -> None:
         imu = msg.imu_state
         imu_data = {
             "quaternion":    list(imu.quaternion),
@@ -2367,7 +2377,7 @@ class _LowStateNode(Node):
                     "temp": list(m.temperature),
                 })
             joints_out = String()
-            joints_out.data = json.dumps({"joints": joints, "imu_quat": list(msg.imu_state.quaternion)})
+            joints_out.data = json.dumps(skeleton(joints, msg.imu_state.quaternion, stamp_ms))
             self._joints_pub.publish(joints_out)
 
             posture = self._estimate_posture(msg)
