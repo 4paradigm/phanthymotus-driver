@@ -213,6 +213,7 @@ class CoffeePlugin:
         self._completion_gate = CompletionGate()
         self._last_state_log_err: str | None = None
         self._last_menu_log_err: str | None = None
+        self._last_fulfill_poll_err: str | None = None
 
         self._lock = threading.RLock()
         self._menu_refresh_lock = threading.RLock()
@@ -1243,7 +1244,8 @@ class CoffeePlugin:
             raise ValueError("quote requires params object")
 
         corp_uuid = raw_params.get("corp_uuid") or args.get("corp_uuid")
-        eq_id = parse_equipment_id(raw_params.get("equipment_id") or args.get("equipment_id"))
+        raw_eq_id = parse_equipment_id(raw_params.get("equipment_id") or args.get("equipment_id"))
+        eq_id = self.client.resolve_equipment_id(raw_eq_id)
 
         busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=eq_id)
         with self._lock:
@@ -1301,7 +1303,12 @@ class CoffeePlugin:
         canonical_request: dict[str, Any] = {
             "action": "make_batch",
             "items": canonical_items,
+            # Bind the concrete physical equipment_id (and corp_uuid if set) into canonical_request
+            # so quote_hash cryptographically anchors the exact machine that will brew the order.
+            "equipment_id": int(eq_id),
         }
+        if corp_uuid:
+            canonical_request["corp_uuid"] = str(corp_uuid)
         if raw_params.get("order_timeout_s") is not None:
             canonical_request["order_timeout_s"] = raw_params["order_timeout_s"]
 
@@ -1396,12 +1403,16 @@ class CoffeePlugin:
                     res = self.client.query_otd_status(uid)
                     otd_states[uid] = str(res.get("makeState") or res.get("state") or cur_st).upper()
                     refreshed = True
+                    self._last_fulfill_poll_err = None
                 except Exception as exc:
-                    print(
-                        f"[armcafe] fulfill_status query_otd_status failed for order={order_id} "
-                        f"otd={uid}: {type(exc).__name__}: {exc}",
-                        flush=True,
-                    )
+                    err_sig = f"{order_id}:{uid}:{type(exc).__name__}:{exc}"
+                    if err_sig != self._last_fulfill_poll_err:
+                        self._last_fulfill_poll_err = err_sig
+                        print(
+                            f"[armcafe] fulfill_status query_otd_status failed for order={order_id} "
+                            f"otd={uid}: {type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
             if refreshed and disk_rec is not None:
                 outcomes = self._build_item_outcomes(item_keys, otd_uuids, otd_states)
                 cls_status = self._classify_outcomes_status(outcomes)
@@ -1416,9 +1427,10 @@ class CoffeePlugin:
         else:
             raw_status = str(rec.get("status") or "").lower()
             if not has_cloud_order and mem_rec is None:
-                # If _start_make is currently executing for THIS exact order (e.g. during
-                # is_busy / query_menu before create_order), report 'running' — NEVER 'not_found',
-                # otherwise a Core restart could blind-refund while this call proceeds to brew!
+                # Load-bearing invariant: the `reserved -> not_found` branch below relies on
+                # `in_flight_same_order` being checked first so an active _start_make call
+                # (during is_busy / query_menu before create_order) reports 'running', never
+                # 'not_found' (which would trigger a blind auto-refund on Core restart).
                 if in_flight_same_order:
                     status = "running"
                 elif raw_status == "reserved":

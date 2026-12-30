@@ -97,6 +97,7 @@ class PaymentGrantVerifier:
         self._hmac_key = (hmac_key or '').strip()
         self._ledger_path = self._resolve_ledger_path(ledger_path)
         self._ledger: dict[str, Any] = {'orders': {}, 'jtis': {}}
+        self._ledger_corrupt_reason: str | None = None
         self._load_keys_from_env_if_unset()
         self._load_ledger()
 
@@ -164,17 +165,25 @@ class PaymentGrantVerifier:
             return
         try:
             data = json.loads(self._ledger_path.read_text(encoding='utf-8'))
-            if isinstance(data, dict):
-                self._ledger = {
-                    'orders': dict(data.get('orders') or {}),
-                    'jtis': dict(data.get('jtis') or {}),
-                }
-        except (OSError, ValueError):
-            # Fail-safe: keep empty in-memory ledger rather than crashing startup,
-            # but log loudly so operators notice storage corruption.
-            print(f'[payment_grant] WARNING: unreadable grant ledger at {self._ledger_path}', flush=True)
+            if not isinstance(data, dict) or not isinstance(data.get('orders', {}), dict) or not isinstance(data.get('jtis', {}), dict):
+                raise ValueError('grant ledger root must be a JSON object with orders/jtis dicts')
+            self._ledger = {
+                'orders': dict(data.get('orders') or {}),
+                'jtis': dict(data.get('jtis') or {}),
+            }
+        except (OSError, ValueError) as exc:
+            # Fail-Closed: NEVER reset to an empty ledger or overwrite a corrupt file, otherwise
+            # previously consumed grants could be replayed within their TTL. Refuse paid dispatch
+            # until an operator inspects/repairs the ledger file.
+            self._ledger_corrupt_reason = f'unreadable grant ledger at {self._ledger_path}: {type(exc).__name__}: {exc}'
+            print(f'[payment_grant] CRITICAL: {self._ledger_corrupt_reason} — refusing paid grants (fail-closed)', flush=True)
 
     def _save_ledger_locked(self) -> None:
+        if self._ledger_corrupt_reason is not None:
+            raise PaymentGrantError(
+                f'Anti-replay ledger corrupted ({self._ledger_corrupt_reason}); refusing to overwrite',
+                code='ledger_corrupt',
+            )
         if self._ledger_path is None:
             return
         cutoff = time.time() - self.RETENTION_SECONDS
@@ -198,6 +207,15 @@ class PaymentGrantVerifier:
                 fh.flush()
                 os.fsync(fh.fileno())
             tmp_path.replace(self._ledger_path)
+            # Best-effort directory fsync so the rename itself survives sudden power loss on POSIX.
+            try:
+                dir_fd = os.open(str(self._ledger_path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
@@ -265,6 +283,11 @@ class PaymentGrantVerifier:
         - `is_duplicate=True`: same `(order_id, jti)` retry (idempotent; caller should NOT re-execute hardware).
         - `is_duplicate=False`: fresh grant atomically reserved in ledger.
         """
+        if self._ledger_corrupt_reason is not None:
+            raise PaymentGrantError(
+                f'Anti-replay grant ledger corrupted; paid dispatch halted until repaired ({self._ledger_corrupt_reason})',
+                code='ledger_corrupt',
+            )
         if not isinstance(grant, dict):
             raise PaymentGrantError('Missing or malformed _payment_grant object', code='missing_grant')
         if grant.get('v') != 1:

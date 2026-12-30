@@ -269,6 +269,7 @@ def build_coffee_tools(
         "catalog_action": "catalog",
         "quote_action": "quote",
         "fulfill_status_action": "fulfill_status",
+        "menu_action": "menu",
         "menu_sku_field": "makeConfigId",
         "cancel_item_action": None,
         "currency": "CNY",

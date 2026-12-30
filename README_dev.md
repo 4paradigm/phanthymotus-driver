@@ -2554,6 +2554,7 @@ pricing rules; everything travels across this contract. Reference driver:
   "catalog_action": "catalog",
   "quote_action": "quote",
   "fulfill_status_action": "fulfill_status",
+  "menu_action": "menu",
   "menu_sku_field": "makeConfigId",
   "cancel_item_action": null,
   "currency": "CNY",
@@ -2570,6 +2571,7 @@ pricing rules; everything travels across this contract. Reference driver:
 | `catalog_action` | Internal Core-only action returning `{"ok": true, "currency": "CNY", "machine_ref": "...", "items": [{"sku_id", "name", "available", "ref_price_fen"}]}` for Core pricebook sync (never exposed to the LLM) |
 | `quote_action` | Internal Core-only action validating hardware availability and returning `{"ok": true, "machine_ref": "...", "currency": "CNY", "expires_in_s": 180, "items": [{"item_key", "sku_id", "name", "qty", "spec"}], "canonical_request": {...}}` without creating a physical fulfillment order. Must accept both `items: [{"sku_id", "qty"}]` (generic/external-OMS) and native params |
 | `fulfill_status_action` | Read-only authoritative fulfillment check `{"action": "fulfill_status", "order_id": "..."}` returning `{"ok": true, "order_id": "...", "status": "not_found" \| "running" \| "ambiguous" \| "completed" \| "partial_failed" \| "failed", "item_outcomes": [{"item_key", "vendor_ref", "status": "succeeded" \| "failed" \| "pending"}]}`. Used by Core reconciler and as secondary verification before any automatic refund (`ambiguous` tells Core to escalate to `MANUAL_REVIEW` when hardware dispatch failed mid-flight without returning an order ID) |
+| `menu_action` | Optional read-only listing action name on which Agent Core overlays unified pricebook prices (default `"menu"`), failing closed by stripping vendor prices if overlay fails |
 | `menu_sku_field` | Optional field name on `menu` items identifying the SKU (default `"sku_id"`), so Core overlays unified prices onto `menu` results without device-specific code |
 | `cancellable_after_fulfill_start` | Whether cancellation is supported after hardware execution starts (`false` for consumables) |
 | `supports_partial_fulfill` | Whether per-item `item_outcomes` are reported for exact partial refunds |

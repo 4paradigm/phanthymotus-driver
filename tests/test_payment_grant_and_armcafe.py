@@ -769,3 +769,76 @@ def test_armcafe_defaults_payment_required_true_and_in_flight_fulfill_status_is_
     assert make_res['out']['state'] == 'running'
     plugin.response_sent(make_res['out']['action_id'])
     assert done.wait(timeout=5.0)
+
+
+def test_corrupt_ledger_fails_closed_and_never_overwrites(tmp_path):
+    """Corrupt anti-replay ledger refuses paid dispatch (ledger_corrupt) and preserves the file intact."""
+    ledger = tmp_path / 'corrupt_grants.json'
+    corrupt_content = '{"orders": {"ord_1": BROKEN_TRUNCATED_JSON'
+    ledger.write_text(corrupt_content, encoding='utf-8')
+
+    hmac_key = 'corrupt_test_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=ledger)
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref='armcafe:eq:12',
+        items_priced=[{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}],
+        total_fen=1800, canonical_request={'action': 'make_batch', 'items': [{'item_key': 'item_0', 'makeConfigId': 101, 'count': 1}]},
+    )
+    grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_after_corrupt', jti='jti_after_corrupt',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    with pytest.raises(PaymentGrantError) as exc:
+        verifier.verify_and_reserve(grant, tool_name='coffee_maker', expected_quote_hash=qhash)
+    assert exc.value.code == 'ledger_corrupt'
+    # Original corrupt file MUST NOT be silently overwritten!
+    assert ledger.read_text(encoding='utf-8') == corrupt_content
+
+
+def test_quote_binds_concrete_equipment_id_into_canonical_request(tmp_path):
+    """Quote with explicit equipment_id embeds concrete equipment_id in canonical_request and brews on that machine."""
+    requester, _, created_orders = _make_fake_armcafe_requester()
+    hmac_key = 'armcafe_eq_bind_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12, 'order_poll_interval_s': 0.05}}
+    done = threading.Event()
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=requester),
+        notify=lambda *a: done.set(),
+        payment_required=True,
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+
+    quote = bundle.dispatch('coffee_maker', {
+        'action': 'quote',
+        'target_action': 'make_batch',
+        'params': {'equipment_id': 77, 'items': [{'sku_id': '101', 'qty': 1}]},
+    })
+    assert quote['ok'] is True
+    assert quote['machine_ref'] == 'armcafe:eq:77'
+    assert quote['canonical_request']['equipment_id'] == 77
+
+    priced = [{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+    grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_eq77', jti='jti_eq77',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    res = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': grant,
+        '_priced_items': priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res['state'] == 'running'
+    plugin.response_sent(res['action_id'])
+    assert len(created_orders) == 1
+    assert created_orders[0]['equipmentId'] == 77
+    assert done.wait(timeout=5.0)
