@@ -236,7 +236,7 @@ class ChargingController:
     def _execute(self, action, transport):
         value, pending, label = _COMMANDS[action]
         if self._check(action) == 3:
-            self._resume_phase = None
+            self._resume_phase = self._recover_at = None
             self.phase, self.error, self.submitted_at = "exiting", None, self.clock()
             return
         sent = False
@@ -249,7 +249,7 @@ class ChargingController:
                 self.attempt, self.dock_observed, self.sample = 1, False, (None, [])
                 self._baseline = None
             # An ambiguous new write must never inherit a recoverable read gap.
-            self._resume_phase = None
+            self._resume_phase = self._recover_at = None
             self.phase, self.error, self.submitted_at = "unknown", None, self.clock()
             sent = True
 
@@ -295,6 +295,10 @@ class ChargingController:
                     return "recovering"
                 self._recover_at = self.error = None
                 return "idle"
+        # External docking may have no local write timestamp. A failed recovery
+        # still needs a new confirmed cancel, even when both reports return.
+        if activity == "unknown" and self._recover_at is not None:
+            return "unknown"
         if activity == "unknown" and self._resume_phase is not None:
             # Re-run the original phase checks under the chassis lock. Never resend.
             self.phase, self._resume_phase, self.error = self._resume_phase, None, None
@@ -416,6 +420,8 @@ class ChargingController:
             result["message"] = "进桩指令已受理，尚未确认进桩"
         elif phase == "exiting":
             result["message"] = "机器人正在退桩"
+        elif phase == "unknown" and self._recover_at is not None:
+            result["message"] = "空闲复核中断，保持互锁。请现场核实底盘状态和后方净空后重新确认 cancel"
         elif phase == "unknown" and self._resume_phase is not None:
             result["message"] = "底盘反馈中断，保持互锁，等待新反馈后重新核验"
         elif phase == "cancelled_request":
@@ -497,6 +503,8 @@ class ChargingController:
             raise ValueError("confirm=true required")
         if self.phase == "recovering":
             raise RuntimeError("正在核验底盘空闲，未发送指令")
+        if self._recover_at is not None and action != "cancel":
+            raise RuntimeError("空闲复核中断，请现场检查后重新确认 cancel")
         if not legacy_transport and self.estop.is_set():
             with self._stop_lock:
                 if self.phase not in (*_IDLE, "unknown"):

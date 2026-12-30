@@ -345,6 +345,55 @@ class TestDirectDock:
         assert not self.update(0)["busy"]
         self.request.assert_not_called()
 
+    def begin_external_recovery(self):
+        self.configure_cards(self.defaults, self.bms)
+        assert self.update(1)["phase"] == "docking"
+        self.controller.latch_estop()
+        assert self.update(0)["phase"] == "unknown"
+        assert self.controller.submitted_at is None
+        assert self.run("cancel")["phase"] == "recovering"
+
+    @pytest.mark.parametrize("fault", ["gap", "mode", "navigation", "estop", "pending_stand"])
+    def test_interrupted_external_recovery_requires_new_confirmation_and_both_reports(self, fault):
+        self.begin_external_recovery()
+        if fault == "gap":
+            self.now += 4
+        elif fault == "mode":
+            self.basic["ControlUsageMode"] = 2
+        elif fault == "navigation":
+            self.nav = 1
+        elif fault == "estop":
+            self.controller.latch_estop()
+        else:
+            self.nodes.native._remember({"PatrolDevice": {"Type": 2, "Command": 22, "Items": {"ErrorCode": 0}}})
+        state = self.controller.tick() if fault in ("gap", "pending_stand") else self.update(0)
+        assert state["phase"] == "unknown" and state["busy"]
+        self.basic["ControlUsageMode"], self.nav = 0, 0
+        locked = self.update(0)
+        assert locked["busy"] and locked["phase"] == "unknown" and "cancel" in locked["message"]
+        assert self.bundle.dispatch("motion", {"action": "stand"})["reason"] == "charging"
+        with pytest.raises(RuntimeError):
+            self.run("dock")
+        assert self.run("cancel")["phase"] == "recovering"
+        for cmd in (6, 7):
+            self.now += 1
+            self.nodes.native._remember(self.nodes.native.report(1002, cmd)[1])
+            assert self.controller.tick()["busy"] == (cmd == 6)
+        self.request.assert_not_called()
+        assert self.run("dock")["phase"] == "docking"
+        assert self.request.call_args_list == [DOCK]
+
+    @pytest.mark.parametrize("charge", [1, 2, 3])
+    def test_external_recovery_superseded_by_confirmed_exit(self, charge):
+        self.begin_external_recovery()
+        assert self.update(charge)["phase"] == "unknown"
+        self.request.assert_not_called()
+        result = self.run("cancel")
+        assert result["busy"]
+        assert self.request.call_args_list == ([] if charge == 3 else [EXIT])
+        assert not self.update(0)["busy"]
+        assert self.run("dock")["phase"] == "docking"
+
     def test_ambiguous_dock_recovery_requires_fresh_safe_feedback(self):
         self.configure_cards(self.defaults, self.bms)
         self.request.side_effect = TimeoutError()
