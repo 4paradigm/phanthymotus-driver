@@ -317,6 +317,12 @@ class HibernateCardTests(unittest.TestCase):
             "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
         )
 
+    def test_navigation_cancel_delegates_to_active_patrol(self):
+        patrol = self.nodes.patrol = Mock(active=True, lock=threading.RLock())
+        result = device.M20ProNavigationPlugin(self.nodes).dispatch("cancel", {})
+        patrol.dispatch.assert_called_once_with("cancel", {})
+        self.assertIs(result, patrol.dispatch.return_value)
+
     def test_active_patrol_blocks_hibernate_and_delayed_chassis_motion(self):
         self.nodes.patrol = Mock(active=True, lock=threading.RLock())
         result = self.call("hibernate")

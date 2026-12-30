@@ -676,6 +676,8 @@ def patrol_guard(dispatch):
             return dispatch(self, action, args)
         with patrol.lock:
             if patrol.active:
+                if action == "cancel" and isinstance(self, M20ProNavigationPlugin):
+                    return patrol.dispatch("cancel", {})
                 if action == "hibernate":
                     return {"state": "precondition_failed", "reason": "patrol_active",
                             "sleep_ready": False, "physical_state_confirmed": False,
@@ -1203,7 +1205,7 @@ def build_plugins(config, namespace, ros2):
             battery.prepare_publisher()
             plugins.append(battery)
         if nodes.is_pro:
-            from patrol_task import PatrolTask
+            from deep_robotics.lynx_m20.patrol_task import PatrolTask
             nodes.patrol = PatrolTask(nodes, namespace)
             nodes.patrol.prepare()
             plugins.append(nodes.patrol)

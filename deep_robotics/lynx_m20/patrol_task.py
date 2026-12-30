@@ -10,8 +10,11 @@ from common.vendor_runtime import action_schema, tool
 GAIT = {"agile_flat": 0x3002, "agile_stairs": 0x3003}
 OPTIONS = {"point_type": [1, 0], "gait": list(GAIT), "speed": [0, 1, 2],
            "manner": [0, 1], "obs_mode": [0, 1], "nav_mode": [1, 0]}
+MAX_POINTS = 26
+MAX_TIMEOUT = 600
+IDLE_CODES = (0, 0x2300, 0x2302)
 FIELDS = {k: {"type": "number"} for k in ("x", "y", "yaw")}
-FIELDS["timeout"] = {"type": "number", "exclusiveMinimum": 0, "default": 120}
+FIELDS["timeout"] = {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_TIMEOUT, "default": 120}
 for key, choices in OPTIONS.items():
     FIELDS[key] = {"type": "string" if key == "gait" else "integer",
                    "enum": choices, "default": choices[0]}
@@ -24,7 +27,7 @@ def waypoint(p):
     for k in ("x", "y", "yaw", "timeout"):
         if type(v.get(k)) not in (int, float) or not math.isfinite(v[k]):
             raise ValueError(k)
-    if v["timeout"] <= 0:
+    if not 0 < v["timeout"] <= MAX_TIMEOUT:
         raise ValueError("timeout")
     for k, choices in OPTIONS.items():
         if type(v[k]) is not type(choices[0]) or v[k] not in choices:
@@ -76,7 +79,7 @@ class PatrolTask:
             "same_map": {"type": "string", "enum": ["check_map", "confirmed"],
                          "description": "核对所有点与当前地图一致、路径安全后选择 confirmed，执行即移动"},
             "waypoints_json": {"type": "string", "description": "粘贴航点 JSON 数组，每点必填 x、y、yaw。执行后立即移动。"},
-            "waypoints": {"type": "array", "minItems": 1,
+            "waypoints": {"type": "array", "minItems": 1, "maxItems": MAX_POINTS,
                           "items": {"type": "object", "required": ["x", "y", "yaw"],
                                     "additionalProperties": False, "properties": FIELDS}},
         })
@@ -137,7 +140,7 @@ class PatrolTask:
         return stamp, body["Items"]
 
     def guard(self, *, recording=False):
-        if self.interrupt.is_set():
+        if not recording and self.interrupt.is_set():
             raise ValueError("soft_estop")
         _, items = self.pushed(6)
         basic = items["BasicStatus"]
@@ -159,7 +162,7 @@ class PatrolTask:
 
     def stationary_pose(self, *, recording=False):
         pose, nav = self.guard(recording=recording)
-        if code(nav["Status"]) not in (0, 4) or code(nav["ErrorCode"]) not in (0, 0x2300, 0x2302):
+        if code(nav["Status"]) not in (0, 4) or code(nav["ErrorCode"]) not in IDLE_CODES:
             raise ValueError("navigation_unavailable")
         with self.nodes.lock:
             motion = self.nodes.values["motion_info"]["data"]
@@ -182,7 +185,7 @@ class PatrolTask:
                 raise ValueError("no_marks")
             self.marks.pop()
         else:
-            if len(self.marks) >= 26:
+            if len(self.marks) >= MAX_POINTS:
                 raise ValueError("mark_limit")
             point = self.stationary_pose(recording=True)
             if self.marks and self.nearby(point, self.marks[-1]):
@@ -233,7 +236,7 @@ class PatrolTask:
             self.record(data)
             status, error = code(data["Status"]), code(data["ErrorCode"])
             self.guard()
-        if status not in (0, 4) or error not in (0, 0x2300, 0x2302):
+        if status not in (0, 4) or error not in IDLE_CODES:
             raise ValueError(f"navigation_unavailable: status={status}, code={error}")
         duration, items = self.route[i]
         if self.interrupt.is_set():
@@ -261,14 +264,16 @@ class PatrolTask:
                 cancel_at = time.monotonic()
                 reply = self.request(1004)
                 self.report["cancel_code"] = reply.get("ErrorCode")
-                if code(reply["ErrorCode"]) != 0:
+                if self.report["cancel_code"] is None:
+                    raise ValueError("missing_cancel_error_code")
+                if code(self.report["cancel_code"]) != 0:
                     raise ValueError("cancel_rejected")
                 deadline = time.monotonic() + 3.0
                 while True:
                     stamp, items = self.pushed(7)
                     data = items["NavStatus"]
                     if (stamp > cancel_at and code(data["Status"]) in (0, 4)
-                            and code(data["ErrorCode"]) in (0, 0x2302)):
+                            and code(data["ErrorCode"]) in IDLE_CODES):
                         self.active = False
                         break
                     if time.monotonic() >= deadline:
@@ -327,6 +332,7 @@ class PatrolTask:
                 if action != "run_marked":
                     self.edit_marks(action)
                     return copy.deepcopy(self.report)
+                self.interrupt.clear()
                 route = self.marked_route(args)
                 args = {"waypoints": [dict(x=m["x"], y=m["y"], yaw=m["yaw"],
                                            speed=1, obs_mode=0, nav_mode=1) for m in route]}
@@ -349,11 +355,14 @@ class PatrolTask:
                             raise ValueError(f"invalid waypoints_json: {exc}") from exc
                     if not isinstance(points, list) or not points:
                         raise ValueError(f"{field} requires a non-empty array")
+                    if action != "run_marked" and len(points) > MAX_POINTS:
+                        raise ValueError(f"{field} exceeds {MAX_POINTS} waypoints")
                     try:
                         self.route = [waypoint(p) for p in points]
                     except ValueError as exc:
                         raise ValueError(f"{field}: {exc}") from exc
-                    self.interrupt.clear()
+                    if action != "run_marked":
+                        self.interrupt.clear()
                     self.report = dict(index=0, results=[dict(state="pending") for _ in points])
                     if self.marks:
                         self.report["marks"] = list(self.marks)

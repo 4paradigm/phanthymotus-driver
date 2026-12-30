@@ -362,3 +362,66 @@ def test_marked_route_respects_sleep_interlock(card):
     assert result["reason"] == "sleep_not_cleared"
     assert not card.active
     assert not card.nodes.native.calls
+
+
+def test_completed_push_after_timeout_releases_interlock(card):
+    card.dispatch("start", ARGS)
+    card.nodes.native.feedback = dict(Status=0, ErrorCode=0x2300)
+    card.nodes.native.request.side_effect = None
+    card.nodes.native.request.return_value = dict(PatrolDevice=dict(Type=1004, Command=1, Items=dict(ErrorCode=0)))
+    card.deadline = 0
+    card.tick()
+    assert card.report["reason"] == "timeout"
+    assert not card.active
+
+
+def test_missing_cancel_code_keeps_interlock(card):
+    card.dispatch("start", ARGS)
+    card.nodes.native.request.side_effect = None
+    card.nodes.native.request.return_value = dict(PatrolDevice=dict(Type=1004, Command=1, Items={}))
+    result = card.dispatch("cancel", {})
+    assert result["stop_unconfirmed"] and "missing_cancel_error_code" in result["reason"]
+
+
+def test_mark_after_soft_stop(card):
+    card.interrupt.set()
+    assert card.dispatch("mark_here", {})["marks"][0]["name"] == "A"
+    assert card.interrupt.is_set()
+    card.nodes.native.basic["HES"] = 1
+    with pytest.raises(ValueError, match="hard_estop"):
+        card.dispatch("mark_here", {})
+
+
+@pytest.mark.parametrize("points", [[P] * 27, [dict(P, timeout=601)]])
+@pytest.mark.parametrize("action", ["start", "run_patrol"])
+def test_route_limits(card, points, action):
+    import json
+    args = dict(waypoints=points) if action == "start" else dict(waypoints_json=json.dumps(points))
+    with pytest.raises(ValueError):
+        card.dispatch(action, args)
+    assert not card.nodes.native.calls
+
+
+def test_route_schema_limits(card):
+    route = card.get_tool()["inputSchema"]["properties"]["waypoints"]
+    assert route["maxItems"] == 26
+    assert route["items"]["properties"]["timeout"]["maximum"] == 600
+    assert card.dispatch("start", dict(waypoints=[dict(P, timeout=600)] * 26))["state"] == "running"
+
+
+def test_old_completion_does_not_confirm_cancel(card):
+    card.dispatch("start", ARGS)
+    native = card.nodes.native
+    native.feedback = dict(Status=0, ErrorCode=0x2300)
+    old = native.report(1002, 7)
+    native.report.side_effect = None
+    native.report.return_value = old
+    assert card.dispatch("cancel", {})["stop_unconfirmed"]
+    assert card.active
+
+
+def test_marked_run_after_previous_soft_stop(card):
+    mark_pair(card)
+    card.interrupt.set()
+    result = card.dispatch("run_marked", dict(route_mode="one_way", same_map="confirmed"))
+    assert result["state"] == "running"
