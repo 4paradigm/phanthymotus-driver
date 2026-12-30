@@ -60,7 +60,11 @@ try:
         MAX_WIRE_BYTES,
         STATE_TOPIC,
         binding_from_topic,
+        HOLD_CONFIRM_NS,
         canonical_instance,
+        operator_controls as _operator_controls,
+        positive_finite as _positive_finite,
+        unique_json_pairs as _unique_json_pairs,
         validate_input,
     )
 except ImportError:  # local checkout without /work on sys.path
@@ -76,7 +80,11 @@ except ImportError:  # local checkout without /work on sys.path
         MAX_WIRE_BYTES,
         STATE_TOPIC,
         binding_from_topic,
+        HOLD_CONFIRM_NS,
         canonical_instance,
+        operator_controls as _operator_controls,
+        positive_finite as _positive_finite,
+        unique_json_pairs as _unique_json_pairs,
         validate_input,
     )
 
@@ -99,13 +107,12 @@ MIN_ARM_STIFFNESS = 5.0
 MIN_ARM_DAMPING = 0.1
 
 # Threshold provenance:
-#   - [contract] HOLD_CONFIRM_NS: 1.0 s hold for X+A calibration and Y+B release.
+#   - [contract] HOLD_CONFIRM_NS (common/teleop_contract.py): 1.0 s hold for X+A calibration and Y+B release.
 #   - [estimated] MAX_JOINT_FEEDBACK_AGE_S: 200 ms joint feedback freshness (aligned with G1 PR #330).
 #   - [contract] JOINT_GAP_FAULT_NS: 300 ms gap ceiling aligned with MAX_INPUT_AGE_NS;
 #     retains only the baseline during a brief gap and never extends output validity.
 #   - [estimated] ALIGN_POS_TOL_M / ALIGN_ROT_TOL_RAD: AR visual alignment cue only
 #     (does not relax joint limits or safety holds).
-HOLD_CONFIRM_NS = 1_000_000_000
 MAX_JOINT_FEEDBACK_AGE_S = 0.2
 JOINT_GAP_FAULT_NS = 300_000_000
 ARM_BOUNDS = np.array([T800_JOINT_POSITION_LIMITS[i] for i in DUAL_ARM_INDICES])
@@ -122,30 +129,6 @@ def _host_clock_id() -> str:
     return "local-host-clock"
 
 
-def _unique_json_pairs(pairs):
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate_field")
-        out[key] = value
-    return out
-
-
-def _positive_finite(value, name: str, *, lower: float = 0.0, upper: float = 1e6, inclusive_lower: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"invalid_{name}")
-    num = float(value)
-    if not math.isfinite(num):
-        raise ValueError(f"invalid_{name}")
-    if inclusive_lower:
-        if num < lower or num > upper:
-            raise ValueError(f"invalid_{name}")
-    else:
-        if num <= lower or num > upper:
-            raise ValueError(f"invalid_{name}")
-    return num
-
-
 def _validate_gain_vector(values, name: str, size: int = 10, *, lower: float = MIN_ARM_DAMPING) -> list[float]:
     if not isinstance(values, (list, tuple)) or len(values) != size:
         raise ValueError(f"invalid_{name}")
@@ -153,32 +136,6 @@ def _validate_gain_vector(values, name: str, size: int = 10, *, lower: float = M
     for item in values:
         out.append(_positive_finite(item, name, lower=lower, upper=1000.0, inclusive_lower=True))
     return out
-
-
-def _button_pressed(frame: dict, side: str, button: str) -> bool:
-    controls = frame.get(side, {}).get("controls")
-    if not isinstance(controls, dict):
-        return False
-    buttons = controls.get("buttons")
-    if not isinstance(buttons, dict):
-        return False
-    state = buttons.get(button)
-    if not isinstance(state, dict):
-        return False
-    return state.get("available") is True and state.get("pressed") is True
-
-
-def _operator_controls(frame):
-    left, right = frame["left"]["grip"] >= .5, frame["right"]["grip"] >= .5
-    confirm = _button_pressed(frame, "left", "x") and _button_pressed(frame, "right", "a")
-    reset = _button_pressed(frame, "left", "y") and _button_pressed(frame, "right", "b")
-    released = not (left or right)
-    combo = None
-    if confirm or reset:
-        combo = "confirm" if confirm else "reset"
-        if not released or (confirm and reset):
-            combo = "conflict"
-    return left and right, combo
 
 
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"

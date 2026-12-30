@@ -3,6 +3,7 @@
 The ROS2 callback only retains the latest frame. A dedicated worker owns all
 control transitions and rechecks freshness after potentially slow preparation.
 """
+import copy
 import json
 import hashlib
 import math
@@ -11,7 +12,27 @@ import time
 import xml.etree.ElementTree as ET
 
 from common.control import ControlSink
-from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT
+from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
+
+DEFAULT_SPEED_PRESET = 'low'
+CONFIG_KEYS = ('speed_preset', 'dry_run')
+# Orbbec Gemini 335L software D2C registration introduces ~500 ms capture-to-publish
+# latency before VOP/navi; keep max_obs_age_ms above the measured ~700-800 ms pipeline.
+MAX_OBS_AGE_MS = 1000
+
+
+def _validated_speed_preset(value):
+    if not isinstance(value, str) or value not in SPEED_FRACTIONS:
+        choices = ', '.join(SPEED_FRACTIONS)
+        raise ValueError(f'base_servo.speed_preset must be one of: {choices}')
+    fraction = SPEED_FRACTIONS[value]
+    return value, round(LINEAR_LIMIT * fraction, 6), round(ANGULAR_LIMIT * fraction, 6)
+
+
+def _validated_dry_run(value):
+    if not isinstance(value, bool):
+        raise ValueError('base_servo.dry_run must be a boolean')
+    return value
 
 
 def footprint_from_model(urdf):
@@ -72,17 +93,20 @@ def footprint_from_polygon(points, padding=0.):
                           'factory planner envelope, not measured full-body clearance'}
 
 
-def build_descriptor(footprint=None):
+def build_descriptor(footprint=None, *, linear_limit=LINEAR_LIMIT, angular_limit=ANGULAR_LIMIT, dry_run=False):
     descriptor = {'control_interface': 'motus.control/1', 'mode': 'twist', 'dof': 6,
             'joint_names': ['vx', 'vy', 'vz', 'wx', 'wy', 'wz'],
             'units': {'linear': 'm/s', 'angular': 'rad/s', 'time': 's'},
             'frame': 'base_link',
-            'limits': {'lower': [-LINEAR_LIMIT, -LINEAR_LIMIT, 0., 0., 0., -ANGULAR_LIMIT],
-                       'upper': [LINEAR_LIMIT, LINEAR_LIMIT, 0., 0., 0., ANGULAR_LIMIT],
-                       'max_delta_per_step': [.05, .05, 1e-6, 1e-6, 1e-6, .1]},
+            'limits': {'lower': [-linear_limit, -linear_limit, 0., 0., 0., -angular_limit],
+                       'upper': [linear_limit, linear_limit, 0., 0., 0., angular_limit],
+                       'max_delta_per_step': [.05, .05, 1e-6, 1e-6, 1e-6, .1],
+                       'zero_immediate': True},
             'groups': [{'name': 'base', 'offset': 0, 'count': 6, 'unit': 'm/s', 'resource': 'base'}],
-            'rate': {'expected_hz': 10., 'max_hz': 20., 'watchdog_ms': 300, 'max_obs_age_ms': 500},
+            'rate': {'expected_hz': 10., 'max_hz': 20., 'watchdog_ms': 300, 'max_obs_age_ms': MAX_OBS_AGE_MS},
             'force_torque': None}
+    if dry_run:
+        descriptor['dry_run'] = True
     if footprint:
         descriptor['footprint'] = footprint
     return descriptor
@@ -91,9 +115,13 @@ def build_descriptor(footprint=None):
 class BaseServo:
     PREFIX = 'base_servo'
 
-    def __init__(self, bundle, node):
+    def __init__(self, bundle, node, config=None):
+        cfg = dict(config or {})
         self.bundle, self.node = bundle, node
         self._lock = bundle.tracker.lock
+        self._speed_preset, self._linear_limit, self._angular_limit = _validated_speed_preset(
+            cfg.get('speed_preset', DEFAULT_SPEED_PRESET))
+        self._dry_run = _validated_dry_run(cfg.get('dry_run', False))
         self._subscription = None
         self._subscription_generation = 0
         self._thread = None
@@ -106,36 +134,103 @@ class BaseServo:
         self._error = None
         self._last = None
         self._applied = 0
+        self._dry_run_applied = 0
+        self._last_dry_run = None
         self._epoch = None
         self._session = 0
 
     def tool(self):
-        return {'name': self.PREFIX, 'type': 'actuator', 'multiInstance': False,
-                'description': '≤0.8 m/s、1 rad/s；断流300ms发零速。ActuCore navi速度流经上位机MPC执行，保持BaseArm；与其他底盘动作互斥，显式底盘/导航命令会暂停本流。',
+        preset_desc = '、'.join(
+            f'{name}={LINEAR_LIMIT * frac:g} m/s / {ANGULAR_LIMIT * frac:g} rad/s'
+            for name, frac in SPEED_FRACTIONS.items()
+        )
+        tool = {'name': self.PREFIX, 'type': 'actuator', 'multiInstance': False,
+                'description': (f'≤{LINEAR_LIMIT:g} m/s、{ANGULAR_LIMIT:g} rad/s；断流300ms发零速。'
+                                'ActuCore navi速度流经上位机MPC执行，保持BaseArm；支持速度档位与dry_run空跑，与其他底盘动作互斥。'),
                 'topic_in': [{'format': 'control/velocity', 'desc': '6维机身速度[vx,vy,vz,wx,wy,wz]；m/s、rad/s'}],
                 'inputSchema': {'type': 'object', 'required': ['action'],
-                    'properties': {'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'info']},
+                    'properties': {'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'config', 'info']},
                                    'input_topic': {'type': 'string'}},
                     'x-resource': 'base', 'x-is-dangerous': True,
                     'x-action-params': {'pause': {'params': [], 'description': '暂停速度流并发零速'},
-                                        'resume': {'params': [], 'description': '恢复接收新的速度指令'}},
+                                        'resume': {'params': [], 'description': '恢复接收新的速度指令'},
+                                        'config': {'params': list(CONFIG_KEYS),
+                                                   'description': '更新速度档位与空跑模式；切换前先停车'}},
                     'x-hooks': {'on_interrupt_motion': {'action': 'pause'},
-                                'on_interrupt_all': {'action': 'pause'}}}}
+                                'on_interrupt_all': {'action': 'pause'}}},
+                'configSchema': {'type': 'object', 'properties': {
+                    'speed_preset': {'type': 'string', 'default': self._speed_preset,
+                                     'enum': list(SPEED_FRACTIONS),
+                                     'description': f'底盘速度档位：{preset_desc}；切档先停车，随后重启 navi 读取新上限。'},
+                    'dry_run': {'type': 'boolean', 'default': self._dry_run,
+                                'description': '空跑：照常校验、限幅与计数，但不向底盘下发 /cmd_vel 或接管运动。'}}}}
+        action_settings = copy.deepcopy(tool['configSchema']['properties'])
+        for field in action_settings.values():
+            field.pop('default', None)
+        tool['inputSchema']['properties'].update(action_settings)
+        return tool
 
     def _new_sink(self):
         return ControlSink(self._descriptor(), self._apply, on_watchdog=self._hold, on_abort=self._hold)
 
     def _descriptor(self):
-        return build_descriptor(self.bundle.peripherals.footprint())
+        return build_descriptor(
+            self.bundle.peripherals.footprint(),
+            linear_limit=self._linear_limit,
+            angular_limit=self._angular_limit,
+            dry_run=self._dry_run,
+        )
+
+    def _apply_config_locked(self, args):
+        """Validate and apply config under self._lock; returns aid needing zero outside lock."""
+        if not isinstance(args, dict):
+            return None
+        new_preset = self._speed_preset
+        new_linear = self._linear_limit
+        new_angular = self._angular_limit
+        new_dry_run = self._dry_run
+        changed = False
+        if 'speed_preset' in args and args['speed_preset'] is not None:
+            new_preset, new_linear, new_angular = _validated_speed_preset(args['speed_preset'])
+            changed = changed or new_preset != self._speed_preset
+        if 'dry_run' in args and args['dry_run'] is not None:
+            new_dry_run = _validated_dry_run(args['dry_run'])
+            changed = changed or new_dry_run != self._dry_run
+        stop_aid = None
+        if changed:
+            if self._lease is not None:
+                aid = self._lease[0]
+                if self.bundle.tracker.current('base', aid):
+                    stop_aid = aid
+                self._lease = None
+            self._speed_preset, self._linear_limit, self._angular_limit = new_preset, new_linear, new_angular
+            self._dry_run = new_dry_run
+            if self._sink is not None:
+                self._sink.reconfigure(self._descriptor())
+        return stop_aid
+
+    def _finish_stopped_lease(self, aid):
+        if aid is None:
+            return
+        self.bundle.twist('/cmd_vel')
+        with self._lock:
+            if self.bundle.tracker.current('base', aid):
+                self.bundle.tracker.finish('base', aid, self.PREFIX, 'cancelled', {'reason': 'servo_hold'})
 
     def info(self):
         with self._lock:
             startup = self.bundle.spatial.startup_status()
             state = ('idle' if self._subscription is None else 'paused' if self._paused
-                     else 'loading' if startup['state'] == 'loading' else 'running')
+                     else 'loading' if (not self._dry_run and startup['state'] == 'loading') else 'running')
             return {'state': state,
-                    'input': self._topic, 'control_interface': self._descriptor(),
-                    'applied': self._applied, 'last': self._last, 'error': self._error,
+                    'input': self._topic,
+                    'speed_preset': self._speed_preset,
+                    'dry_run': self._dry_run,
+                    'control_interface': self._descriptor(),
+                    'applied': self._applied,
+                    'dry_run_applied': self._dry_run_applied,
+                    'last_dry_run': list(self._last_dry_run) if self._last_dry_run is not None else None,
+                    'last': self._last, 'error': self._error,
                     'startup': startup, 'control_ownership': self.bundle.control_ownership()}
 
     def _lifecycle_reply(self):
@@ -155,10 +250,27 @@ class BaseServo:
         try:
             if action == 'info':
                 return self.info()
+            if action == 'config':
+                with self._lock:
+                    stop_aid = self._apply_config_locked(args)
+                self._finish_stopped_lease(stop_aid)
+                return self.info()
             if action == 'start':
                 topic = args.get('input_topic') or (args.get('input_topics') or [''])[0]
                 if not isinstance(topic, str) or not topic.strip():
                     raise ValueError('Connect a control/velocity source: input_topic is required')
+                stop_aid = None
+                with self._lock:
+                    if self._closed.is_set():
+                        raise RuntimeError('driver is shutting down')
+                    if self._subscription is not None:
+                        if topic != self._topic:
+                            raise RuntimeError('stop before changing input_topic')
+                        stop_aid = self._apply_config_locked(args)
+                    else:
+                        stop_aid = self._apply_config_locked(args)
+                if stop_aid is not None:
+                    self._finish_stopped_lease(stop_aid)
                 with self._lock:
                     if self._closed.is_set():
                         raise RuntimeError('driver is shutting down')
@@ -166,12 +278,19 @@ class BaseServo:
                         if topic != self._topic:
                             raise RuntimeError('stop before changing input_topic')
                         return self._start_reply()
+                    dry_run = self._dry_run
                     joining_start = self.bundle.spatial.chassis_start_in_progress()
-                    if self.bundle._transition is not None and not joining_start:
+                    boot_pending = self.bundle.spatial.boot_remote_pending()
+                    if not dry_run and self.bundle._transition is not None and not (joining_start or boot_pending):
                         raise RuntimeError('base is busy; stop the current action first')
-                    defer_control = ('base' in self.bundle.tracker._active
-                                     or (self.bundle.spatial.unresolved() and not joining_start))
-                    self.bundle.state.require_motion_enabled()
+                    defer_control = (False if dry_run else
+                                     ('base' in self.bundle.tracker._active
+                                      or self.bundle.spatial.mapping_active()
+                                      or boot_pending
+                                      or (self.bundle.spatial.unresolved() and not joining_start
+                                          and not self.bundle.spatial.preparation_recoverable())))
+                    if not dry_run:
+                        self.bundle.state.require_motion_enabled()
                     self._sink = self._new_sink()
                     from std_msgs.msg import String
                     self._subscription_generation += 1
@@ -183,6 +302,8 @@ class BaseServo:
                     if self._thread is None:
                         self._thread = threading.Thread(target=self._run, daemon=True, name='base-servo')
                         self._thread.start()
+                if dry_run:
+                    return self._start_reply()
                 if defer_control:
                     return {**self._start_reply(), 'message': 'Input connected and paused; resume after the current base operation finishes.'}
                 preparation = self.bundle.spatial.start_chassis()
@@ -212,7 +333,9 @@ class BaseServo:
                     joining_start = self.bundle.spatial.chassis_start_in_progress()
                     if ((self.bundle._transition is not None and not joining_start)
                             or 'base' in self.bundle.tracker._active
-                            or (self.bundle.spatial.unresolved() and not joining_start)):
+                            or self.bundle.spatial.mapping_active()
+                            or (self.bundle.spatial.unresolved() and not joining_start
+                                and not self.bundle.spatial.preparation_recoverable())):
                         raise RuntimeError('base is busy; stop the current action first')
                     self._sink = self._new_sink()
                     self._lease = None
@@ -253,7 +376,9 @@ class BaseServo:
                     self.preempt()
                     continue
                 startup = self.bundle.spatial.startup_status()
-                if self._lease is None and startup['state'] != 'running':
+                dry_run = self._dry_run
+                if (not dry_run and self._lease is None and startup['state'] != 'running'
+                        and not self.bundle.spatial.preserve_upper_route()):
                     if startup['state'] == 'error':
                         self._error = startup.get('error')
                         self._paused = True
@@ -261,7 +386,14 @@ class BaseServo:
                 command, self._latest = self._latest, None
                 sink = self._sink
                 session = self._session
+                need_prewarm = self.bundle.chassis.need_idle_prewarm_locked(
+                    dry_run=dry_run, has_command=command is not None,
+                    has_lease=self._lease is not None, startup=startup,
+                )
             try:
+                if need_prewarm:
+                    self.bundle.prewarm_upper_route(request_epoch=self._epoch)
+                    continue
                 if command is not None:
                     # submit may need ROS1 enable/mode services, so no callback
                     # or driver lock is held across this operation.
@@ -300,11 +432,21 @@ class BaseServo:
         command = self._command
         now = time.time()*1000
         if (now-command['stamp_ms'] > min(command['ttl_ms'], 300)
-                or now-command.get('obs_stamp_ms', command['stamp_ms']) > 500):
+                or now-command.get('obs_stamp_ms', command['stamp_ms']) > MAX_OBS_AGE_MS):
             return False
         return True
 
     def _apply(self, values, _gripper=None):
+        if self._dry_run:
+            with self._lock:
+                if not self._fresh():
+                    self._hold()
+                    return
+                scale = min(1., self._linear_limit / max(math.hypot(values[0], values[1]), 1e-12))
+                self._last_dry_run = [values[0] * scale, values[1] * scale, values[5]]
+                self._dry_run_applied += 1
+                self._applied += 1
+            return
         # Zero/lease acquisition uses the same guarded path as base_drive.
         if self._lease is None:
             lease = self.bundle.start_motion('base', self.PREFIX, (3,),
@@ -322,7 +464,7 @@ class BaseServo:
             self.bundle.require_base_control(self.PREFIX)
             if self.bundle.ros1.connection != (True, generation):
                 raise ConnectionError('connection changed during base servo')
-            scale = min(1., LINEAR_LIMIT / max(math.hypot(values[0], values[1]), 1e-12))
+            scale = min(1., self._linear_limit / max(math.hypot(values[0], values[1]), 1e-12))
             self.bundle.twist('/cmd_vel', x=values[0]*scale, y=values[1]*scale, yaw=values[5])
             self._applied += 1
 

@@ -995,19 +995,27 @@ def test_tts_chunks_fill_whole_frames_and_the_last_bit_still_plays():
     stdin = RecordingStdin()
     spk, ros, _ = speaker_with(stdin)
     spk.dispatch("start", {"input_topic": "/perception/tts"})
-    spk._writer_stop.set()  # hold the writer to count the queue first
-    spk._writer.join(timeout=2)
-    callback = ros.subscriptions["/perception/tts"]
-    for i in range(10):  # 1 s of TTS
-        callback(AUDIO_FORMAT, array.array("h", [1000 + i] * 1600).tobytes())
-    assert spk._queue.qsize() == 31 and len(spk._partial) == 16000 * 2 - 31 * FRAME_SAMPLES * 2
-    spk.dispatch("stop", {})
+    try:
+        # Use the shutdown sentinel to stop the consumer while keeping the subscription active.
+        spk._queue.put_nowait(None)
+        spk._writer.join(timeout=2)
+        assert not spk._writer.is_alive(), "Playback writer must exit before checking the queue"
+        callback = ros.subscriptions["/perception/tts"]
+        for i in range(10):  # 1 s of TTS
+            callback(AUDIO_FORMAT, array.array("h", [1000 + i] * 1600).tobytes())
+        assert spk._queue.qsize() == 31
+        assert len(spk._partial) == 16000 * 2 - 31 * FRAME_SAMPLES * 2
+    finally:
+        spk.dispatch("stop", {})
+
     # The writer flushes the tail when the queue runs dry.
     stdin = RecordingStdin()
     spk, ros, _ = speaker_with(stdin)
     spk.dispatch("start", {"input_topic": "/perception/tts"})
-    ros.subscriptions["/perception/tts"](AUDIO_FORMAT, array.array("h", [777] * 1600).tobytes())
-    assert wait_for(lambda: sum(1 for w in stdin.writes if any(w)) == 4)
-    lengths = [len(w) for w in stdin.writes if any(w)]
-    assert lengths == [2048, 2048, 2048, 256]  # 3 whole stereo frames, then the 4 ms tail
-    spk.dispatch("stop", {})
+    try:
+        ros.subscriptions["/perception/tts"](AUDIO_FORMAT, array.array("h", [777] * 1600).tobytes())
+        assert wait_for(lambda: sum(1 for w in stdin.writes if any(w)) == 4)
+        lengths = [len(w) for w in stdin.writes if any(w)]
+        assert lengths == [2048, 2048, 2048, 256]  # 3 whole stereo frames, then the 4 ms tail
+    finally:
+        spk.dispatch("stop", {})
