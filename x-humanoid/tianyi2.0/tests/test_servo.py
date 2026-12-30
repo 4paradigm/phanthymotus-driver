@@ -147,9 +147,13 @@ def _stub_ros():
         def __init__(self):
             self.cmds = []
 
+    class MotorStatusMsg:
+        def __init__(self):
+            self.status = []
+
     body.msg.SetMotorPosition = SetMotorPosition
     body.msg.CmdSetMotorPosition = CmdSetMotorPosition
-    body.msg.MotorStatusMsg = type("MotorStatusMsg", (), {})
+    body.msg.MotorStatusMsg = MotorStatusMsg
     sys.modules.update({"bodyctrl_msgs": body, "bodyctrl_msgs.msg": body.msg})
     return Node
 

@@ -121,6 +121,17 @@ plugins:
     enabled: true
   hand:
     enabled: true
+  eef_grasp:
+    # 独立末端抓取卡（Inspire 6-DoF 灵巧手），配合 ActuCore armnavi + ik + arm_servo：
+    # - 在 info() 中声明 motus.eef_profile/1（左右手镜像 TCP 偏移 + 包络半径）；
+    # - 负责抵近后的 prepare_grasp / grasp / hold / release，原 hand 卡保持纯手势/控指；
+    # - LLM 闭环：抵近后 plan_grasp（只读）→ prepare_grasp（提交所选手型/力度）→
+    #   armnavi.align_and_insert（IK）→ grasp → 确认 confirmed_held 后 retreat → check_grasp；
+    #   详见 GRASP_LOOP.md；
+    # - 注意：与 hand 卡共享 x-resource: ["hand_l", "hand_r"]，同画布请二选一避免资源冲突。
+    enabled: true
+    stage_delay_s: 0.25
+    feedback_wait_s: 0.35
   servo:
     # 执行模型（VLA 等）的连续控制入口：26 维 = 14 臂(rad) + 12 指(0 张开..1 握紧)。
     #
@@ -139,6 +150,16 @@ plugins:
     # 指令断流时是否张开双手。默认否：松手会把正在搬的东西摔到下面的东西上，
     # 而"继续攥着"和"松开"哪个更糟取决于机器人在干什么。见 servo.py 的 _hold。
     release_hands_on_watchdog: false
+  arm_servo:
+    # 双臂 14-DoF 连续位置伺服（motus.control/1 joint_position），专供 ActuCore ik + armnavi：
+    # - 仅占用 arm_l / arm_r，不锁 hand_l / hand_r，与 Inspire 灵巧手抓取无资源冲突；
+    # - 使用 URDF 规范关节名、torso_link 参考系并自动发布 latched URDF 话题（urdf_topic）；
+    # - 阈值（expected_hz=30, arm_speed=0.5, watchdog=200ms, max_obs_age=300ms）沿用 servo.py 估算值，
+    #   真机实测验证前默认 dry_run: true（fail-closed），实机核验后再通过画布 config 切 false。
+    enabled: true
+    expected_hz: 30
+    arm_speed: 0.5
+    dry_run: true
   tts:
     enabled: true
   voice_play:

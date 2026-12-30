@@ -295,6 +295,11 @@ class TianyiServoPlugin:
     def stop(self):
         self._stop()
 
+    def reserves_arms_and_hands(self) -> bool:
+        """True while actively streaming commands to both arms and both hands."""
+        with self._lock:
+            return self._running and not self._paused
+
     # ── actions ──────────────────────────────────────────────────────────────
 
     def _start(self, args: dict):

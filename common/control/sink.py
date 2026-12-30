@@ -98,6 +98,14 @@ class Verdict(str, Enum):
 # Verdicts that mean the command never reached `apply`.
 _NOT_APPLIED = (Verdict.DROPPED, Verdict.REJECTED, Verdict.ABORTED)
 
+# Opt-in socket-bridge burst-velocity window constants (estimated from ~15–20 ms
+# domain-bridge arrival jitter at 30 Hz, bounded so sustained overspeed is caught
+# within ~2 nominal periods while keeping the ring buffer tiny):
+_BURST_WINDOW_TICKS = 1.9       # sustained wall-clock check horizon in nominal periods
+_HISTORY_SPAN_TICKS = 4.0       # retain ~4 nominal periods of applied history
+_HISTORY_MIN_MS = 200           # minimum history retention floor (ms)
+_HISTORY_MAX_ENTRIES = 16       # hard cap on retained history entries
+
 
 @dataclass
 class Outcome:
@@ -198,6 +206,7 @@ class ControlSink:
         require_observation: bool = False,
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
+        burst_velocity_window: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
@@ -234,11 +243,16 @@ class ControlSink:
         self._require_observation = require_observation
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
+        self._burst_velocity_window = bool(burst_velocity_window)
 
         # Last command actually applied — the baseline for step clamping and
-        # for the velocity check.
+        # for the velocity check. `_apply_history` keeps recent `(now_ms, values)`
+        # samples so velocity checking can absorb single-frame transport jitter
+        # bursts against `expected_hz` without allowing sustained overspeed.
         self._last_values: tuple[float, ...] | None = None
         self._last_apply_ms: int | None = None
+        self._last_msg_stamp_ms: int | None = None
+        self._apply_history: list[tuple[int, tuple[float, ...]]] = []
         self._command_expires_ms: float | None = None
         # Highest-priority source seen recently, and the last seq per source.
         self._holder: str | None = None
@@ -290,7 +304,7 @@ class ControlSink:
                 f"step clamped on {len(clamped)} joint(s): {', '.join(clamped)}"
             )
 
-        outcome = self._check_hard_limits(values, now)
+        outcome = self._check_hard_limits(values, now, message.get("stamp_ms"))
         if outcome is not None:
             return self._count(outcome)
 
@@ -299,6 +313,24 @@ class ControlSink:
 
         self._last_values = values
         self._last_apply_ms = now
+        raw_stamp = message.get("stamp_ms")
+        self._last_msg_stamp_ms = (
+            int(raw_stamp)
+            if isinstance(raw_stamp, (int, float)) and not isinstance(raw_stamp, bool)
+            else None
+        )
+        self._apply_history.append((now, values))
+        expected_hz = self.descriptor.expected_hz
+        keep_ms = (
+            max(_HISTORY_MIN_MS, int(_HISTORY_SPAN_TICKS * 1000.0 / expected_hz))
+            if expected_hz > 0
+            else _HISTORY_MIN_MS
+        )
+        cutoff = now - keep_ms
+        while len(self._apply_history) > _HISTORY_MAX_ENTRIES or (
+            len(self._apply_history) > 2 and self._apply_history[0][0] < cutoff
+        ):
+            self._apply_history.pop(0)
         self._command_expires_ms = expires_at_ms if hold_on_expiry else None
         self._active = True
         self._holding = False
@@ -407,6 +439,7 @@ class ControlSink:
         if not all(_finite_number(value) for value in actual_values):
             raise ValueError("baseline values must be finite numbers")
         self._last_values = tuple(float(value) for value in actual_values)
+        self._apply_history.clear()
 
     def reconfigure(self, descriptor) -> None:
         """Update limits/rate without clearing admission or execution state.
@@ -434,6 +467,8 @@ class ControlSink:
         """
         self._last_values = None
         self._last_apply_ms = None
+        self._last_msg_stamp_ms = None
+        self._apply_history.clear()
         self._command_expires_ms = None
         self._holder = None
         self._holder_priority = 0
@@ -458,6 +493,11 @@ class ControlSink:
     @property
     def holding(self) -> bool:
         return self._holding
+
+    @property
+    def has_baseline(self) -> bool:
+        """Whether a slew/velocity baseline has been established via apply or rebase."""
+        return self._last_values is not None
 
     def stats(self) -> dict:
         return {
@@ -683,7 +723,9 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+    def _check_hard_limits(
+        self, values: tuple[float, ...], now: int, msg_stamp_ms: int | float | None = None
+    ) -> Outcome | None:
         """5. Physical limits. Reject the whole command; never clamp to the bound.
 
         The opposite of step clamping, and deliberately so. Clamping to a joint
@@ -715,30 +757,105 @@ class ControlSink:
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None
-        dt = (now - self._last_apply_ms) / 1000.0
-        if dt <= 0:
+        wall_dt = (now - self._last_apply_ms) / 1000.0
+        if wall_dt <= 0:
             return None
-        for i, (value, previous) in enumerate(zip(values, self._last_values)):
-            if i in self._advisory_indices or i in self._quat_component_indices:
-                continue             # 不执行的维；四元数的角速度在下面单独算
-            speed = abs(value - previous) / dt
-            if speed > max_velocity[i]:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[i]} would move at {speed:.3f} "
-                    f"(limit {max_velocity[i]})",
+        expected_hz = self.descriptor.expected_hz
+        nom_dt = (1.0 / expected_hz) if (self._burst_velocity_window and expected_hz and expected_hz > 0) else 0.0
+        path_checks: list[tuple[list[tuple[float, ...]], float]] = []
+        if nom_dt > 0.0 and wall_dt < nom_dt:
+            # Opt-in socket-bridge jitter handling: when a frame arrives earlier than
+            # `1 / expected_hz` in wall time, derive the per-step interval from the
+            # sender's own `stamp_ms` gap (capped at `nom_dt`). A sender that truly
+            # blasts faster than nominal rate has small `stamp_dt` and is rejected on
+            # the very first frame; a sender that forges `stamp_ms` is caught by the
+            # sustained wall-clock history check over ~2 nominal ticks (`1.9 * nom_dt`).
+            step_dt = wall_dt
+            if (
+                isinstance(msg_stamp_ms, (int, float))
+                and not isinstance(msg_stamp_ms, bool)
+                and self._last_msg_stamp_ms is not None
+            ):
+                stamp_dt = (float(msg_stamp_ms) - float(self._last_msg_stamp_ms)) / 1000.0
+                if stamp_dt > wall_dt:
+                    step_dt = min(stamp_dt, nom_dt)
+            checks: list[tuple[tuple[float, ...], float]] = [(self._last_values, step_dt)]
+            if step_dt > wall_dt:
+                window_s = _BURST_WINDOW_TICKS * nom_dt
+                anchor = None
+                anchor_ts: int | None = None
+                for ts_h, vals_h in reversed(self._apply_history):
+                    span_s = (now - ts_h) / 1000.0
+                    if span_s >= window_s:
+                        anchor = (vals_h, span_s)
+                        anchor_ts = ts_h
+                        break
+                if anchor is None and self._apply_history:
+                    ts_0, vals_0 = self._apply_history[0]
+                    if ts_0 < self._last_apply_ms:
+                        anchor = (vals_0, max((now - ts_0) / 1000.0, nom_dt))
+                        anchor_ts = ts_0
+                if anchor is not None:
+                    checks.append(anchor)
+                    if anchor_ts is not None:
+                        # A net-displacement anchor alone misses an oscillating stream:
+                        # +d, -d, +d ... has zero net motion but high path speed. Bound
+                        # the total variation along every applied sample in the same
+                        # wall-clock horizon, including the candidate frame.
+                        path = [anchor[0]]
+                        path.extend(vals_h for ts_h, vals_h in self._apply_history if ts_h > anchor_ts)
+                        path.append(values)
+                        path_checks.append((path, anchor[1]))
+        else:
+            checks = [(self._last_values, wall_dt)]
+
+        for ref_values, dt in checks:
+            for i, (value, previous) in enumerate(zip(values, ref_values)):
+                if i in self._advisory_indices or i in self._quat_component_indices:
+                    continue             # 不执行的维；四元数的角速度在下面单独算
+                speed = abs(value - previous) / dt
+                if speed > max_velocity[i]:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[i]} would move at {speed:.3f} "
+                        f"(limit {max_velocity[i]})",
+                    )
+            # Angular speed per orientation, in rad/s, against the limit declared
+            # at the `qx` slot — the same convention as the step clamp above.
+            for offset in self._eef_quat_offsets:
+                span = slice(offset, offset + 4)
+                speed = rotation.angle_between(ref_values[span], values[span]) / dt
+                if speed > max_velocity[offset]:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[offset]} would rotate at "
+                        f"{speed:.3f} rad/s (limit {max_velocity[offset]})",
+                    )
+        for path, span_s in path_checks:
+            for i in range(len(values)):
+                if i in self._advisory_indices or i in self._quat_component_indices:
+                    continue
+                path_len = sum(abs(b[i] - a[i]) for a, b in zip(path, path[1:]))
+                path_speed = path_len / span_s
+                if path_speed > max_velocity[i]:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[i]} sustained path would move at "
+                        f"{path_speed:.3f} (limit {max_velocity[i]})",
+                    )
+            for offset in self._eef_quat_offsets:
+                span = slice(offset, offset + 4)
+                path_len = sum(
+                    rotation.angle_between(a[span], b[span])
+                    for a, b in zip(path, path[1:])
                 )
-        # Angular speed per orientation, in rad/s, against the limit declared
-        # at the `qx` slot — the same convention as the step clamp above.
-        for offset in self._eef_quat_offsets:
-            span = slice(offset, offset + 4)
-            speed = rotation.angle_between(self._last_values[span], values[span]) / dt
-            if speed > max_velocity[offset]:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[offset]} would rotate at "
-                    f"{speed:.3f} rad/s (limit {max_velocity[offset]})",
-                )
+                path_speed = path_len / span_s
+                if path_speed > max_velocity[offset]:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[offset]} sustained path would rotate at "
+                        f"{path_speed:.3f} rad/s (limit {max_velocity[offset]})",
+                    )
         return None
 
     # ── helpers ──────────────────────────────────────────────────────────────

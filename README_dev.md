@@ -646,15 +646,20 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `sensor/mapping` | 2D Occupancy map | `hint === 'sensor/mapping'` |
 | `sensor/imu` | Activity log | `motus.imu/1` JSON in a ROS String, for six-axis consumers |
 | `state/odom` | Text / KV panel | `motus.odom/1` — see "Robot Odometry" |
+| `state/eef` | Text / KV panel | `motus.eef_state/1` — live end-effector pose feedback from `ik` |
+| `state/grasp` | Text / KV panel | `motus.grasp/1` — grasp acknowledgement / alignment feedback from hand/gripper drivers |
 | `control/velocity` | Control bar panel | `motus.control/1` chassis `twist` — see "Continuous Control" |
 | `control/head_velocity` | Control bar panel | `motus.control/1` head `twist` (`wy`/`wz`; separates head from chassis ports) |
 | `control/joint` | Control bar panel | `motus.control/1` joint modes |
+| `control/eef` | Text / KV panel | `motus.control/1` `eef_pose` (e.g. `armnavi -> ik` or VLA EEF mode) |
+| `control/grasp` | Text / KV panel | `motus.grasp/1` grasp commands (e.g. `armnavi -> eef_grasp`) |
 | (no hint) | Activity stream | Fallback when no format specified |
 
-The last four carry a declared schema rather than free-form JSON, and the port
-format is what a *consumer* matches on when wiring a canvas — the renderer is
-incidental. `control/*` is an **input** port on a driver command card;
-`state/odom` is an output.
+The `state/*` and `control/*` entries above carry a declared schema rather than
+free-form JSON, and the port format is what a *consumer* matches on when wiring
+a canvas — the renderer is incidental (entries without a dedicated renderer fall
+back to the JSON/KV viewer). `control/*` is an **input** port on a driver command card;
+`state/*` is an output.
 
 ### Depth Rendering — `image/depth-zlib`
 
@@ -1706,6 +1711,13 @@ have a protection it does not have.
 的全部区别：后者把一个机器人到不了的躯干姿态挂进链里，每一拍的手臂解都差同样
 一点，没有一处报错，看起来像标定问题。
 
+#### Optional IK & End-Effector Extensions (`urdf_topic`, `groups[].tip_link`, `motus.grasp/1`)
+
+- **`urdf_topic`** (optional string in the `motus.control/1` descriptor): ROS 2 topic carrying the robot's URDF XML on `std_msgs/String` with `RELIABLE` + `TRANSIENT_LOCAL` QoS (`common.control.LatchedUrdfPublisher`). Allows generic processors such as ActuCore `ik` to fetch kinematics over DDS with zero per-robot file paths.
+- **`groups[].tip_link`** (optional string on arm groups): exact URDF link name for that arm's flange/palm (e.g. `left_palm_link`, `right_palm_link`) paired with the descriptor's `frame` (e.g. `torso_link`), so `ik` resolves the exact active kinematic chain.
+- **`motus.grasp/1`** (`control/grasp` input, `state/grasp` output): optional lightweight JSON wire protocol between visual manipulation cards (e.g. `armnavi`) and hand/gripper drivers (e.g. `eef_grasp`). Commands carry `{"schema": "motus.grasp/1", "req_id", "op": "prepare_grasp"|"grasp"|"hold"|"release", "side", "grasp_type", "force_level", "object_width_m", "handoff", "stamp_ms"}`; state replies echo `req_id` with `status: "done"|"error"`, `held`, `grasp_status`, and optional `align_and_insert` parameters. Consumers subscribe `state/grasp` with `BEST_EFFORT` QoS (compatible with both `RELIABLE` and `BEST_EFFORT` socket-bridged publishers) and retry idempotently with the same `req_id` until acknowledged. Hand drivers also declare `motus.eef_profile/1` in `info()["eef_profile"]` so Agent Core forwards TCP geometry and envelope radius to `armnavi` / `ik` on canvas start.
+- **LLM-selected hand strategy** (`eef_grasp`): after IK approach completes, `plan_grasp` is a read-only action returning `motus.grasp_plan/1` candidates (`power` / `pinch` / `wide` / `support`, with structure guidance, preshape/grasp angles and insertion parameters). `prepare_grasp` commits the chosen `grasp_type` + `force_level` + approach `handoff` into a `plan_id` and physically preshapes the hand; `grasp` reuses that committed plan (a conflicting choice returns `grasp_plan_mismatch`), and reports `held` / `confirmed_held` / `outcome`. `check_grasp` is a read-only post-grasp/post-lift feedback recheck. For the complete sequence and upstream `armnavi` stepwise workflow, see [x-humanoid/tianyi2.0/GRASP_LOOP.md](x-humanoid/tianyi2.0/GRASP_LOOP.md).
+
 ### Message
 
 ```python
@@ -1722,6 +1734,13 @@ have a protection it does not have.
     "values": [...],                # engineering units, descriptor.joint_names order
     "gripper": 0.04,
     "chunk": {"index": 3, "size": 50},   # optional, for debugging
+    # Optional `control/eef` (`mode: "eef_pose"`) planner metadata (e.g. armnavi -> ik):
+    "arm": "arm_r",                      # optional target arm group on multi-arm robots
+    "scene": {                           # optional live environment obstacle snapshot in `frame`
+        "frame": "torso_link",
+        "table": {"z_m": -0.35, "x_min_m": 0.25, "x_max_m": 0.90, "y_min_m": -0.5, "y_max_m": 0.5},
+        "obstacles": [{"center": [0.42, 0.12, -0.22], "radius_m": 0.05}],
+    },
 }
 ```
 
@@ -1765,6 +1784,15 @@ an exact zero on any twist axis as an immediate stop on that axis, bypassing
 only the step clamp. This opt-in is valid only for `twist`; other modes and
 omitted/false declarations keep the ordinary clamp. Freshness, ordering,
 arbitration and all other checks still apply to zero commands.
+
+For position-mode cards delivered over a jittery socket bridge (e.g. Tianyi 2.0's
+cross-domain bridge), `ControlSink(..., burst_velocity_window=True)` is an opt-in
+allowance (default `False`) for frames that arrive earlier than `1 / expected_hz`
+in wall time: each individual frame is still capped by `max_delta_per_step` and
+checked against `min(stamp_dt, 1 / expected_hz)`, while sustained wall-clock
+velocity is checked over a `1.9 / expected_hz` sliding window (meaning a single
+bunched pair of frames can briefly exceed `max_velocity` instantaneously up to the
+per-step clamp, and sustained rate over ~2 nominal ticks is bounded to `<= max_velocity`).
 
 ### `response` — optional, driver-owned closed-loop response
 
@@ -2448,6 +2476,16 @@ usually a tape measure and some trigonometry.
    "vendor": {"note": "约 102 度全视场（超广角）"}}
 ]
 ```
+
+Optional **`extrinsics`** (`motus.camera_extrinsics/1`, static or mount-relative transform)
+and **`vendor.mounts`** (list of dynamic mount-topic declarations, e.g. Tianyi 2.0
+`head_body_mount` publishing both `base_link` and `torso_link` mounts, and
+`wrist_cameras.py` emitting optional config-validated `vendor.extrinsics`) travel
+alongside intrinsics and are forwarded untouched by Perception's `camera_info.py`
+so 3D manipulation consumers such as ActuCore `armnavi` can project pixels into
+the arm's base frame without per-robot hand-typed configs. Drivers without calibrated
+extrinsics omit `extrinsics` (or leave it `null`) so consumers fail closed or degrade
+explicitly.
 
 It is a **list**, one entry per output port, each naming its own `topic`. A card
 may publish several ports and a consumer may have several inputs, so neither side

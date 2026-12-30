@@ -28,8 +28,9 @@ def device(id='realsense:abc', depth=True):
 class Session:
     created = []
 
-    def __init__(self, namespace, device, profiles, jpeg_quality=85):
+    def __init__(self, namespace, device, profiles, jpeg_quality=85, extrinsics_by_side=None):
         self.device, self.profiles = device, profiles
+        self.extrinsics_by_side = extrinsics_by_side
         self.routes, self.closed, self.failed = {}, False, False
         self.created.append(self)
 
