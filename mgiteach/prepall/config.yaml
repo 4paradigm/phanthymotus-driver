@@ -1,0 +1,11 @@
+name: MGI PrepALL P8
+mcp_port: 15754
+mode: live_readonly
+isw_url: ""
+# Unmeasured default timeouts (must be measured on real P8 before offering live mode to an LLM):
+# - 5 * timeout_s < 30 s (5 serial reads in device_status at 5 s = 25 s, leaving 5 s total headroom
+#   — not per call — under Agent Core's 30 s sensor cap).
+# - control_timeout_s <= 300 s applies to background ACP async actions
+#   (x-completion timeout = control_timeout_s + timeout_s + 30 s; verify against real aspirate/pcr_run).
+timeout_s: 5            # unmeasured estimate (s)
+control_timeout_s: 120  # unmeasured estimate (s)

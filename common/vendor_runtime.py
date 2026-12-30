@@ -261,6 +261,9 @@ def make_handler(
     *,
     local_only_tools: tuple[str, ...] = (),
     upload_max_bytes: int | None = None,
+    upload_store: Callable | None = None,
+    # None uses file_intake's default (7 days). Zero disables age-based pruning.
+    upload_retention_days: int | None = None,
     block_browser: bool = False,
 ):
     """MCP handler. `block_browser=True` answers any request carrying an `Origin`
@@ -322,7 +325,11 @@ def make_handler(
             if upload_max_bytes is not None:
                 from common import file_intake
 
-                if file_intake.serve_upload(self, max_bytes=upload_max_bytes):
+                # All stores share authentication, parsing and size enforcement.
+                if file_intake.serve_upload(
+                    self, max_bytes=upload_max_bytes, retention_days=upload_retention_days,
+                    store=upload_store,
+                ):
                     return
             if self.path != "/mcp":
                 self.send_json(404, {"error": "not found"})

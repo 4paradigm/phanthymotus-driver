@@ -1,0 +1,2 @@
+# Local development only; ros-base already ships python3-yaml so Dockerfile does not pip-install this.
+PyYAML>=6,<7
