@@ -293,6 +293,6 @@ class AudioTests(unittest.TestCase):
             core._receive_audio()
         self.assertEqual((["fresh"], 2), (received, core.audio_in_dropped()))
         self.plugins["speaker"].subscription = token
-        for action in ("stop", "stop", "info"):
-            self.assertEqual("error", self.call("speaker", action)["state"])
+        for action in ("stop", "stop", "info", "get_volume", "set_volume"):
+            self.assertEqual("error", self.call("speaker", action, volume=0)["state"])
         self.assertRaisesRegex(RuntimeError, "restart", core.create_subscription, Mock, "/new", received.append, 4)

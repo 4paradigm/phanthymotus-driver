@@ -52,6 +52,8 @@ class HikvisionSpeakerPlugin(AudioActions):
         with self._start_intent_lock:
             if self._pending:
                 return {"state": "error", "error": "audio transition in progress"}
+            if self._bridge_fault():
+                return self._info()
             if action == "set_volume":
                 value = args.get("volume")
                 if type(value) is not int or not 0 <= value <= 100:
