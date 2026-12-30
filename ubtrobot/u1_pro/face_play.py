@@ -686,7 +686,6 @@ class U1FaceArbiter:
             self._config_version += 1
             if not self._settings["auto_enabled"]:
                 self._op_seq += 1
-                self._in_flight = None
                 self.pending_seq += 1
                 self.speech_seq += 1
                 self.error_seq += 1
@@ -696,11 +695,16 @@ class U1FaceArbiter:
                 self._turn_thinking_until = float("-inf")
                 self._turn_had_face = False
                 self._error_until = float("-inf")
-                if self.showing and self.showing != "manual":
-                    self.showing = None
-                    self.showing_expression = None
-                    self.active_vendor_uuid = None
             return self._public_config_locked()
+
+    def note_auto_cancelled(self) -> None:
+        """Clear active auto-expression state after backend cancellation succeeds."""
+        with self._lock:
+            self._in_flight = None
+            if self.showing and self.showing != "manual":
+                self.showing = None
+                self.showing_expression = None
+                self.active_vendor_uuid = None
 
     def set_canvas_active(self, active: bool, instance_id: str | None = None) -> bool:
         key = str(instance_id or "").strip() or "default"

@@ -1575,6 +1575,8 @@ class AudioPlugin:
         with self._lock:
             self.running = False
         stopped = self.stop_owned(self.PREFIX)
+        if stopped.get("state") in ("error", "busy"):
+            return stopped
         result: dict[str, Any] = {"state": "idle"}
         if "interrupt" in stopped:
             result["interrupt"] = stopped["interrupt"]
@@ -1919,11 +1921,22 @@ class AudioPlugin:
                 )
                 thread.start()
                 return
-            self._finish_active_action(
+            if not active.get("auto"):
+                _acp_notify(
+                    active["action_id"],
+                    "cancelled",
+                    {
+                        "state": "cancelled",
+                        "action_id": active["action_id"],
+                        "reason": "combo follow-up step preempted before dispatch",
+                    },
+                    active["tool_name"],
+                )
+            self._notify_completion_listeners(
                 active,
+                False,
                 {
-                    "success": False,
-                    "state_name": "FAILED",
+                    "state_name": "CANCELLED",
                     "message": "combo follow-up step preempted before dispatch",
                 },
             )
@@ -2411,6 +2424,8 @@ class ExpressionPlugin:
     def stop(self):
         self.running = False
         stopped = self.audio.stop_owned(self.PREFIX)
+        if stopped.get("state") in ("error", "busy"):
+            return stopped
         return {**stopped, "state": "idle"}
 
     def dispatch(self, action, args):
@@ -2806,6 +2821,7 @@ class FacePlayPlugin:
                 stopped = self.audio.cancel_auto()
                 if stopped.get("state") in ("error", "busy"):
                     return {**stopped, "config": applied}
+                self.arbiter.note_auto_cancelled()
             info = self.arbiter.info()
             return {"state": "ready" if info["canvas_active"] else "idle", "config": applied}
         if action == "list":
@@ -3045,6 +3061,8 @@ class HeadPlugin:
     def stop(self):
         self.running = False
         stopped = self.audio.stop_owned(self.PREFIX)
+        if stopped.get("state") in ("error", "busy"):
+            return stopped
         return {**stopped, "state": "idle"}
 
     def dispatch(self, action, args):

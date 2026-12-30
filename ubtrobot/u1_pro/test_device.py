@@ -2522,7 +2522,7 @@ class U1CardContractTests(unittest.TestCase):
         )
 
         # If another action already occupies `_active` when step 1 tries to advance a combo,
-        # `_settle_or_advance_action` must report ACP `error` rather than bogus `completed`.
+        # `_settle_or_advance_action` must report ACP `cancelled` rather than bogus `completed`/`error`.
         stale_combo = {
             "action_id": "combo-preempted",
             "vendor_uuid": "uuid-step1",
@@ -2540,7 +2540,7 @@ class U1CardContractTests(unittest.TestCase):
                 {"phase": "result", "uuid": "uuid-step1", "success": True, "state_name": "COMPLETED"},
             )
         notify.assert_called_once()
-        self.assertEqual(notify.call_args.args[:2], ("combo-preempted", "error"))
+        self.assertEqual(notify.call_args.args[:2], ("combo-preempted", "cancelled"))
 
     def test_hook_rpcs_use_bounded_timeout_and_queue_action_fails_fast_when_rpc_busy(self):
         import device
@@ -2582,6 +2582,32 @@ class U1CardContractTests(unittest.TestCase):
         self.assertEqual(busy_cancel["reason"], "rpc_busy")
         self.assertFalse(busy_cancel["interrupted"])
         self.assertEqual(face.arbiter.showing, "manual")
+
+        # Sibling cards (tts, expression, head) also propagate `busy` instead of masking as `idle`.
+        expr = device.ExpressionPlugin(audio)
+        head = device.HeadPlugin(audio)
+        with mock.patch.object(device, "STOP_RPC_LOCK_TIMEOUT_S", 0.05):
+            audio._rpc_lock.acquire()
+            try:
+                self.assertEqual(audio.stop()["state"], "busy")
+                self.assertEqual(expr.stop()["state"], "busy")
+                self.assertEqual(head.stop()["state"], "busy")
+            finally:
+                audio._rpc_lock.release()
+
+        # Disabling auto_enabled when cancel_auto returns rpc_busy preserves arbiter.showing.
+        face.dispatch("cancel", {})
+        face.dispatch("config", {"manual_hold_sec": 0.0})
+        face.dispatch("effect", {"hook_id": "on_thinking"})
+        self.assertEqual(face.arbiter.showing, "on_thinking")
+        with mock.patch.object(device, "HOOK_RPC_LOCK_TIMEOUT_S", 0.05):
+            audio._rpc_lock.acquire()
+            try:
+                busy_cfg = face.dispatch("config", {"auto_enabled": False})
+            finally:
+                audio._rpc_lock.release()
+        self.assertEqual(busy_cfg["state"], "busy")
+        self.assertEqual(face.arbiter.showing, "on_thinking")
 
 
 if __name__ == "__main__":
