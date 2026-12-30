@@ -474,9 +474,27 @@ class ChargingController:
         """Use the legacy card's transport and retain its response envelope."""
         if transport not in ("native", "ros2"):
             raise ValueError(f"Unsupported charging transport: {transport}")
+        stopped_at = self._stopped_at
+        return self.nodes.run_motion(self._legacy_exit, transport, stopped_at, allow_while_charging=True)
+
+    def _legacy_exit(self, transport, stopped_at):
+        # With direct charging disabled, this is the only explicit exit request.
+        # Never acknowledge a newer stop that raced with this request.
+        if not self.direct_allowed and stopped_at is not None:
+            with self._stop_lock:
+                if self.estop.is_set() and self._stopped_at == stopped_at:
+                    self._rearm_feedback()
+                    self.estop.clear()
+                    try:
+                        if self._check("cancel") == 3:
+                            raise RuntimeError("机器人正在退桩，未重复发送指令")
+                    except Exception:
+                        self.estop.set()
+                        raise
+                    self._stopped_at = None
         if not self.enabled and not self.monitoring:
-            return self.nodes.run_motion(self._external_exit, transport, allow_while_charging=True)
-        return self.nodes.run_motion(self._command, "cancel", {}, transport, allow_while_charging=True)
+            return self._external_exit(transport)
+        return self._command("cancel", {}, transport)
 
     def _external_exit(self, transport):
         # No phase timer in read-only mode. Keep the interlock driven by native pushes.
