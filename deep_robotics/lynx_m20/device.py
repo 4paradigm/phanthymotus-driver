@@ -1189,14 +1189,18 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        audio_cards = []
         try:
-            _register_audio(plugins, nodes, config)
+            _register_audio(audio_cards, nodes, config)
         except Exception as exc:
             # A missing card module must not prevent shared DDS startup.
             module = exc.name if isinstance(exc, ImportError) else "audio"
             logging.getLogger(__name__).warning(
                 "Skipping optional audio during registration (%s in %s)", type(exc).__name__, module
             )
+        # DriverBundle stops in reverse order. Release audio after the motion
+        # stop, while the state plugin still owns the running DDS bridge.
+        plugins[1:1] = audio_cards
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

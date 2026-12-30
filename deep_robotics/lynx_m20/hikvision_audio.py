@@ -1,7 +1,4 @@
-"""Opt-in HIKMICRO speaker transport and playback lifecycle.
-
-One session per device/channel. Construction does no I/O.
-"""
+"""One HIKMICRO playback session per channel. Construction does no I/O."""
 
 import queue
 from concurrent.futures import CancelledError
@@ -61,6 +58,10 @@ def _name(node):
 
 def _fields(root):
     return {_name(n): (n.text or "").strip() for n in root}
+
+
+def _matches_profile(root, expected):
+    return _name(root) == "TwoWayAudioChannel" and expected.items() <= _fields(root).items()
 
 
 class HikvisionTransport:
@@ -146,11 +147,14 @@ class HikvisionTransport:
                 raise AudioConfigError("unconfirmed channel baseline; check previous session")
             check_cancelled()
             _, caps = self._xml("GET", CHANNEL + "/capabilities")
-            target = {"audioInputType": "MicIn", "audioOutputType": "Speaker", "speakerVolume": str(volume)}
-            for key, value in list(target.items())[:2]:
+            target = {"audioOutputType": "Speaker"}
+            for key, value in target.items():
                 node = next((n for n in caps.iter() if _name(n) == key), None)
                 if node is None or value not in node.attrib.get("opt", "").split(","):
                     raise AudioConfigError("device does not advertise required audio mode")
+            if not original.get("speakerVolume"):
+                raise AudioConfigError("missing original speaker volume")
+            target["speakerVolume"] = str(volume)
             check_cancelled()
             self.original = raw
             if root.tag.startswith("{"):
@@ -165,7 +169,7 @@ class HikvisionTransport:
             self._xml("PUT", CHANNEL, ET.tostring(root, encoding="utf-8", xml_declaration=True))
             check_cancelled()
             _, check = self._xml("GET", CHANNEL)
-            if any(_fields(check).get(k) != v for k, v in target.items()):
+            if not _matches_profile(check, original | target):
                 raise AudioDeviceError("temporary audio configuration readback mismatch")
             check_cancelled()
             # The device may apply the open even if its response is lost.
@@ -204,9 +208,7 @@ class HikvisionTransport:
                     self._restore_written = True
                 _, current = self._xml("GET", CHANNEL)
                 self._restore_written = False
-                restored = _fields(current)
-                if _name(current) != "TwoWayAudioChannel" or any(
-                        restored.get(k) != v for k, v in _fields(ET.fromstring(self.original)).items()):
+                if not _matches_profile(current, _fields(ET.fromstring(self.original))):
                     raise AudioDeviceError("audio configuration restoration not verified")
                 self.original = None
             except Exception:

@@ -15,6 +15,28 @@ SERVICE = "deep-robotics-lynx-m20"
 
 
 class AudioConfigurationTests(unittest.TestCase):
+    @patch.dict(os.environ, {}, clear=True)
+    def test_shutdown_stops_motion_before_audio_and_keeps_nodes_until_release(self):
+        from common.vendor_runtime import DriverBundle
+        from deep_robotics.lynx_m20.hikvision_audio import AudioSession
+        cfg = load_config(DRIVER / "main.py")
+        cfg.update(model_variant="pro", battery={"enabled": False}, gas_sensor={"enabled": False})
+        cfg["speaker"]["enabled"] = True
+        nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+        events = []
+        nodes.stop_velocity.side_effect = lambda: events.append("motion")
+        nodes.close.side_effect = lambda: events.append("nodes")
+        with patch.object(device, "M20Nodes", return_value=nodes), patch.dict(sys.modules, {"audio_msgs.msg": Mock()}):
+            bundle = DriverBundle(device.build_plugins(cfg, "test", Mock()))
+
+        def release(*args):
+            events.append("audio")
+            return {"state": "idle"}
+
+        with patch.object(AudioSession, "stop", side_effect=release):
+            bundle.stop_all()
+        self.assertEqual(['motion', 'audio', 'nodes'], events)
+
     def test_read_only_hikvision_directory(self):
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())[SERVICE]
         self.assertIn("/opt/phanthy-motus/.env", service["env_file"])
@@ -59,8 +81,7 @@ class AudioConfigurationTests(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
         from deep_robotics.lynx_m20 import audio_common
         cfg = load_config(DRIVER / "main.py")
-        for name in ['speaker']:
-            cfg[name]["enabled"] = True
+        cfg["speaker"]["enabled"] = True
         plugins = []
         with patch.dict(sys.modules, {"audio_msgs.msg": Mock()}):
             device._register_audio(plugins, Mock(is_pro=True), cfg)

@@ -78,7 +78,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("colcon build --packages-select drdds", docker)
         self.assertIn("source /lynx_m20_ws/install/setup.bash", docker)
         self.assertIn("from audio_msgs.msg import AudioChunk; AudioChunk()", docker)
-        self.assertIn("/ros_entrypoint.sh", docker)
+        self.assertIn("source /ros_ws/install/setup.bash", docker)
+        self.assertIn("import yaml", docker)
 
     @patch.dict("os.environ", {}, clear=True)
     def test_input_allocation_failure_isolated_to_speaker(self):

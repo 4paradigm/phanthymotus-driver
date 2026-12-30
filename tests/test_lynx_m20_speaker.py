@@ -140,6 +140,7 @@ class Tests(unittest.TestCase):
         card=self.card()
         definition=card.get_tool()
         self.assertEqual("speaker",definition["name"])
+        self.assertEqual("idle", DriverBundle([card]).dispatch("speaker", {})["state"])
         self.assertEqual(FORMAT,definition["topic_in"][0]["format"])
         self.assertEqual(MESSAGE_TYPE,definition["topic_in"][0]["message_type"])
         self.assertEqual("idle",card.dispatch("info",{})["state"])

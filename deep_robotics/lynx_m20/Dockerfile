@@ -14,7 +14,7 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     python3 -m zipfile -e /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked && \
     mv /tmp/deep-robotics-msg-unpacked/deep-robotics-msg-${DEEP_ROBOTICS_MSG_REV} /lynx_m20_ws/src/deep-robotics-msg && \
     . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds && \
-    /ros_entrypoint.sh /bin/bash -c 'source /lynx_m20_ws/install/setup.bash && python3 -B -c "from requests.adapters import HTTPAdapter; assert callable(HTTPAdapter.build_connection_pool_key_attributes); from audio_msgs.msg import AudioChunk; AudioChunk()"' && \
+    /bin/bash -c 'source /ros_ws/install/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 -B -c "import yaml; from requests.adapters import HTTPAdapter; assert callable(HTTPAdapter.build_connection_pool_key_attributes); from audio_msgs.msg import AudioChunk; AudioChunk()"' && \
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
 WORKDIR /work
 COPY common/ /work/common/
@@ -24,4 +24,4 @@ COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /lynx_m20_ws/install/setup.bash && exec python3 /work/deep_robotics/lynx_m20/main.py"]
