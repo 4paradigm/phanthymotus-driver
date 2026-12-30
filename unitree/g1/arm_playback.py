@@ -428,7 +428,11 @@ class LocalMotion:
                             final_error = abs(float(errors[worst]))
                             if initial_error is None:
                                 initial_error = errors.copy()
+                            motor = feedback.message.motor_state[card.ids[worst]]
+                            dq = getattr(motor, "dq", None)
                             endpoint = dict(joint=card.desc.joint_names[worst],
+                                            measured_velocity_rad_s=(float(dq) if type(dq) in (float, int)
+                                                                     and math.isfinite(dq) else None),
                                             initial_error_rad=abs(float(initial_error[worst])),
                                             final_error_rad=final_error, samples=samples,
                                             feedforward=card.gravity is not None,

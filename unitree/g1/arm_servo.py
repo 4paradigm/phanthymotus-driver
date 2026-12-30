@@ -131,6 +131,7 @@ class G1ArmServo:
         self.frames = self.generation = 0
         self.observation_floor = 0
         self.last_input_ns = None
+        self._external_frame = None
         self.live_floor = None
         self.watchdog_state = None
         self.paused = self.releasing = False
@@ -301,8 +302,18 @@ class G1ArmServo:
             time.sleep(1 / RAMP_HZ)
 
     def _apply(self, values, gripper):
+        # Only called synchronously by the external sink after it has validated
+        # the frame. A slow LowState read must not outlive either timestamp.
         try:
-            self._apply_step(values)
+            frame = self._external_frame
+            if frame is None:
+                raise RuntimeError("missing external arm frame")
+            now = time.monotonic()
+            wall_ms = time.time_ns() / 1_000_000
+            remaining_ms = min(frame["ttl_ms"],
+                               frame["stamp_ms"] + frame["ttl_ms"] - wall_ms,
+                               frame["obs_stamp_ms"] + self.desc.max_obs_age_ms - wall_ms)
+            self._apply_step(values, valid_until=now + remaining_ms / 1000)
         except RuntimeError as exc:
             self.paused = True
             log.error("arm_servo fault pause: %s", exc)
@@ -571,7 +582,11 @@ class G1ArmServo:
                         if type(stamp) not in (int, float) or stamp <= self.observation_floor:
                             self.error = "waiting for post-watchdog observation"
                             return
-                    outcome = self.sink.submit(command)
+                    self._external_frame = command
+                    try:
+                        outcome = self.sink.submit(command)
+                    finally:
+                        self._external_frame = None
                     self.error = outcome.reason
             except Exception as exc:
                 self.paused, self.error = True, str(exc)

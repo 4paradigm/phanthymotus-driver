@@ -130,6 +130,43 @@ def test_live_writer_and_watchdog(monkeypatch):
     sdk.close.assert_called_once()
 
 
+@pytest.mark.parametrize("ttl,obs_age,delay,accepted", [
+    (24, 0, 60, False),        # command expired while checking LowState
+    (100, 230, 20, False),     # observation exactly at its deadline
+    (100, 230, 19, True),      # both still valid
+])
+def test_external_lease_rechecked_after_feedback(monkeypatch, ttl, obs_age, delay, accepted):
+    card, _ = setup_card()
+    sdk = Mock(weight=0.)
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    clock = Mock(wraps=time)
+    clock.sleep = lambda _: None
+    clock.monotonic.return_value = 10.
+    monkeypatch.setattr(servo, "time", clock)
+    assert start_and_confirm(card)["owns_arms"]
+    sdk.weight = 1.
+    sdk.publish_servo_position.reset_mock()
+    now = card.live_floor + 500
+    clock.time_ns.return_value = now * 1_000_000
+    card.sink._wall_clock = lambda: now
+    read = card._feedback
+
+    def wait_for_feedback():
+        clock.monotonic.return_value = 10. + delay / 1000
+        clock.time_ns.return_value = (now + delay) * 1_000_000
+        return read()
+
+    card._feedback = wait_for_feedback
+    card.receive(command(card, stamp_ms=now, ttl_ms=ttl, obs_stamp_ms=now-obs_age,
+                         values=[.005]+[0.]*9), card.generation)
+    assert sdk.publish_servo_position.call_count == int(accepted)
+    assert card.frames == int(accepted) and card.paused is not accepted
+    assert card.last[0] == (.005 if accepted else 0.)
+    if not accepted:
+        assert "deadline" in card.error and card.sink.counters["rejected"] == 1
+    assert card.dispatch("stop", {})["state"] == "idle"
+
+
 def test_expired_takeover_sample_cannot_increase_weight(monkeypatch):
     card, _ = setup_card()
     sdk = Mock(weight=0.)

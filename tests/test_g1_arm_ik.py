@@ -614,6 +614,7 @@ def test_playback_waits_for_reply_and_reports_real_feedback(live):
     assert not payload["dry_run"]
     assert payload["sink_counters"] == {"applied": len(writes)}
     assert payload["playback_hz"] > 0 and payload["endpoint"]["settle_ms"] <= 750
+    assert payload["endpoint"]["measured_velocity_rad_s"] is None
     assert 0 < payload["peak_tracking_rad"] <= .01
     assert 0 <= payload["max_ms"]["observation_age"] <= 250
     assert card.sink is None
@@ -650,6 +651,7 @@ def test_fault_latches_pause_and_never_reports_success(live, fault):
         card.motion.planner.clearance = Mock(return_value=0.)
     else:
         plan.samples[:, 0] += np.arange(1, 7) * .009
+        card.low_state.snapshot().message.motor_state[card.ids[0]].dq = -.002
         card.channel.publish_stream.side_effect = lambda *a, **k: True
     card.motion.response_sent(response["action_id"])
     assert done.wait(3)
@@ -662,6 +664,8 @@ def test_fault_latches_pause_and_never_reports_success(live, fault):
         result = notify.call_args.args[2]
         assert result["endpoint"]["joint"] == card.desc.joint_names[0]
         assert result["final_error_rad"] == pytest.approx(.054)
+        assert result["endpoint"]["measured_velocity_rad_s"] == -.002
+        assert result["endpoint"]["samples"] > 1
         card.channel.publish_stream.side_effect = lambda q, tau, weight: setattr(card.channel, "weight", weight) or True
 
 

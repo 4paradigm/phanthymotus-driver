@@ -42,11 +42,11 @@
 
 一个项目只选一行。直接控制时不再接外部 IK 输出。默认启动为空跑，不接管双臂。建议先在此模式下核对下文的预览与现场条件。动作的 `preview=true` 只禁止本次轨迹下发，不改变项目接管状态。
 
-接入本机 `joints` 时，规划前和受理前都要求这份 10 Hz 反馈在 250 ms 内。执行时若 ROS 副本迟到，驱动仍逐帧检查原始 LowState 的 200 ms 时效、电机模式、角度和真机 FSM。仅使用原始反馈的帧数记在 `last_result.local_only_frames`。原始反馈过期或两路有效角度相差超过 0.1 rad 会暂停，动作结束也必须用新的原始反馈确认到位。此规则仅适用于本机独立规划，外部关节流的看门狗保持不变。
+接入本机 `joints` 时，规划前和受理前都要求这份 10 Hz 反馈在 250 ms 内。执行时若 ROS 副本迟到，驱动仍逐帧检查原始 LowState 的 200 ms 时效、电机模式、角度和真机 FSM。仅使用原始反馈的帧数记在 `last_result.local_only_frames`。原始反馈过期或两路有效角度相差超过 0.1 rad 会暂停，动作结束也必须用新的原始反馈确认到位。此规则仅适用于本机独立规划，外部关节流的看门狗保持不变。外部流在通过 ControlSink 后仍需在命令 TTL 和源观测时限内完成反馈复核。真机写入前任一时限已到则拒绝该帧并暂停，保留上一次已成功下发的目标。
 
 独立回放提前计算当前实测姿态的自碰撞间隙。两臂共用一份时钟，偶发迟到时按原顺序顺延，不跳过轨迹点或突发补帧。迟到达到 100 ms 时，必须取得原定时刻之后的底层反馈并通过检查。单次检查超过 100 ms 会丢弃结果，最多重新检查一次。连续两帧严重迟到、写入间隔达到 250 ms、累计落后达到 5 秒或无法确认反馈时暂停。不会自动重启动作。
 
-`get_pose.last_result` 和 ACP 终态中的 `resyncs` 统计重新对齐时钟的严重迟到帧。`max_ms` 记录各阶段的最大毫秒数，包括唤醒延迟 `wake`、读反馈 `feedback`、碰撞检查 `clearance`、写入前迟到 `late`、相邻写入起始间隔 `gap` 和复核及下发 `apply`。每帧 SDK 写入耗时计入 30 Hz 周期预算。写入超过周期的三分之一时，下一次写入至少再等一个周期。`playback_hz` 是首末两帧提交间的平均频率，`sink_counters` 统计这次动作的公共检查结果。`max_ms.observation_age` 记录提交时用于碰撞复核的最大反馈年龄，`peak_tracking_rad` 记录目标与复核反馈之间的最大关节偏差。SDK 写入前还会重读并检查最新反馈。真机末帧后的 `endpoint` 给出误差最大的关节、目标角、实测角、检查时间和反馈年龄。`initial_error_rad` 与 `final_error_rad` 是该关节在首个及最后一个新样本的绝对误差。`samples` 只统计不同时间戳的新样本，`feedforward` 标明是否启用重力前馈。顶层 `final_error_rad` 保留原含义，未取得新反馈时为 null。
+`get_pose.last_result` 和 ACP 终态中的 `resyncs` 统计重新对齐时钟的严重迟到帧。`max_ms` 记录各阶段的最大毫秒数，包括唤醒延迟 `wake`、读反馈 `feedback`、碰撞检查 `clearance`、写入前迟到 `late`、相邻写入起始间隔 `gap` 和复核及下发 `apply`。每帧 SDK 写入耗时计入 30 Hz 周期预算。写入超过周期的三分之一时，下一次写入至少再等一个周期。`playback_hz` 是首末两帧提交间的平均频率，`sink_counters` 统计这次动作的公共检查结果。`max_ms.observation_age` 记录提交时用于碰撞复核的最大反馈年龄，`peak_tracking_rad` 记录目标与复核反馈之间的最大关节偏差。SDK 写入前还会重读并检查最新反馈。真机末帧后的 `endpoint` 给出误差最大的关节、目标角、实测角、检查时间和反馈年龄。`initial_error_rad` 与 `final_error_rad` 是该关节在首个及最后一个新样本的绝对误差。`measured_velocity_rad_s` 是同一末次采样中该关节的实测角速度，缺失或非有限值时为 null，便于区分仍在收敛和静止偏差。`samples` 只统计不同时间戳的新样本，`feedforward` 标明是否启用重力前馈。顶层 `final_error_rad` 保留原含义，未取得新反馈时为 null。
 
 1. 启动后在卡片选 `get_pose`。独立模式默认应看到 `standalone=true`、`dry_run=true`、`owns_arms=false`、`paused=false`。返回的 `position_m` 为固定假手的 URDF 质心，`wrist_position_m` 为原有手腕坐标，均使用躯干坐标系和米。图形依据假手质心规划，不控制手指和朝向。
 2. 在 `remote_message` 发送「左手画直径 20 厘米的圆，右手画边长 20 厘米的正方形，以 0.8 倍速同时连续画 2 圈，只预览」。智能体应只调用一次 `draw`。可选 `circle`、`square`、`triangle`、`heart`、`figure8`，默认左圆右方。上述指令对应下列参数。
