@@ -7323,6 +7323,10 @@ class ControlledSpatialPlugin:
     _TAG_BRAKE_SETTLE_SPEED_M_S = 0.06
     _TAG_BRAKE_MAX_WAIT_S = 0.8
     _TAG_TURN_ENTRY_MAX_RADIUS_M = 0.30
+    _TAG_RECENTER_SETTLE_S = 0.5
+    _TAG_RECENTER_SPEED_M_S = 0.22
+    _TAG_RECENTER_DURATION_S = 0.8
+    _TAG_RECENTER_MAX_M = 0.18
     _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
     _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
     _NAV_STALL_DISTANCE_EPSILON_M = 0.05 # 保守初估：5cm 平移进度阈值，待真机标定
@@ -7369,6 +7373,8 @@ class ControlledSpatialPlugin:
             plugin_config.get("nav_stall_yaw_epsilon_rad", self._NAV_STALL_YAW_EPSILON_RAD)
         )
         self._nav_min_speed_m_s = float(plugin_config.get("nav_min_speed_m_s", 0.15))  # 保守初估：克服起步死区
+        # Stock turn-only behaviour unless the site explicitly enables XY correction.
+        self._nav_tag_recenter = plugin_config.get("nav_tag_recenter", False) is True
         self._nav_tag_turn_max_shift_m = float(
             plugin_config.get("nav_tag_turn_max_shift_m", self._TAG_TURN_MAX_SHIFT_M)
         )
@@ -8269,6 +8275,9 @@ class ControlledSpatialPlugin:
         stall_pose: dict | None = None
         stall_since = time.monotonic()
         arrival_steps = 0
+        settle_since = None
+        correction_origin = None
+        correction_until = 0.0
         turn_enter_radius = min(radius, self._TAG_TURN_ENTRY_MAX_RADIUS_M)
         while True:
             if self._nav_cancel.is_set():
@@ -8336,6 +8345,9 @@ class ControlledSpatialPlugin:
                         "status": "error", "pose": pose,
                         "error": f"tag alignment drifted {turn_shift:.3f} m from turn start",
                     }
+            if correction_origin is not None and odom_speed_m_s > self._TAG_BRAKE_SETTLE_SPEED_M_S:
+                # Brake on entry, but require settled samples for the completion callback.
+                arrival_steps = 0
             if arrival_steps >= self._NAV_ARRIVAL_HYSTERESIS_STEPS:
                 return {
                     "status": "completed",
@@ -8358,7 +8370,46 @@ class ControlledSpatialPlugin:
                     }
                 if abs(yaw_error) <= yaw_tolerance:
                     hold = True
-            if arrived or hold:
+            # After turning, correct only persistent XY drift. Never face the
+            # path again, reset the pivot anchor, or renew the stall budget.
+            if self._nav_tag_recenter and turn_origin is not None:
+                aligned = abs(yaw_error) <= yaw_tolerance
+                if correction_origin is None:
+                    if (not aligned or arrived or odom_speed_m_s > self._TAG_BRAKE_SETTLE_SPEED_M_S
+                            or dist - radius > self._TAG_RECENTER_MAX_M
+                            or math.hypot(target["x"] - turn_origin[0],
+                                          target["y"] - turn_origin[1]) > turn_enter_radius
+                            or now - stamp >= self._nav_step_duration_s):
+                        settle_since = None
+                    elif odom_updated:
+                        if settle_since is None:
+                            settle_since = now
+                        elif now - settle_since >= self._TAG_RECENTER_SETTLE_S:
+                            correction_origin = (pose["x"], pose["y"], dist)
+                            correction_until = min(now + self._TAG_RECENTER_DURATION_S, align_deadline)
+                if correction_origin is not None:
+                    travel = math.hypot(pose["x"] - correction_origin[0],
+                                        pose["y"] - correction_origin[1])
+                    if (arrived or not aligned or travel >= self._TAG_RECENTER_MAX_M
+                            or dist > correction_origin[2] + self._nav_stall_distance_epsilon_m
+                            or now + self._nav_loop_interval_s >= correction_until):
+                        correction_until = 0.0  # consumed, including a transient re-entry
+                    hold = True
+
+            if correction_until > now:
+                phase = "recenter_tag"
+                # Rotate map displacement into body axes and scale both
+                # together. Do not change the saved yaw or ask for another turn.
+                dx, dy = target["x"] - pose["x"], target["y"] - pose["y"]
+                c, s = math.cos(pose["yaw"]), math.sin(pose["yaw"])
+                ux, uy = (c * dx + s * dy) / dist, (c * dy - s * dx) / dist
+                max_x, max_y, _ = self._locomotion.speed_limits()
+                speed = min(nav["speed"], self._TAG_RECENTER_SPEED_M_S,
+                            max_x / max(abs(ux), 1e-9), max_y / max(abs(uy), 1e-9))
+                if not math.isfinite(speed) or speed <= 0:
+                    return {"status": "error", "error": "no translation available for tag correction"}
+                vx, vy, vyaw = speed * ux, speed * uy, 0.0
+            elif arrived or hold:
                 phase = "hold"
                 vx = vy = vyaw = 0.0
             elif braking_for_turn:
@@ -8425,6 +8476,9 @@ class ControlledSpatialPlugin:
                         }
 
             expiry = min(deadline, stamp + self._pose_fresh_s)
+            if phase == "recenter_tag":
+                # A duplicated odometry sample cannot extend the lease.
+                expiry = min(expiry, correction_until, stamp + self._nav_step_duration_s)
             remaining = expiry - time.monotonic()
             if remaining < self._nav_loop_interval_s:
                 if deadline - time.monotonic() <= self._nav_loop_interval_s:
@@ -8450,7 +8504,7 @@ class ControlledSpatialPlugin:
                 nav["terminal_trace"].append(
                     f"phase={phase} "
                     f"distance_m={dist:.3f} yaw_error_rad={yaw_error:.3f} "
-                    f"vx={vx:.3f} vyaw={vyaw:.3f} turn_shift_m={turn_shift:.3f}"
+                    f"vx={vx:.3f} vy={vy:.3f} vyaw={vyaw:.3f} turn_shift_m={turn_shift:.3f}"
                 )
                 last_logged_phase = phase
                 next_log = now + .5

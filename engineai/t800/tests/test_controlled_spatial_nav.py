@@ -455,6 +455,84 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         self.assertTrue(all(m["vx"] == m["vy"] == m["vyaw"] == 0. for m in loco.moves[1:]))
         self.assertEqual(1, loco.halt_count)
 
+    def _shifted_turn(self, *, enabled=True, respond=True, limits=(2., 1., 2.), freeze=False):
+        # Same turn geometry as the failed hall approach in a local frame:
+        # 0.190 m before turning, 0.513 m after turning, shift about 0.416 m.
+        loco = SimulatedLocomotion(None, limits=limits)
+        x, y, yaw = -.142, .391, -2.859
+        original = loco._advance
+        fraction = 0.
+        corrected = False
+
+        def advance(cmd):
+            nonlocal fraction, corrected
+            if cmd["vyaw"]:
+                fraction = min(1., fraction + .05)
+            if cmd["vx"] or cmd["vy"]:
+                if freeze:
+                    return
+                corrected = respond
+            if corrected:
+                original(cmd)
+            else:
+                loco.publish_pose(x * fraction, y * fraction, yaw * fraction)
+        loco._advance = advance
+        action = self._start_tag(
+            loco, .190, -2.941, speed=.5, nav_arrival_radius_m=.40,
+            nav_tag_recenter=enabled, nav_stall_timeout_s=2., navigation_timeout_s=3.)
+        return loco, action
+
+    def test_tag_recenter_returns_inside_radius_before_success(self):
+        loco, action = self._shifted_turn()
+        self.assertTrue(self.wait_for_navigation_end(4))
+        self.assertEqual(["completed"], self.notifier.statuses(action))
+        corrections = [m for m in loco.moves if m["vx"] or m["vy"]]
+        self.assertTrue(corrections)
+        for m in corrections:
+            self.assertEqual(0., m["vyaw"])
+            self.assertLessEqual(math.hypot(m["vx"], m["vy"]), .220001)
+            self.assertLess(m["vx"], 0.)
+            self.assertGreater(m["vy"], 0.)
+        self.assertLessEqual(self.spatial._last_navigation["distance"], .40)
+        self.assertEqual(1, loco.halt_count)
+
+    def test_tag_recenter_blocked_is_bounded_and_never_claims_arrival(self):
+        loco, action = self._shifted_turn(respond=False, limits=(.15, .10, .5))
+        self.assertTrue(self.wait_for_navigation_end(4))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        corrections = [i for i, m in enumerate(loco.moves) if m["vx"] or m["vy"]]
+        self.assertTrue(corrections)
+        self.assertEqual(corrections, list(range(corrections[0], corrections[-1]+1)))
+        for m in loco.moves:
+            self.assertLessEqual(abs(m["vx"]), .15)
+            self.assertLessEqual(abs(m["vy"]), .10)
+        self.assertLess(len(corrections), 90)
+        self.assertEqual(1, loco.halt_count)
+
+    def test_tag_recenter_disabled_keeps_turn_only_contract(self):
+        loco, action = self._shifted_turn(enabled=False)
+        self.assertTrue(self.wait_for_navigation_end(4))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertTrue(all(m["vx"] == m["vy"] == 0. for m in loco.moves))
+
+    def test_tag_recenter_lost_odometry_does_not_renew_motion(self):
+        loco, action = self._shifted_turn(freeze=True)
+        self.assertTrue(self.wait_for_navigation_end(3))
+        self.assertEqual(["error"], self.notifier.statuses(action))
+        self.assertIn("stale", self.spatial._last_navigation["error"])
+        self.assertTrue(any(m["vy"] for m in loco.moves))
+        self.assertEqual(1, loco.halt_count)
+
+    def test_stop_nav_during_tag_recenter(self):
+        loco, action = self._shifted_turn(respond=False)
+        until = time.monotonic() + 2
+        while not any(m["vy"] for m in loco.moves) and time.monotonic() < until:
+            time.sleep(.005)
+        self.assertTrue(any(m["vy"] for m in loco.moves))
+        self.spatial.stop_nav()
+        self.assertTrue(self.wait_for_navigation_end(2))
+        self.assertEqual(["cancelled"], self.notifier.statuses(action))
+
     def test_tag_single_outliers_and_duplicate_stamps_do_not_trigger_correction(self):
         loco = SimulatedLocomotion(None)
         # Two isolated excursions. Repeated controller ticks without fresh

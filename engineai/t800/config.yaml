@@ -138,6 +138,7 @@ plugins:
     navigation_timeout_s: 180      # 沿用 g1 契约初值
     nav_arrival_radius_m: 0.40     # T800 rl_basic 7 站实机标定（approach 仍推进至 <=0.30m 再刹停转向）
     nav_yaw_tolerance_rad: 0.15    # 沿用 g1 契约初值
+    nav_tag_recenter: true        # 受控空场，允许对准后的单次短距侧移或后退修正
     nav_tag_turn_max_shift_m: 0.45 # T800 rl_basic 180° 原地踏步转向横移上限（刹停后计原点）
     nav_max_turn_rad_s: 0.6        # 保守初估（待真机标定）
     nav_min_speed_m_s: 0.15        # 保守初估（待真机标定）
