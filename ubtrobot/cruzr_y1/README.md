@@ -53,7 +53,7 @@
 
 板端链路：卡片经 SSH 以 `3rbadm@192.168.1.112` 登录，在 `walker-motion.manipulation_robot_app-*` 里用 `sudo -n docker exec` 运行 runner。`board_key` 是卡片设置项，只写不读，私钥保存为 `/opt/phanthy-motus/data/cruzr_y1/board-login/ssh_key`（0600），不回显、不写日志、不进镜像。首次连接通过 `ssh-keyscan` 记录板端主机公钥到同目录 `known_hosts`，之后校验；这是已知的 TOFU 决策，尚未与机器人侧指纹做带外核对。
 
-安全边界：这条路径会直接写厂家的命令缓冲区，绕过原厂规划器；急停/故障源检查、路径碰撞、腕部耦合、跟随误差、负载和心跳都会运行，但**物理急停和故障注入尚未完成**。在完成这些验证前保持默认关闭。任何 teach 直写动作结束后，驱动会在 host data volume 写 `factory-planner-stale` 标记，`arm_gesture` 会拒绝执行，直到机器人重启（boot id 变化）作为显式 re-sync；原厂 planner 状态交接本身尚未实现。原厂 `lead_through` 任务在当前 Y1（`avatar_v1`）上会被原厂实现以 `robot version is not supported` 拒绝，因此不提供该模式的卡片入口。
+安全边界：这条路径会直接写厂家的命令缓冲区，绕过原厂规划器；急停/故障源检查、路径碰撞、腕部耦合、跟随误差、负载和心跳都会运行。物理急停已在真机验证，急停后需要重启板端运动栈恢复；故障注入尚未完成，因此仍需完成剩余验证后再长期启用。任何 teach 直写动作结束后，驱动会标记 factory planner stale，重启 `walker-motion.manipulation_robot_app` 并等待它重新装载当前关节状态；成功后清 marker，失败才保留 marker 并让 `arm_gesture` 拒绝到机器人重启。原厂 `lead_through` 任务在当前 Y1（`avatar_v1`）上会被原厂实现以 `robot version is not supported` 拒绝，因此不提供该模式的卡片入口。
 
 ### lifting — 与 Panther 参数一致
 

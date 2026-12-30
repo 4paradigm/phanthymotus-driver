@@ -1,8 +1,9 @@
 # Teach card real-machine verification
 
-Test dates: 2026-12-29 (`47697db`), 2026-12-30 (`b7dbe32`)
+Test dates: 2026-12-29, 2026-12-30
 Robot: Cruzr Y1  
-Driver images: `release.261229.47697db`, `release.261230.b7dbe32` (teach default-off)
+Driver images: `release.261229.47697db`, `release.261230.b7dbe32`,
+`release.261230.e0c3facf`, `release.261230.f104e2e6` (teach default-off)
 Runtime for these tests: teach explicitly re-enabled in `/work/config.yaml` and `/work/driver.yaml`  
 Motion path: board-side follow / playback / home (`/dev/shm/shm_buffer_mc_*_arm_joint_command`)
 
@@ -20,13 +21,14 @@ Verified on the robot:
 - parked-chassis safety gate
 - power-off self-check while the teach card is enabled
 - head-image follow, playback, and home with held-arm reporting
+- physical e-stop while the left arm was moving, and recovery afterwards
+- automatic factory planner re-sync after direct teach writes
 
 Not verified:
 
-- physical e-stop while an arm is moving
 - fault injection on the arm, board or chassis
 - a formal deploy-approval record or video
-- factory-planner state handoff after direct command-buffer writes
+- a vendor-native planner state handoff that does not restart the arm app
 
 ## Recorded trajectories
 
@@ -40,6 +42,7 @@ noted.
 | `card-right-follow-1` | right | 1385 | 69.204 s | 20 Hz | `stopped_by_user` |
 | `card-both-follow-1` | both | 1257 | 62.803 s | 20 Hz | `stopped_by_user` |
 | `head-left-follow-1` | left | 1779 | 88.905 s | 20 Hz | `stopped_by_user` |
+| `resync-left-follow-1` | left | 649 | 32.403 s | 20 Hz | `stopped_by_user` |
 | `card-left-homefix-2` | left | 46 | 2.252 s | 19.98 Hz | incomplete: `torque_prediction_stale` |
 | `1` | left | 2028 | 101.352 s | 20 Hz | incomplete: `card_stopped` |
 
@@ -69,6 +72,42 @@ runtime was then explicitly enabled. The `/work` hashes for `teach.py`,
 
 The card was left test-enabled after the run; the image itself remains
 default-off.
+
+## Physical e-stop (2026-12-30, `e0c3facf`)
+
+`head-left-follow-1` was playing back the left arm when the operator pressed
+the physical e-stop. The playback ended with:
+
+```text
+status=error
+error=estop_or_fault_active_or_unknown
+held={}
+```
+
+All 14 motors reported `control_mode=-1`; no motor error code was set. After
+the operator released the e-stop, the estop sensor reported `estop=false`,
+`fault=false`, but `teach home` failed with `home_failed:start_failed:
+RuntimeError:arm_not_ready:left` and the motors still reported `control_mode=-1`.
+
+The board motion stack was restarted, then the driver was restarted to
+reconnect. The controls returned to `control_mode=2`, and `home` completed
+with both arms `already_home`. The e-stop stop itself worked; recovery after a
+physical e-stop requires the board motion stack to be restarted.
+
+## Factory planner re-sync (2026-12-30)
+
+After a short direct follow, the left shoulder pitch moved from `-1.32` to
+`-1.397` rad and the roll from `-0.13` to `-0.1776` rad while the factory
+planner still held its old state. Restarting only
+`walker-motion.manipulation_robot_app-1` caused no new factory motion action
+and no arm movement. A factory `avatar_downward` then succeeded, and the
+following `teach home` reported both arms `already_home`; this is the
+observable evidence that the arm app restart reloads the current joint state.
+
+The automatic path was then tested on `release.261230.f104e2e6`: `teach home`
+completed in 14.1 s while it restarted the arm app and wrote no
+`factory-planner-stale` marker. `arm_gesture` accepted `avatar_downward`
+afterwards.
 
 ## Follow and home
 
@@ -191,9 +230,11 @@ driver; the factory lead-through code was then removed from the teach card.
   values came from tuning trials and need a measured rationale/re-verification
   before they are considered final safety limits.
 - The teach path writes the vendor command buffer directly and bypasses the
-  factory planner. The current code now writes a persistent
-  `factory-planner-stale` marker and makes `arm_gesture` refuse until a robot
-  reboot; a real vendor planner handoff is still not implemented.
+  factory planner. After a direct teach session the driver marks the planner
+  stale, restarts `walker-motion.manipulation_robot_app`, waits for it to
+  reload the current joint state, and clears the marker. If that restart
+  fails, the marker remains and `arm_gesture` refuses until a robot reboot.
+  There is still no vendor-native planner handoff without restarting the app.
 - The safety-monitor test was added for a slow `check_safety()` read: the
   recorder must end `incomplete` rather than continue. The shared arm-safety
   subscription removes the previous per-poll WebSocket/lock overlap with the
