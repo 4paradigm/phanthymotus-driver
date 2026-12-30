@@ -138,6 +138,23 @@ For a canvas or Solution that previously switched lamps through `device`, use
 the standalone `lights` card with `"off"`/`"on"` switch values. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
 
+## M20 Pro 任务执行
+
+直接执行任务，驱动通过 `1002/6` 检查机器人状态。模式选择由驱动内部完成。
+
+| 任务 | 模式策略 |
+| --- | --- |
+| `navigation.goal`、`motion.velocity`、`charging.start_charging` | 导航（1） |
+| `motion.axis` | 辅助（2），使用机器人避障辅助 |
+| `motion.stand`、`motion.lie`、`motion.gait` | 保持当前模式 |
+| `navigation.localize` | 保持当前模式 |
+
+起立要求空闲、阻尼或趴下状态（`MotionState` 为 0、3 或 4）。趴下、切换步态及速度控制要求 RL 控制状态（17）。起立、趴下和步态切换还需确认底盘静止。
+
+需要切换时，驱动先检查静止反馈和充电状态，涉及导航时核对任务是否空闲。驱动发送一次 `1101/5`，在 3 秒重试窗口内通过新的 `1002/6` 回读确认。模式切换会将步态重置为基础步态。准备失败时返回 `precondition_failed` 及 `reason`、`message`。
+
+M20 Pro 进桩前，驱动确认充电和导航空闲、底盘静止，确认导航模式生效并复核导航状态后再发送 `Charge=1`。退桩直接发送 `Charge=0`，避免中断充电。查询、取消、停止、软急停和充电复位无需切换。协议见[使用模式](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)、[运动控制](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)、[定位](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/localization/)和[充电](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/charging/)。
+
 ## 休眠
 
 通过 `config.yaml` 的 `basic_server` 连接机器人控制服务，在画布中添加 `hibernation` 执行卡。手动操作无需连线，默认选中 `Enter hibernation`。
@@ -151,7 +168,7 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 进程启动后的第一条底盘命令会先读取 `1101/7`，确认设备已唤醒才放行。休眠期间或休眠结果不明确时，驱动限制新的底盘运动、导航目标和充电进出桩。重试底盘命令时会重新读取 `1101/7`，观察到 `Sleep: 0` 后解除互锁。停止运动、软急停和取消导航仍可用，拒绝命令时会发布 `motion_command_blocked` 事件。灯光使用独立资源，实际效果以设备反馈为准。充电异常复位 `reset` 可在休眠互锁期间执行，仍需等待正在执行的底盘命令结束。重新执行 `wake` 并回读确认唤醒后，驱动解除互锁。后续手动休眠会读取新的模式反馈。
 
-原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。模式切换、自动休眠和独立休眠查询已移除。旧画布需要通过机器人端切换 `ControlUsageMode`。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
+原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。自动休眠和独立休眠查询已移除。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
 
 `0.05 m/s` 是用于判断线速度静止的保守工程阈值，`0.05 rad/s` 是用于判断角速度静止的保守工程阈值。`2 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。M20 Pro 的导航状态 `0` 表示空闲、`4` 表示完成，`0x2300` 表示单点任务完成，`0x2302` 表示任务取消。来源是云深处 M20 导航任务接口。
 

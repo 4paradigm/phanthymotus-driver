@@ -45,8 +45,9 @@ class HibernateCardTests(unittest.TestCase):
         self.native.read_report.return_value = reply({"ControlUsageMode": 0})
         self.motion = {"state": 4, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
         self.nodes = Mock(native=self.native, is_pro=False,
-                          chassis_command_lock=threading.Lock(), sleep_interlock=False,
-                          sleep_state_known=True)
+                          chassis_command_lock=threading.Lock(), _motion_condition=threading.Condition(),
+                          sleep_interlock=False,
+                          sleep_state_known=True, stop_generation=0)
         self.nodes.run_motion.side_effect = lambda *args, **kwargs: device.M20Nodes.run_motion(
             self.nodes, *args, **kwargs,
         )
@@ -311,7 +312,7 @@ class HibernateCardTests(unittest.TestCase):
     def test_blocked_ros_stand_transition_reports_failure(self):
         self.motion["state"] = 1
         with self.nodes.chassis_command_lock:
-            device.M20MotionPlugin(self.nodes)._enter_rl()
+            device.M20MotionPlugin(self.nodes)._enter_rl(self.nodes.stop_generation)
         self.nodes.publish_motion_state.assert_not_called()
         self.nodes.publish_motion_event.assert_called_once_with(
             "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
