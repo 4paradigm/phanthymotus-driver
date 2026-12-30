@@ -68,7 +68,7 @@ class VisitTest(unittest.TestCase):
             self.assertEqual(scene.run(3, walk(4.5, 1.5)), 0, "still walking")
             self.assertEqual(scene.run(3, walk(1.5, 1.5)), 1)
             self.assertEqual(scene.run(120, walk(1.5, 1.5)), 1, "same visit")
-            self.assertGreaterEqual(scene.events[0]["height"], 0.7)
+            self.assertGreaterEqual(scene.events[0]["height"], SETTINGS["near_height"][0])
 
     def test_the_next_visitor_is_a_new_event(self):
         scene = Scene()

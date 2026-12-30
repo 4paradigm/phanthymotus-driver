@@ -28,7 +28,7 @@ camera_rgb:
   max_width: 640
   autostart: true
 look:
-  near_height: 0.7  # Person height as a share of the image. Tune on site from the card's info.
+  near_height: 0.6  # Share of the image height. People talk to the Q1 from about 0.64, somebody seated further back is about 0.55.
   settle_s: 1.0
   leave_s: 3.0
   quiet_s: 10.0

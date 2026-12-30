@@ -598,16 +598,17 @@ switched back. Calling `watch` ends that at once.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `near_height` | 0.7 | Box height as a share of the image height. Larger means closer |
+| `near_height` | 0.6 | Box height as a share of the image height. Larger means closer |
 | `settle_s` | 1 | Seconds somebody has to stand still |
 | `leave_s` | 3 | Seconds without anybody nearby before the next visit |
 | `quiet_s` | 10 | Seconds of silence after the Q1 moves |
 | `min_confidence` | 0.5 | Lowest VOP confidence for a person |
 
-The defaults are estimates. To set the distance on site, stand where the Q1 should notice you, read
-`nearest_height` from `info` and enter a slightly smaller `near_height`. Very close to the camera
-the box fills the image, so values near 1 no longer tell distances apart. Keep `publish_bbox`
-enabled on `vop`.
+In one interview room, people talking to the Q1 stood at 0.64 to 0.82 and somebody seated further
+back was at about 0.55, hence the default `near_height`. The other defaults are estimates.
+To set the distance on site, stand where the Q1 should notice you, read `nearest_height` from
+`info` and enter a slightly smaller `near_height`. Very close to the camera the box fills the
+image, so values near 1 no longer tell distances apart. Keep `publish_bbox` enabled on `vop`.
 
 ## Onboard microphone
 
