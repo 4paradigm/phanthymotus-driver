@@ -90,10 +90,11 @@ def _reliable_qos(depth: int) -> QoSProfile:
 
 _RELIABLE_QOS = _reliable_qos(10)
 
-# Latest-frame camera input: RELIABLE prevents 2.7 MB raw-frame UDP fragment
-# loss (which dropped BEST_EFFORT to 1-6 Hz under load on Tianyi 2.0), while
-# depth=1 prevents the 10-frame (~333 ms at 30 Hz) FIFO backlog.
-_CAMERA_LATEST_QOS = _reliable_qos(1)
+# Latest-value RELIABLE (depth=1): prevents 2.7 MB raw-frame UDP fragment loss
+# on head RGB (which dropped BEST_EFFORT to 1-6 Hz under load) and prevents a
+# 10-message FIFO backlog of stale frames/targets on high-rate streaming topics.
+_LATEST_RELIABLE_QOS = _reliable_qos(1)
+_CAMERA_LATEST_QOS = _LATEST_RELIABLE_QOS
 
 # ── Motor ID → Joint Name 映射 ───────────────────────────────────────────────
 
@@ -4329,10 +4330,10 @@ class ArmGesturePlugin:
     }
     _CLARIFY_MAX_SPEED = 0.35
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_plugin=None):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_arbiter=None):
         self._pub_node = Node("tianyi2_arm_gesture_pub", context=ros2.ctx_tianyi)
         ros2.executor_tianyi.add_node(self._pub_node)
-        self._hand = hand_plugin
+        self._hand_arbiter = hand_arbiter
         self._publisher = None
         self._hand_publishers = {}
         self._sequence = _ActionSequence("ArmGesturePlugin")
@@ -4440,9 +4441,10 @@ class ArmGesturePlugin:
             return False
 
     def _hand_claim(self, side: str, reason: str):
-        if self._hand is None:
+        arbiter = getattr(self, "_hand_arbiter", None)
+        if arbiter is None:
             return self._NoopClaim()
-        return self._hand.claim_motion(side, reason)
+        return arbiter.claim_motion(side, reason)
 
     def _open_palms(self, side: str) -> dict:
         """Open the selected hands. Best effort: the arm never waits on the hands."""
@@ -5097,13 +5099,78 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Measured native firmware sustained 100 ms mid-stroke speed (normalised
-# closure / s) on Tianyi 2.0 (192.168.11.9, /inspire_hand/state, 24.8 Hz,
-# 2,297 samples) during hand.open_palm <-> hand.fist (full 0->1 close 0.48 s):
+# Shared conservative finger speed ceiling (normalised closure / s, full travel
+# in 0.5 s) for both streaming hand cards (`servo` and `hand_imitate`). Because
+# the Inspire hands report no force-torque (`force_torque: None`), both cards
+# enforce one deliberately conservative last-line guard rather than commanding
+# up to firmware capability. Measured native firmware sustained 100 ms mid-stroke
+# speeds on Tianyi 2.0 (192.168.11.9, /inspire_hand/state, 24.8 Hz, 2,297 samples
+# during hand.open_palm <-> hand.fist, full 0->1 close 0.48 s):
 #   little=3.49, ring=3.63, middle=3.61, index=3.10, thumb_bend=3.92, thumb_rotation=2.58
-# Capped with >=10% margin below every finger's measured firmware cruise speed
-# (in FINGER_NAMES order) for continuous hand imitation.
-INSPIRE_HAND_MAX_VELOCITIES = [3.0, 3.0, 3.0, 2.79, 3.0, 2.3]
+# Every finger's hardware capability sits well above 2.0 /s.
+HAND_MAX_VELOCITY = 2.0
+
+
+class HandMotionArbiter:
+    """Standalone cross-card hand motion arbiter for `/inspire_hand/ctrl/*`.
+
+    Kept independent of `HandPlugin` so `arm_gesture`, `weigh`, `servo`, and
+    `hand_imitate` still mutually arbitrate even when `plugins.hand.enabled` is
+    false.
+    """
+
+    class _MotionClaim:
+        def __init__(self, arbiter: "HandMotionArbiter", side: str, reason: str):
+            self._arbiter = arbiter
+            self._side = side
+            self._sides = ("left", "right") if side == "both" else (side,)
+            self._reason = reason
+            self._claimed = False
+
+        def __enter__(self):
+            with self._arbiter._motion_lock:
+                for s in self._sides:
+                    self._arbiter._active_sides[s] += 1
+                self._claimed = True
+                callbacks = list(self._arbiter._stream_preempts)
+            try:
+                for cb in callbacks:
+                    cb(self._side, self._reason)
+            except Exception:
+                self.__exit__(None, None, None)
+                raise
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if self._claimed:
+                with self._arbiter._motion_lock:
+                    for s in self._sides:
+                        self._arbiter._active_sides[s] = max(0, self._arbiter._active_sides[s] - 1)
+                    self._claimed = False
+            return False
+
+    def __init__(self):
+        self._motion_lock = threading.Lock()
+        self._active_sides = {"left": 0, "right": 0}
+        self._stream_preempts = []
+
+    def register_stream_preempt(self, callback) -> None:
+        with self._motion_lock:
+            if callback not in self._stream_preempts:
+                self._stream_preempts.append(callback)
+
+    def motion_in_flight(self, side: str = "both") -> bool:
+        if side not in ("left", "right", "both"):
+            raise ValueError(f"invalid side: {side}")
+        sides = ("left", "right") if side == "both" else (side,)
+        with self._motion_lock:
+            return any(self._active_sides[s] > 0 for s in sides)
+
+    def claim_motion(self, side: str, reason: str):
+        """Return a context manager that claims hand motion on `side` and pre-empts streams."""
+        if side not in ("left", "right", "both"):
+            raise ValueError(f"invalid side: {side}")
+        return self._MotionClaim(self, side, reason)
 
 
 def _inspire_hand_command(angles: list):
@@ -5182,7 +5249,7 @@ class HandPlugin:
         "open_palm": "张开手掌",
     }
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_arbiter=None):
         self._ns = namespace
         self._ros2 = ros2
         self._pub_node = Node("tianyi2_hand_pub", context=ros2.ctx_tianyi)
@@ -5194,57 +5261,17 @@ class HandPlugin:
         self._left_calibrate = None
         self._right_calibrate = None
         self._srv_timeout = plugin_config.get("call_timeout", 3.0)
-        self._motion_lock = threading.Lock()
-        self._active_sides = {"left": 0, "right": 0}
-        self._stream_preempts = []
+        self._arbiter = hand_arbiter if hand_arbiter is not None else HandMotionArbiter()
 
     def register_stream_preempt(self, callback) -> None:
-        with self._motion_lock:
-            if callback not in self._stream_preempts:
-                self._stream_preempts.append(callback)
+        self._arbiter.register_stream_preempt(callback)
 
     def motion_in_flight(self, side: str = "both") -> bool:
-        if side not in ("left", "right", "both"):
-            raise ValueError(f"invalid side: {side}")
-        sides = ("left", "right") if side == "both" else (side,)
-        with self._motion_lock:
-            return any(self._active_sides[s] > 0 for s in sides)
-
-    class _MotionClaim:
-        def __init__(self, plugin, side: str, reason: str):
-            self._plugin = plugin
-            self._side = side
-            self._sides = ("left", "right") if side == "both" else (side,)
-            self._reason = reason
-            self._claimed = False
-
-        def __enter__(self):
-            with self._plugin._motion_lock:
-                for s in self._sides:
-                    self._plugin._active_sides[s] += 1
-                self._claimed = True
-                callbacks = list(self._plugin._stream_preempts)
-            try:
-                for cb in callbacks:
-                    cb(self._side, self._reason)
-            except Exception:
-                self.__exit__(None, None, None)
-                raise
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            if self._claimed:
-                with self._plugin._motion_lock:
-                    for s in self._sides:
-                        self._plugin._active_sides[s] = max(0, self._plugin._active_sides[s] - 1)
-                    self._claimed = False
-            return False
+        return self._arbiter.motion_in_flight(side)
 
     def claim_motion(self, side: str, reason: str):
         """Return a context manager that claims hand motion on `side` and pre-empts streams."""
-        if side not in ("left", "right", "both"):
-            raise ValueError(f"invalid side: {side}")
-        return self._MotionClaim(self, side, reason)
+        return self._arbiter.claim_motion(side, reason)
 
     def get_tool(self) -> dict:
         _GESTURE_ACTIONS = list(self._GESTURE_PRESETS.keys())

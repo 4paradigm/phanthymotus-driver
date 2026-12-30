@@ -1007,27 +1007,28 @@ Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
 - **Arbitration & lifecycle**: `start` subscribes only and returns
   `{"state": "ready", "armed": true}`; `stop` is canvas-only (omitted from
   `x-action-params`); `pause` is the model halt and interrupt hook target.
-  Explicit `hand` calls (gestures, `set_fingers_raw`, `reset`) and `servo`
-  `start`/`resume` preempt active `hand_imitate` streams, and `hand_imitate`
-  refuses `execute`/`resume` while `hand` motion is in flight or `servo` is
-  streaming.
-- **Measured per-finger speed ceiling & thresholds (`192.168.11.9`)**: enforces
-  per-finger `INSPIRE_HAND_MAX_VELOCITIES = [3.0, 3.0, 3.0, 2.79, 3.0, 2.3]`
-  (normalised closure / s in `FINGER_NAMES` order) declared in `device.py` —
-  each finger capped with >=10% margin below its measured native firmware
-  sustained 100 ms mid-stroke speed on `/inspire_hand/state` (24.8 Hz, 2,297
+  Explicit `hand` / `arm_gesture` / `weigh` calls and `servo` `start`/`resume`
+  preempt active `hand_imitate` streams through a standalone `HandMotionArbiter`
+  (active even when `plugins.hand.enabled: false`), and `hand_imitate` refuses
+  `execute`/`resume` while any hand motion is in flight or `servo` is streaming.
+- **Shared conservative speed ceiling & thresholds (`192.168.11.9`)**: enforces
+  the same conservative `HAND_MAX_VELOCITY = 2.0` (normalised closure / s, full
+  travel in 0.5 s) declared in `device.py` and shared with `servo.py` because
+  the Inspire hands report `force_torque: None`. Measured native firmware
+  sustained 100 ms mid-stroke speeds on `/inspire_hand/state` (24.8 Hz, 2,297
   samples during `hand.open_palm` ↔ `hand.fist`: `little=3.49`, `ring=3.63`,
   `middle=3.61`, `index=3.10`, `thumb_bend=3.92`, `thumb_rotation=2.58`; full
-  0→1 close in 0.48 s), while `servo.py` retains its original conservative
-  `2.0 /s` ceiling. `max_delta_per_step` is derived as
-  `min(max_step=0.20, velocity / max_hz)` at 30 Hz. The controller budgets
-  at most `0.9 * velocity / max_hz` per frame, including gaps shorter than
-  the 600 ms watchdog. At 16 Hz a 3.0 /s finger can therefore travel up to
-  1.44 full strokes per second. With head RGB on `RELIABLE depth=1`,
-  `array('B')` JPEG buffer, and dedicated `executor_rgb`, head camera runs
-  ~24 Hz and `capture_to_command_ms` measured ~126 ms typical / 192–236 ms p99
-  (`max_obs_age_ms: 300`, `watchdog_ms: 600` chosen hold-announce and
-  arbitration-holder window, `feedback_max_age_ms: 300`, `ema_alpha: 0.90`,
+  0→1 close in 0.48 s) confirm every finger's hardware capability sits well
+  above `2.0 /s`. `max_delta_per_step` is derived as
+  `min(max_step=0.20, HAND_MAX_VELOCITY / max_hz)` at 30 Hz (`~0.067`), and
+  the controller budgets at most `0.9 * max_delta_per_step` per frame, including
+  gaps shorter than the 600 ms watchdog. Both `/inspire_hand/ctrl/*` streaming
+  publishers and head RGB use `RELIABLE depth=1` (`_LATEST_RELIABLE_QOS`), and
+  head RGB uses an `array('B')` JPEG buffer on a dedicated `executor_rgb` so
+  head camera runs ~24 Hz and `capture_to_command_ms` measured ~126 ms typical /
+  192–236 ms p99 (`max_obs_age_ms: 300`, `watchdog_ms: 600` chosen hold-announce
+  and arbitration-holder window, `feedback_max_age_ms: 300`, `ema_alpha: 0.90`,
   `deadband: 0.025`). Inspect `info.capture_to_command_ms`, `info.peak_velocity`,
-  `info.counters`, `info.control_stream`, and `info.rejects` on commissioning.
+  `info.counters`, `info.control_stream`, `info.rejects`, and
+  `info.reject_counts` on commissioning.
 

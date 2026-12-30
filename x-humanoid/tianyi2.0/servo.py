@@ -54,6 +54,8 @@ from common.control import ControlSink, Verdict, parse_descriptor
 
 from device import (
     FINGER_NAMES,
+    HAND_MAX_VELOCITY,
+    _LATEST_RELIABLE_QOS,
     _RATED_MOTOR_CURRENT_A,
     _RELIABLE_QOS,
     _inspire_hand_state_to_closure,
@@ -66,10 +68,6 @@ from device import (
 # and sends a calmer value as the per-command speed.
 ARM_MAX_VELOCITY = 1.5
 ARM_COMMAND_SPEED = 0.5
-# Fingers: full travel in half a second. There is no vendor figure for this, so
-# it is deliberately conservative rather than invented precision (kept at 2.0
-# for the bimanual VLA servo path until servo itself is validated faster).
-HAND_MAX_VELOCITY = 2.0
 
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 50.0
@@ -164,10 +162,10 @@ class TianyiServoPlugin:
 
     PREFIX = "servo"
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_plugin=None):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_arbiter=None):
         self._ns = namespace
         self._ros2 = ros2
-        self._hand = hand_plugin
+        self._hand = hand_arbiter
         self._stream_preempts: list = []
         config = plugin_config or {}
         self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
@@ -503,10 +501,12 @@ class TianyiServoPlugin:
         pub_node = Node("tianyi2_servo_pub", context=self._ros2.ctx_tianyi)
         arm_pub = pub_node.create_publisher(
             CmdSetMotorPosition, "/arm/cmd_pos", _RELIABLE_QOS)
+        # Depth-1 RELIABLE on streaming hand control prevents stale targets
+        # from queueing behind subscriber lag.
         left_hand = pub_node.create_publisher(
-            JointState, "/inspire_hand/ctrl/left_hand", _RELIABLE_QOS)
+            JointState, "/inspire_hand/ctrl/left_hand", _LATEST_RELIABLE_QOS)
         right_hand = pub_node.create_publisher(
-            JointState, "/inspire_hand/ctrl/right_hand", _RELIABLE_QOS)
+            JointState, "/inspire_hand/ctrl/right_hand", _LATEST_RELIABLE_QOS)
         # 本体反馈：订在域 0（机器人自己发的），发布到域 42（agent-core 那侧）。
         pub_node.create_subscription(
             MotorStatusMsg, ARM_STATUS_TOPIC, self._on_arm_status, _RELIABLE_QOS)

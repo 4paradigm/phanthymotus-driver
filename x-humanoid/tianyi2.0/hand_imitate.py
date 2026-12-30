@@ -13,8 +13,8 @@ from uuid import uuid4
 from common.control import ControlSink, parse_descriptor
 from device import (
     FINGER_NAMES,
-    INSPIRE_HAND_MAX_VELOCITIES,
-    _RELIABLE_QOS,
+    HAND_MAX_VELOCITY,
+    _LATEST_RELIABLE_QOS,
     _inspire_hand_command,
     _inspire_hand_state_to_closure,
 )
@@ -68,12 +68,9 @@ class Settings:
 
     @property
     def step_limits(self):
-        # Single source of truth for per-step travel: one max_hz period at each
-        # finger's measured velocity ceiling, capped by max_step.
-        return [
-            min(self.max_step, round(v / self.max_hz, 6))
-            for v in INSPIRE_HAND_MAX_VELOCITIES
-        ]
+        # Single source of truth for per-step travel: one max_hz period at the
+        # shared conservative hand velocity ceiling, capped by max_step.
+        return [min(self.max_step, HAND_MAX_VELOCITY / self.max_hz)] * 6
 
     def __post_init__(self):
         if not all(_finite(v) for v in vars(self).values()):
@@ -114,7 +111,7 @@ class Settings:
             "units": {"angle": "normalized"},
             "limits": {"lower": [0.0] * (6 * len(sides)),
                        "upper": upper_one * len(sides),
-                       "max_velocity": list(INSPIRE_HAND_MAX_VELOCITIES) * len(sides),
+                       "max_velocity": [HAND_MAX_VELOCITY] * (6 * len(sides)),
                        "max_delta_per_step": list(self.step_limits) * len(sides)},
             "groups": groups,
             # Measured camera/head ~24 Hz, pose with hands ~16-24 Hz on Tianyi 2.0.
@@ -139,7 +136,9 @@ def hand_target(hand, cfg):
         raise ValueError("invalid hand landmarks")
     if sum(p[2] if len(p) > 2 else 1 for p in hand) < 21 * cfg.min_hand_visibility:
         raise ValueError("low visibility")
-    if (len(hand[0]) > 2 and hand[0][2] < 0.3) or (len(hand[9]) > 2 and hand[9][2] < 0.3):
+    if (len(hand[0]) > 2 and hand[0][2] < cfg.min_hand_visibility) or (
+        len(hand[9]) > 2 and hand[9][2] < cfg.min_hand_visibility
+    ):
         raise ValueError("low palm visibility")
     pts = [p[:2] for p in hand]
     scale = math.dist(pts[0], pts[9])
@@ -339,6 +338,12 @@ class _Stream:
         self.hand_error = ""
         self.ages = deque(maxlen=256)
         self.rejects = deque(maxlen=10)
+        self.reject_counts = {}
+
+    def record_event(self, reason):
+        self.reject_counts[reason] = self.reject_counts.get(reason, 0) + 1
+        if not self.rejects or self.rejects[-1] != reason:
+            self.rejects.append(reason)
 
     def open(self, ros, callback, tick, on_state):
         from rclpy.node import Node
@@ -351,15 +356,15 @@ class _Stream:
         suffix = uuid4().hex[:12]
         self.sub = Node("tianyi_hand_sub_" + suffix, context=ros.ctx_core)
         self.pub = Node("tianyi_hand_pub_" + suffix, context=ros.ctx_tianyi)
-        state_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, depth=1,
-                               history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
         for side in self.sides:
+            # Depth-1 RELIABLE on streaming hand control and feedback prevents
+            # stale finger targets from queueing 10 deep under subscriber lag.
             publisher = self.pub.create_publisher(
-                JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
+                JointState, f"/inspire_hand/ctrl/{side}_hand", _LATEST_RELIABLE_QOS)
             self.hands[side] = _Hand(side, publisher, self.cfg, self._clock, self._wall_clock)
             self.pub.create_subscription(
                 JointState, f"/inspire_hand/state/{side}_hand",
-                lambda msg, s=side: on_state(s, msg), state_qos)
+                lambda msg, s=side: on_state(s, msg), _LATEST_RELIABLE_QOS)
         qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=1,
                          history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
         self.sub.create_subscription(String, self.topic, callback, qos)
@@ -474,7 +479,7 @@ class _Stream:
 
     def reject(self, reason):
         self.input_error = reason
-        self.rejects.append(reason)
+        self.record_event(reason)
         return False
 
     def accept(self, payload):
@@ -509,7 +514,7 @@ class _Stream:
             self.stream_stamp, self.input_error = stamp, ""
             self.hand_error = reason
             if reason == "held or stale hand landmarks":
-                self.rejects.append(reason)
+                self.record_event(reason)
             self.ages.append(round(age, 2))
             return False
         self.stream_stamp = stamp
@@ -528,7 +533,7 @@ class _Stream:
                     self.state = "paused"
                     return self.reject(f"{side} command failed: {exc}")
                 if event:
-                    self.rejects.append(f"{side}: {event}")
+                    self.record_event(f"{side}: {event}")
             else:
                 hand.counters["hand_missing"] += 1
             wrote |= hand.commands > before
@@ -567,19 +572,20 @@ class _Stream:
             "counters": {s: dict(h.counters) for s, h in self.hands.items()},
             "control_stream": {s: deepcopy(h.sink.stats()) for s, h in self.hands.items()},
             "rejects": list(self.rejects),
+            "reject_counts": dict(self.reject_counts),
         }
 
 
 class TianyiHandImitatePlugin:
     PREFIX = "hand_imitate"
 
-    def __init__(self, plugin_config, namespace, ros2, hand_plugin=None, servo_plugin=None,
+    def __init__(self, plugin_config, namespace, ros2, hand_arbiter=None, servo_plugin=None,
                  clock=time.monotonic, wall_clock=time.time):
         config = plugin_config or {}
         self._cfg = Settings(**{f.name: config[f.name] for f in fields(Settings) if f.name in config})
         self._default = self._binding(config, ("right", True))
         self._ros = ros2
-        self._hand = hand_plugin
+        self._hand = hand_arbiter
         self._servo = servo_plugin
         self._clock = clock
         self._wall_clock = wall_clock
@@ -607,7 +613,7 @@ class TianyiHandImitatePlugin:
                         hand.ema = None
                         hand.last_sink_ms = None
                         hand.needs_rebase = True
-                    stream.rejects.append(f"preempted by {reason}")
+                    stream.record_event(f"preempted by {reason}")
                     paused += 1
         return paused
 
@@ -816,7 +822,7 @@ class TianyiHandImitatePlugin:
                 elif action == "info":
                     return self._response(iid, binding, stream)
                 else:
-                    return None
+                    raise ValueError(f"unknown action: {action}")
                 stop_snap = (self._stop_epoch, self._stop_epochs.get(iid, 0))
                 pause_snap = (self._pause_epoch, self._pause_epochs.get(iid, 0))
 
@@ -879,4 +885,4 @@ class TianyiHandImitatePlugin:
                 for side, hand in stream.hands.items():
                     outcome = hand.sink.tick()
                     if outcome:
-                        stream.rejects.append(f"{side}: {outcome.reason}")
+                        stream.record_event(f"{side}: {outcome.reason}")

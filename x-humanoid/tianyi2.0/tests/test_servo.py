@@ -87,10 +87,14 @@ def _stub_ros():
     class Node:
         def __init__(self, *args, **kwargs):
             self.subscriptions_made = []
+            self.publishers_made = {}
             self.timers = []
 
         def create_publisher(self, *args, **kwargs):
-            return _Publisher(args[1] if len(args) > 1 else "")
+            topic = args[1] if len(args) > 1 else ""
+            qos = args[2] if len(args) > 2 else kwargs.get("qos_profile")
+            self.publishers_made[topic] = qos
+            return _Publisher(topic)
 
         def create_subscription(self, msg_type, topic, callback, qos):
             self.subscriptions_made.append(topic)
@@ -103,10 +107,13 @@ def _stub_ros():
 
     class QoSProfile:
         def __init__(self, **kwargs):
-            pass
+            vars(self).update(kwargs)
 
     class Enum:
-        BEST_EFFORT = RELIABLE = KEEP_LAST = VOLATILE = 0
+        BEST_EFFORT = 1
+        RELIABLE = 2
+        KEEP_LAST = 3
+        VOLATILE = 4
 
     rclpy.node.Node = Node
     rclpy.qos.QoSProfile = QoSProfile
@@ -269,8 +276,9 @@ def test_hands_are_normalised_closure():
     assert d["limits"]["upper"][14:] == [1.0] * 12
 
 
-def test_servo_finger_limits_are_independent_of_imitation():
+def test_servo_shares_conservative_hand_velocity_ceiling():
     limits = servo_mod.build_descriptor()["limits"]
+    assert servo_mod.HAND_MAX_VELOCITY == device_mod.HAND_MAX_VELOCITY == 2.0
     assert limits["max_velocity"][14:] == [2.0] * 12
     assert limits["max_delta_per_step"][14:] == [2.0 / servo_mod.DEFAULT_EXPECTED_HZ] * 12
 
@@ -354,6 +362,10 @@ def test_commands_are_taken_on_core_and_published_on_tianyi():
     # And the watchdog has a heartbeat of its own, since silence produces no
     # callbacks and silence is what it exists to notice.
     assert ros2.core_nodes[0].timers
+    # Streaming hand control publishers use RELIABLE depth=1 to avoid stale FIFO backlogs.
+    for side in ("left", "right"):
+        qos = ros2.tianyi_nodes[0].publishers_made[f"/inspire_hand/ctrl/{side}_hand"]
+        assert qos.depth == 1 and qos.reliability == 2
 
 
 # ── radians in, radians out; closure inverted ────────────────────────────────

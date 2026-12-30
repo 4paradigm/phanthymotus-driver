@@ -291,13 +291,29 @@ class DualDomainROS2:
 
     def start_spin(self):
         """Start spinning all executors in background threads."""
+        self._spin_errors = {}
+
         def _spin(executor, name):
-            try:
-                while rclpy.ok(context=executor.context):
+            failures = 0
+            suppressed = 0
+            last_log = 0.0
+            while rclpy.ok(context=executor.context):
+                try:
                     executor.spin_once(timeout_sec=0.1)
-            except Exception as exc:
-                if rclpy.ok(context=executor.context):
-                    print(f"[ros2] {name} spin failed: {exc!r}", flush=True)
+                except Exception as exc:
+                    if not rclpy.ok(context=executor.context):
+                        break
+                    failures += 1
+                    self._spin_errors[name] = failures
+                    now = time.monotonic()
+                    if failures == 1 or now - last_log >= 5.0:
+                        extra = f" (+{suppressed} suppressed)" if suppressed else ""
+                        print(f"[ros2] {name} spin failed (count={failures}{extra}): {exc!r}", flush=True)
+                        last_log = now
+                        suppressed = 0
+                    else:
+                        suppressed += 1
+                    time.sleep(0.05)
             print(f"[ros2] {name} spin exited")
 
         t1 = threading.Thread(target=_spin, args=(self.executor_tianyi, "domain0"), daemon=True)
@@ -411,11 +427,16 @@ class TianyiDeviceBundle:
             self._plugins.append(self._head_gesture)
             print("[bundle] HeadGesturePlugin loaded")
 
-        hand_plugin = None
+        # Standalone hand arbiter: always exists even when plugins.hand.enabled
+        # is false, so arm_gesture, weigh, servo, and hand_imitate never lose
+        # cross-card hand arbitration.
+        from device import HandMotionArbiter
+        hand_arbiter = HandMotionArbiter()
+
         if plugins_cfg.get("hand", {}).get("enabled", False):
             from device import HandPlugin
-            hand_plugin = HandPlugin(plugins_cfg["hand"], namespace, ros2)
-            self._plugins.append(hand_plugin)
+            self._plugins.append(HandPlugin(
+                plugins_cfg["hand"], namespace, ros2, hand_arbiter=hand_arbiter))
             print("[bundle] HandPlugin loaded")
 
         if plugins_cfg.get("arm", {}).get("enabled", False):
@@ -426,7 +447,7 @@ class TianyiDeviceBundle:
         if plugins_cfg.get("arm_gesture", {}).get("enabled", False):
             from device import ArmGesturePlugin
             self._plugins.append(ArmGesturePlugin(
-                plugins_cfg["arm_gesture"], namespace, ros2, hand_plugin=hand_plugin))
+                plugins_cfg["arm_gesture"], namespace, ros2, hand_arbiter=hand_arbiter))
             print("[bundle] ArmGesturePlugin loaded")
 
         if plugins_cfg.get("waist", {}).get("enabled", False):
@@ -441,7 +462,7 @@ class TianyiDeviceBundle:
             # Present but inert: it subscribes to nothing until someone wires it
             # on the canvas and confirms.
             servo_plugin = TianyiServoPlugin(
-                plugins_cfg["servo"], namespace, ros2, hand_plugin=hand_plugin)
+                plugins_cfg["servo"], namespace, ros2, hand_arbiter=hand_arbiter)
             self._plugins.append(servo_plugin)
             print("[bundle] TianyiServoPlugin loaded")
 
@@ -449,7 +470,7 @@ class TianyiDeviceBundle:
             from hand_imitate import TianyiHandImitatePlugin
             self._plugins.append(TianyiHandImitatePlugin(
                 plugins_cfg["hand_imitate"], namespace, ros2,
-                hand_plugin=hand_plugin, servo_plugin=servo_plugin))
+                hand_arbiter=hand_arbiter, servo_plugin=servo_plugin))
             print("[bundle] TianyiHandImitatePlugin loaded")
 
         if plugins_cfg.get("tts", {}).get("enabled", False):
@@ -499,7 +520,7 @@ class TianyiDeviceBundle:
             try:
                 from weigh import WeighPlugin
                 self._plugins.append(WeighPlugin(
-                    plugins_cfg["weigh"], namespace, ros2, hand_plugin=hand_plugin))
+                    plugins_cfg["weigh"], namespace, ros2, hand_arbiter=hand_arbiter))
                 print("[bundle] WeighPlugin loaded (weigh)")
             except Exception as e:
                 print(f"[bundle] WeighPlugin NOT loaded: {e}", flush=True)

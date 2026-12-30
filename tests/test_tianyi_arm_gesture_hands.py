@@ -87,7 +87,6 @@ def make(env, sequence=None):
     plugin = cls.__new__(cls)
     log = []
     plugin._hand_publishers = {s: HandPublisher(s, log) for s in ("left", "right")}
-    plugin._hand = None
     plugin._sequence = sequence or Sequence()
     plugin._preflight = lambda side: None
     plugin._feedback_snapshot = lambda side: (0, {})

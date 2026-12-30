@@ -1241,11 +1241,11 @@ class WeighPlugin:
 
     PREFIX = "weigh"
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2, acp_notify=None, hand_plugin=None):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, acp_notify=None, hand_arbiter=None):
         self._acp_notify = acp_notify or _default_acp_notify
         self._ns = namespace
         self._ros2 = ros2
-        self._hand = hand_plugin
+        self._hand = hand_arbiter
         self._engine = WeighEngine(plugin_config, publish_arm=None, publish_hand=None)
         self._sides = self._engine.cfg["sides"]
         self._node = None

@@ -36,6 +36,7 @@ def rig(monkeypatch):
             self.context = context
             self.destroyed = False
             self.subscriptions = {}
+            self.publishers = {}
             nodes.append(self)
 
         def create_subscription(self, cls, topic, callback, qos):
@@ -51,6 +52,7 @@ def rig(monkeypatch):
         def create_publisher(self, cls, topic, qos):
             assert self.context is ros.ctx_tianyi
             assert cls is sensor.msg.JointState
+            self.publishers[topic] = (cls, qos)
             sent[topic] = []
             return SimpleNamespace(publish=sent[topic].append)
 
@@ -199,6 +201,11 @@ def test_domains_lifecycle_and_hooks(rig):
     assert sub.topic == "/camera/pose" and sub.message_type is rig.std.msg.String
     assert sub.qos.depth == 1 and sub.qos.reliability == rig.policy.BEST_EFFORT
     assert "/inspire_hand/state/right_hand" in pub.subscriptions
+    ctrl_cls, ctrl_qos = pub.publishers["/inspire_hand/ctrl/right_hand"]
+    assert ctrl_cls is rig.sensor.msg.JointState
+    assert ctrl_qos.depth == 1 and ctrl_qos.reliability == rig.policy.RELIABLE
+    unknown = rig.call("nonexistent_action")
+    assert unknown["state"] == "error" and "unknown action" in unknown["error"]
     sub.callback(SimpleNamespace(data=json.dumps(rig.frame(person()))))
     assert not rig.messages()
     assert rig.call("info")["input_ready"]
@@ -413,17 +420,16 @@ def test_gap_before_watchdog_cannot_accumulate_travel(rig):
     assert rig.send(person(True), dt=0.1)
     after = rig.messages()[-1].position
     cfg = rig.mod.Settings()
-    for old, new, speed in zip(before, after, rig.device.INSPIRE_HAND_MAX_VELOCITIES):
-        assert 0 < old - new <= 0.9 * speed / cfg.max_hz + 1e-6
+    for old, new in zip(before, after):
+        assert 0 < old - new <= 0.9 * rig.device.HAND_MAX_VELOCITY / cfg.max_hz + 1e-6
 
 
-def test_per_finger_limits(rig):
+def test_shared_conservative_hand_velocity_limits(rig):
     cfg = rig.mod.Settings()
     limits = cfg.descriptor()["limits"]
-    measured = [3.49, 3.63, 3.61, 3.10, 3.92, 2.58]
-    assert len(limits["max_velocity"]) == len(measured)
-    for speed, native in zip(limits["max_velocity"], measured):
-        assert speed <= 0.9 * native + 1e-9
+    measured_firmware = [3.49, 3.63, 3.61, 3.10, 3.92, 2.58]
+    assert limits["max_velocity"] == [rig.device.HAND_MAX_VELOCITY] * 6 == [2.0] * 6
+    assert all(speed < native for speed, native in zip(limits["max_velocity"], measured_firmware))
     assert limits["max_delta_per_step"] == pytest.approx(
         [min(cfg.max_step, v / cfg.max_hz) for v in limits["max_velocity"]], abs=1e-6)
 
@@ -457,13 +463,14 @@ def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz, fps):
     try:
         started = plugin.dispatch("start", {"input_topic": "/camera/pose"})
         assert started["state"] == "ready" and started["armed"] is True
-        assert started["control_interface"]["limits"]["max_velocity"] == list(rig.device.INSPIRE_HAND_MAX_VELOCITIES)
+        assert started["control_interface"]["limits"]["max_velocity"] == [rig.device.HAND_MAX_VELOCITY] * 6
         rig.feed_state("right", 0.0)
         assert not plugin.accept(rig.frame(person(), age=0.15))
         assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
-        # Saturate from open -> fist across 8..30 Hz; dt-adaptive slew stays below per-finger
-        # INSPIRE_HAND_MAX_VELOCITIES with zero sink rejections.
-        for _ in range(max(14, int(fps * 0.8))):
+        # Saturate from open -> fist across 8..30 Hz; dt-adaptive slew stays below shared
+        # HAND_MAX_VELOCITY with zero sink rejections.
+        steps = max(20, int(math.ceil(1.0 / (0.9 * min(plugin._cfg.step_limits)))) + 4)
+        for _ in range(steps):
             plugin.accept(rig.frame(person(True), dt=1.0 / fps, age=0.15))
         info = plugin.dispatch("info", {})
         sink_counters = info["control_stream"]["right"]["counters"]
@@ -472,14 +479,8 @@ def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz, fps):
         assert info["last_target"]["right"][0] >= 1.0 - plugin._cfg.deadband
         assert info["capture_to_command_ms"]["samples"] > 0
         assert info["capture_to_command_ms"]["last"] == pytest.approx(150.0, abs=2.0)
-        assert all(
-            obs <= ceil + 1e-6
-            for obs, ceil in zip(info["peak_velocity"]["right"], rig.device.INSPIRE_HAND_MAX_VELOCITIES)
-        )
+        assert all(obs <= rig.device.HAND_MAX_VELOCITY + 1e-6 for obs in info["peak_velocity"]["right"])
         assert info["peak_velocity"]["right"][0] > 0.0
-        if fps >= 24:
-            # Continuous tracking should still exceed the legacy servo ceiling.
-            assert info["peak_velocity"]["right"][0] > 2.0
     finally:
         plugin.stop()
 
@@ -555,10 +556,11 @@ def test_replay_and_deadband_do_not_move_or_starve(rig):
 
 
 def test_hand_preempts_hand_imitate_and_blocks_while_in_flight(rig):
-    hand = rig.device.HandPlugin({}, "test", rig.ros)
+    arbiter = rig.device.HandMotionArbiter()
+    hand = rig.device.HandPlugin({}, "test", rig.ros, hand_arbiter=arbiter)
     hand.start()
     imitate = rig.mod.TianyiHandImitatePlugin(
-        {}, "test", rig.ros, hand_plugin=hand, clock=rig.mono_clock, wall_clock=rig.wall_clock)
+        {}, "test", rig.ros, hand_arbiter=arbiter, clock=rig.mono_clock, wall_clock=rig.wall_clock)
     try:
         assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "ready"
         rig.feed_state("right", 0.0)
@@ -630,11 +632,12 @@ def test_servo_hand_and_hand_imitate_arbitration(rig, monkeypatch):
 
     monkeypatch.setattr(rig.Node, "create_publisher", any_publisher)
 
-    hand = rig.device.HandPlugin({}, "test", rig.ros)
+    arbiter = rig.device.HandMotionArbiter()
+    hand = rig.device.HandPlugin({}, "test", rig.ros, hand_arbiter=arbiter)
     hand.start()
-    servo = servo_mod.TianyiServoPlugin({}, "test", rig.ros, hand_plugin=hand)
+    servo = servo_mod.TianyiServoPlugin({}, "test", rig.ros, hand_arbiter=arbiter)
     imitate = rig.mod.TianyiHandImitatePlugin(
-        {}, "test", rig.ros, hand_plugin=hand, servo_plugin=servo,
+        {}, "test", rig.ros, hand_arbiter=arbiter, servo_plugin=servo,
         clock=rig.mono_clock, wall_clock=rig.wall_clock)
     try:
         assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "ready"
@@ -696,10 +699,27 @@ def test_back_of_hand_visibility_threshold_and_feedback_roundtrip(rig):
     # Moderate visibility (0.35, typical for curled back-of-hand) passes with default 0.30.
     low_vis_hand = [[x, y, 0.35] for x, y, _ in hand(True)]
     assert rig.mod.hand_target(low_vis_hand, cfg)[0] == pytest.approx(1.0)
-    # Very low visibility (0.20) is still rejected.
+    # Very low visibility (0.20) is still rejected under default 0.30.
     too_low = [[x, y, 0.20] for x, y, _ in hand(True)]
     with pytest.raises(ValueError, match="low visibility"):
         rig.mod.hand_target(too_low, cfg)
+    # Lowering min_hand_visibility moves the palm (wrist / middle-MCP) gate together.
+    relaxed = rig.mod.Settings(min_hand_visibility=0.15)
+    assert rig.mod.hand_target(too_low, relaxed)[0] == pytest.approx(1.0)
+    bad_palm = list(too_low)
+    bad_palm[0] = [bad_palm[0][0], bad_palm[0][1], 0.10]
+    with pytest.raises(ValueError, match="low palm visibility"):
+        rig.mod.hand_target(bad_palm, relaxed)
+    # Repeated per-frame held-hand warnings increment reject_counts without evicting rare events.
+    rig.run()
+    rig.plugin.preempt("right", "hand.open_palm")
+    for _ in range(15):
+        f = rig.frame(person(True))
+        f["persons"][0]["hand_image_stamp"] = {}
+        assert not rig.plugin.accept(f)
+    info = rig.call("info")
+    assert info["reject_counts"]["held or stale hand landmarks"] == 15
+    assert "preempted by hand.open_palm" in info["rejects"]
     # Wire command <-> state feedback conversion is exact inverse.
     for pct in ([0, 25, 50, 75, 95, 75], [100, 100, 100, 100, 95, 75]):
         msg = rig.device._inspire_hand_command(pct)
@@ -747,19 +767,20 @@ def test_concurrent_stop_during_unlocked_start_leaves_no_orphan_nodes(rig, monke
     assert not rig.active and not rig.active_tianyi and all(node.destroyed for node in rig.nodes)
 
 
-def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tmp_path):
-    hand = rig.device.HandPlugin({}, "test", rig.ros)
-    hand.start()
+def test_arm_gesture_and_weigh_arbitrate_without_hand_plugin_enabled(rig, monkeypatch, tmp_path):
+    # Arbitration must work through standalone HandMotionArbiter even when
+    # plugins.hand.enabled is false (no HandPlugin instantiated at all).
+    arbiter = rig.device.HandMotionArbiter()
     imitate = rig.mod.TianyiHandImitatePlugin(
-        {}, "test", rig.ros, hand_plugin=hand, clock=rig.mono_clock, wall_clock=rig.wall_clock)
+        {}, "test", rig.ros, hand_arbiter=arbiter, clock=rig.mono_clock, wall_clock=rig.wall_clock)
     try:
         assert imitate.dispatch("start", {"input_topic": "/camera/pose", "bound_side": "right"})["state"] == "ready"
         rig.feed_state("right", 0.0)
         assert not imitate.accept(rig.frame(person()))
         assert imitate.dispatch("execute", {"confirm_motion": True})["state"] == "running"
 
-        # ArmGesturePlugin wired to hand_plugin preempts hand_imitate and holds claim during gesture.
-        arm_g = rig.device.ArmGesturePlugin({}, "test", rig.ros, hand_plugin=hand)
+        # ArmGesturePlugin wired to hand_arbiter preempts hand_imitate and holds claim during gesture.
+        arm_g = rig.device.ArmGesturePlugin({}, "test", rig.ros, hand_arbiter=arbiter)
         arm_g._publisher = SimpleNamespace(publish=lambda msg: None)
         arm_g._hand_publishers = {
             s: SimpleNamespace(get_subscription_count=lambda: 1, publish=lambda msg: None)
@@ -773,7 +794,7 @@ def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tm
         class _InlineSeq:
             def start(self, worker, on_done=None):
                 observed["during_gesture_state"] = imitate.dispatch("info", {})["state"]
-                observed["during_gesture_in_flight"] = hand.motion_in_flight("right")
+                observed["during_gesture_in_flight"] = arbiter.motion_in_flight("right")
                 rig.feed_state("right", 0.0)
                 observed["during_gesture_resume"] = imitate.dispatch("resume", {"confirm_motion": True})
                 if on_done:
@@ -789,15 +810,15 @@ def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tm
         assert observed["during_gesture_in_flight"] is True
         assert observed["during_gesture_resume"]["state"] == "error"
         assert "hand motion in flight" in observed["during_gesture_resume"]["error"]
-        assert not hand.motion_in_flight("right")
+        assert not arbiter.motion_in_flight("right")
 
-        # WeighPlugin wired to hand_plugin also preempts hand_imitate and blocks resume while in flight.
+        # WeighPlugin wired to hand_arbiter also preempts hand_imitate and blocks resume while in flight.
         rig.feed_state("right", 0.0)
         assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
         weigh_mod = rig.load("_tianyi_imitate_weigh", "weigh.py")
         weigh = weigh_mod.WeighPlugin(
             {"state_file": str(tmp_path / "weigh.json"), "sides": ["right"]},
-            "test", rig.ros, acp_notify=lambda *a: None, hand_plugin=hand)
+            "test", rig.ros, acp_notify=lambda *a: None, hand_arbiter=arbiter)
         weigh._node = object()  # already started
         weigh_obs = {}
         started_ev = __import__("threading").Event()
@@ -805,7 +826,7 @@ def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tm
 
         def fake_prepare(args):
             weigh_obs["state"] = imitate.dispatch("info", {})["state"]
-            weigh_obs["in_flight"] = hand.motion_in_flight("right")
+            weigh_obs["in_flight"] = arbiter.motion_in_flight("right")
             rig.feed_state("right", 0.0)
             weigh_obs["resume"] = imitate.dispatch("resume", {"confirm_motion": True})
             started_ev.set()
@@ -822,7 +843,7 @@ def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tm
         assert "hand motion in flight" in weigh_obs["resume"]["error"]
         release_ev.set()
         weigh._worker.join(timeout=2.0)
-        assert not hand.motion_in_flight("right")
+        assert not arbiter.motion_in_flight("right")
 
         # weigh.calibrate must also claim hand motion and reject invalid sides without claiming "both".
         rig.feed_state("right", 0.0)
@@ -831,13 +852,13 @@ def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tm
 
         def fake_calibrate(args):
             cal_obs["state"] = imitate.dispatch("info", {})["state"]
-            cal_obs["in_flight"] = hand.motion_in_flight("right")
+            cal_obs["in_flight"] = arbiter.motion_in_flight("right")
             return {"state": "ok"}
 
         weigh._engine.calibrate = fake_calibrate
         assert weigh.dispatch("calibrate", {"side": "right"})["state"] == "ok"
         assert cal_obs["state"] == "paused" and cal_obs["in_flight"] is True
-        assert not hand.motion_in_flight("right")
+        assert not arbiter.motion_in_flight("right")
         rig.feed_state("right", 0.0)
         assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
         bad_side = weigh.dispatch("weigh", {"side": "invalid"})
@@ -848,18 +869,16 @@ def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tm
         def failing_preempt(side, reason):
             raise RuntimeError("preempt boom")
 
-        hand.register_stream_preempt(failing_preempt)
+        arbiter.register_stream_preempt(failing_preempt)
         try:
             with pytest.raises(RuntimeError, match="preempt boom"):
                 weigh.dispatch("prepare", {"side": "right", "confirm": True})
-            assert not hand.motion_in_flight("right")
+            assert not arbiter.motion_in_flight("right")
             assert not weigh._busy.locked()
         finally:
-            hand._stream_preempts.remove(failing_preempt)
+            arbiter._stream_preempts.remove(failing_preempt)
     finally:
         imitate.stop()
         rig.active_tianyi.remove(arm_g._pub_node)
         arm_g._pub_node.destroy_node()
-        rig.active_tianyi.remove(hand._pub_node)
-        hand._pub_node.destroy_node()
 

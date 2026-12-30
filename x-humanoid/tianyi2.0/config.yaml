@@ -127,11 +127,11 @@ plugins:
     enabled: true
     bound_side: right     # 机器人侧 left / right / both
     mirror: true          # 面对摄像头，人左手驱动机器人右手
-    max_hz: 30.0          # 每只手下发频率上限（覆盖真机 ~24 Hz 相机流，同时推导 max_delta_per_step = speed / max_hz）
+    max_hz: 30.0          # 每只手下发频率上限（覆盖真机 ~24 Hz 相机流，同时推导 max_delta_per_step = HAND_MAX_VELOCITY / max_hz）
     expected_hz: 16.0     # 真机手部 pose 标称帧率（仅写入 descriptor.rate.expected_hz，不参与步长限幅）
     ema_alpha: 0.90       # 新帧权重，减少拖尾感
     deadband: 0.025       # 忽略小幅抖动（归一化单位 0..1）
-    max_step: 0.20        # 单帧最大闭合度硬上限（实际逐指取 min(max_step, speed/max_hz)）
+    max_step: 0.20        # 单帧最大闭合度硬上限（实际取 min(max_step, HAND_MAX_VELOCITY/max_hz)）
     open_ref: 0.12        # 五指弯曲度标定下限
     fist_ref: 0.65        # 五指弯曲度标定上限
     thumb_bend_max: 0.95
