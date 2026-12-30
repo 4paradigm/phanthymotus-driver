@@ -385,7 +385,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `base_drive` | `move`、`move_relative`、`stop_move` | `/cmd_vel`；相对位姿动作使用新鲜 `/odom` 闭环 |
 | `base_servo` | `pause`、`resume`、`config`（`speed_preset` / `dry_run`）；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
 | `head_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/head_velocity` → `/cmd_head_vel`（默认开启供 `navi` 头部跟随，未连线 `start` 前不订阅也不发控） |
-| `whole_body_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore `spatial_action_sequence` 的 `control/joint`（20-DoF）→ 单 ControlSink 50 Hz 接入并按通道变化门控拆分至 `/lb_leg_traj`(4，流式节流 ≤ ~8.3 Hz / 120 ms，hold/首帧立即刷新) + `/kuavo_arm_traj`(14) + `/robot_head_motion_data`(2)，隐式 latched 发布运行时 URDF |
+| `whole_body_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore `spatial_action_sequence` 的 `control/joint`（20-DoF）→ 单 ControlSink 50 Hz 接入并按通道变化门控拆分至 `/lb_leg_traj`(4) + `/kuavo_arm_traj`(14) + `/robot_head_motion_data`(2)（hold/首帧立即刷新三路），隐式 latched 发布运行时 URDF |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |

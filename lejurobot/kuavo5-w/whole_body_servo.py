@@ -2,9 +2,8 @@
 
 Single ControlSink ingests one 20-DoF upper/lower-body command per 50 Hz tick
 under a single publish lock (preventing cross-card clock tearing and
-interleaving), with change-gated steady-state channel publishing and a
-120 ms (~8.3 Hz) streaming cadence cap on ``/lb_leg_traj`` (lower-body MPC
-setpoint topic; hold/baseline frames always flush all 3 channels immediately):
+interleaving), with change-gated steady-state channel publishing (hold/baseline
+frames always flush all 3 channels immediately):
 - indices ``0..3``   (``torso``): ``knee_joint``, ``leg_joint``,
   ``waist_pitch_joint``, ``waist_yaw_joint`` -> ROS 1 ``/lb_leg_traj`` (deg)
 - indices ``4..17``  (``left_arm``, ``right_arm``): ``zarm_l1_joint..l7``,
@@ -399,7 +398,6 @@ class WholeBodyServo:
         self._leases: dict[str, str] = {}
         self._generation: int | None = None
         self._last_pub_deg: tuple[int, list[float], list[float], list[float]] | None = None
-        self._last_leg_pub_mono: float = 0.0
         self._bounds_cache: tuple[float, list | None, list | None, list | None] = (0.0, None, None, None)
 
     def _read_runtime_urdf(self) -> str:
@@ -1314,30 +1312,21 @@ class WholeBodyServo:
             # Lock-serialized sequential dispatch across the 3 ROS 1 topics at full 50 Hz;
             # if the bridge drops mid-tick, the exception escalates to bundle.pause() + motion_send_uncertain.
             # On steady-state frames (count_as_applied=True):
-            # - Only publish channels whose target actually changed (> 1e-3 deg) so arm-only
-            #   motion never spams /lb_leg_traj or /robot_head_motion_data.
-            # - Populate /lb_leg_traj velocity feedforward (deg/s, clamped to torso_max_speed)
-            #   consumed by Kuavo ControlDataManager::legJointTrajCallback for smooth continuous
-            #   50 Hz WBC tracking without cross-channel tearing or low-rate staircase stutter.
-            # - Hold/baseline frames (force_all=True) flush all 3 channels with empty velocity.
+            # - Only publish channels whose target actually changed (> 1e-4 deg) so arm-only
+            #   motion never spams /lb_leg_traj or /robot_head_motion_data while gentle S-curve
+            #   ramps still stream smoothly.
+            # - Publish /lb_leg_traj with velocity=[] matching the existing leg card (device.py);
+            #   Kuavo default quickMode=0 (MobileManipulatorReferenceManager) ignores velocity and
+            #   500 Hz real-machine A/B tests on #026 confirmed quickMode=0 is 2x smoother than quickMode=1.
+            # - Hold/baseline frames (force_all=True) flush all 3 channels immediately.
             cur_session = self._session if expected_session is None else expected_session
             prev = self._last_pub_deg
             force_all = (not count_as_applied) or (prev is None) or (prev[0] != cur_session)
-            eps_deg = 1e-3
-            now_mono = time.monotonic()
+            eps_deg = 1e-4
             pub_leg = force_all or any(abs(a - b) > eps_deg for a, b in zip(leg_deg, prev[1]))
             pub_arm = force_all or any(abs(a - b) > eps_deg for a, b in zip(arm_deg, prev[2]))
             pub_head = force_all or any(abs(a - b) > eps_deg for a, b in zip(head_deg, prev[3]))
             if pub_leg:
-                leg_vel_deg_s: list[float] = []
-                if not force_all and self._last_leg_pub_mono > 0.0:
-                    dt_leg = now_mono - self._last_leg_pub_mono
-                    if dt_leg >= 1e-3:
-                        v_cap = math.degrees(self._torso_max_speed)
-                        leg_vel_deg_s = [
-                            max(-v_cap, min(v_cap, (a - b) / dt_leg))
-                            for a, b in zip(leg_deg, prev[1])
-                        ]
                 ros1.publish(
                     "/lb_leg_traj",
                     "sensor_msgs/JointState",
@@ -1345,11 +1334,10 @@ class WholeBodyServo:
                         "header": {"seq": 0, "stamp": {"secs": 0, "nsecs": 0}, "frame_id": ""},
                         "name": [f"joint{i}" for i in range(1, TORSO_DOF + 1)],
                         "position": leg_deg,
-                        "velocity": leg_vel_deg_s,
+                        "velocity": [],
                         "effort": [],
                     },
                 )
-                self._last_leg_pub_mono = now_mono if count_as_applied else 0.0
             if pub_arm:
                 ros1.publish(
                     "/kuavo_arm_traj",
