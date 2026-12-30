@@ -18,10 +18,47 @@
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
+| `arm_servo` | actuator | 接收通用 IK 的连续七轴关节角，单选左臂或右臂，默认只做空跑预览 |
 | `waist` | actuator | 四轴腰部：升降 j1–j3、偏航 j4、上下电与只读状态，与 `arm_control` 共用 iNex 会话 |
 | `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 | `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
 | `home` | actuator | 充电点管理与 VMR 自动回充，`status.charger` 含充电状态，见 [HOME_INTERFACE.md](HOME_INTERFACE.md) |
+
+## 连续关节伺服 `arm_servo`
+
+适合上游需要在运动过程中不断改变目标的场景。上游计算 IK，本卡依据设备模型筛选七个关节角，再按 ServoJ 周期限制每一步。单次关节运动、已录制的轨迹回放分别沿用 `arm_control`、`trajectory_teach`。
+
+### 画布接线与空跑
+
+1. 选择带通用 IK 插件的 Motus 版本。把 `joints` 的 `sensor/skeleton` 接到 `ik`，把 `ik` 的 `control/joint` 接到 `arm_servo` 的唯一输入。在线末端目标另接到 `ik` 的 `control/eef` 输入口。
+2. 先在执行卡保存 `side=left` 或 `right`，保留 `source=actucore:ik` 和 `dry_run=true`。每次只控制一臂。其他策略需要把 `source` 改为该策略的固定标识。不要让多个发布者共用相同来源和话题。
+3. 启动时 Core 先问下游 `info`，再用返回的 `control_interface` 启动 IK，最后给执行卡的 `start` 注入 `input_topic`。确认 IK 选中 `arm_l` 或 `arm_r` 和预期的肩部父坐标系、腕端。若配置在协商后才重放，启动会拒绝，待配置生效后重新启动画布。切臂、换源或改反馈地址前先停止。
+4. 输入有界目标并改变方向。通过 `info` 对比 `target_rad`、限步后的 `limited_rad`、空跑 `preview_rad` 和来自设备的 `measured_rad`。空跑的 `sent` 必须为 0，`sent_rad` 为空。它不会接管、切档或创建 SDK 进程。正常部署中的模型与反馈仍取自只读设备接口，完全离线请用下方模拟测试。
+
+启动驱动只注册发布器。第一次协商时，执行卡通过现有 `joints` 缓存取得同一设备的 URDF，检查七个独立转轴、串联次序、有限上下界和正速度，再向 `/<namespace>/arm_servo/urdf` 以 Reliable / Transient Local 发布模型。缺模型或限位不完整时拒绝协商。修改反馈地址后会重新读取模型。输入和状态流使用 `std_msgs/String`、Best Effort / Volatile、深度 1。
+
+### 流契约和状态
+
+| 输入字段 | 判定 |
+|---|---|
+| `schema`、`mode`、`dof` | 固定为 `motus.control/1`、`joint_position`、7 |
+| `values` | 按描述的 `left_joint_1…7` 或 `right_joint_1…7` 排列的绝对角度，单位 rad。越界、非有限、额外夹爪指令均拒收 |
+| `source`、`seq` | 配置的来源标识、递增整数序号。可选的侧别、组名、关节名、单位和坐标系必须与协商结果一致 |
+| `stamp_ms`、`obs_stamp_ms`、`ttl_ms` | 产生指令的 Unix 毫秒、原始观测的 Unix 毫秒、有效期毫秒。要求两个时间戳均有效且不晚于接收时刻 |
+
+`joints` 保留骨架发布时刻 `timestamp_ms`，另用 `stamp_ms` 表示驱动收到该观测的时刻。重发旧骨架不会延长观测寿命。执行卡在跟随期间按新样本发布 `/<namespace>/arm_servo/state` 的 `state/joint`，其中 `kind=joint_state`、`joint_names`、`values` 和 `stamp_ms` 表示所选七轴实测值及源时间。暂停后查看最后一次测量请同时检查 `feedback_age_ms`。IK 的输入仍使用全身骨架。
+
+当前离线参数为期望 30 Hz、协商上限 50 Hz、TTL 上限 150 ms、最大观测年龄 300 ms、看门狗 200 ms。指令和观测中先到期的一方决定截止时间。采用 URDF 速度和 0.25 rad/s 的较小值，接收端用公共 `ControlSink`，发送端以最近已发角和不超过 10 ms 的时间差再次限速。SDK 应答后再等待下一周期，延迟时不追发。上述值和沿用示教的跟踪阈值都需在目标设备上核实。
+
+- `start` 后进入 `waiting`。空跑从实测角开始预览。实控的首个有效目标仅触发 `preparing`，准备期间的目标全部丢弃。进入 `ready` 后需在 500 ms 内收到新的合法目标，切换 ServoJ 时先保持实测角，确认模式后才跟随。短于准备时间的单次规划可能完全不产生动作，验收应使用连续目标。
+- `pause` 或到期断流会停止输出，保留订阅。全零目标也受有效期限制。`paused` 后显式 `resume` 才重置基准并等待新帧。断流后不会自动接上旧轨迹。`stop` 同时退订，等待 `info.state=idle`。收到 `stopping` 只表示正在收尾。
+- 实控要分别核对 `stop_confirmed`、`mode_exit_confirmed` 和 `release_confirmed`，未触发相应阶段时字段可为空。清理时保留首个 `reason` 和可能的 `cleanup_error`。停稳、退档或交权无法确认会锁住本进程写入资格并报告 `restart_blocked=true`，需现场独立核实，禁止靠重启绕过。
+
+### 实控边界
+
+实控默认关闭。部署放行需同时满足 `HELIOS_ARM_SERVO_ENABLED=1`、关节运动已启用、原生 iNex 后端已启用、卡片 `dry_run=false`。禁用手臂运动的 Compose 覆盖会一并关闭实控。不会回落到普通路点通道。与 `arm_control`、腰部共用写入资格，与两张示教卡共用互斥锁。通过单一 HMI 会话以 `force=false` 接管，复用现有示教 SDK 子进程。SDK 边界才将 rad 转为度，目标在发布前再次校验单调截止时间。
+
+设备侧还需核对同机时钟、七路诊断反馈、关节位置档、急停与上电状态、规划器、SDK 模式枚举、原厂软限与速度。若描述范围超过设备限制会拒绝实控。软件互斥不覆盖所有外部原生客户端，限位也不提供碰撞保护。实机验证须有授权、独占窗口、现场监护及独立停机手段。
 
 ## 手臂控制 `arm_control`
 
@@ -277,6 +314,13 @@ The card starts the accelerometer and gyroscope streams. The Orbbec SDK also ope
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_*.py tests/test_odom_format.py
 python scripts/check_service_yml.py rokae/helios
+```
+
+单独验证伺服卡可运行下列离线用例。最后一组需要将含 `actucore/plugins/ik` 的 Motus 仓库根目录加入 `PYTHONPATH` 并安装对应的 IK 测试依赖。缺少通用 IK 时会标记跳过。联调用合成 20 轴模型、模拟反馈和进程内话题，覆盖左右臂的 `move_to` 和在线末端目标反转。
+
+```bash
+python -m pytest -q tests/test_helios_arm_servo.py tests/test_helios_servo_model.py tests/test_helios_servo_session.py
+PYTHONPATH=".:${MOTUS_ROOT}" python -m pytest -q -rs tests/test_helios_arm_servo_ik.py
 ```
 
 测试覆盖映射和单位、缺失和非有限值、独立过期、断线重连、停止再启动、握手取消、MCP 模型响应，急停来源和地址切换、RGB 相机实例隔离，以及电池连接不发送应用层控制消息。固定样本仅用于回归，不作为生产数据源。

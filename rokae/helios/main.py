@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from common.vendor_runtime import DriverBundle, load_config, make_handler, resolve_namespace, start_registration
 from .arm_teach import ArmTeach
+from .arm_servo import HeliosArmServo
 from .trajectory_teach import TrajectoryTeach
 from .device import HeliosJoints
 from .battery import HeliosBattery
@@ -59,7 +60,10 @@ def main():
         # Keep the rest of the driver up on a config without the section.
         print("[helios] config has no home: section; home card disabled", flush=True)
     charger = ChargerReader(home, client=chassis["charger"]) if home is not None else None
-    plugins = [HeliosJoints(config, namespace, ros2, on_state_url_change=estop.configure_state_url),
+    joints = HeliosJoints(config, namespace, ros2, on_state_url_change=estop.configure_state_url)
+    servo = HeliosArmServo(config, namespace, ros2, joints=joints, motion_gate=motion_gate,
+                           controller=arm_control)
+    plugins = [joints,
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2, cameras=cameras),
                VisionCapture(cameras),
@@ -73,6 +77,7 @@ def main():
                # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
+               servo,
                HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2)]
     base_cards = [relative_move, base_drive]
@@ -86,10 +91,16 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
     stopping = threading.Event()
 
+    def shutdown_server():
+        try:
+            servo.begin_shutdown()
+        finally:
+            server.shutdown()
+
     def shutdown(_signum, _frame):
         if not stopping.is_set():
             stopping.set()
-            threading.Thread(target=server.shutdown, daemon=True).start()
+            threading.Thread(target=shutdown_server, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
@@ -113,6 +124,7 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
+        servo.begin_shutdown()
         bundle.stop_all()
         if charger is not None:
             charger.stop()
