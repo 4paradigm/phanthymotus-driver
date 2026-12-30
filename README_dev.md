@@ -2569,7 +2569,7 @@ pricing rules; everything travels across this contract. Reference driver:
 | `actions` | Paid execution actions hidden from the LLM and blocked from direct calls unless accompanied by a valid `_payment_grant` (or `payment_mode == "disabled"` in Core) |
 | `catalog_action` | Internal Core-only action returning `{"ok": true, "currency": "CNY", "machine_ref": "...", "items": [{"sku_id", "name", "available", "ref_price_fen"}]}` for Core pricebook sync (never exposed to the LLM) |
 | `quote_action` | Internal Core-only action validating hardware availability and returning `{"ok": true, "machine_ref": "...", "currency": "CNY", "expires_in_s": 180, "items": [{"item_key", "sku_id", "name", "qty", "spec"}], "canonical_request": {...}}` without creating a physical fulfillment order. Must accept both `items: [{"sku_id", "qty"}]` (generic/external-OMS) and native params |
-| `fulfill_status_action` | Read-only authoritative fulfillment check `{"action": "fulfill_status", "order_id": "..."}` returning `{"ok": true, "order_id": "...", "status": "not_found" \| "running" \| "completed" \| "partial_failed" \| "failed", "item_outcomes": [{"item_key", "vendor_ref", "status": "succeeded" \| "failed" \| "pending"}]}`. Used by Core reconciler and as secondary verification before any automatic refund |
+| `fulfill_status_action` | Read-only authoritative fulfillment check `{"action": "fulfill_status", "order_id": "..."}` returning `{"ok": true, "order_id": "...", "status": "not_found" \| "running" \| "ambiguous" \| "completed" \| "partial_failed" \| "failed", "item_outcomes": [{"item_key", "vendor_ref", "status": "succeeded" \| "failed" \| "pending"}]}`. Used by Core reconciler and as secondary verification before any automatic refund (`ambiguous` tells Core to escalate to `MANUAL_REVIEW` when hardware dispatch failed mid-flight without returning an order ID) |
 | `menu_sku_field` | Optional field name on `menu` items identifying the SKU (default `"sku_id"`), so Core overlays unified prices onto `menu` results without device-specific code |
 | `cancellable_after_fulfill_start` | Whether cancellation is supported after hardware execution starts (`false` for consumables) |
 | `supports_partial_fulfill` | Whether per-item `item_outcomes` are reported for exact partial refunds |
@@ -2581,10 +2581,19 @@ Use `common/payment_grant.py` (`PaymentGrantVerifier`) to verify Core-issued
 **Ed25519** `_payment_grant` tokens and persist a crash-safe anti-replay ledger
 under `/opt/phanthy-motus/data/grants`.
 
-- **Key isolation**: Mount **only** the read-only public key file
+- **Key isolation & default enforcement**: Mount **only** the read-only public key file
   `/opt/phanthy-motus/data/commerce/public/grant_public.key` into the driver
-  container (`service.yml`), and include `cryptography>=43.0` in the driver's
-  `requirements.txt`. Never mount Core's private signing key or HMAC fallback key.
+  container (`service.yml`), include `cryptography>=43.0` in the driver's
+  `requirements.txt`, and default the driver's grant gate **closed**
+  (e.g. `ARMCAFE_PAYMENT_REQUIRED=${ARMCAFE_PAYMENT_REQUIRED:-1}`; free/demo
+  deployments opt out explicitly with `=0`). Never mount Core's private signing
+  key or HMAC fallback key.
+- **`canonical_request` hashing convention**: When Agent Core dispatches a paid
+  execution, it sends `{**canonical_request, "_payment_grant": ..., "_priced_items": ..., "_total_fen": ..., "_currency": ..., "_machine_ref": ...}`.
+  The driver reconstructs `canonical_request` for `compute_quote_hash()` as
+  **every top-level argument whose key does NOT start with `_`**. Core and
+  drivers MUST keep all payment/framework metadata under `_`-prefixed keys so
+  `quote_hash` binds the exact execution arguments and never drifts.
 - **Structured `error_code` on paid dispatch**: Agent Core's `FulfillmentDispatcher`
   **never** parses driver prose strings to decide refunds. On paid calls (when
   `_payment_grant` is present), drivers MUST distinguish pre-dispatch refusal from

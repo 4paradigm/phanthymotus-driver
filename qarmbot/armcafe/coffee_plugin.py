@@ -1029,11 +1029,19 @@ class CoffeePlugin:
         if not isinstance(raw_items, list) or not raw_items:
             raise ValueError("items must be a non-empty list")
 
+        def _entry_cup_count(entry: dict[str, Any]) -> int:
+            raw_cnt = entry.get("count")
+            if raw_cnt is None:
+                raw_cnt = entry.get("qty")
+            if raw_cnt is None:
+                return 1
+            return int(raw_cnt)
+
         total_cups = 0
         for entry in raw_items:
             if not isinstance(entry, dict):
                 raise ValueError("each entry in items must be an object")
-            cnt = int(entry.get("count", 1) or 1)
+            cnt = _entry_cup_count(entry)
             if cnt < 1 or cnt > self._max_cups_per_order:
                 raise ValueError(f"cup count must be within [1, {self._max_cups_per_order}]")
             total_cups += cnt
@@ -1062,7 +1070,7 @@ class CoffeePlugin:
         resolved: list[dict[str, Any]] = []
         printable_items: list[bool] = []
         for entry in raw_items:
-            cnt = int(entry.get("count") or entry.get("qty") or 1)
+            cnt = _entry_cup_count(entry)
             mid = entry.get("makeConfigId")
             if mid is None:
                 mid = entry.get("make_config_id")
@@ -1118,6 +1126,9 @@ class CoffeePlugin:
             if locked_prices_fen is not None and entry_item_key in locked_prices_fen:
                 price = round(int(locked_prices_fen[entry_item_key]) / 100.0, 2)
             elif allow_missing_price:
+                # Quote/catalog may include items unpriced on vendor cloud (ref_price_fen=None/0);
+                # Agent Core reprices strictly from its authoritative pricebook and fails closed on
+                # unpriced_sku, so allow_missing_price intentionally avoids failing quote here.
                 try:
                     price = self._resolve_effective_price(
                         int(matched_id),
@@ -1375,8 +1386,12 @@ class CoffeePlugin:
                     res = self.client.query_otd_status(uid)
                     otd_states[uid] = str(res.get("makeState") or res.get("state") or cur_st).upper()
                     refreshed = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(
+                        f"[armcafe] fulfill_status query_otd_status failed for order={order_id} "
+                        f"otd={uid}: {type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
             if refreshed and disk_rec is not None:
                 outcomes = self._build_item_outcomes(item_keys, otd_uuids, otd_states)
                 cls_status = self._classify_outcomes_status(outcomes)
@@ -1385,9 +1400,24 @@ class CoffeePlugin:
                 )
 
         outcomes = self._build_item_outcomes(item_keys, otd_uuids, otd_states) if otd_uuids else list(rec.get("item_outcomes") or [])
-        status = self._classify_outcomes_status(outcomes) if otd_uuids else str(rec.get("status") or "running")
-        if status == "reserved":
-            status = "running"
+        has_cloud_order = bool(otd_uuids or rec.get("order_code") or rec.get("order_uuid"))
+        if otd_uuids:
+            status = self._classify_outcomes_status(outcomes)
+        else:
+            raw_status = str(rec.get("status") or "").lower()
+            if not has_cloud_order and mem_rec is None:
+                # Never strand a paid order in FULFILLING forever when no cloud order was acknowledged:
+                # - 'reserved' (before create_order was attempted) -> 'not_found' (safe auto-refund)
+                # - 'dispatching' / 'ambiguous' (create_order raised or driver crashed mid-call) ->
+                #   'ambiguous' (Core escalates to MANUAL_REVIEW rather than blind-refunding or looping).
+                if raw_status == "reserved":
+                    status = "not_found"
+                elif raw_status in ("dispatching", "ambiguous"):
+                    status = "ambiguous"
+                else:
+                    status = raw_status or "not_found"
+            else:
+                status = "running" if raw_status in ("reserved", "dispatching") else (raw_status or "running")
         return {
             "ok": True,
             "order_id": order_id,
@@ -1534,8 +1564,12 @@ class CoffeePlugin:
                     item_keys.append(ik)
                 cloud_items.append({k: v for k, v in it.items() if not str(k).startswith("_")})
 
-            # Leaving pre-dispatch phase: any error during or after create_order is AMBIGUOUS.
+            # Leaving pre-dispatch phase: persist 'dispatching' before create_order so a crash or
+            # exception during/after create_order is distinguishable from an unattempted 'reserved'
+            # entry and reported as 'ambiguous' (never stuck as 'running' forever).
             pre_dispatch_phase = False
+            if commerce_order_id:
+                self._grant_verifier.update_order_record(commerce_order_id, status="dispatching")
             order = self.client.create_order(
                 cloud_items,
                 corp_uuid=corp_uuid,

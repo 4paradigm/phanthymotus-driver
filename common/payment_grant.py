@@ -23,7 +23,11 @@ try:
     _HAS_CRYPTO = True
 except ImportError:
     _HAS_CRYPTO = False
-    InvalidSignature = Exception  # type: ignore[misc,assignment]
+
+    class _MissingInvalidSignature(Exception):
+        """Sentinel placeholder when cryptography is absent; never matches unrelated exceptions."""
+
+    InvalidSignature = _MissingInvalidSignature  # type: ignore[misc,assignment]
 
 
 class PaymentGrantError(ValueError):

@@ -84,6 +84,7 @@ def _is_safe_payment_qr_url(url: str, *, is_mock: bool = False) -> bool:
     if scheme in _SAFE_QR_SCHEMES:
         return True
     if is_mock and scheme == "mockpay":
+        # Trust boundary: `order_overlay` is only reachable via loopback Agent Core hooks.
         return True
     return False
 

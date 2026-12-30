@@ -588,3 +588,111 @@ def test_armcafe_paid_pre_dispatch_returns_structured_error_codes(tmp_path):
     plugin.response_sent(res_ok['action_id'])
     assert len(created_orders) == 1
     assert done.wait(timeout=5.0)
+
+
+def test_armcafe_quote_honours_qty_for_total_cups_and_cap(tmp_path):
+    """Generic items:[{sku_id, qty}] honours qty in both cup validation and total_cups reporting."""
+    requester, _, created_orders = _make_fake_armcafe_requester()
+    hmac_key = 'armcafe_qty_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12, 'max_cups_per_order': 10}}
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=requester),
+        notify=lambda *a: None,
+        payment_required=True,
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+
+    # 1. qty=5 expands to 5 items AND reports total_cups=5
+    q5 = bundle.dispatch('coffee_maker', {
+        'action': 'quote',
+        'target_action': 'make_batch',
+        'params': {'items': [{'sku_id': '101', 'qty': 5}]},
+    })
+    assert q5['ok'] is True
+    assert q5['total_cups'] == 5
+    assert [it['item_key'] for it in q5['items']] == [f'item_{i}' for i in range(5)]
+    assert created_orders == []
+
+    # 2. qty=11 exceeds max_cups_per_order=10 and MUST raise ValueError
+    with pytest.raises(ValueError, match='within \\[1, 10\\]'):
+        bundle.dispatch('coffee_maker', {
+            'action': 'quote',
+            'target_action': 'make_batch',
+            'params': {'items': [{'sku_id': '101', 'qty': 11}]},
+        })
+
+    # 3. Sum across entries exceeding cap (6 + 5 = 11) MUST also raise ValueError
+    with pytest.raises(ValueError, match='total cups'):
+        bundle.dispatch('coffee_maker', {
+            'action': 'quote',
+            'target_action': 'make_batch',
+            'params': {'items': [{'sku_id': '101', 'qty': 6}, {'sku_id': '102', 'qty': 5}]},
+        })
+
+
+def test_armcafe_fulfill_status_never_strands_reserved_or_failed_create_order(tmp_path):
+    """Reserved entry without cloud order reports not_found; failed create_order reports ambiguous (never running)."""
+    base_requester, _, _ = _make_fake_armcafe_requester()
+
+    def failing_create_requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith('/order/place/create'):
+            raise RuntimeError('cloud network timeout mid-create_order')
+        return base_requester(url, payload, headers, timeout)
+
+    hmac_key = 'armcafe_ambig_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12}}
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=failing_create_requester),
+        notify=lambda *a: None,
+        payment_required=True,
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+
+    # 1. Crash BEFORE create_order leaves ledger in 'reserved' with no cloud IDs -> fulfill_status='not_found'
+    qhash_res = compute_quote_hash(
+        currency='CNY', machine_ref='armcafe:eq:12',
+        items_priced=[{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}],
+        total_fen=1800, canonical_request={'action': 'make_batch', 'items': [{'item_key': 'item_0', 'makeConfigId': 101, 'count': 1}]},
+    )
+    g_res = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_crashed_reserved', jti='jti_crashed_reserved',
+        tool='coffee_maker', quote_hash=qhash_res, paid_fen=1800,
+    )
+    verifier.verify_and_reserve(g_res, tool_name='coffee_maker', expected_quote_hash=qhash_res)
+    fs_res = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_crashed_reserved'})
+    assert fs_res['ok'] is True
+    assert fs_res['status'] == 'not_found'
+
+    # 2. Exception DURING create_order leaves ledger in 'dispatching' with no cloud IDs -> fulfill_status='ambiguous'
+    quote = bundle.dispatch('coffee_maker', {
+        'action': 'quote',
+        'target_action': 'make_batch',
+        'params': {'items': [{'sku_id': '101', 'qty': 1}]},
+    })
+    priced = [{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash2 = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+    g2 = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_failed_create', jti='jti_failed_create',
+        tool='coffee_maker', quote_hash=qhash2, paid_fen=1800,
+    )
+    with pytest.raises(RuntimeError, match='cloud network timeout'):
+        bundle.dispatch('coffee_maker', {
+            **quote['canonical_request'],
+            '_payment_grant': g2,
+            '_priced_items': priced,
+            '_total_fen': 1800,
+            '_currency': 'CNY',
+            '_machine_ref': quote['machine_ref'],
+        })
+    fs_ambig = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_failed_create'})
+    assert fs_ambig['ok'] is True
+    assert fs_ambig['status'] == 'ambiguous'
