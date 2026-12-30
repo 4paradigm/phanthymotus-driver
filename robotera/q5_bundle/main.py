@@ -69,18 +69,42 @@ def _resolve_namespace(cfg: dict) -> str:
     return re.sub(r"[^a-zA-Z0-9_]", "_", socket.gethostname())
 
 
+# Cards that drive the base through the shared BaseCommandRouter (base_command.py).
+BASE_CARDS = ("base_drive", "loco_relative_move")
+
+
 class Q5Bundle:
     """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。"""
 
     def __init__(self, cfg, namespace, executor, client):
         self._plugins = []
         pc = cfg.get("plugins", {}) or {}
+        # base_drive and loco_relative_move share one cmd_vel publisher and one
+        # owner lease; the bundle builds it once and hands it to both cards.
+        router = None
+        if any(isinstance(pc.get(c), dict) and pc[c].get("enabled") for c in BASE_CARDS):
+            base_cfg = pc.get("base_drive") if isinstance(pc.get("base_drive"), dict) else {}
+            try:
+                from base_command import create_base_router
+
+                router = create_base_router(
+                    executor,
+                    publish_rate=float(base_cfg.get("publish_rate_hz", 10.0)),
+                    stop_repetitions=int(base_cfg.get("stop_repetitions", 3)),
+                    frame_id=str(base_cfg.get("frame_id", "")),
+                )
+            except Exception as e:
+                print(f"[bundle] 共享 base router 初始化失败: {e}", flush=True)
         for card, conf in pc.items():
             if not (isinstance(conf, dict) and conf.get("enabled")):
                 continue
+            if card in BASE_CARDS and router is None:
+                print(f"[bundle] 卡 '{card}' 缺少共享 base router，跳过", flush=True)
+                continue
             try:
                 mod = importlib.import_module(card)
-                self._plugins.append(mod.make_plugin(conf, namespace, executor, client))
+                extra = {"router": router} if card in BASE_CARDS else {}
+                self._plugins.append(mod.make_plugin(conf, namespace, executor, client, **extra))
             except Exception as e:
                 print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)
         print(f"[bundle] {len(self._plugins)} plugins: {[type(p).__module__ for p in self._plugins]}", flush=True)
@@ -97,7 +121,8 @@ class Q5Bundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self):
-        for p in self._plugins:
+        # Stop plugins in reverse load order, matching common.vendor_runtime.DriverBundle.
+        for p in reversed(self._plugins):
             stop = getattr(p, "stop", None)
             if not callable(stop):
                 continue
@@ -106,6 +131,19 @@ class Q5Bundle:
             except Exception:
                 pass
         print("[bundle] All plugins stopped")
+
+    def action_response_sent(self, action_id: str) -> None:
+        """Release cards' ACP completion once the MCP response carrying action_id is sent."""
+        if not action_id:
+            return
+        for p in self._plugins:
+            hook = getattr(p, "response_sent", None)
+            if not callable(hook):
+                continue
+            try:
+                hook(action_id)
+            except Exception as e:
+                print(f"[bundle] {type(p).__name__} response hook failed: {e}", flush=True)
 
     def get_all_tools(self):
         tools = []
@@ -215,7 +253,15 @@ def make_handler():
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        finally:
+                            # Same contract as common.vendor_runtime's response gate:
+                            # cards hold their ACP completion until this response is out.
+                            action_id = result.get("action_id") if isinstance(result, dict) else None
+                            notify_sent = getattr(_bundle, "action_response_sent", None)
+                            if isinstance(action_id, str) and action_id and callable(notify_sent):
+                                notify_sent(action_id)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:
