@@ -1,7 +1,7 @@
-# Dobot CRA joints, joint_move and teach
+# Dobot CRA joints, joint_move, teach and ext_camera
 
-基于官方 V4 Python SDK 的 Jetson Docker 驱动。本版提供并列的 `joints`、`joint_move` 和 `teach`
-三张可见卡片，URDF 由后台 `model` 资源提供。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
+基于官方 V4 Python SDK 的 Jetson Docker 驱动。本版提供 `joints`、`joint_move`、`teach` 和 `ext_camera`
+四张可见卡片，URDF 由后台 `model` 资源提供。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
 
 ## 卡片
 
@@ -10,6 +10,7 @@
 | `joint_move` | actuator | 绝对/相对关节运动、停止、暂停及继续 |
 | `joints` | sensor | 六轴实际角度驱动的 CR3A 结构骨架、逐关节转角 JSON，以及共享连接配置 |
 | `teach` | actuator | 驱动控制的拖拽录制、按名称管理轨迹、到起点运动、ServoJ 流式回放及暂停/恢复 |
+| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU 外接相机，按实例选择设备及彩色或深度。需单独验证海康 ARM64 SDK 和实机模式 |
 
 `model` 为渲染器内部读取的 resource，不是可见卡片。
 本版不注册 `safe_skin` 或 `safe_skin_control`，不发布安全皮肤 topic。
@@ -46,7 +47,7 @@ JSON 输出示例（数值为示例）：
 
 ## 卡片介绍
 
-内部 `info` 只返回卡片介绍、参数 schema、配置 schema 和输入输出口定义。
+机械臂各卡内部 `info` 只返回卡片介绍、参数 schema、配置 schema 和输入输出口定义。
 `joints` 通过输出口持续发布数据，不提供业务 action；joint_move 按需建立 Dashboard 命令连接。
 
 ## 固定直角结构
@@ -91,7 +92,7 @@ SDK 及构建工具固定版本，源码校验 SHA-256；构建机需访问 GitH
 两阶段构建仅在 builder 中安装构建工具，运行镜像仍包含 SDK、numpy、requests、PyYAML 等必要第三方依赖。
 这些运行依赖会增加镜像体积；本次未测量实际 ARM64 镜像体积。
 部署使用 `/deploy/service.yml`、host 网络、平台 DDS loopback 配置，domain 42，
-MCP 端口 `15746`，容器名 `embodied-dobot-cra`；无需主机 SDK 或 privileged。
+MCP 端口 `15746`，容器名 `embodied-dobot-cra`。机械臂组件无需主机 SDK 或 privileged。相机所需的厂商库、模式参数和 USB 访问条件见[外接相机说明](EXT_CAMERA.md)。
 
 ```bash
 python3 -m venv .venv
@@ -103,10 +104,10 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest tests/test_dobot_*.p
 
 ## PR 验收
 
-1. 可见卡片为 `joints`、`joint_move` 和 `teach`；`model` 保留为后台资源。
+1. 可见卡片为 `joints`、`joint_move`、`teach` 和 `ext_camera`；`model` 保留为后台资源。
 2. 骨架使用六轴实际角度，默认 30 Hz；JSON 的六个角度字段分别占一行。
 3. systemcontrol 不注册，joint_move 不提供独立使能或上电动作；运动前未使能时自动使能。
-4. 反馈失效时骨架为空、角度为 null；`info` 只返回卡片介绍。
+4. 反馈失效时骨架为空、角度为 null。关节卡 `info` 只返回卡片介绍，相机按实例返回实际话题与帧状态。
 5. 本地模拟验证不操作真机，模型与实际机械臂的显示效果由现场验收。
 
 ## 关节运动

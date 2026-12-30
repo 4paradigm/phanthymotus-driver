@@ -1,0 +1,208 @@
+"""Hikrobot RGB-D Python binding adapter. No SDK import or hardware I/O at import time."""
+
+from __future__ import annotations
+
+from collections import Counter
+import ctypes as ct
+from dataclasses import dataclass
+import math
+from urllib.parse import quote
+
+if __package__:
+    from .camera_codec import RawFrame
+else:
+    from camera_codec import RawFrame
+
+
+MODEL = "MV-DB02SNU"
+
+
+class CameraError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Device:
+    serial_number: str
+    name: str = "Hikrobot " + MODEL
+    usb_type: str | None = None
+
+    @property
+    def path(self):
+        return "hikrobot://" + quote(self.serial_number, safe="")
+
+    def describe(self):
+        return {"name": self.name, "path": self.path, "serial_number": self.serial_number,
+                "usb_type": self.usb_type}
+
+
+def _check(rc, operation):
+    if not rc:
+        return
+    rc &= 0xffffffff
+    code = {
+        0x8006000A: "FRAME_INVALID",
+        0x8006000B: "SDK_MISSING",
+        0x8006000D: "DEVICE_OFFLINE",
+        0x8006000E: "ACCESS_DENIED",
+    }.get(rc, operation + "_FAILED")
+    raise CameraError(code, f"海康 RGB-D SDK {operation} 失败 (0x{rc:08X})")
+
+
+def _text(field):
+    return bytes(field).split(b"\0", 1)[0].decode("utf-8", errors="strict").strip()
+
+
+class HikrobotSDK:
+    """Use the vendor-supplied structures, never an inferred native ABI."""
+
+    def __init__(self, settings):
+        self.settings = settings
+
+    @staticmethod
+    def _bindings():
+        try:
+            from Mv3dRgbdImport import Mv3dRgbdDefine as defs
+            from Mv3dRgbdImport.Mv3dRgbdApi import Mv3dRgbd
+        except (ImportError, OSError) as exc:
+            raise CameraError("SDK_MISSING", "无法加载海康 RGB-D SDK，请核对架构、Python 包和动态库") from exc
+        return Mv3dRgbd, defs
+
+    def _scan(self):
+        api, defs = self._bindings()
+        count = ct.c_uint()
+        _check(api.MV3D_RGBD_GetDeviceNumber(defs.DeviceType_USB, ct.byref(count)), "ENUM")
+        if not count.value:
+            return api, defs, {}
+        entries = defs.MV3D_RGBD_DEVICE_INFO_LIST().DeviceInfo
+        if count.value > len(entries):
+            raise CameraError("ENUM_FAILED", "设备数超过 SDK 列表容量")
+        _check(api.MV3D_RGBD_GetDeviceList(defs.DeviceType_USB, ct.pointer(entries[0]),
+                                          len(entries), ct.byref(count)), "ENUM")
+        if count.value > len(entries):
+            raise CameraError("ENUM_FAILED", "设备列表在枚举期间发生变化")
+        found = []
+        for i in range(count.value):
+            entry = entries[i]
+            if _text(entry.chModelName) not in (MODEL, "Hikrobot " + MODEL):
+                continue
+            serial = _text(entry.chSerialNumber)
+            if serial:
+                found.append((serial, entry))
+        counts = Counter(sn for sn, _ in found)
+        return api, defs, {sn: entry for sn, entry in found if counts[sn] == 1}
+
+    def enumerate(self):
+        return [Device(sn) for sn in sorted(self._scan()[2])]
+
+    def open(self, serial_number):
+        # Re-resolve the serial on every open. USB indexes can change on reconnect.
+        api, defs, entries = self._scan()
+        if serial_number not in entries:
+            raise CameraError("DEVICE_OFFLINE", "未找到唯一匹配的海康相机")
+        camera = api()
+        _check(camera.MV3D_RGBD_OpenDevice(ct.pointer(entries[serial_number])), "OPEN")
+        try:
+            stream = _Stream(camera, defs, self.settings)
+            _check(camera.MV3D_RGBD_Start(), "START")
+            return stream
+        except Exception:
+            _check(camera.MV3D_RGBD_CloseDevice(), "CLOSE")
+            raise
+
+
+class _Stream:
+    """One owner thread, native mode left intact. Copy before the next fetch."""
+
+    def __init__(self, camera, defs, settings):
+        self.camera = camera
+        self.defs = defs
+        self.settings = settings
+        self._sequence = {}
+        # Optional confirmed mode, not a request to restart or change the device.
+        mode = settings.get("mode_channels")
+        if mode is not None and (not isinstance(mode, list) or not mode or
+                                 any(ch not in ("rgb", "depth") for ch in mode)):
+            raise CameraError("MODE_CONFLICT", "请检查配置文件中的相机模式")
+        self.channels = frozenset(mode) if mode else None
+
+    def close(self):
+        camera, self.camera = self.camera, None
+        if camera is None:
+            return
+        try:
+            _check(camera.MV3D_RGBD_Stop(), "STOP")
+        finally:
+            _check(camera.MV3D_RGBD_CloseDevice(), "CLOSE")
+
+    def _format(self, kind):
+        for symbol, fmt in (
+            ("ImageType_Depth", "16UC1"),
+            ("ImageType_Jpeg", "jpeg"),
+            ("ImageType_RGB8_Planar", "rgb8_planar"),
+            ("ImageType_YUV422", "yuv422"),
+            ("ImageType_YUV420SP_NV12", "nv12"),
+            ("ImageType_YUV420SP_NV21", "nv21"),
+        ):
+            value = getattr(self.defs, symbol, None)
+            if value is not None and (int(value) & 0xffffffff) == (kind & 0xffffffff):
+                return fmt
+        return None  # Ignore IR, point clouds and unknown pixel types.
+
+    def _copy(self, image, fmt):
+        width, height, size = image.nWidth, image.nHeight, image.nDataLen
+        if not (0 < width <= 8192 and 0 < height <= 8192 and
+                0 < size <= 64 * 1024**2 and image.pData):
+            raise CameraError("FRAME_INVALID", "无效的图像尺寸或缓冲区")
+        pixels = width * height
+        expected = {"16UC1": pixels * 2, "rgb8_planar": pixels * 3, "yuv422": pixels * 2,
+                    "nv12": pixels * 3 // 2, "nv21": pixels * 3 // 2}
+        if fmt in expected and size != expected[fmt]:
+            raise CameraError("FRAME_INVALID", "请核对像素格式、行跨度和缓冲区长度")
+        if fmt == "yuv422":
+            fmt = self.settings.get("yuv422_order")
+            if fmt not in ("yuyv", "uyvy"):
+                raise CameraError("COLOR_FORMAT_UNKNOWN", "请先确认 YUV422 字节顺序")
+        scale, invalid = None, ()
+        if fmt == "16UC1":
+            scale = self.settings.get("depth_scale_m")
+            invalid = self.settings.get("depth_invalid_values")
+            if not (type(scale) in (int, float) and math.isfinite(scale) and scale > 0
+                    and isinstance(invalid, (list, tuple))
+                    and all(type(i) is int and 0 <= i <= 65535 for i in invalid)):
+                raise CameraError("DEPTH_UNIT_UNKNOWN", "请先确认深度比例和无效码")
+        return RawFrame(ct.string_at(image.pData, size), width, height, fmt,
+                        depth_scale_m=scale, invalid_values=tuple(invalid))
+
+    def read(self, timeout_ms):
+        batch = self.defs.MV3D_RGBD_FRAME_DATA()
+        rc = self.camera.MV3D_RGBD_FetchFrame(ct.pointer(batch), timeout_ms)
+        if rc & 0xffffffff == 0x80060006:  # E_NODATA
+            return {}
+        _check(rc, "READ")
+        if getattr(batch, "nValidInfo", 0) or not 0 <= batch.nImageCount <= len(batch.stImageData):
+            raise CameraError("FRAME_INVALID", "海康复合帧不完整")
+        result, candidates = {}, {}
+        for i in range(batch.nImageCount):
+            image = batch.stImageData[i]
+            fmt = self._format(image.enImageType)
+            if not fmt:
+                continue
+            channel = "depth" if fmt == "16UC1" else "rgb"
+            if channel in candidates:
+                result[channel] = CameraError("MODE_CONFLICT", "同一通道存在多个候选流，请核对设备模式")
+            candidates[channel] = image, fmt
+        for channel, (image, fmt) in candidates.items():
+            if channel in result:
+                continue
+            number = getattr(image, "nFrameNum", None)
+            if number is not None and number == self._sequence.get(channel):
+                continue
+            try:
+                result[channel] = self._copy(image, fmt)
+                self._sequence[channel] = number
+            except CameraError as exc:
+                result[channel] = exc
+        return result

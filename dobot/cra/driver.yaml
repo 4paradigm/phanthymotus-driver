@@ -6,7 +6,7 @@ hardware_model: cra
 image_name: dobot-cra
 port: 15746
 mcp_url: "http://localhost:15746/mcp"
-description: "CR3A joint feedback at 30 Hz, joint motion, drag recording and ServoJ trajectory playback through the official SDK"
+description: "CR3A joint feedback at 30 Hz, joint motion, drag recording, ServoJ trajectory playback and optional Hikrobot RGB-D camera streams"
 build_context_extras:
   - ../../common
 cards:
@@ -14,3 +14,4 @@ cards:
   - { name: joint_move, type: actuator }
   - { name: teach, type: actuator }
   - { name: model, type: resource }
+  - { name: ext_camera, type: sensor }

@@ -1,0 +1,265 @@
+"""Exercise the Mv3dRgbdImport adapter without a vendor library, USB or ROS."""
+from contextlib import closing
+import ctypes as ct
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from dobot.cra.hikrobot_camera import CameraError, HikrobotSDK
+
+
+MODEL = b"MV-DB02SNU"
+SETTINGS = {"depth_scale_m": .001, "depth_invalid_values": [0], "yuv422_order": "yuyv"}
+DEPTH = 0x011000B8
+YUV422 = 0x02100032
+PLANAR = 0x02180021
+MONO8 = 0x01080001
+NO_DATA = 0x80060006
+OFFLINE = 0x8006000D
+DENIED = 0x8006000E
+
+
+# These emulate Python attributes and pointer ownership, not the native ABI.
+class DeviceInfo(ct.Structure):
+    _fields_ = [("chModelName", ct.c_char * 64), ("chSerialNumber", ct.c_char * 64)]
+
+
+class DeviceList(ct.Structure):
+    _fields_ = [("DeviceInfo", DeviceInfo * 8)]
+
+
+class ImageData(ct.Structure):
+    _fields_ = [
+        ("enImageType", ct.c_uint), ("nWidth", ct.c_uint), ("nHeight", ct.c_uint),
+        ("nDataLen", ct.c_uint), ("pData", ct.POINTER(ct.c_ubyte)),
+        ("nFrameNum", ct.c_uint),
+    ]
+
+
+class FrameData(ct.Structure):
+    _fields_ = [
+        ("nImageCount", ct.c_uint), ("stImageData", ImageData * 4),
+        ("nValidInfo", ct.c_uint),
+    ]
+
+
+@pytest.fixture
+def vendor(monkeypatch):
+    package = ModuleType("Mv3dRgbdImport")
+    api = ModuleType(package.__name__ + ".Mv3dRgbdApi")
+    defs = ModuleType(package.__name__ + ".Mv3dRgbdDefine")
+    defs.DeviceType_USB = 2
+    defs.MV3D_RGBD_DEVICE_INFO_LIST = DeviceList
+    defs.MV3D_RGBD_FRAME_DATA = FrameData
+    defs.ImageType_Depth = DEPTH
+    defs.ImageType_YUV422 = YUV422
+    defs.ImageType_RGB8_Planar = PLANAR
+    defs.ImageType_Mono8 = MONO8
+    defs.ImageType_Jpeg = 0x80180001
+    defs.ImageType_YUV420SP_NV12 = 0x020C8001
+    defs.ImageType_YUV420SP_NV21 = 0x020C8002
+    defs.MV3D_RGBD_E_NODATA = NO_DATA
+    defs.MV3D_RGBD_E_DEVICE_OFFLINE = OFFLINE
+    defs.MV3D_RGBD_E_ACCESS_DENIED = DENIED
+    state = SimpleNamespace(
+        devices=[(MODEL, b"A"), (MODEL, b"B")], calls=[], images=[], buffers=[],
+        open_rc=0, start_rc=0, fetch_rc=0, sequence=0, frame_flags=0,
+    )
+
+    class Mv3dRgbd:
+        @staticmethod
+        def MV3D_RGBD_GetDeviceNumber(kind, count):
+            assert kind == defs.DeviceType_USB
+            ct.cast(count, ct.POINTER(ct.c_uint))[0] = len(state.devices)
+            return 0
+
+        @staticmethod
+        def MV3D_RGBD_GetDeviceList(kind, items, capacity, count):
+            assert kind == defs.DeviceType_USB and capacity <= 8
+            for index, device in enumerate(state.devices[:capacity]):
+                items[index] = DeviceInfo(*device)
+            ct.cast(count, ct.POINTER(ct.c_uint))[0] = min(capacity, len(state.devices))
+            return 0
+
+        def MV3D_RGBD_OpenDevice(self, info):
+            state.calls.append(("open", info.contents.chSerialNumber))
+            return state.open_rc
+
+        def MV3D_RGBD_Start(self):
+            state.calls.append("start")
+            return state.start_rc
+
+        def MV3D_RGBD_FetchFrame(self, target, timeout_ms):
+            state.calls.append(("fetch", timeout_ms))
+            if state.fetch_rc:
+                return state.fetch_rc
+            state.buffers.clear()
+            frame = target.contents
+            frame.nValidInfo = state.frame_flags
+            frame.nImageCount = len(state.images)
+            for i, (kind, data) in enumerate(state.images):
+                buf = (ct.c_ubyte * len(data)).from_buffer_copy(data)
+                state.buffers.append(buf)
+                frame.stImageData[i] = ImageData(kind, 2, 2, len(data), buf, state.sequence)
+            return 0
+
+        def MV3D_RGBD_Stop(self):
+            state.calls.append("stop")
+            return 0
+
+        def MV3D_RGBD_CloseDevice(self):
+            state.calls.append("close")
+            return 0
+
+    api.Mv3dRgbd = Mv3dRgbd
+    package.Mv3dRgbdApi = api
+    package.Mv3dRgbdDefine = defs
+    for module in (package, api, defs):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    return state
+
+
+def test_list_usb_targets_and_open_reordered_device_by_exact_serial(vendor):
+    vendor.devices.extend([(b"Other", b"C"), (MODEL, b"")])
+    sdk = HikrobotSDK(SETTINGS)
+    devices = sdk.enumerate()
+    assert {d.serial_number for d in devices} == {"A", "B"}
+    assert all("MV-DB02SNU" in d.name for d in devices)
+    assert not vendor.calls
+    vendor.devices.reverse()
+    stream = sdk.open("B")
+    stream.close()
+    stream.close()
+    assert vendor.calls == [("open", b"B"), "start", "stop", "close"]
+
+
+def test_unavailable_vendor_package_is_diagnostic(monkeypatch):
+    monkeypatch.setitem(sys.modules, "Mv3dRgbdImport", None)
+    with pytest.raises(CameraError) as error:
+        HikrobotSDK({}).enumerate()
+    assert error.value.code == "SDK_MISSING"
+
+
+def test_empty_scan_and_more_devices_than_sdk_capacity(vendor):
+    sdk = HikrobotSDK(SETTINGS)
+    vendor.devices = []
+    assert sdk.enumerate() == []
+    vendor.devices = [(MODEL, str(i).encode()) for i in range(9)]
+    with pytest.raises(CameraError) as error:
+        sdk.enumerate()
+    assert error.value.code == "ENUM_FAILED"
+    assert not vendor.calls
+
+
+def test_no_fallback_to_another_device_when_serial_disappears(vendor):
+    sdk = HikrobotSDK(SETTINGS)
+    sdk.enumerate()
+    vendor.devices = [(MODEL, b"B"), (b"Other", b"A")]
+    with pytest.raises(CameraError) as error:
+        sdk.open("A")
+    assert error.value.code == "DEVICE_OFFLINE"
+    assert not vendor.calls
+
+
+def test_ambiguous_serial_never_opens_a_handle(vendor):
+    vendor.devices.append((MODEL, b"A"))
+    assert [d.serial_number for d in HikrobotSDK(SETTINGS).enumerate()] == ["B"]
+    with pytest.raises(CameraError):
+        HikrobotSDK(SETTINGS).open("A")
+    assert not vendor.calls
+
+
+def test_frame_types_not_positions_and_owned_data(vendor):
+    rgb = bytes(range(8))
+    depth = b"\x34\x12\x00\x00\xff\xff\x01\x00"
+    vendor.images = [(YUV422, rgb), (MONO8, b"gray"), (DEPTH, depth)]
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        frames = stream.read(137)
+        assert vendor.calls[-1] == ("fetch", 137)
+        # The SDK may reuse its buffers immediately after this read.
+        for buf in vendor.buffers:
+            ct.memset(buf, 0, len(buf))
+        assert frames.keys() == {"rgb", "depth"}
+        color, z = frames["rgb"], frames["depth"]
+        assert (color.pixel_format, color.data) == ("yuyv", rgb)
+        assert (z.pixel_format, z.data, z.width, z.height) == ("16UC1", depth, 2, 2)
+        assert z.depth_scale_m == .001 and tuple(z.invalid_values) == (0,)
+        assert stream.read(40) == {}  # Neither channel has a fresh frame.
+        vendor.sequence += 1
+        vendor.images = [(DEPTH, depth), (PLANAR, bytes(12))]
+        assert stream.read(40)["rgb"].pixel_format == "rgb8_planar"
+
+
+def test_no_assumed_depth_scale_or_yuv_byte_order(vendor):
+    vendor.images = [(DEPTH, bytes(8)), (YUV422, bytes(8))]
+    with closing(HikrobotSDK({}).open("A")) as stream:
+        result = stream.read(50)
+        assert result["depth"].code == "DEPTH_UNIT_UNKNOWN"
+        assert result["rgb"].code == "COLOR_FORMAT_UNKNOWN"
+
+
+@pytest.mark.parametrize("images,code", [
+    ([(DEPTH, bytes(7))], "FRAME_INVALID"),
+    ([(DEPTH, bytes(8)), (DEPTH, bytes(8))], "MODE_CONFLICT"),
+])
+def test_bad_depth_does_not_discard_color(vendor, images, code):
+    vendor.images = images + [(PLANAR, bytes(12))]
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        result = stream.read(50)
+        assert result["depth"].code == code
+        assert result["rgb"].data == bytes(12)
+
+
+def test_damaged_composite_frame_is_not_counted_as_new(vendor):
+    vendor.images = [(DEPTH, bytes(8))]
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        vendor.frame_flags = 1
+        with pytest.raises(CameraError) as error:
+            stream.read(50)
+        assert error.value.code == "FRAME_INVALID"
+        vendor.frame_flags = 0
+        assert stream.read(50)["depth"].data == bytes(8)
+
+
+def test_no_data_then_disconnect_and_close(vendor):
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        vendor.fetch_rc = ct.c_int32(NO_DATA).value
+        assert stream.read(50) == {}
+        vendor.fetch_rc = OFFLINE
+        with pytest.raises(CameraError) as error:
+            stream.read(50)
+        assert error.value.code == "DEVICE_OFFLINE"
+    assert vendor.calls[-2:] == ["stop", "close"]
+
+
+def test_permission_error_does_not_start_stream(vendor):
+    vendor.open_rc = ct.c_int32(DENIED).value
+    with pytest.raises(CameraError) as error:
+        HikrobotSDK(SETTINGS).open("A")
+    assert error.value.code == "ACCESS_DENIED"
+    assert "start" not in vendor.calls
+
+
+def test_failed_start_closes_open_device(vendor):
+    vendor.start_rc = OFFLINE
+    with pytest.raises(CameraError):
+        HikrobotSDK(SETTINGS).open("B")
+    assert vendor.calls[-1] == "close"
+
+
+def test_duplicate_channel_cannot_bypass_ambiguity_check_with_old_frame_number(vendor):
+    vendor.images = [(DEPTH, bytes(8))]
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        assert stream.read(50)["depth"].pixel_format == "16UC1"
+        vendor.images *= 2
+        assert stream.read(50)["depth"].code == "MODE_CONFLICT"
+
+
+def test_confirmed_mode_and_invalid_setting_cleanup(vendor):
+    with closing(HikrobotSDK({"mode_channels": ["rgb"]}).open("A")) as stream:
+        assert stream.channels == {"rgb"}
+    with pytest.raises(CameraError) as error:
+        HikrobotSDK({"mode_channels": ["infrared"]}).open("A")
+    assert error.value.code == "MODE_CONFLICT"
+    assert vendor.calls[-2:] == [("open", b"A"), "close"]

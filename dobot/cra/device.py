@@ -10,12 +10,14 @@ import time
 from common.vendor_runtime import action_schema, tool
 
 if __package__:
+    from .camera import ExtCameraPlugin
     from .feedback import FeedbackClient, positive_number
     from .model import JOINT_NAMES, model_resource, resolve_model
     from .control import JOINT_LIMITS_DEG, RobotController
     from .completion import MotionCompletion
     from .teaching import Teaching
 else:
+    from camera import ExtCameraPlugin
     from feedback import FeedbackClient, positive_number
     from model import JOINT_NAMES, model_resource, resolve_model
     from control import JOINT_LIMITS_DEG, RobotController
@@ -237,4 +239,7 @@ class DobotSensors:
 
 
 def build_plugins(config, namespace, ros2):
-    return [DobotSensors(config, namespace, ros2)]
+    return [
+        DobotSensors(config, namespace, ros2),
+        ExtCameraPlugin(config, namespace, ros2),
+    ]
