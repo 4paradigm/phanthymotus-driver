@@ -5,7 +5,7 @@ import time
 import types
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_device_contract import CONFIG, FakeRos, load_device
 from test_device_contract import JointMotionPlanState as Feedback
@@ -416,8 +416,15 @@ class WaistTests(unittest.TestCase):
 
     def test_stop_cannot_claim_cancellation_if_plan_ran_to_end(self):
         # The same failure as a long ignored stop, but IDLE beats the timeout.
-        for progress, angle in ((1.0, 4.864), (1.0, 2), (0.4, 4.864), (math.nan, 2)):
-            with self.subTest(progress=progress, angle=angle):
+        for progress, angle, reason in (
+            (1.0, 4.864, "plan completed"), (0.999, 2, "plan completed"),
+            (0.4, 4.864, "waist at target"), (math.nan, 2, "invalid planner progress"),
+            (-0.1, 2, "invalid planner progress"), (1.1, 2, "invalid planner progress"),
+        ):
+            with (
+                self.subTest(progress=progress, angle=angle),
+                patch.object(self.waist, "print", create=True) as logs,
+            ):
                 self.refresh_state()
                 self.call("start")
                 self.done.clear()
@@ -431,7 +438,8 @@ class WaistTests(unittest.TestCase):
                 self.assertEqual([r[1] for r in self.reports], ["error"])
                 report = self.reports[0][2]
                 self.assertTrue(report["settled"])
-                self.assertIn("cancellation unconfirmed", report["error"])
+                self.assertEqual(report["error"], f"cancellation unconfirmed ({reason})")
+                self.assertIn(report["error"], logs.call_args.args[0])
                 self.assertFalse(self.call("status")["armed"])
 
     def test_late_success_before_next_monitor_tick_cannot_complete(self):
@@ -486,7 +494,7 @@ class WaistTests(unittest.TestCase):
     def test_unconfirmed_stop_keeps_lease_and_late_idle_does_not_report_twice(self):
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
-        with self.assertLogs("waist", level="WARNING") as logs:
+        with patch.object(self.waist, "print", create=True) as logs:
             self.card.group.interrupt()
             self.assertTrue(self.done.wait(1))
             for action in ("info", "status"):
@@ -499,10 +507,11 @@ class WaistTests(unittest.TestCase):
             self.assertIn("error", self.call("center", confirm=True))
             self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.2))
             self.settle(2)
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn(f"request_id={rid}", logs.output[0])
-        self.assertIn("stop unconfirmed", logs.output[0])
-        self.assertIn("settled=False", logs.output[0])
+        logs.assert_called_once()
+        line = logs.call_args.args[0]
+        self.assertIn(f"request_id={rid}", line)
+        self.assertIn("stop unconfirmed", line)
+        self.assertIn("settled=False", line)
         self.assertIsNone(self.call("status")["planner_owner"])
         self.assertEqual(self.reports[0][1], "error")
         self.assertEqual(len(self.reports), 1)
@@ -757,6 +766,26 @@ class WaistTests(unittest.TestCase):
             self.assertFalse(self.card.last["acp_sent"])
             notify.assert_called_once()
 
+    def test_replay_cannot_refresh_any_state_plugin_joint_reader(self):
+        self.sample(2)
+        self.sample(3)
+        self.assertAlmostEqual(self.state.joint_positions()[12], math.radians(3))
+        self.sample(4, stamp=100)
+        _, received = self.state.joint_sample()
+        with patch.object(time, "monotonic", return_value=received + 2):
+            for stamp in (100, 99, 0):
+                self.sample(-8, stamp=stamp)
+                self.assertAlmostEqual(self.state.joint_positions()[12], math.radians(4))
+                for frame in (self.state.dispatch("joints", {}),
+                              self.state.dispatch("robot_snapshot", {})["joints"]):
+                    self.assertAlmostEqual(frame["joints"][12]["q"], math.radians(4))
+                    self.assertTrue(frame["stale"])
+                self.assertEqual(self.state.joint_sample()[1], received)
+                self.assertIsNone(self.call("status")["angle_deg"])
+            self.sample(5, stamp=101)
+            self.assertAlmostEqual(self.state.joint_positions()[12], math.radians(5))
+            self.assertAlmostEqual(self.call("status")["angle_deg"], 5)
+
     def test_repeated_source_stamp_cannot_prove_settling(self):
         rid = self.begin()["request_id"]
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
@@ -826,14 +855,15 @@ class WaistTests(unittest.TestCase):
 
     def test_cancel_exception_is_logged_once_without_transport_details(self):
         rid = self.begin()["request_id"]
-        with self.assertLogs("waist", level="WARNING") as logs:
+        with patch.object(self.waist, "print", create=True) as logs:
             with patch.object(self.plan, "cancel_waist", side_effect=RuntimeError("private detail")):
                 self.call("stop")
             self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
             self.settle(1)
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn("cancel failed", logs.output[0])
-        self.assertNotIn("private detail", logs.output[0])
+        logs.assert_called_once()
+        line = logs.call_args.args[0]
+        self.assertIn("cancel failed", line)
+        self.assertNotIn("private detail", line)
         self.assertEqual(self.reports[0][1], "error")
 
     def test_cancel_transport_failure_is_retryable_without_replaying_target(self):
@@ -932,6 +962,18 @@ class WaistTests(unittest.TestCase):
                 release.set()
                 thread.join(1)
         self.assertFalse(thread.is_alive())
+
+    def test_rejected_move_reports_only_streams_paused_by_this_call(self):
+        servo = Mock()
+        self.bundle._streaming_servos = {"head_servo": servo}
+        servo.pause_for_explicit_command.side_effect = [True, False]
+        with patch.object(self.plan, "plan_waist", return_value={"error": "planner busy"}):
+            rejected = self.call("center", confirm=True)
+            self.assertEqual(rejected["error"], "planner busy")
+            self.assertEqual(rejected["paused_streams"], ["head_servo"])
+            self.assertNotIn("paused_streams", self.call("center", confirm=True))
+        self.assertFalse(self.plan._publisher.messages)
+        self.assertIsNone(self.plan.head_status()["owner"])
 
     def test_publication_failure_releases_reservation(self):
         from head_servo import HeadServoPlugin

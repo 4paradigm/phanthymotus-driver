@@ -24,6 +24,7 @@ import uuid
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import yaml
@@ -404,16 +405,8 @@ class T800DeviceBundle:
             self._receipts.action_response_sent(action_id)
 
     def action_response_failed(self, action_id) -> None:
-        # An SSE POST can return 202 before the event write fails. Keep this
-        # outcome local to T800 while preserving single-argument legacy hooks.
-        if not self._started:
-            return
-        for plugin in self._receipts.plugins:
-            hook = getattr(plugin, "response_failed", plugin.response_sent)
-            try:
-                hook(action_id)
-            except Exception as exc:  # noqa: BLE001 - isolate plugins as in DriverBundle.action_response_sent
-                print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}", flush=True)
+        if self._started:
+            self._failed_receipts.action_response_sent(action_id)
 
     def start_all(self) -> None:
         if self._started:
@@ -438,7 +431,13 @@ class T800DeviceBundle:
                     print(f"[bundle] {plugin_name} cleanup failed: {stop_exc}", flush=True)
             else:
                 self._active_plugins.append(plugin)
-        self._receipts = DriverBundle(p for p in self._active_plugins if hasattr(p, "response_sent"))
+        self._receipts = DriverBundle(self._active_plugins)
+        # Adapt only the failure hook. DriverBundle handles fan-out, legacy
+        # response_sent hooks and per-plugin exception isolation for both paths.
+        self._failed_receipts = DriverBundle(
+            SimpleNamespace(response_sent=p.response_failed) if hasattr(p, "response_failed") else p
+            for p in self._active_plugins
+        )
         self._started = True
 
     def stop_all(self) -> None:
@@ -599,7 +598,7 @@ class T800DeviceBundle:
     # streaming servo running (the robot may talk while it tracks a face).
     _NON_JOINT_OUTPUTS = frozenset({"speaker"})
 
-    def _pause_streams_for(self, tool_name: str, action: str) -> None:
+    def _pause_streams_for(self, tool_name: str, action: str) -> list[str]:
         """An explicit motion command outranks a running policy stream.
 
         A plugin with pauses_streams_after_admission validates and reserves
@@ -607,10 +606,12 @@ class T800DeviceBundle:
         stream motion_active(), blocking publication by the new writer.
         """
         if tool_name in self._NON_JOINT_OUTPUTS:
-            return
+            return []
+        paused = []
         for name, servo in getattr(self, "_streaming_servos", {}).items():
-            if name != tool_name:
-                servo.pause_for_explicit_command(f"{tool_name}.{action}")
+            if name != tool_name and servo.pause_for_explicit_command(f"{tool_name}.{action}"):
+                paused.append(name)
+        return paused
 
     def _report_head_servo_activity(self, entry: dict) -> None:
         motion_events = getattr(self, "_motion_events", None)

@@ -535,8 +535,6 @@ class StatePlugin:
         self._cache: dict[str, dict] = {}
         self._updated: dict[str, float] = {}
         self._joint_stamp = 0
-        self._joint_received = 0.0
-        self._joint_frame = {}
         self._last_joint_positions = [0.0] * len(T800_JOINT_NAMES)
         self._current_motion = ""
         self._available_motions: list[str] = []
@@ -662,9 +660,7 @@ class StatePlugin:
     def joint_sample(self) -> tuple[dict, float]:
         """Keep the frame and its monotonic receipt time together for settling checks."""
         with self._lock:
-            received = self._joint_received
-            age = time.monotonic() - received if received else None
-            return {**self._joint_frame, "age_sec": age, "stale": age is None or age > self._timeout}, received
+            return self._snapshot("joints"), self._updated.get("joints", 0.0)
 
     def register_health_provider(self, name: str, callback) -> None:
         """Add non-StatePlugin streams to the driver_health aggregation."""
@@ -1104,14 +1100,13 @@ class StatePlugin:
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
         source_ns = stamp.sec * 1_000_000_000 + stamp.nanosec if stamp else 0
         with self._lock:
+            # Unstamped firmware uses local receipt time. Once a positive stamp
+            # arrives, all readers must keep the same last accepted frame.
+            if source_ns < self._joint_stamp or (source_ns > 0 and source_ns == self._joint_stamp):
+                return
+            self._joint_stamp = source_ns
             self._last_joint_positions[: len(msg.position)] = list(msg.position)
             self._set("joints", payload)
-            # Keep the last accepted sample separate from the raw ROS cache.
-            # Once stamped, neither a replay nor a zero can reset the clock.
-            if source_ns > self._joint_stamp or source_ns == self._joint_stamp == 0:
-                self._joint_stamp = source_ns
-                self._joint_frame = payload
-                self._joint_received = self._updated["joints"]
 
     def _on_imu(self, msg) -> None:
         self._set(
@@ -4062,7 +4057,9 @@ class JointPlanPlugin:
                 # A DDS writer can start a plan while a local servo is pausing.
                 if owner == "waist" and not self._idle_for_waist():
                     return {"error": "joint planner has not confirmed idle"}
-                if owner == "waist" and self._request_id > 2**31 - 3:
+                # JointMotionPlanRequest.request_id is int32. Reserve two IDs
+                # before moving, including when an external writer advanced it.
+                if owner == "waist" and self._request_id + 2 > 2**31 - 1:
                     return {"error": "insufficient int32 request ids for waist plan and cancel"}
                 self._request_id += 1
                 msg.request_id = self._request_id

@@ -358,6 +358,21 @@ class MyPlugin:
         return None
 ```
 
+### Optional hooks in the T800 bundle
+
+The [T800 bundle](engineai/t800/main.py) supports these local extensions. Other bundles
+must explicitly support a hook before a plugin can rely on it.
+
+- `dependencies_ready(active_plugins)` runs before `start()`. Returning false skips the
+  plugin and records a startup error. Only previously started plugins appear in the list.
+- `pauses_streams_after_admission = True` makes the plugin responsible for pausing
+  conflicting streams after validating and reserving its output. Recheck blockers and
+  cancellation under the motion gate before publishing.
+- `response_failed(action_id)` handles a failed HTTP or SSE write for an admission ID
+  marked with `response_mark`. A successful write calls `response_sent(action_id)`.
+  Plugins with only `response_sent` receive that callback on either outcome for compatibility.
+  Keep the marker on the admission response only, so later status queries cannot acknowledge it.
+
 ### dispatch() Return Value Format (CRITICAL)
 
 **`dispatch()` must return a plain Python dict (or `None`).** The MCP HTTP handler automatically wraps it:

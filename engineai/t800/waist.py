@@ -1,6 +1,5 @@
 """One bounded J12 plan at a time, with measured completion and stop confirmation."""
 
-import logging
 import math
 import threading
 import time
@@ -177,9 +176,8 @@ class WaistPlugin:
         if worker:
             worker.join(timeout=remaining + SHUTDOWN_ACK_WAIT_S)
             if worker.is_alive():
-                logging.getLogger(__name__).warning(
-                    "[waist] shutdown wait expired, terminal delivery unconfirmed: action_id=%s", action_id,
-                )
+                print(f"[waist] shutdown wait expired, terminal delivery unconfirmed: action_id={action_id}",
+                      flush=True)
 
     def motion_active(self):
         return self.active is not None
@@ -309,39 +307,46 @@ class WaistPlugin:
             try:
                 # The bundle checks for conflicting writers before admission.
                 # Only pause a stream for a valid move, then check its release.
-                self.pause_streams(self.PREFIX, action)
-                blockers = self.group.blocking_outputs(exclude=(self.PREFIX,))
-                if blockers:
-                    return {"error": "motion output active", "blocking_outputs": blockers}
-                initial, error = self._ready(action)
-                if ticket is None or ticket is not self.group.motion_ticket(self.PREFIX):
-                    return {"error": "waist request cancelled before publication"}
-                if error:
-                    return {"error": error}
-                if abs(initial - before_pause) > TOLERANCE_DEG:
-                    return {"error": "waist position changed during admission"}
-                distance = abs(target - initial)
-                duration = max(duration, distance / MAX_MEAN_DEG_S)
-                now = time.monotonic()
-                # Short, eased turns can travel less than 0.1° in the first
-                # observation window. Keep a fixed step for the entire move.
-                move = Move(f"t800_waist_{uuid4().hex}", target, duration, started=now,
-                            remaining=distance, progress_at=now,
-                            progress_step=min(MAX_PROGRESS_STEP_DEG, distance * PROGRESS_FRACTION))
-                if abs(initial) > NORMAL_RANGE_DEG:
-                    move.recovery_side = math.copysign(1, initial)
-                # Start the observer before publication. It cannot enter until admission finishes.
-                self._start_monitor(move)
-                plan = self.planner.plan_waist(math.radians(target), duration)
-                if "error" in plan:
-                    return plan
-                move.request_id = plan["request_id"]
-                self.active = move
-                return {"state": "accepted", "action_id": WaistActionId(move.action_id), "request_id": move.request_id,
-                        "target_deg": target, "duration_s": duration}
+                paused = self.pause_streams(self.PREFIX, action)
+                result = self._publish_move(action, target, duration, before_pause, ticket)
+                if paused and "error" in result:
+                    return {**result, "paused_streams": paused}
+                return result
             finally:
                 if not self.active:
                     self.planner.release_head(self.PREFIX)
+
+    def _publish_move(self, action, target, duration, before_pause, ticket):
+        """Recheck admission after releasing streams, while holding the planner lease."""
+        blockers = self.group.blocking_outputs(exclude=(self.PREFIX,))
+        if blockers:
+            return {"error": "motion output active", "blocking_outputs": blockers}
+        initial, error = self._ready(action)
+        if ticket is None or ticket is not self.group.motion_ticket(self.PREFIX):
+            return {"error": "waist request cancelled before publication"}
+        if error:
+            return {"error": error}
+        if abs(initial - before_pause) > TOLERANCE_DEG:
+            return {"error": "waist position changed during admission"}
+        distance = abs(target - initial)
+        duration = max(duration, distance / MAX_MEAN_DEG_S)
+        now = time.monotonic()
+        # Short, eased turns can travel less than 0.1° in the first
+        # observation window. Keep a fixed step for the entire move.
+        move = Move(f"t800_waist_{uuid4().hex}", target, duration, started=now,
+                    remaining=distance, progress_at=now,
+                    progress_step=min(MAX_PROGRESS_STEP_DEG, distance * PROGRESS_FRACTION))
+        if abs(initial) > NORMAL_RANGE_DEG:
+            move.recovery_side = math.copysign(1, initial)
+        # Start the observer before publication. It cannot enter until admission finishes.
+        self._start_monitor(move)
+        plan = self.planner.plan_waist(math.radians(target), duration)
+        if "error" in plan:
+            return plan
+        move.request_id = plan["request_id"]
+        self.active = move
+        return {"state": "accepted", "action_id": WaistActionId(move.action_id), "request_id": move.request_id,
+                "target_deg": target, "duration_s": duration}
 
     def response_sent(self, action_id):
         self._handle_reply(action_id, sent=True)
@@ -441,10 +446,12 @@ class WaistPlugin:
         if move.cancel_sent_at is not None and not move.error:
             # IDLE and stillness also occur when a controller ignores CANCEL
             # and finishes before our stop deadline. Never attest that as a cancel.
-            if not 0 <= progress < _JOINT_PLAN_COMPLETED_PROGRESS_MIN:
-                move.error = "cancellation unconfirmed: no partial planner progress"
+            if not 0 <= progress <= 1:
+                move.error = "cancellation unconfirmed (invalid planner progress)"
+            elif progress >= _JOINT_PLAN_COMPLETED_PROGRESS_MIN:
+                move.error = "cancellation unconfirmed (plan completed)"
             elif abs(angle - move.target) <= TOLERANCE_DEG:
-                move.error = "cancellation unconfirmed: waist at target"
+                move.error = "cancellation unconfirmed (waist at target)"
         return None, angle
 
     def _monitor(self, move):
@@ -486,12 +493,13 @@ class WaistPlugin:
             if report:
                 if report["state"] != "completed":
                     # Keep raw transport exception details out of container logs.
-                    logging.getLogger(__name__).warning(
-                        "[waist] action_id=%s request_id=%s cancel_request_id=%s state=%s settled=%s "
-                        "angle_deg=%s waiting_for=%s error=%r cancel_error=%r",
-                        move.action_id, move.request_id, move.cancel_request_id, report["state"], settled,
-                        angle, move.waiting_for, report["error"].partition(":")[0],
-                        report["cancel_error"].partition(":")[0],
+                    print(
+                        f"[waist] action_id={move.action_id} request_id={move.request_id} "
+                        f"cancel_request_id={move.cancel_request_id} state={report['state']} settled={settled} "
+                        f"angle_deg={angle} waiting_for={move.waiting_for} "
+                        f"error={report['error'].partition(':')[0]!r} "
+                        f"cancel_error={report['cancel_error'].partition(':')[0]!r}",
+                        flush=True,
                     )
                 sent = _t800_acp_notify(move.action_id, report["state"], report, self.PREFIX)
                 with self.admission_lock:
