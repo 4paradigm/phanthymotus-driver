@@ -59,6 +59,20 @@ def test_invalid_decoder_rejects_start_before_credentials(card, tmp_path):
     card.client.credentials.assert_not_called()
 
 
+@pytest.mark.parametrize("failure", [ImportError, MemoryError])
+def test_decoder_preparation_failure_allows_retry(card, failure):
+    def wait_for_stop():
+        card.cancel.wait()
+
+    camera.Video.prepare_decoder.side_effect = failure("private detail")
+    assert card.dispatch("start", {}) == {"state": "error", "error": video.DecoderUnavailable.MESSAGE}
+    card.client.credentials.assert_not_called()
+    assert card.dispatch("config", {"target_fps": 10})["state"] == "configured"
+    camera.Video.prepare_decoder.side_effect = None
+    camera.Video.return_value.next_frame = wait_for_stop
+    assert card.dispatch("start", {})["state"] == "running"
+
+
 def test_stop_during_credentials_cancels_pending_start(card):
     card.client.credentials.side_effect = card.stop
     assert card.dispatch("start", {})["error"] == "preview start cancelled"
@@ -100,7 +114,12 @@ def test_preview_and_live_reconfiguration(card):
     assert card.dispatch("config", {"target_fps": 10})["state"] == "configured"
     stream.close.assert_called_once()
     assert sent.wait(2) and camera.Video.call_args.args[0]["target_fps"] == 10
+    # The worker closes the stream while stop() waits for it to exit.
+    during_stop = {}
+    stream.close.side_effect = lambda: during_stop.update(card.dispatch("info", {}))
     assert card.dispatch("stop", {})["state"] == "idle"
+    assert during_stop["state"] == "stopping" and during_stop["error"] is None
+    assert not during_stop["ready"]
 
 
 def test_bad_frame_reconnects_with_capped_backoff_and_safe_errors(card, caplog):
@@ -173,42 +192,64 @@ def test_blocked_reader_owns_pipe_until_decoder_is_killed(card):
     process.stdout.close.assert_called_once()
 
 
-def test_decoder_errors_are_redacted():
-    av = pytest.importorskip("av")
-    with (
-        patch.object(video, "_load_av", return_value=av),
-        patch.object(av.logging, "set_level"),
-        patch.object(video, "_stream") as stream,
-    ):
-        for error, code in [(av.error.HTTPUnauthorizedError, video.AUTH),
-                            (av.error.HTTPNotFoundError, video.CHANNEL),
-                            (ConnectionRefusedError, video.CONNECTION),
-                            (av.error.InvalidDataError, video.CODEC)]:
-            stream.side_effect = error(1, "private detail")
-            with patch.object(sys, "stdin", Mock(buffer=io.BytesIO(b"{}"))), pytest.raises(SystemExit) as exc:
-                video.decode()
-            assert exc.value.code == code and "private detail" not in video.EXIT_ERRORS[code]
-
-
-def test_decode_scales_and_limits_real_jpegs(card):
-    av = pytest.importorskip("av")
+def decode_preview(card, av, frames=(), *, error=None):
     settings, host, port, channel = video.video_settings(card.cfg)
     settings["preview_width"] = 32
     args = dict(settings=settings, host=host, port=port, channel=channel, credentials=["u", "p"])
     output = io.BytesIO()
     with (
         patch.object(video, "_load_av", return_value=av),
-        patch.object(av, "open") as connect,
+        patch.object(av, "open", side_effect=error) as connect,
         patch.object(av.logging, "set_level"),
         patch.object(video, "time") as clock,
         patch.object(sys, "stdin", Mock(buffer=io.BytesIO(json.dumps(args).encode()))),
         patch.object(sys, "stdout", Mock(buffer=output)),
     ):
         source = connect.return_value.__enter__.return_value
-        source.decode.return_value = [av.VideoFrame(64, 48, "yuv420p") for _ in range(3)]
+        source.decode.return_value = frames
         clock.monotonic_ns.side_effect = [0, 0, 1_000_000, 40_000_000]
         video.decode()
     output.seek(0)
+    return output
+
+
+def test_decoder_errors_are_redacted(card):
+    errors = {
+        "HTTPUnauthorizedError": video.AUTH, "HTTPForbiddenError": video.AUTH,
+        "HTTPNotFoundError": video.CHANNEL, "ExitError": video.CONNECTION,
+        "InvalidDataError": video.CODEC, "DecoderNotFoundError": video.CODEC,
+        "EncoderNotFoundError": video.CODEC,
+    }
+    try:
+        import av
+    except ModuleNotFoundError as exc:
+        if exc.name != "av":
+            raise
+        # The shared M20 image deliberately ships without PyAV.
+        av = Mock()
+        for name in errors:
+            setattr(av.error, name, type(name, (Exception,), {}))
+    cases = [(getattr(av.error, name), code) for name, code in errors.items()]
+    for error, code in [*cases, (ConnectionRefusedError, video.CONNECTION), (TimeoutError, video.CONNECTION)]:
+        with pytest.raises(SystemExit) as exc:
+            decode_preview(card, av, error=error(1, "private detail"))
+        assert exc.value.code == code and "private detail" not in video.EXIT_ERRORS[code]
+
+
+def test_decode_limits_fps_and_rounds_down_without_upscaling(card):
+    av = Mock()
+    av.CodecContext.create.return_value.encode.return_value = [JPEG]
+    frames = [Mock(width=64, height=46), Mock(width=64, height=46), Mock(width=31, height=21)]
+    output = decode_preview(card, av, frames)
+    frames[0].reformat.assert_called_once_with(width=32, height=22, format="yuvj420p")
+    frames[1].reformat.assert_not_called()
+    frames[2].reformat.assert_called_once_with(width=30, height=20, format="yuvj420p")
+    assert output.read() == (struct.pack("!I", len(JPEG)) + JPEG) * 2
+
+
+def test_decode_scales_and_limits_real_jpegs(card):
+    av = pytest.importorskip("av")
+    output = decode_preview(card, av, [av.VideoFrame(64, 48, "yuv420p") for _ in range(3)])
     for _ in range(2):
         (size,) = struct.unpack("!I", output.read(4))
         jpeg = output.read(size)

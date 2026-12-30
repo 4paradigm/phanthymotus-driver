@@ -53,6 +53,8 @@ def jpeg_dimensions(raw: bytes) -> tuple[int, int]:
 class Camera:
     PREFIX = "inspection_camera"
     STOP_TIMEOUT_S = 2.5
+    # Allow three output periods at the lowest supported frame rate.
+    READY_WINDOW_S = 3 / PREVIEW_SCHEMA["target_fps"]["minimum"]
 
     def __init__(self, nodes, namespace, name, cfg, client=None):
         self.nodes, self.name = nodes, name
@@ -140,15 +142,15 @@ class Camera:
             width, height = self.dimensions or (None, None)
             if running:
                 state = "running"
-            elif self.error or self.video is not None or (
-                self.worker is not None and (alive or not cancelled)
-            ):
+            elif alive and self.error is None:
+                state = "stopping"
+            elif self.error or self.video is not None or (self.worker is not None and not cancelled):
                 state = "error"
             else:
                 state = "idle"
             return {
                 "state": state,
-                "ready": running and not bridge_error and age is not None and age <= 3,
+                "ready": running and not bridge_error and age is not None and age <= self.READY_WINDOW_S,
                 "frames": self.count,
                 "last_frame_age_s": age,
                 "error": self.error or bridge_error,
@@ -373,18 +375,22 @@ class Camera:
                 if self.opening is not ticket:
                     raise ValueError("preview start cancelled")
             credentials = self._credentials()
-        except VideoError as exc:
+        except Exception as exc:
             with self.lifecycle_lock:
                 if self.opening is not ticket:
                     raise ValueError("preview start cancelled") from None
-                self.opening = None
-                raise self._start_error(str(exc)) from None
-        with self.lifecycle_lock:
-            if self.opening is not ticket:
-                raise ValueError("preview start cancelled")
-            self.opening = None
-            result = self._launch(candidate, credentials, decoder)
-            return result if args is None else configured
+                reason = str(exc) if isinstance(exc, VideoError) else DecoderUnavailable.MESSAGE
+                raise self._start_error(reason) from None
+        else:
+            with self.lifecycle_lock:
+                if self.opening is not ticket:
+                    raise ValueError("preview start cancelled")
+                result = self._launch(candidate, credentials, decoder)
+                return result if args is None else configured
+        finally:
+            with self.lifecycle_lock:
+                if self.opening is ticket:
+                    self.opening = None
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("info", self.name):
