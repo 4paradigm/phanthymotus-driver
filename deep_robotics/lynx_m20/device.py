@@ -1199,7 +1199,7 @@ def build_plugins(config, namespace, ros2):
                 )
         charging = config.get("auto_charge", {})
         expose_battery = config.get("battery", {}).get("enabled", True) is True
-        if expose_battery or (nodes.is_pro and charging.get("enabled") is True):
+        if expose_battery or (nodes.is_pro and nodes.native.enabled):
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
             nodes.battery = M20BatteryPlugin(nodes, config, namespace)

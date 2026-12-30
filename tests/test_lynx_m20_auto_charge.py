@@ -47,7 +47,8 @@ class TestDirectDock:
         tcp.recv.side_effect = reply
         self.bms = Mock(subscribed=True, stale_after_s=3)
         settings = yaml.safe_load(Path(device.__file__).with_name("config.yaml").read_text(encoding="utf8"))
-        self.configure_cards(settings["auto_charge"], self.bms)
+        self.defaults = settings["auto_charge"]
+        self.configure_cards({"enabled": True, "current_sign": 1}, self.bms)
         self.nodes.publish_motion_event, self.nodes.stop_velocity = Mock(), Mock()
         self.nodes.native.request(100, 100)
         yield
@@ -187,11 +188,44 @@ class TestDirectDock:
         self.request.assert_called_once_with(2, 24, {"Charge": 0})
         self.plugin.stop()
 
+    def test_card_configuration_is_explicit_and_does_not_move(self):
+        assert self.defaults == {"enabled": False, "current_sign": 0}
+        self.configure_cards(self.defaults, self.bms)
+        fields = self.plugin.get_tool()["inputSchema"]["x-action-params"]["configure"]
+        assert set(fields["params"]) == {"enabled", "current_sign", "confirm"}
+        settings = dict(enabled=True, current_sign=-1, confirm=True)
+        assert not self.run("start", **settings)["ready"]
+        for invalid in (dict(confirm=False), dict(current_sign=True), dict(current_sign=0), dict(enabled=1)):
+            with pytest.raises(ValueError):
+                self.run("configure", **{**settings, **invalid})
+        with pytest.raises(RuntimeError):
+            self.run("dock")
+        result = self.run("configure", **settings)
+        assert result["enabled"] and result["current_sign"] == -1
+        self.request.assert_not_called()
+        self.run("dock")
+        with pytest.raises(RuntimeError):
+            self.run("configure", enabled=False, confirm=True)
+        assert self.controller.enabled and self.controller.busy
+        assert self.request.call_args_list == [DOCK]
+
+    def test_disable_cannot_clear_estop_or_leave_dock_enabled(self):
+        self.run("configure", enabled=False, confirm=True)
+        assert self.run("status")["current_sign"] == 0
+        with pytest.raises(RuntimeError):
+            self.run("dock")
+        self.run("configure", enabled=True, current_sign=1, confirm=True)
+        self.controller.latch_estop()
+        with pytest.raises(RuntimeError):
+            self.run("configure", enabled=False, confirm=True)
+        assert self.controller.estop.is_set()
+        self.request.assert_not_called()
+
     def test_canvas_actions_and_saved_start_parameters(self):
         schema = self.bundle.get_all_tools()[0]["inputSchema"]
         assert schema["x-resource"] == "base"
         assert schema["x-is-dangerous"]
-        assert set(schema["properties"]["action"]["enum"]) == {"dock", "cancel", "reset", "rearm", "status"}
+        assert set(schema["properties"]["action"]["enum"]) == {"dock", "cancel", "reset", "rearm", "status", "configure"}
         for action in ("dock", "reset", "rearm"):
             with pytest.raises(ValueError):
                 self.bundle.dispatch("auto_charge", {"action": action})
@@ -656,15 +690,17 @@ class TestDirectDock:
         card = AutoCharge(ChargingController(self.nodes, {"enabled": not native_enabled}), "test")
         bundle = DriverBundle([card])
         definition, = bundle.get_all_tools()
-        assert definition["inputSchema"]["properties"]["action"]["enum"] == ["status"]
+        assert ("configure" in definition["inputSchema"]["properties"]["action"]["enum"]) == native_enabled
         assert definition["inputSchema"]["x-resource"] == "base"
-        assert definition["inputSchema"]["x-is-dangerous"] is False
-        assert "topic_out" not in definition
+        assert definition["inputSchema"]["x-is-dangerous"] is native_enabled
+        assert ("topic_out" in definition) == native_enabled
         assert bundle.dispatch("auto_charge", {"action": "stop"})["state"] == "idle"
         status = bundle.dispatch("auto_charge", {"action": "status"})
         assert not status["ready"] and status["state"] == "disabled"
         assert ("auto_charge.enabled" if native_enabled else "basic_server.enabled") in status["message"]
-        assert card.dispatch("start", {})["state"] == "disabled"
+        for action in ("start", "info"):
+            result = card.dispatch(action, {})
+            assert result["state"] == "ready" and not result["ready"]
         self.request.assert_not_called()
 
     @pytest.mark.parametrize("disconnect", [False, True])

@@ -42,7 +42,7 @@ topics:
 
 # Pro only. Before deployment, verify the charging current polarity on EACH unit.
 # +1 was measured on one M20 Pro only. Use -1 for negative charging current.
-# Disable before deployment if polarity, supervision or exclusive control is not confirmed.
+# Enable only after supervised qualification and per-unit polarity calibration.
 auto_charge:
-  enabled: true
-  current_sign: 1  # +1 for positive charging current, -1 for negative, 0 blocks docking
+  enabled: false
+  current_sign: 0  # uncalibrated; +1 for positive charging current, -1 for negative

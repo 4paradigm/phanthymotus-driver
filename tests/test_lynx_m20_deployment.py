@@ -161,7 +161,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual({"enabled": True, "current_sign": 1}, config["auto_charge"])
+        self.assertEqual({"enabled": False, "current_sign": 0}, config["auto_charge"])
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
         removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
@@ -175,8 +175,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        disabled = {**config, "auto_charge": {"enabled": False, "current_sign": 0}}
-        for variant, cfg, direct in (("standard", config, False), ("pro", config, True), ("pro", disabled, False)):
+        enabled = {**config, "auto_charge": {"enabled": True, "current_sign": 1}}
+        for variant, cfg, direct in (("standard", config, False), ("pro", enabled, True), ("pro", config, False)):
             with self.subTest(variant=variant, direct=direct):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103", enabled=True)
                 native.report.return_value = (None, None)
@@ -241,7 +241,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                         self.assertEqual(nodes.charging.sign, int(direct))
                                         params = card["inputSchema"]["x-action-params"]
                                         if direct:
-                                            actions = {"status", "dock", "cancel", "reset", "rearm"}
+                                            actions = {"status", "configure", "dock", "cancel", "reset", "rearm"}
                                             self.assertEqual(actions, set(params))
                                             self.assertEqual(actions, set(card["inputSchema"]["properties"]["action"]["enum"]))
                                             self.assertIn(f"{base}/auto_charge/state", topics)
@@ -250,9 +250,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                 self.assertIn(flag, params[action]["params"])
                                                 self.assertIn(flag, params[action]["required"])
                                         else:
-                                            self.assertEqual({"status"}, set(params))
+                                            self.assertIn("configure", params)
                                             self.assertFalse(bundle.dispatch(name, {"action": "status"})["ready"])
-                                            self.assertNotIn(f"{base}/auto_charge/state", topics)
+                                            self.assertIn(f"{base}/auto_charge/state", topics)
                                         continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
@@ -303,6 +303,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         }
         for name, (failure, publisher_error) in failures.items():
             nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+            nodes.native.enabled = False  # Isolate the optional gas publisher from Pro charge telemetry.
             nodes.core.create_publisher.return_value = None
             nodes.core.create_publisher.side_effect = publisher_error
             with (

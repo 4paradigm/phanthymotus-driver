@@ -159,13 +159,17 @@ M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动
 
 ## M20 Pro 桩前自动充电
 
-设置 `M20_MODEL_VARIANT=pro` 后，镜像内置配置默认启用 `auto_charge`（`enabled: true`、`current_sign: 1`）。打开卡片即可选择 `status`、`dock`、`cancel`、`reset` 和 `rearm`。部署或打开卡片不会自动进桩或起立。若只显示 `status`，请核对实际运行的镜像以及 `CONFIG_PATH` 指向的配置文件。显式停用的配置仍然生效。
+设置 `M20_MODEL_VARIANT=pro`。内置配置默认 `enabled: false`、`current_sign: 0`。启用 basic_server 后，卡片显示动作列表，但未启用时只允许查询和配置。打开画布和应用配置均不触发运动。
+
+1. 选择 `status` 核对当前 `enabled` 与 `current_sign`。选择 `configure` 打开卡内参数表单。
+2. 逐台核实充电电流，正向选 `1`，负向选 `-1`，未标定的 `0` 不能启用。确认现场监护、独占控制、底盘空闲及急停可用后勾选 `enabled` 和 `confirm` 并执行。用 `status` 回读。配置由本驱动实例共享，重启后恢复部署文件配置。
+3. 停用时取消勾选 `enabled`，勾选 `confirm` 并执行。底盘忙或本地急停锁存时禁止更改。停用不会停止运动或退桩。
 
 部署前须逐台核实 BMS 充电电流极性。正向电流仅在团队一台 M20 Pro 上测得，负向充电的设备须设置 `current_sign: -1`。`current_sign: 0` 会阻止进桩。若无法确认极性、现场监督或独占控制，请在部署前设置 `auto_charge.enabled: false`。动作仍须通过底盘检查，确认参数无法独立验证操作员身份。
 
 Pro 的 `charging.start_charging`（TCP 和 ROS 2）与 `auto_charge.dock` 共用确认和底盘检查，均须显式传 `confirm_at_dock=true`。该卡与电池卡共用一个 BMS 订阅，隐藏电池卡仍可确认充电。订阅失败时，自动充电卡会提示故障，禁止进桩，退桩和恢复操作仍需通过反馈检查。
 
-关闭 `auto_charge.enabled` 或 `basic_server.enabled` 时，Pro 的 `auto_charge` 仍在 `base` 分组，仅提供只读 `status` 查看停用原因和启用方法，不发布状态话题。此时旧卡 `charging` 仅提供退桩，直接调用进桩或复位也会被拒绝。运动卡仍独立发送原厂软急停，直充控制器不设置本地软急停锁存。Standard 不注册直充卡，旧卡仅提供退桩。
+关闭 `auto_charge.enabled` 或 `basic_server.enabled` 时，Pro 的 `auto_charge` 仍在 `base` 分组，停用时不发布状态。仅在 basic_server 关闭时隐藏配置及运动动作。`info/start` 返回 `state=ready` 和 `ready=false`，表示卡片可用、动作未启用。此时旧卡 `charging` 仅提供退桩，直接调用进桩或复位也会被拒绝。运动卡仍独立发送原厂软急停，直充控制器不设置本地软急停锁存。Standard 不注册直充卡，旧卡仅提供退桩。
 
 **默认配置下的互锁。** Pro 启用 `basic_server` 后，即使未启用直充、未标定电流或未接入 BMS，驱动也会检查 `1002/6`。收到 `Charge=1/2/3` 后，进桩、充电、退桩期间均限制底盘运动。最后一次非空闲反馈过期或断线时继续互锁。未启用直充时，确认后方净空后可通过 `charging.stop_charging` 申请退桩，TCP 和 ROS 2 均检查底盘与导航反馈。关闭 `basic_server` 后没有这项推送保护，旧卡退桩可用性取决于所选通道。
 
@@ -179,7 +183,7 @@ Pro 的 `charging.start_charging`（TCP 和 ROS 2）与 `auto_charge.dock` 共�
 - 起立的 10 秒是驱动等待反馈的工程上限，不是厂商保证的制动时间。2026-12-29 实测一次约 3.77 秒，低于此上限；该单次记录不能证明所有姿态和设备均可在 10 秒内完成。
 - 进桩、充电、退桩或复位期间若仅因 1002/6 或 1002/7 推送过期进入 `unknown`，保持底盘互锁，恢复新鲜反馈后重新检查原阶段，不重发命令。未确认的写入、起立异常或安全故障不走该自动恢复路径。
 - 回执不明且现场确认已空闲时，调用 `reset` 并传 `confirm=true`。确认导航空闲或已完成、Charge=0 且反馈晚于上次请求后才发送原厂复位。收到复位后的新空闲反馈才释放互锁。重启定时器不解除互锁。
-- `cancel` 与原 `charging.stop_charging` 共用退桩检查。进桩中或充电中（`Charge=1/2`）可以从任一入口退桩，包括遥控器发起的充电。旧卡保留原生 TCP 和 ROS 2 两种传输。收到回执或发布成功仅表示指令已提交，退桩中（`Charge=3`）不会重复下发。
+- `cancel` 与原 `charging.stop_charging` 共用退桩检查。进桩中或充电中（`Charge=1/2`）可以从任一入口退桩，包括遥控器发起的充电。旧卡保留原生 TCP 和 ROS 2 两种传输。收到回执或发布成功仅表示指令已提交，退桩中（`Charge=3`）不会重复下发。启用时旧卡此分支返回阶段状态，实际发送时保留 TCP 回执或 ROS 2 发布结果。
 - 充电互锁拦截底盘请求时，驱动在 `/<namespace>/lynx_m20/motion_events` 发布 `motion_command_blocked` 事件并标记 `reason=charging`，工具回执同样返回 `reason=charging`，与底盘命令锁占用的 `reason=chassis_busy` 区分。新的空闲反馈确认退桩前，底盘互锁会拒绝新的运动、导航目标、定位初始化、进桩和休眠。停止运动、软急停、取消导航和只读查询仍可用。指令结果不明确（`unknown`）时请现场检查机器人，勿盲目重试。
 
 如果外部进桩发生在速度流启动之后，驱动在下一次续发前发现充电互锁时，会沿原通道发送三帧零速、清除当前速度流，并发布 `motion_stopped`（`reason=charging`）。解锁后不会自动恢复旧指令。该事件仅表示驱动停止续发，实际运动状态仍需现场核实。

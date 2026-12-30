@@ -479,6 +479,30 @@ class ChargingController:
         except OSError:
             pass  # Output failure must not change the outcome of a physical command.
 
+    def configure(self, args):
+        enabled = args.get("enabled")
+        sign = args.get("current_sign", 0)
+        if type(enabled) is not bool or args.get("confirm") is not True:
+            raise ValueError("请明确选择启用或停用并传 confirm=true")
+        if type(sign) is not int or sign not in (-1, 0, 1) or (enabled and not sign):
+            raise ValueError("启用前须按本机实测选择 current_sign 为 1 或 -1")
+        if not self.lock.acquire(blocking=False):
+            raise RuntimeError("底盘指令执行中，无法修改配置")
+        try:
+            with self._stop_lock:
+                if not self.native.enabled or self.done.is_set():
+                    raise RuntimeError("basic_server 或驱动不可用")
+                if self.busy or self.estop.is_set() or self.nodes.motion_active():
+                    raise RuntimeError("请先确认底盘空闲、退桩完成且急停已解除")
+                if enabled and not self.ready:
+                    raise RuntimeError(self.start_error or "BMS 或监控未就绪")
+                self.sign = sign if enabled else 0
+                self.enabled = enabled
+                return {"enabled": enabled, "current_sign": self.sign,
+                        "message": "已应用至本次驱动运行，未发送运动指令。重启后恢复部署配置。"}
+        finally:
+            self.lock.release()
+
     def command(self, action, args):
         return self.nodes.run_motion(self._command, action, args, allow_while_charging=True,
                                      allow_while_asleep=action == "reset")
@@ -559,22 +583,28 @@ class AutoCharge:
     def _disabled_message(self):
         if not self.controller.native.enabled:
             return "M20 Pro 自主充电已停用，请检查 basic_server.enabled 和 auto_charge.enabled。"
-        return ("M20 Pro 自主充电仅供查看。请先按本机充电电流方向设置 auto_charge.current_sign "
-                "为 1 或 -1，再设置 auto_charge.enabled=true 并重启驱动。")
+        return "auto_charge.enabled=false。请在 configure 中按本机实测选择电流方向，确认安全后启用。"
 
     def get_tool(self):
-        if not self.controller.enabled:
+        if not self.controller.native.enabled:
             schema = action_schema({"status": ([], "查看停用原因和启用方法")}, {})
             schema["x-resource"] = "base"
             schema["x-is-dangerous"] = False
             return tool("auto_charge", "actuator", self._disabled_message(), schema)
         schema = action_schema({
             "status": ([], "查询进桩阶段及电流证据，仅 charging 确认充电"),
+            "configure": (["enabled", "current_sign", "confirm"], "本次运行配置。逐台核实电流方向、现场监护及控制独占后确认，不触发运动"),
             "dock": (["confirm_at_dock"], "现场确认安全后传 confirm_at_dock=true，随后轮询 status"),
             "cancel": ([], "取消进桩或退出充电桩，包括遥控器发起的充电"),
             "reset": (["confirm"], "确认空闲后传 confirm=true 复位控制器"),
             "rearm": (["confirm"], "现场解除急停并确认周围安全后传 confirm=true，勾选 stand=true 同时请求起立"),
         }, {"confirm_at_dock": {"type": "boolean"}, "confirm": {"type": "boolean"}})
+        schema["properties"].update({
+            "enabled": {"type": "boolean", "default": False, "description": "启用本机桩前直充"},
+            "current_sign": {"type": "integer", "enum": [0, 1, -1], "default": 0,
+                             "description": "实测充电电流方向：0 未标定，1 正向，-1 负向"},
+        })
+        schema["x-action-params"]["configure"]["required"] = ["enabled", "confirm"]
         for action in ("dock", "reset", "rearm"):
             entry = schema["x-action-params"][action]
             entry["required"] = list(entry["params"])
@@ -583,18 +613,18 @@ class AutoCharge:
         schema["x-action-params"]["rearm"]["params"].append("stand")
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
-        return tool("auto_charge", "actuator", "M20 Pro 反光柱桩前直充。" + _STOP_NOTICE, schema,
+        return tool("auto_charge", "actuator", "M20 Pro 反光柱桩前直充。先查 status，停用时用 configure 标定启用。dock 回执仅为受理，须轮询 status 至 charging。" + _STOP_NOTICE, schema,
                     topic_out=[{"topic": self.topic, "format": "data/json"}])
 
     def prepare_publisher(self):
-        if self.controller.enabled:
+        if self.controller.native.enabled:
             from std_msgs.msg import String
             self.message = String
             self.publisher = self.controller.nodes.core.create_publisher(String, self.topic, 10)
 
     def start(self):
         with self._lifecycle:
-            if not self.controller.enabled:
+            if not self.controller.native.enabled:
                 return
             try:
                 from rclpy.clock import Clock, ClockType
@@ -615,7 +645,7 @@ class AutoCharge:
         self.controller.status(cached=True)
 
     def _publish(self):
-        if self.controller.done.is_set():
+        if not self.controller.enabled or self.controller.done.is_set():
             return
         try:
             state = self.controller.tick()
@@ -627,12 +657,15 @@ class AutoCharge:
             self.controller.publish_error = f"publish: {exc}"
 
     def dispatch(self, action, args):
+        if action == "configure":
+            return self.controller.configure(args)
         # Canvas lifecycle calls never move the robot or wait on TCP.
         if not self.controller.enabled:
             if action == "stop":
                 return {"state": "idle", "ready": False}
             if action in ("info", "start", "status"):
-                return {"state": "disabled", "ready": False, "message": self._disabled_message()}
+                return {"state": "disabled" if action == "status" else "ready", "ready": False,
+                        "enabled": False, "current_sign": self.controller.sign, "message": self._disabled_message()}
             raise RuntimeError("auto_charge disabled")
         if action in ("info", "start", "stop"):
             # Bundle lifetime owns the monitor and chassis interlock. Canvas stop
@@ -645,5 +678,5 @@ class AutoCharge:
                 result["message"] = _STOP_NOTICE + result.get("message", "")
             return result
         if action == "status":
-            return self.controller.status()
+            return dict(self.controller.status(), enabled=True, current_sign=self.controller.sign)
         return self.controller.command(action, args)
