@@ -689,6 +689,64 @@ class TestDirectDock:
         state = self.controller.status()
         assert state["busy"] and state["phase"] in ("evidence_lost", "cancelled_request")
 
+    @pytest.mark.parametrize("outcome", ["completed", "cancelled", "error", "timeout", "shutdown"])
+    def test_dock_completion(self, outcome):
+        from common.vendor_runtime import marked_strings
+
+        schema = self.plugin.get_tool()["inputSchema"]
+        assert schema["x-completion"]["actions"] == ["dock"]
+        sent = threading.Event()
+        with patch("deep_robotics.lynx_m20.auto_charge.acp_notify",
+                   side_effect=lambda *args: sent.set()) as notify:
+            receipt = self.run("dock")
+            action_id, = marked_strings(receipt)
+            assert json.loads(json.dumps(receipt))["action_id"] == action_id
+            self.update(1)
+            if outcome == "completed":
+                self.update(2)
+                self.controller.sample = self.now, [1]
+                self.update(2)
+                self.update(2)
+            elif outcome == "cancelled":
+                assert "action_id" not in self.run("cancel")
+            elif outcome == "shutdown":
+                self.plugin.stop()
+            elif outcome == "error":
+                self.controller.latch_estop()
+                self.update(1)
+            notify.assert_not_called()
+            with patch("deep_robotics.lynx_m20.auto_charge._NOTIFY_WAIT_S", 0):
+                self.bundle.action_response_sent(action_id)
+                assert sent.wait(2)
+            notify.assert_called_once()
+            key, status, result, tool_name = notify.call_args.args
+            assert key == action_id and tool_name == "auto_charge"
+            assert status == (outcome if outcome in ("completed", "cancelled") else "error")
+            if status == "completed":
+                assert result["phase"] == "charging"
+            assert self.request.call_args_list == ([DOCK, EXIT] if outcome == "cancelled" else [DOCK])
+
+    def test_dock_posts_only_after_current_evidence(self):
+        from common.vendor_runtime import marked_strings
+
+        sent = threading.Event()
+        receipt = self.run("dock")
+        with patch("urllib.request.urlopen") as post:
+            post.return_value.__exit__.side_effect = lambda *args: sent.set()
+            self.bundle.action_response_sent(marked_strings(receipt)[0])
+            assert self.update(2)["phase"] == "verifying"
+            post.assert_not_called()
+            self.controller.sample = self.now, [1]
+            assert self.update(2)["phase"] == "charging"
+            assert sent.wait(3)
+            post.assert_called_once()
+            request = post.call_args.args[0]
+            assert request.full_url.endswith("/api/acp/complete")
+            payload = json.loads(request.data)
+            assert payload["action_id"] == receipt["action_id"]
+            assert payload["status"] == "completed"
+            assert payload["result"]["phase"] == "charging"
+
     def test_first_charging_logged_once_per_session(self, capsys):
         self.run("dock")
         for current in (1, 0, 1):

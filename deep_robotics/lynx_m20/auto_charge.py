@@ -2,7 +2,10 @@
 import json
 import threading
 import time
+from concurrent.futures import Future, InvalidStateError, TimeoutError
+from uuid import uuid4
 
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
 
 # Wire value, phase after acknowledgement, operator-facing action.
@@ -17,6 +20,33 @@ _EXIT_TIMEOUT_S = 60
 _STOP_NOTICE = "画布 stop 不会停止底盘运动。需退桩时请先确认后方净空，再调用 cancel。"
 _NAV_INACTIVE = (0, 4)  # M20 NavStatus: idle or navigation completed.
 _ESTOP_ERROR = "stopped or E-stop active"
+
+
+# Notification budget only. Leave time for HTTP delivery before Core's fallback.
+_NOTIFY_WAIT_S = 180
+
+
+class _DockId(str):
+    """The runtime passes this exact marked string back after writing the receipt."""
+    response_mark = "m20_dock"
+
+    def __new__(cls):
+        key = super().__new__(cls, "m20_dock_" + uuid4().hex)
+        key.outcome = Future()
+        return key
+
+    def finish(self, status, phase, message):
+        try:
+            self.outcome.set_result((status, {"phase": phase, "message": message}))
+        except InvalidStateError:
+            pass  # A concurrent shutdown or terminal sample already won.
+
+    def notify(self):
+        try:
+            status, result = self.outcome.result(timeout=_NOTIFY_WAIT_S)
+        except TimeoutError:
+            status, result = "error", {"message": "等待充电确认超时，请核查状态流。未发送停车或退桩指令。"}
+        acp_notify(str(self), status, result, "auto_charge")
 
 
 class FeedbackGap(RuntimeError):
@@ -35,6 +65,7 @@ class ChargingController:
     """Shared Pro command checks, feedback and chassis interlock. No tool registration."""
 
     def __init__(self, nodes, config, clock=time.monotonic, *, battery=None):
+        self._dock_id = None
         self.battery = battery
         self.nodes, self.clock = nodes, clock
         # Older deployments may explicitly disable both cards.
@@ -69,6 +100,9 @@ class ChargingController:
 
     def stop_monitoring(self):
         self.done.set()
+        pending = self._dock_id
+        if pending is not None:
+            pending.finish("error", "unknown", "充电监控已停止，未确认充电")
         self.monitoring = self.ready = False
 
     def _pending(self, command, stamp):
@@ -395,7 +429,17 @@ class ChargingController:
                     self.phase, self.error = "unknown", str(exc)
                 except Exception as exc:
                     self.phase, self.error = "unknown", str(exc)
-            return self._state(activity, issue)
+            state = self._state(activity, issue)
+            pending = self._dock_id
+            if advance and pending is not None and not pending.outcome.done():
+                phase = state["phase"]
+                if phase == "charging" and not state["soft_estop_latched"]:
+                    pending.finish("completed", phase, "已确认充电")
+                elif phase in _EXIT:
+                    pending.finish("cancelled", phase, "进桩已取消，退桩结果请查看状态流")
+                elif phase in (*_IDLE, "unknown", "recovering") or state["soft_estop_latched"]:
+                    pending.finish("error", phase, state["error"] or "未确认充电，请核查状态流")
+            return state
         finally:
             self.lock.release()
 
@@ -552,9 +596,17 @@ class ChargingController:
                 self.phase = "failed"
             self.error = str(exc)
             raise RuntimeError(self.error) from exc
+        if action == "cancel" and self._dock_id is not None and not self._dock_id.outcome.done():
+            self._dock_id.finish("cancelled", self.phase, "已受理退桩请求，尚未确认离桩")
         if legacy_transport is not None and reply is not None:
             return reply
-        return self._state(self._activity())
+        result = self._state(self._activity())
+        if action == "dock" and not legacy_transport:
+            self._dock_id = _DockId()
+            result["action_id"] = self._dock_id
+            if self.done.is_set():
+                self._dock_id.finish("error", "unknown", "充电监控已停止，未确认充电")
+        return result
 
 
 class AutoCharge:
@@ -566,6 +618,10 @@ class AutoCharge:
         self._lifecycle = threading.Lock()
         self._timer = None
 
+    def response_sent(self, action_id):
+        if isinstance(action_id, _DockId):
+            threading.Thread(target=action_id.notify, name="m20-dock-acp", daemon=True).start()
+
     def get_tool(self):
         schema = action_schema({
             "dock": (["confirm"], "桩前进桩。先手动起立，确认通道净空。受理后查看状态流。"),
@@ -575,6 +631,7 @@ class AutoCharge:
         for entry in schema["x-action-params"].values():
             entry["required"] = ["confirm"]
         schema["x-is-dangerous"] = True
+        schema["x-completion"] = {"actions": ["dock"], "timeout": _NOTIFY_WAIT_S + 15}
         schema["x-resource"] = "base"
         return tool("auto_charge", "actuator", "M20 Pro 桩前直充。仅状态流 charging 确认充电。" + _STOP_NOTICE,
                     schema, topic_out=[{"topic": self.topic, "format": "data/json"}])
