@@ -97,6 +97,57 @@ class SpatialMapTests(unittest.TestCase):
             distance = np.linalg.norm(floor[:, :2] - [tag["x"], tag["y"]], axis=1)
             self.assertLess(distance.min(), 1e-5, "POI must stay on its original floor cell")
 
+    def test_select_map_does_not_change_driver_active_map(self):
+        root = Path(self.directory.name)
+        db = MODULE._MapDB(str(root / "spatial.db"))
+        self.addCleanup(db._conn.close)
+        raw = container(grid_layer(), SEMANTIC)
+        map_a = root / "map_a.stcm"
+        map_b = root / "map_b.stcm"
+        map_a.write_bytes(raw)
+        map_b.write_bytes(raw)
+        db.ensure_map("map_a", str(map_a), "")
+        db.ensure_map("map_b", str(map_b), "")
+        db.set_state("active_map", "map_a")
+
+        cache_dir = root / "cache"
+        head_dir = root / "head-3d"
+        cache_dir.mkdir()
+        head_dir.mkdir()
+
+        self.card._db = db
+        self.card._cache_dir = str(cache_dir)
+        self.card._head_map_dir = str(head_dir)
+        self.card._topic = "/test/controlled_spatial/map"
+        self.card._selected = None
+        self.card._current_map = None
+        self.card._loaded_map_signature = None
+        self.card._runtime_active = None
+        self.card._recording = None
+        self.card._pose = None
+        self.card._grid = np.zeros((0, 3), dtype=np.float32)
+        self.card._grid_bounds = None
+        self.card._lasers = {}
+        self.card._laser_hits = {}
+        self.card._head_cloud = {}
+        self.card._head_cloud_map_name = None
+        self.card._head_hits = {}
+        self.card._head_recording_enabled = False
+        self.card._trajectory = []
+        self.card._artifacts = {"walls": [], "tracks": [], "areas": {}}
+        self.card._pub = Mock()
+        self.card._startup_error = None
+
+        self.card._sync_map()
+        self.assertEqual(self.card._current_map, "map_a")
+
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(UInt8MultiArray=SimpleNamespace)}):
+            self.card.dispatch("select_map", {"map_name": "map_b"})
+
+        self.assertEqual(db.state("active_map"), "map_a")
+        self.card._sync_map()
+        self.assertEqual(self.card._current_map, "map_b")
+
 
 if __name__ == "__main__":
     unittest.main()
