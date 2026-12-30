@@ -191,7 +191,7 @@ sys.exit(not result.wasSuccessful())
         config = {"ext_camera": {"enabled": False, "serial_number": "unrelated"},
                   "vision_capture": {"enabled": False, "output_dir": "/unrelated"}}
         card = PickPlacePlugin(RM75SDKClient({}).exclusive_client(), config)
-        self.assertIsInstance(card._inputs, ObservationInputs)
+        self.assertIsInstance(card.inputs, ObservationInputs)
         self.assertIsNone(card._observation)
         self.assertEqual(card.dispatch("config", {})["speed_percent"], 50)
 
@@ -221,7 +221,10 @@ class ObserveTests(unittest.TestCase):
         self.camera.topics.return_value = [{"topic": t, "format": f} for t, f in zip(self.camera.identity()["topics"], ("image/jpeg", "image/depth-zlib", "data/json"))]
         self.plugin = PickPlacePlugin(self.client, {}, inputs=self.camera)
         self.copy = copy.deepcopy
-        self.completion_factory = self.enterContext(mock.patch("pick_place.Completion"))
+        from contextlib import ExitStack
+        self.patches = ExitStack()
+        self.addCleanup(self.patches.close)
+        self.completion_factory = self.patches.enter_context(mock.patch("pick_place.Completion"))
         self.completion_factory.return_value.send.return_value = ("accepted", None)
 
     def command(self, method, *args):
@@ -322,6 +325,15 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(metadata["joint_degree"], [-90., 0., 0., 90., 0., 90., 0.])
         self.assertFalse(self.client.motion_lock.locked())
         self.camera.stop.assert_not_called()
+
+    def test_make_observation_uses_photo_identity_without_reading_live_inputs(self):
+        photo = self.snapshot(0, None, lambda: None)
+        self.camera.identity.reset_mock()
+        observation = self.plugin._make_observation(
+            photo, {"observation_id": "test", "config": self.plugin.motion_config()},
+            {"joints": self.joints, "pose": self.pose}, {})
+        self.assertEqual(observation["result"]["input_identity"], photo["input_identity"])
+        self.camera.identity.assert_not_called()
 
     def test_snapshot_owns_input_context_and_public_results_cannot_mutate_it(self):
         photo = self.snapshot(1234, None, lambda: None)
@@ -448,7 +460,7 @@ class ObserveTests(unittest.TestCase):
                 elapsed[0] = 300
 
         self.client.command = command
-        with mock.patch("pick_place.time.monotonic", side_effect=lambda: clock() + elapsed[0]):
+        with mock.patch("pick_place.motion.time.monotonic", side_effect=lambda: clock() + elapsed[0]):
             result = self.observe()
         self.assertEqual(result["state"], "completed", result)
         self.assertEqual([name for name, _ in self.commands], ["rm_movej"])

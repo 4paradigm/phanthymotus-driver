@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 from pathlib import Path
@@ -51,6 +52,14 @@ class RealManSDKError(RuntimeError):
         super().__init__(message or _format_sdk_error(method, self.code))
 
 
+def _sdk_jsonable(value):
+    if isinstance(value, dict):
+        return {str(key): _sdk_jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, ctypes.Array)):
+        return [_sdk_jsonable(item) for item in value]
+    return jsonable(value)
+
+
 def _sdk_result(name, result, on_transport_error=None):
     if not isinstance(result, tuple) or not result:
         raise RuntimeError(f"{name} returned an invalid SDK result: {result!r}")
@@ -59,9 +68,7 @@ def _sdk_result(name, result, on_transport_error=None):
         if code in TRANSPORT_ERROR_CODES and on_transport_error is not None:
             on_transport_error(name, code)
         raise RealManSDKError(name, code)
-    if len(result) == 2:
-        return jsonable(result[1])
-    return jsonable(result[1:])
+    return _sdk_jsonable(result[1] if len(result) == 2 else result[1:])
 
 
 class RM75SDKClient:
@@ -556,6 +563,18 @@ def preflight_arm(client, *, require_enabled: bool = True) -> dict:
         if len(enabled) != len(JOINT_LIMITS_DEG) or not all(enabled):
             raise RuntimeError(f"all seven joints must be enabled before motion: {enabled}")
     return state
+
+
+def motion_speed_limit(safety) -> int:
+    cap = 10
+    limit = safety.get("max_speed_percent", cap)
+    if isinstance(limit, str) and limit.strip().isdecimal():
+        limit = int(limit)
+    elif isinstance(limit, float) and limit.is_integer():
+        limit = int(limit)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("Invalid safety.max_speed_percent")
+    return min(limit, cap)
 
 
 def effective_joint_limits(client) -> list[tuple[float, float]]:

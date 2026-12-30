@@ -3,6 +3,7 @@
 import ast
 import ctypes
 import math
+import threading
 import unittest
 from unittest import mock
 import zlib
@@ -12,6 +13,7 @@ import numpy as np
 
 import test_realman_pick_place as fixtures
 from pick_place.motion import ObservationMotion, rotation
+from pick_place.transfer import Transfer
 
 
 # Use the bundled SDK's actual wire-to-Python shape without loading its ARM library.
@@ -34,12 +36,12 @@ class TransferTests(unittest.TestCase):
         self.now = 1000.0
         self.on_wait = lambda: None
         # Advance settling and feedback checks without sleeping or bypassing them.
-        self.enterContext(mock.patch("pick_place.time.monotonic", side_effect=lambda: self.now))
+        self.patches.enter_context(mock.patch("pick_place.motion.time.monotonic", side_effect=lambda: self.now))
         original = ObservationMotion.__init__
         def initialize(motion, client, cancel):
             original(motion, client, cancel)
             cancel.wait = self.wait
-        self.enterContext(mock.patch.object(ObservationMotion, "__init__", initialize))
+        self.patches.enter_context(mock.patch.object(ObservationMotion, "__init__", initialize))
         self.depth = np.full((3, 4), 400, dtype="<u2")
         self.depth[2, 3] = 500
         self.make_photo()
@@ -47,6 +49,13 @@ class TransferTests(unittest.TestCase):
     def wait(self, seconds):
         self.now += seconds
         self.on_wait()
+
+    def cancel_after_stall(self):
+        if self.now < 1300:
+            self.now = min(self.now + 10, 1300)
+            return
+        self.on_wait = lambda: None
+        self.plugin.dispatch("cancel", {})
 
     def snapshot(self, after, cancel, check):
         check()
@@ -56,6 +65,7 @@ class TransferTests(unittest.TestCase):
 
     def make_photo(self):
         photo = {"jpeg": b"photo", "depth_zlib": zlib.compress(self.depth.tobytes()),
+                 "input_identity": self.camera.identity(),
                  "captured_at": 1234, "width": self.depth.shape[1], "height": self.depth.shape[0], "depth_scale_m": 0.001,
                  "intrinsics": {"fx": 10, "fy": 20, "ppx": 1, "ppy": 1,
                                 "model": "distortion.none", "coeffs": [0]*5}}
@@ -106,6 +116,96 @@ class TransferTests(unittest.TestCase):
 
     def moves(self):
         return [args[0] for method, args in self.commands if method == "rm_movel"]
+
+    def weigh_transfer(self, offset_mm=0):
+        self.on_wait = lambda: self.assertLess(self.now, 1030)
+        transfer = Transfer(self.client, ObservationMotion(self.client, threading.Event()),
+                            self.plugin._observation, self.plugin._config, [[-.5, -1/3]],
+                            self.command, lambda stage: None, return_to_pick=True)
+        transfer.pick_pose = self.pose[:]
+        transfer.pick_pose[0] += offset_mm / 1000
+        transfer.pick_pose[2] -= .04
+        return transfer
+
+    def test_close_waits_one_second(self):
+        transfer = self.weigh_transfer()
+        started = self.now
+        self.assertIsNone(transfer.gripper.move(0))
+        self.assertGreaterEqual(self.now - started, 1.0)
+        self.assertLess(self.now - started, 1.15)
+
+    def test_open_waits_for_position(self):
+        gripper = self.weigh_transfer().gripper
+        with mock.patch.object(gripper, "wait_for_position", wraps=gripper.wait_for_position) as wait:
+            self.assertIsNone(gripper.move(1000))
+        wait.assert_called_once_with(1000)
+
+    def test_replay_uses_measured_grasp_and_leaves_gripper_open(self):
+        transfer = self.weigh_transfer()
+
+        def offset(method, args):
+            if method == "rm_movel" and transfer.current_stage == "pick_descend":
+                self.pose[0] += .00075
+
+        self.after_command = offset
+        top = transfer.cycle("pick", self.pose[:])
+        measured = self.moves()[0][:]
+        measured[0] += .00075
+        self.assertEqual(transfer.pick_pose, measured)
+        self.commands.clear()
+        transfer.cycle("place", top, leave_open=True)
+        self.assertEqual(self.moves(), [measured, top])
+        self.assertEqual(transfer.release_pose, measured)
+        self.assertEqual([args[0][0] for name, args in self.commands if name == "rm_set_hand_follow_pos"], [1000])
+
+    def test_replay_allows_1_5_mm_offset_on_descent_and_lift(self):
+        transfer = self.weigh_transfer(1.5)
+        top = self.pose[:]
+        transfer.cycle("place", top, leave_open=True)
+        self.assertEqual(self.moves(), [transfer.pick_pose, top])
+
+    def test_replay_rejects_offset_over_2_mm_before_motion(self):
+        transfer = self.weigh_transfer(2.1)
+        with self.assertRaisesRegex(RuntimeError, "fixed XY"):
+            transfer.cycle("place", self.pose[:], leave_open=True)
+        self.assertEqual(self.commands, [])
+
+    def test_replay_checks_stationary_hold_again_before_dispatch(self):
+        transfer = self.weigh_transfer(1.5)
+        send = transfer._send
+
+        def drift(method, *args):
+            self.pose[0] += .0024
+            send(method, *args)
+
+        transfer._send = drift
+        with self.assertRaisesRegex(RuntimeError, "moved during gripper operation"):
+            transfer.cycle("place", self.pose[:], leave_open=True)
+        self.assertEqual(self.commands, [])
+
+    def test_replay_restores_1_mm_idle_limit_after_dispatch(self):
+        transfer = self.weigh_transfer()
+
+        def offset(method, args):
+            if method == "rm_movel" and transfer.current_stage == "place_descend":
+                self.pose[0] += .0015
+
+        def settle():
+            self.assertLess(self.now, 1030)
+            self.pose[0] = transfer.pick_pose[0]
+
+        self.after_command, self.on_wait = offset, settle
+        transfer.cycle("place", self.pose[:], leave_open=True)
+        self.assertEqual(transfer.motion.feedback_recoveries, 1)
+
+    def test_empty_close_stops_after_12_unconfirmed_readings(self):
+        transfer = self.weigh_transfer()
+        self.grip_position = 300
+        diagnostics = {}
+        self.assertFalse(transfer.gripper.wait_for_position(0, diagnostics=diagnostics))
+        self.assertEqual(diagnostics["close_checks"], 12)
+        self.assertEqual(diagnostics["close_best_run"], 0)
+        self.assertEqual(self.commands, [])
 
     def test_both_grabs_rotation_and_return_use_default_and_full_speed(self):
         from pick_place import PickPlacePlugin
@@ -723,33 +823,34 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.commands[-1][0], "rm_set_arm_slow_stop")
 
     def test_force_mismatch_writes_once_and_never_opens_or_descends(self):
-        original = self.call
-        def call(method, *args):
-            return [99] * args[1] if method == "rm_get_rm_plus_reg" else original(method, *args)
-        self.client.call = call
+        def mismatch(method, args):
+            if method == "rm_set_rm_plus_reg":
+                self.grip_force = 99
+
         def cancel():
             if self.now >= 1300:
                 self.on_wait = lambda: None
                 self.plugin.dispatch("cancel", {})
-        self.on_wait = cancel
+            elif len(self.register_reads) >= 6:
+                self.now += 300
+
+        self.after_command, self.on_wait = mismatch, cancel
         result = self.transfer()
         self.assertEqual(result["state"], "cancelled", result)
         self.assertGreaterEqual(self.now, 1300)
+        self.assertGreater(len(self.register_reads), 6)
         self.assertEqual([name for name, _ in self.commands], ["rm_movel", "rm_set_rm_plus_reg", "rm_set_arm_slow_stop"])
 
     def test_opening_must_arrive_before_descent(self):
         def stuck(method, args):
             if method == "rm_set_hand_follow_pos":
                 self.grip_position = 950
+                self.on_wait = self.cancel_after_stall
         self.after_command = stuck
-        def cancel():
-            if self.now >= 1300:
-                self.on_wait = lambda: None
-                self.plugin.dispatch("cancel", {})
-        self.on_wait = cancel
         result = self.transfer()
         self.assertEqual(result["state"], "cancelled", result)
         self.assertGreaterEqual(self.now, 1300)
+        self.assertEqual(result["result"]["stage"], "pick_open")
         self.assertEqual(len(self.moves()), 1)
         self.assertEqual(self.commands[-1][0], "rm_set_arm_slow_stop")
 
@@ -827,6 +928,8 @@ class TransferTests(unittest.TestCase):
             if pending:
                 ready, target, count = pending[0]
                 self.assertEqual(len(self.commands), count)
+                # Simulate long travel without polling at hardware frequency in CI.
+                self.now += 1.0
                 if self.now >= ready:
                     self.pose = target
                     pending.clear()
@@ -977,7 +1080,7 @@ class TransferTests(unittest.TestCase):
                 self.commands.clear()
                 disturbed, restored = [], []
                 def disturb(method, args):
-                    if self.plugin._active["stage"] == disturbed_stage and not disturbed:
+                    if self.plugin._active.stage == disturbed_stage and not disturbed:
                         disturbed.append((self.pose[:], self.now + 30, len(self.commands)))
                         self.pose[2 if disturbed_stage in ("pick_lift", "move_to_place") else 0] += .0015
                 def recover():
@@ -987,6 +1090,8 @@ class TransferTests(unittest.TestCase):
                         if self.now >= deadline:
                             self.pose = pose[:]
                             restored.append(True)
+                        else:
+                            self.now = min(self.now + 1, deadline)
                 self.after_command, self.on_wait = disturb, recover
                 result = self.transfer()
                 self.assertEqual(result["state"], "completed", result)
@@ -1043,12 +1148,8 @@ class TransferTests(unittest.TestCase):
         def disturb(method, args):
             if method == "rm_set_hand_follow_pos" and args[0][0] == 0:
                 self.pose[0] += .0015
+                self.on_wait = self.cancel_after_stall
         self.after_command = disturb
-        def cancel():
-            if self.now >= 1300:
-                self.on_wait = lambda: None
-                self.plugin.dispatch("cancel", {})
-        self.on_wait = cancel
         result = self.transfer()
         self.assertEqual(result["state"], "cancelled", result)
         self.assertGreaterEqual(self.now, 1300)

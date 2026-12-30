@@ -11,7 +11,7 @@ from .motion import FeedbackPending, pose_close, rotation, vector
 
 class Transfer:
     def __init__(self, client, motion, observation, config, selected, send, stage, displacement_mm=None,
-                 rotation_deg=0):
+                 rotation_deg=0, *, return_to_pick=False):
         self.client, self.motion, self.config = client, motion, config
         self.send, self.stage = send, stage
         self.displacement_mm = displacement_mm
@@ -32,6 +32,8 @@ class Transfer:
         self.last_completed_stage = None
         self.holding_object_possible = False
         self.release_completed = False
+        self.return_to_pick = return_to_pick
+        self.pick_pose = self.release_pose = None
 
     def set_stage(self, name):
         if name != "checking":
@@ -116,10 +118,13 @@ class Transfer:
     def move(self, target, *, vertical):
         start = self.check()["pose"]
         a, b = self.base(start), self.base(target)
-        def path(feedback):
+        # Replay can have distinct measured and nominal XY. Until dispatch,
+        # require the original stationary hold as well as the path envelope.
+        replay = self.return_to_pick and self.current_stage in ("place_descend", "place_lift")
+        def path(feedback, *, departing=False):
             actual = self.base(feedback["pose"])
             if vertical:
-                xy_limit = 0.001 if feedback["idle"] else 0.002
+                xy_limit = 0.001 if feedback["idle"] and not departing else 0.002
                 self.position_guard(np.linalg.norm(actual[:2] - b[:2]), xy_limit,
                                     "Vertical motion left its fixed XY column")
                 self.position_guard(max(min(a[2], b[2]) - actual[2], actual[2] - max(a[2], b[2]), 0),
@@ -132,8 +137,18 @@ class Transfer:
             actual = self.base(feedback["pose"])
             return np.linalg.norm(actual[:2] - b[:2]) <= 0.001 and abs(actual[2] - b[2]) <= 0.001
 
-        self.path_guard = path
+        if vertical and replay:
+            stationary = self.path_guard
+
+            def before_dispatch(feedback):
+                stationary(feedback)
+                path(feedback, departing=True)
+
+            self.path_guard = before_dispatch
+        else:
+            self.path_guard = path
         self._send("rm_movel", target, self.config["speed_percent"], 0, 0, 0)
+        self.path_guard = path
         self.motion.settled(guard=self.guard,
                             check=self.gripper.state, reached=reached)
         self.hold(target)
@@ -186,22 +201,37 @@ class Transfer:
         self.rotation_completed = True
         return target
 
-    def cycle(self, kind, current):
+    def cycle(self, kind, current, *, on_pick_ready=None, leave_open=False):
         top = [*current[:3], *self.grip_orientation]
-        bottom_base = self.base(top)
-        bottom_base[2] -= self.config[f"{kind}_descent_mm"] / 1000
-        bottom = self.pose(bottom_base)
+        if kind == "place" and self.return_to_pick:
+            if self.pick_pose is None:
+                raise RuntimeError("Missing grasp pose for this transfer")
+            bottom = self.pick_pose
+        else:
+            bottom_base = self.base(top)
+            bottom_base[2] -= self.config[f"{kind}_descent_mm"] / 1000
+            bottom = self.pose(bottom_base)
         self.hold(top)
         if kind == "pick":
             self.set_stage("pick_open")
             self.gripper.force(100)
             self.gripper.move(1000)
-            self.gripper.force(self.config["pick_grip_force"])
+            matched_at = self.gripper.force(self.config["pick_grip_force"])
+            if on_pick_ready is not None:
+                # The callback must keep the arm at top and finish before descent.
+                on_pick_ready(matched_at)
         self.set_stage(f"{kind}_descend")
         self.move(bottom, vertical=True)
         self.set_stage("pick_close" if kind == "pick" else "place_open")
         if kind == "place":
             self.gripper.force(100)
+        if self.return_to_pick:
+            # Sample the settled TCP in the same work frame, just before the gripper command.
+            actual = list(self.check()["pose"])
+            if kind == "pick":
+                self.pick_pose = actual
+            else:
+                self.release_pose = actual
         if kind == "pick":
             # Even an uncertain command acknowledgement may mean it closed.
             self.holding_object_possible = True
@@ -211,7 +241,7 @@ class Transfer:
             self.release_completed = True
         self.set_stage(f"{kind}_lift")
         current = self.move(top, vertical=True)
-        if kind == "place":
+        if kind == "place" and not leave_open:
             self.set_stage("place_close")
             self.gripper.move(0)
         return current

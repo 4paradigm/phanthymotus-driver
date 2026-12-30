@@ -56,7 +56,14 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         self.assertIn("numpy==1.23.5", dockerfile)
         self.assertIn("opencv-python-headless==4.11.0.86", dockerfile)
         self.assertIn("--only-binary=:all:", dockerfile)
-        self.assertIn("COPY main.py device.py hardware.py servo.py camera.py realsense.py", dockerfile)
+        sources = [source for line in dockerfile.splitlines()
+                   if line.startswith("COPY ") and line.endswith(" /work/realman/rm75_6f_v/")
+                   for source in line.split()[1:-1]]
+        copied = {path.name for pattern in sources for path in DRIVER.glob(pattern)}
+        required = {"config.yaml", "driver.yaml", "main.py", "device.py", "hardware.py", "servo.py",
+                    "camera.py", "realsense.py", "vision_capture.py", "rm75_weigh.py", "wrist_scale.py", "numeric.py",
+                    "teaching.py", "trajectory.py"}
+        self.assertLessEqual(required, copied)
         camera = (DRIVER / "camera.py").read_text()
         self.assertNotIn("v4l2-ctl", camera)
         self.assertNotIn("import subprocess", camera)
@@ -116,6 +123,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         # block is discarded, and the same class ends up as two objects.
         from servo import RM75ServoPlugin
         from pick_place import PickPlacePlugin
+        from rm75_weigh import WeighPlugin
         from teaching import TeachPlugin
 
         calls = []
@@ -132,7 +140,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
             )
         self.assertEqual(
             [device.RM75SDKClient, device.RM75Plugin, device.GripperPlugin,
-             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, TeachPlugin, FakeCamera],
+             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, WeighPlugin, TeachPlugin, FakeCamera],
             [type(plugin) for plugin in enabled],
         )
         self.assertIs(enabled[0], enabled[1].client._client)
@@ -141,11 +149,13 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         # the same arm is a second thing able to move it.
         self.assertIs(enabled[1].client, enabled[3].client)
         self.assertIs(enabled[1].client, enabled[4].client)
+        self.assertIs(enabled[1].client, enabled[6].client)
+        self.assertIsNot(enabled[5].inputs, enabled[6].inputs)
         self.assertEqual(({"enabled": True}, "rm75", ros2.executor_core), calls[0])
         disabled = device.build_plugins({}, "rm75", ros2)
         self.assertEqual(
             [device.RM75SDKClient, device.RM75Plugin, device.GripperPlugin,
-             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, TeachPlugin],
+             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, WeighPlugin, TeachPlugin],
             [type(plugin) for plugin in disabled],
         )
 
@@ -174,7 +184,6 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         self.assertIn(f"output_dir: {directory}", (DRIVER / "config.yaml").read_text())
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("ros-humble-rmw-fastrtps-cpp ffmpeg", dockerfile)
-        self.assertIn("realsense.py vision_capture.py config.yaml", dockerfile)
 
     def test_pick_place_needs_no_storage_configuration_or_mount(self):
         service = (DRIVER / "deploy/service.yml").read_text()
@@ -1389,7 +1398,7 @@ class RealManRM75CartesianPluginTests(unittest.TestCase):
 
     def _real_cartesian_plugin(self):
         # 真机配置：官方 MDH 几何（肩高 240.5、臂展 650）+ 夹爪 TCP 工具长度 222.5。
-        return self.device.CartesianPlugin(
+        plugin = self.device.CartesianPlugin(
             self.client, {
                 "safety": dict(self.FAST_SAFETY),
                 "cartesian": {"enabled": True, "max_radius_mm": 640, "shoulder_height_mm": 240.5,
@@ -1397,6 +1406,9 @@ class RealManRM75CartesianPluginTests(unittest.TestCase):
             },
             arm_plugin=self.arm, namespace="rm75",
         )
+        plugin._acp_callback = mock.Mock()
+        self.addCleanup(plugin.stop)
+        return plugin
 
     def test_vertical_reach_pose_is_allowed_within_shoulder_model(self):
         # 竖直朝上位姿：水平半径 0、肩部距离在臂展+工具长度包络内，
@@ -1446,6 +1458,8 @@ class RealManRM75CartesianPluginTests(unittest.TestCase):
                            "shoulder_height_mm": 240.5, "max_reach_mm": 650}},
             arm_plugin=arm, namespace="rm75",
         )
+        plugin._acp_callback = mock.Mock()
+        self.addCleanup(plugin.stop)
 
         result = plugin._start_cartesian("move_offset", {
             "dx_mm": 50, "dy_mm": 0, "dz_mm": 0,
@@ -2016,6 +2030,25 @@ class RealManRM75SDKClientTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.device = load_device()
+
+    def test_joint_and_cartesian_speed_limits(self):
+        for limit, expected in ((5, 5), (5.0, 5), ("5", 5), (10.0, 10), ("10", 10), (50, 10)):
+            with self.subTest(limit=limit):
+                config = {"safety": {"max_speed_percent": limit}}
+                client = self.device.RM75SDKClient(config)
+                arm = self.device.RM75Plugin(client, config)
+                cart = self.device.CartesianPlugin(client, config, arm_plugin=arm)
+                self.assertEqual(arm.max_speed_percent, expected)
+                self.assertEqual(cart.max_speed_percent, expected)
+
+    def test_joint_and_cartesian_reject_invalid_speed_limits(self):
+        for limit in (0, True, 3.9, 101):
+            config = {"safety": {"max_speed_percent": limit}}
+            client = self.device.RM75SDKClient(config)
+            for plugin in (self.device.RM75Plugin, self.device.CartesianPlugin):
+                with self.subTest(limit=limit, plugin=plugin.__name__):
+                    with self.assertRaisesRegex(ValueError, "Invalid safety.max_speed_percent"):
+                        plugin(client, config)
 
     def test_disabled_by_default_and_motion_is_independently_locked(self):
         with mock.patch.dict(os.environ, {}, clear=True):

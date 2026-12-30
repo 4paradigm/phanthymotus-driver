@@ -1,6 +1,7 @@
 """External input synchronization without ROS, physical cameras or arm movement."""
 
 import copy
+from contextlib import ExitStack
 import json
 import threading
 import types
@@ -63,9 +64,11 @@ class InputTests(unittest.TestCase):
         self.inputs._calibration = calibration()
         self.inputs._session_id = "session-a"
         self.now = 1000.0
-        self.enterContext(mock.patch("pick_place.inputs.time.time", side_effect=lambda: self.now))
-        self.enterContext(mock.patch("pick_place.inputs.time.monotonic", side_effect=lambda: self.now))
-        self.align = self.enterContext(
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(mock.patch("pick_place.inputs.time.time", side_effect=lambda: self.now))
+        patches.enter_context(mock.patch("pick_place.inputs.time.monotonic", side_effect=lambda: self.now))
+        self.align = patches.enter_context(
             mock.patch("pick_place.inputs.align_depth", return_value=np.full((60, 80), 400, dtype="<u2"))
         )
         self.cancel = threading.Event()
@@ -245,6 +248,12 @@ class InputTests(unittest.TestCase):
                     node.destroy_node.assert_called_once()
                     executor.add_node.assert_not_called()
                     executor.remove_node.assert_not_called()
+
+    def test_snapshot_preserves_freshness_until_next_frame(self):
+        self.snapshot()
+        self.assertTrue(self.inputs.info()["fresh"])
+        self.advance(.05)
+        self.assertTrue(self.inputs.info()["fresh"])
 
     def test_dds_source_timestamp_is_used_instead_of_image_header(self):
         result = self.snapshot()

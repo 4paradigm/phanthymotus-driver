@@ -3,13 +3,14 @@
 from collections import deque
 import copy
 import json
-import math
 import threading
 import time
 from uuid import uuid4
 import zlib
 
 import numpy as np
+
+from numeric import is_finite_number
 
 from .alignment import align_depth, decode_depth
 from .calibration import read_calibration
@@ -37,10 +38,6 @@ def resolve_topics(args):
     if result[2] != result[0] + "/objects":
         raise ValueError("VOP must consume the same RGB topic connected to vision_pick_and_drop")
     return result
-
-
-def _finite(value):
-    return type(value) in (int, float) and math.isfinite(value)
 
 
 class ObservationInputs:
@@ -280,9 +277,9 @@ class ObservationInputs:
                     stamp = value.get("timestamp")
                     latency = value.get("latency_ms")
                     objects = value.get("objects")
-                    if not _finite(stamp) or not -0.1 <= now - stamp <= 5:
+                    if not is_finite_number(stamp) or not -0.1 <= now - stamp <= 5:
                         raise ValueError("VOP result timestamp is stale or invalid")
-                    if not _finite(latency) or not 0 <= latency <= 5000:
+                    if not is_finite_number(latency) or not 0 <= latency <= 5000:
                         raise ValueError("VOP result lacks a valid inference duration")
                     if (
                         not isinstance(objects, list)
@@ -295,11 +292,11 @@ class ObservationInputs:
                         if (
                             not isinstance(position, list)
                             or len(position) != 2
-                            or any(not _finite(v) or not -1 <= v <= 1 for v in position)
+                            or any(not is_finite_number(v) or not -1 <= v <= 1 for v in position)
                             or not isinstance(obj.get("name"), str)
                             or len(obj["name"]) > MAX_OBJECT_NAME_BYTES
                             or len(obj["name"].encode("utf-8")) > MAX_OBJECT_NAME_BYTES
-                            or not _finite(obj.get("confidence"))
+                            or not is_finite_number(obj.get("confidence"))
                             or not 0 <= obj["confidence"] <= 1
                         ):
                             raise ValueError("Invalid VOP object name (maximum 256 UTF-8 bytes), coordinates or confidence")
@@ -375,10 +372,9 @@ class ObservationInputs:
                 cancel.wait(0.05)
                 continue
             with self._condition:
-                for name, values in self._buffers.items():
-                    while values and (values[0]["timestamp"] if name == "objects"
-                                      else values[0]["stamp_ns"] / 1e9) <= after:
-                        values.popleft()
+                # info() uses the last delivery to track liveness. Clearing the
+                # queues here would restart settling between two VOP messages.
+                # Apply the time cutoff to candidates below, not to the reader.
                 buffers = {key: list(values) for key, values in self._buffers.items()}
                 identity = self.identity()
                 calibration = copy.deepcopy(self._calibration)

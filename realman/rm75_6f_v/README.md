@@ -17,6 +17,11 @@ Every movement still requires explicit per-call confirmation:
 confirm_motion=true
 ```
 
+Set `safety.max_speed_percent` to a whole number from 1 to 100 (default 10).
+`joint_control`, `abs_move` and `weigh` use the lower of this limit and 10%.
+Invalid values such as `0`, `true` or `3.9` stop the driver at startup before
+it registers any cards, including read-only cards such as `connection`.
+
 Available tools are:
 
 - `connection`: SDK connection state.
@@ -27,6 +32,14 @@ Available tools are:
 - `model`: simplified RM75-6F-V URDF for live skeleton display. Its seven
   movable joint names exactly match the `joint_states` skeleton stream.
 - `joint_control`: bounded joint-space motion and controlled stop.
+- [`vision_pick_and_drop`](pick_place/README.md) uses RGB-D images and VOP
+  detections to observe the scene and move an object to a target or by an offset.
+- [`weigh`](WEIGH.md) uses its own RGB-D and VOP inputs to pick and weigh one
+  object, then opens the gripper at the recorded grasp pose. Set
+  `weigh.vision.enabled` to `true` at a commissioned station and pass
+  `confirm_motion=true` for each run. Use `read(action_id)` for the result.
+  The RM75 driver converts SDK `ctypes.Array` values to lists in
+  `hardware.py` (`_sdk_jsonable`) to preserve all six force and torque readings.
 - `abs_move`: `move` reads the current TCP as A and moves to
   the requested base-frame B using
   joint-space planning by default, with an explicit TCP-linear mode available.
@@ -221,9 +234,7 @@ relying on Gen-4-only controller trajectory file APIs:
   controlled deceleration, **not** a hardware physical E-stop). When `teach` is
   idle and a sibling exclusive card (such as `weigh` or `vision_pick_and_drop`)
   owns the arm, `teach.stop_motion` does not issue SDK writes or interfere with
-  that card. When deploying to a shared Jetson host running unmerged feature
-  cards (such as `weigh`), merge those card files/branches into the build
-  before replacing the container image so sibling cards are never lost.
+  that card.
 
 The HTTP service listens on port `15718` and provides `/health` and `/mcp`.
 The normal Agent Core runtime still initializes its ROS/DDS transport, but robot

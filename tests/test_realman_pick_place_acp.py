@@ -62,7 +62,7 @@ class PickPlaceHTTPTests(unittest.TestCase):
         context.load_cert_chain(self.cert, self.key)
         core.socket = context.wrap_socket(core.socket, server_side=True)
         self.serve(core)
-        self.enterContext(mock.patch.dict(os.environ, {
+        self.fixture.patches.enter_context(mock.patch.dict(os.environ, {
             "AGENT_CORE_CA_CERT": self.cert, "AGENT_CORE_URL": f"https://localhost:{core.server_port}"}))
         bundle = DriverBundle([self.plugin])
         mcp = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "test", "test"))
@@ -319,7 +319,7 @@ class PickPlaceHTTPTests(unittest.TestCase):
         self.assertFalse(self.fixture.client.motion_lock.locked())
 
     def test_thread_start_failure_releases_reservation_without_motion(self):
-        with mock.patch("pick_place.threading.Thread.start", side_effect=RuntimeError("cannot start worker")):
+        with mock.patch("pick_place.runner.threading.Thread.start", side_effect=RuntimeError("cannot start worker")):
             result = self.plugin.dispatch("observe", {"confirm_motion": True})
         self.assertEqual(result["state"], "error")
         self.assertNotIn("action_id", result)

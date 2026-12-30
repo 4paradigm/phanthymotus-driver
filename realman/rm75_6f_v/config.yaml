@@ -4,6 +4,14 @@ name: "睿曼 RM75-6F-V"
 arm_dof: 7
 arm_ip: ""
 tcp_port: 8080
+weigh:
+  # scale = uncalibrated reading / reference mass (see WEIGH.md)
+  vision:
+    enabled: false
+    camera_serial: ""
+    endpoint: ""
+    # Empty uses VOP labels directly. Named entries map a target to its label.
+    targets: {}
 ext_camera:
   enabled: true
 vision_capture:

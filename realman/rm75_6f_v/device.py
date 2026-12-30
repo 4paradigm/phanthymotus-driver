@@ -27,7 +27,7 @@ except ModuleNotFoundError as exc:
 
 from hardware import (
     JOINT_NAMES, JOINT_LIMITS_DEG, JOINT_MAX_SPEED_DEG_S, RM75SDKClient,
-    effective_joint_limits, motion_deadline_seconds, preflight_arm,
+    effective_joint_limits, motion_deadline_seconds, motion_speed_limit, preflight_arm,
 )
 
 
@@ -55,7 +55,7 @@ class RM75Plugin:
         self._last_skeleton_error = None
         self._skeleton_retry_at = 0.0
         safety = config.get("safety", {})
-        self.max_speed_percent = min(int(safety.get("max_speed_percent", 10)), 10)
+        self.max_speed_percent = motion_speed_limit(safety)
         self.default_speed_percent = min(int(safety.get("default_speed_percent", 5)), self.max_speed_percent)
         self.target_tolerance_deg = float(safety.get("target_tolerance_deg", 0.5))
         self.poll_interval_seconds = float(safety.get("poll_interval_seconds", 0.2))
@@ -665,7 +665,7 @@ class CartesianPlugin:
         # all finishing the same action.
         self._a_to_b_actions = {}
         safety = config.get("safety", {})
-        self.max_speed_percent = min(int(safety.get("max_speed_percent", 10)), 10)
+        self.max_speed_percent = motion_speed_limit(safety)
         self.default_speed_percent = min(int(safety.get("default_speed_percent", 5)), self.max_speed_percent)
         self.position_tolerance_mm = float(safety.get("position_tolerance_mm", 5.0))
         self.euler_tolerance_deg = float(safety.get("euler_tolerance_deg", 2.0))
@@ -1909,12 +1909,14 @@ class CartesianPlugin:
 
 def build_plugins(config, namespace, ros2):
     from pick_place import PickPlacePlugin
+    from rm75_weigh import build_weigh
     from servo import RM75ServoPlugin
     from teaching import TeachPlugin
 
     client = RM75SDKClient(config)
     shared = client.shared_client()
     arm = RM75Plugin(shared, config, namespace=namespace, ros2=ros2)
+    pick_place = PickPlacePlugin(client.exclusive_client(), config, namespace, ros2)
     cartesian = CartesianPlugin(shared, config, arm_plugin=arm, namespace=namespace, ros2=ros2)
     # The deployment is the only switch: service.yml always sets this variable.
     # Register the card unconditionally to stay in sync with driver.yaml; when
@@ -1932,7 +1934,8 @@ def build_plugins(config, namespace, ros2):
         GripperPlugin(shared, config, namespace=namespace, ros2=ros2),
         RM75ServoPlugin(shared, config, namespace=namespace, ros2=ros2),
         cartesian,
-        PickPlacePlugin(client.exclusive_client(), config, namespace, ros2),
+        pick_place,
+        build_weigh(shared, config, ros2, motion_config=pick_place.motion_config),
         TeachPlugin(
             client.exclusive_client(),
             config,

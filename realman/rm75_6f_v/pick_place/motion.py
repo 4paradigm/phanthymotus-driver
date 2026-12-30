@@ -119,6 +119,53 @@ class ObservationMotion:
             if not low <= value <= high:
                 raise ValueError(f"Observation J{index + 1} must be within [{low}, {high}]")
 
+    def move_to_observation(self, config, send, inputs=None):
+        target = [float(value) for value in config["observation_joints_deg"].split(",")]
+        self.validate_target(target)
+        self.settled()
+        # A completed transfer returns even when image inputs are unavailable.
+        if inputs is not None:
+            while True:
+                self.read()
+                readiness = inputs.info()
+                if readiness["state"] == "error":
+                    raise RuntimeError(readiness["error"])
+                if readiness["fresh"]:
+                    break
+                self.cancel.wait(0.1)
+        self.settled()
+        frames = self.frames()
+        send("rm_movej", target, config["speed_percent"], 0, 0, 0)
+        feedback = self.settled(target)
+        if self.frames() != frames:
+            raise RuntimeError("Coordinate frames changed during observation")
+        return target, frames, feedback
+
+    def capture_at_observation(self, inputs, target, frames, feedback, camera_ready):
+        def still_at_observation():
+            nonlocal feedback
+            current = self.read()
+            if self.frames() != frames:
+                raise RuntimeError("Coordinate frames changed during observation")
+            if not pose_close(current["pose"], feedback["pose"], distance=0.002, angle=1):
+                raise RuntimeError("Arm moved during photograph capture")
+            if (not current["idle"] or not pose_close(current["pose"], feedback["pose"], distance=0.0003)
+                    or any(abs(a-b) > 0.2 for a, b in zip(current["joints"], target))):
+                feedback = self.settled(target)
+                # Tell snapshot to drop RGB-D/VOP from before settling.
+                return False
+            return camera_ready()
+
+        while True:
+            photo = inputs.snapshot(time.time() + 0.15, self.cancel, still_at_observation)
+            after = self.settled(target, check=camera_ready)
+            if self.frames() != frames or not pose_close(after["pose"], feedback["pose"], distance=0.002, angle=1):
+                raise RuntimeError("Observation pose or coordinate frames changed during capture")
+            if pose_close(after["pose"], feedback["pose"], distance=0.0003):
+                return photo, feedback
+            # No new arm command: capture a new window at the settled pose.
+            feedback = after
+
     def settled(self, target=None, check=None, guard=None, reached=None):
         window = []
         def sample():
