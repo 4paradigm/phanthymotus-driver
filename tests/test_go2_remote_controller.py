@@ -96,12 +96,29 @@ def test_parse_axis_lx_and_deadzone():
     assert device._parse_wireless_remote(raw)["active"] is False
 
 
-def test_parse_none_is_unavailable():
-    assert device._parse_wireless_remote(None) == {
-        "available": False,
-        "fresh": False,
-        "control_level": "LOWLEVEL",
-    }
+def test_parse_rejects_missing_or_incomplete_frame():
+    for raw in (None, bytes(24), bytes(41)):
+        assert device._parse_wireless_remote(raw) == {
+            "available": False,
+            "fresh": False,
+            "control_level": "LOWLEVEL",
+        }
+
+
+def test_sport_mode_is_raw_and_malformed_sample_invalidates_it():
+    node = object.__new__(device._LocoStateNode)
+    node._last_pub_time = 100.
+    sample = types.SimpleNamespace(mode=1, progress=0., gait_type=2, error_code=1002)
+    with mock.patch.object(device.time, "monotonic", return_value=100.01):
+        node._on_state(sample)
+        assert node.get_sport_mode() == {
+            "mode": 1, "progress": 0., "gait_type": 2, "error_code": 1002, "ts": 100.01,
+        }
+        sample.progress = float("nan")
+        node._on_state(sample)
+        assert node.get_sport_mode() is None
+        node._on_state(types.SimpleNamespace(mode=None))
+        assert node.get_sport_mode() is None
 
 
 def test_lowstate_publishes_and_caches_remote_snapshot():
@@ -112,6 +129,10 @@ def test_lowstate_publishes_and_caches_remote_snapshot():
     node._last_imu_time = node._last_joints_time = node._last_bms_time = 100.0
     node._last_remote_time = 0.0
     node._last_remote = None
+    node._motion_remote_time = None
+    node._motion_remote_available = False
+    node._last_remote_activity = node._last_invalid_remote = None
+    node._last_valid_remote_active = False
     node._remote_lock = device.threading.Lock()
     node._remote_pub = mock.Mock()
     raw = remote_bytes()
@@ -124,6 +145,7 @@ def test_lowstate_publishes_and_caches_remote_snapshot():
 
     with mock.patch.object(device.time, "monotonic", return_value=100.1):
         cached = node.last_remote
+        assert node.motion_remote == {"available": True, "fresh": True, "active": True}
     assert cached["timestamp_ms"] == 123456
     assert cached["buttons"]["A"] is True
     assert cached["fresh"] is True
@@ -132,6 +154,58 @@ def test_lowstate_publishes_and_caches_remote_snapshot():
     assert '"active": true' in published.data
     with mock.patch.object(device.time, "monotonic", return_value=100.51):
         assert node.last_remote["fresh"] is False
+    # Shanghai Go2: live LowState, but 2,500 successive empty remote frames.
+    now = node._last_remote_time + 0.25
+    neutral = remote_bytes()
+    neutral[:2] = b"\x55\x51"
+    node._record_motion_remote(neutral, now - 0.01)
+    node._last_imu_time = node._last_joints_time = node._last_bms_time = now
+    node._last_remote_time = now - 0.2
+    with mock.patch.object(device.time, 'monotonic', return_value=now), mock.patch.object(device, 'String', mock.Mock):
+        node._on_state(types.SimpleNamespace(wireless_remote=bytes(40)))
+        assert node.last_remote['available'] and not node.last_remote['active']
+        assert node.motion_remote is None
+
+    for axis in (float("nan"), float("inf"), float("-inf")):
+        raw = remote_bytes()
+        struct.pack_into("f", raw, 4, axis)
+        node._last_remote_time = now - 0.2
+        with mock.patch.object(device.time, "monotonic", return_value=now), \
+             mock.patch.object(device, "String", FakeString):
+            node._on_state(types.SimpleNamespace(wireless_remote=raw))
+            assert node.last_remote["available"]
+            assert node.motion_remote is None
+
+
+def test_motion_snapshot_catches_short_inputs_and_invalid_frames_between_publications():
+    node = object.__new__(device._LowStateNode)
+    node._last_imu_time = node._last_joints_time = node._last_bms_time = 100.
+    node._last_remote_time = 100.
+    node._remote_lock = device.threading.Lock()
+    node._last_remote_activity = node._last_invalid_remote = None
+    node._last_valid_remote_active = False
+    node._remote_pub = mock.Mock()
+    neutral = remote_bytes()
+    neutral[:2] = b"\x55\x51"
+    pressed = neutral.copy()
+    pressed[3] = 1
+
+    def frame(at, payload):
+        with mock.patch.object(device.time, "monotonic", return_value=at):
+            node._on_state(types.SimpleNamespace(wireless_remote=payload))
+            return node.motion_remote
+
+    assert frame(100.01, neutral)["active"] is False
+    assert frame(100.02, pressed)["active"] is True
+    assert frame(100.03, neutral)["active"] is True
+    assert frame(100.04, remote_bytes())["active"] is True
+    assert frame(100.05, neutral)["active"] is True
+    node._remote_pub.publish.assert_not_called()
+    node._last_imu_time = node._last_joints_time = node._last_bms_time = 100.3
+    node._last_remote_time = 100.3
+    assert frame(100.3, neutral) == {"available": True, "fresh": True, "active": False}
+    with mock.patch.object(device.time, "monotonic", return_value=100.81):
+        assert node.motion_remote["fresh"] is False
 
 
 def state_plugin():

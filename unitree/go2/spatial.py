@@ -1313,6 +1313,10 @@ class SpatialPlugin:
         self._node._planner_ref = self._planner  # for grid_map 2D publishing
         executor.add_node(self._node)
 
+    @property
+    def nav_executing(self) -> bool:
+        return self._nav_executing
+
     def get_tools(self) -> list:
         return [self._spatial_tool(), self._pos_tag_tool(), self._mapping_tool(),
                 self._slam_cloud_tool(), self._grid_map_tool()]
@@ -1364,6 +1368,7 @@ class SpatialPlugin:
             "multiInstance": False,
             "description": "Spatial intelligence — auto mapping, place tagging, navigation. Mapping is always active automatically.",
             "inputSchema": {
+                "x-resource": "base",
                 "type": "object",
                 "properties": {
                     "action": {

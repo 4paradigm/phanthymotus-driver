@@ -31,6 +31,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -157,6 +158,85 @@ class Go2DeviceBundle:
                 plugins_cfg["vision_capture"], namespace, executor, external_camera))
             print("[bundle] VisionCapturePlugin loaded")
 
+        relative_cfg = plugins_cfg.get("loco_relative_move", {})
+        if relative_cfg.get("enabled", False):
+            self._point_card = self._load_relative_move(relative_cfg, namespace, executor)
+            self._plugins.append(self._point_card)
+            print("[bundle] LocoRelativeMovePlugin loaded (direct SDK)")
+
+    def _plugin(self, prefix: str):
+        return next((p for p in self._plugins if getattr(p, "PREFIX", "") == prefix), None)
+
+    def _load_relative_move(self, cfg: dict, namespace: str, executor):
+        """Closed-loop relative move ported from G1; only the SDK adapter is Go2-specific."""
+        loco_state, loco = self._plugin("loco_state"), self._plugin("loco")
+        state, spatial = self._plugin("state"), self._plugin("spatial")
+        if loco_state is None or loco is None:
+            raise ValueError("loco_relative_move requires the loco_state publisher (enable loco)")
+        if state is None:
+            raise ValueError("loco_relative_move requires state.enabled for remote takeover detection")
+        allowed_modes = cfg.get("allowed_modes")
+        if not isinstance(allowed_modes, list) or not allowed_modes or any(
+                type(m) is not int or not 0 <= m <= 255 for m in allowed_modes):
+            raise ValueError("loco_relative_move.allowed_modes requires a non-empty list of verified uint8 modes")
+        from loco_relative_move import LocoRelativeMovePlugin, PointBackend
+        from relative_feedback import PoseFeedback, RelativeController, create_feedback_node
+        from common.snapshot_archive import acp_notify
+        from unitree_sdk2py.go2.sport.sport_client import SportClient
+        client = SportClient()
+        client.SetTimeout(0.05)  # Move is no-reply; this only bounds the local DDS write.
+        client.Init()
+        feedback = PoseFeedback(timeout=cfg.get("safety", {}).get("feedback_timeout_s", .5))
+        feedback_node = create_feedback_node(namespace, feedback)
+
+        def close_feedback():  # stop_all runs twice on SIGTERM (handler + finally).
+            if feedback_node in executor.get_nodes():
+                executor.remove_node(feedback_node)
+                feedback_node.destroy_node()
+
+        def admission():
+            sport = loco_state.sport_mode
+            age = time.monotonic() - sport["ts"] if sport else None
+            remote = state.motion_remote
+            if isinstance(remote, dict) and remote.get("active") is True:
+                remote_status = "operator_input"
+            elif not isinstance(remote, dict) or remote.get("available") is not True:
+                remote_status = "unavailable"
+            elif remote.get("fresh") is not True:
+                remote_status = "stale"
+            else:
+                remote_status = "idle" if remote.get("active") is False else "unavailable"
+            remote_blocked = remote_status != "idle"
+            admitted = (age is not None and 0 <= age < 1.0 and sport["mode"] in allowed_modes
+                        and sport["progress"] == 0 and not remote_blocked)
+            return dict(admitted=admitted, sport_mode=sport, age_s=age, allowed_modes=allowed_modes.copy(),
+                        remote_controller_blocked=remote_blocked, remote_controller_status=remote_status,
+                        source="rt/sportmodestate", max_age_s=1.0)
+
+        def base_available():
+            busy = []
+            if loco.continuous_move_active:
+                busy.append("loco_continuous_move")
+            if spatial is not None and spatial.nav_executing:
+                busy.append("spatial_navigation")
+            try:
+                pose = feedback.snapshot()
+                if (pose["speed"] > RelativeController.STOP_SPEED
+                        or pose["angular_speed"] > RelativeController.STOP_YAW_RATE):
+                    busy.append("base_moving")
+            except Exception as exc:
+                busy.append(f"feedback_unavailable: {exc}")
+            return {"available": not busy, "busy": busy}
+
+        try:
+            plugin = LocoRelativeMovePlugin(cfg, PointBackend(client, feedback, close_feedback),
+                                            acp_notify, can_start=base_available, admission=admission)
+            executor.add_node(feedback_node)
+        except Exception:
+            feedback_node.destroy_node()
+            raise
+        return plugin
+
     def start_all(self) -> None:
         for i, p in enumerate(self._plugins):
             try:
@@ -168,7 +248,10 @@ class Go2DeviceBundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self) -> None:
-        for p in self._plugins:
+        # Stop the closed-loop card before other base plugins; its feedback
+        # node closes inside its own stop().
+        point = [p for p in self._plugins if getattr(p, "PREFIX", "") == "loco_relative_move"]
+        for p in point + [p for p in self._plugins if p not in point]:
             p.stop()
         print("[bundle] All plugins stopped")
 
@@ -201,7 +284,13 @@ class Go2DeviceBundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name
-                    result = p.dispatch(action, args)
+                    point = getattr(self, "_point_card", None)
+                    resource = tool_def.get("inputSchema", {}).get("x-resource")
+                    uses_base = resource == "base" or (isinstance(resource, list) and "base" in resource)
+                    if point and p is not point and uses_base and tool_def["type"] == "actuator":
+                        result = point.dispatch_base(p, action, args)
+                    else:
+                        result = p.dispatch(action, args)
                     # A plugin that only knows its own verbs declines these
                     # rather than failing at them — see common/lifecycle.py.
                     if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):

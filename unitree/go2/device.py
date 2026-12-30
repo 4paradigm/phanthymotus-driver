@@ -459,6 +459,7 @@ class _LocoStateNode(Node):
         self._topic = topic
         self._pub = self.create_publisher(String, topic, _LOW_LAT_QOS)
         self._last_pub_time = 0.0
+        self._sport_mode = None  # Unthrottled; see get_sport_mode().
 
         try:
             from unitree_sdk2py.core.channel import ChannelSubscriber
@@ -469,8 +470,21 @@ class _LocoStateNode(Node):
         except Exception as e:
             self.get_logger().warn(f"LocoStateNode: failed to subscribe: {e}")
 
+    def get_sport_mode(self) -> dict | None:
+        """Latest raw mode/progress/error_code (the published "mode" is error_code)."""
+        return self._sport_mode
+
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        try:
+            progress = float(msg.progress)
+            if not math.isfinite(progress):
+                raise ValueError("Non-finite sport-mode progress")
+            self._sport_mode = {"mode": int(msg.mode), "progress": progress,
+                                "gait_type": int(msg.gait_type),
+                                "error_code": int(msg.error_code), "ts": now}
+        except Exception:
+            self._sport_mode = None
         if now - self._last_pub_time < self._THROTTLE_INTERVAL:
             return
         self._last_pub_time = now
@@ -505,6 +519,10 @@ class LocoStatePlugin:
         self._topic = f"/{namespace}/loco/state"
         self._node = _LocoStateNode(self._topic)
         executor.add_node(self._node)
+
+    @property
+    def sport_mode(self):
+        return self._node.get_sport_mode()
 
     def get_tool(self) -> dict:
         return {
@@ -553,6 +571,10 @@ class LocoPlugin:
         self._continuous_move_lock = threading.Lock()
         self._continuous_move_stop: threading.Event | None = None
 
+    @property
+    def continuous_move_active(self) -> bool:
+        return self._continuous_move_stop is not None
+
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
 
@@ -563,6 +585,7 @@ class LocoPlugin:
             "multiInstance": False,
             "description": "Go2 basic locomotion control — move, timed move, stop, stand, euler, speed level, auto recovery.",
             "inputSchema": {
+                "x-resource": "base",
                 "type": "object",
                 "properties": {
                     "action": {
@@ -607,6 +630,7 @@ class LocoPlugin:
             "multiInstance": False,
             "description": "Go2 gait mode switching — AI agile/classic, economic, running, walking, and special gaits. Some modes cause motor overheating.",
             "inputSchema": {
+                "x-resource": "base",
                 "type": "object",
                 "properties": {
                     "action": {
@@ -642,6 +666,7 @@ class LocoPlugin:
             "multiInstance": False,
             "description": "Go2 gesture and performance actions — greetings, dances, poses",
             "inputSchema": {
+                "x-resource": "base",
                 "type": "object",
                 "properties": {
                     "action": {
@@ -675,6 +700,7 @@ class LocoPlugin:
             "multiInstance": False,
             "description": "Go2 acrobatic tricks — ⚠️ DANGEROUS, ensure clear space and soft ground. Flips and jumps may damage the robot.",
             "inputSchema": {
+                "x-resource": "base",
                 "type": "object",
                 "properties": {
                     "action": {
@@ -939,6 +965,7 @@ class ObstaclesAvoidPlugin:
             "multiInstance": False,
             "description": "Go2 obstacle avoidance — move with intelligent collision avoidance. Supports velocity, incremental position, and absolute position control. Must call take_control before API movement.",
             "inputSchema": {
+                "x-resource": "base",
                 "type": "object",
                 "properties": {
                     "action": {
@@ -1210,11 +1237,15 @@ _REMOTE_BUTTONS_BYTE3 = (
 _AXIS_DEADZONE = 0.1
 _REMOTE_CONTROL_LEVEL = "LOWLEVEL"
 _REMOTE_STALE_AFTER = 0.5
+_REMOTE_ACTIVITY_HOLD = 0.2
+_REMOTE_AXES = (("lx", 4), ("rx", 8), ("ry", 12), ("ly", 20))
+_REMOTE_BUTTON_MASKS = tuple(sum(1 << bit for _, bit in layout)
+                             for layout in (_REMOTE_BUTTONS_BYTE2, _REMOTE_BUTTONS_BYTE3))
 
 
 def _parse_wireless_remote(raw) -> dict:
     """Decode Go2 LowState_.wireless_remote into one stateless card snapshot."""
-    if raw is None or len(raw) < 24:
+    if raw is None or len(raw) != 40:
         return {
             "available": False,
             "fresh": False,
@@ -1229,7 +1260,7 @@ def _parse_wireless_remote(raw) -> dict:
     }
     axes = {
         name: round(struct.unpack('f', bytes(raw[offset:offset + 4]))[0], 4)
-        for name, offset in (("lx", 4), ("rx", 8), ("ry", 12), ("ly", 20))
+        for name, offset in _REMOTE_AXES
     }
     return {
         "available": True,
@@ -1262,6 +1293,11 @@ class _LowStateNode(Node):
         self._last_bms_time:    float = 0.0
         self._last_remote_time: float = 0.0
         self._last_remote: dict | None = None
+        self._motion_remote_time: float | None = None
+        self._motion_remote_available = False
+        self._last_valid_remote_active = False
+        self._last_remote_activity: float | None = None
+        self._last_invalid_remote: float | None = None
         self._remote_lock = threading.Lock()
 
         try:
@@ -1276,6 +1312,8 @@ class _LowStateNode(Node):
 
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        raw = getattr(msg, "wireless_remote", None)
+        self._record_motion_remote(raw, now)
 
         # IMU: throttle to 20 Hz
         if now - self._last_imu_time >= self._IMU_INTERVAL:
@@ -1332,7 +1370,7 @@ class _LowStateNode(Node):
 
         # Remote controller: throttle to 10 Hz.
         if now - self._last_remote_time >= self._REMOTE_INTERVAL:
-            remote = _parse_wireless_remote(getattr(msg, "wireless_remote", None))
+            remote = _parse_wireless_remote(raw)
             remote["timestamp_ms"] = int(time.time() * 1000)
             with self._remote_lock:
                 self._last_remote_time = now
@@ -1340,6 +1378,43 @@ class _LowStateNode(Node):
             remote_out = String()
             remote_out.data = json.dumps(remote)
             self._remote_pub.publish(remote_out)
+
+    def _record_motion_remote(self, raw, now):
+        # Safety observes each frame, independently of the dashboard publish rate.
+        available = raw is not None and len(raw) == 40 and any(raw)
+        active = False
+        if available:
+            axes = [round(struct.unpack('f', bytes(raw[offset:offset + 4]))[0], 4)
+                    for _, offset in _REMOTE_AXES]
+            available = all(math.isfinite(axis) for axis in axes)
+            active = (any(raw[i] & mask for i, mask in enumerate(_REMOTE_BUTTON_MASKS, 2))
+                      or any(abs(axis) > _AXIS_DEADZONE for axis in axes))
+        with self._remote_lock:
+            self._motion_remote_time = now
+            self._motion_remote_available = available
+            if not available:
+                self._last_invalid_remote = now
+            else:
+                self._last_valid_remote_active = active
+                if active:
+                    self._last_remote_activity = now
+
+    @property
+    def motion_remote(self) -> dict | None:
+        now = time.monotonic()
+        with self._remote_lock:
+            stamp = self._motion_remote_time
+            available = self._motion_remote_available
+            activity = self._last_remote_activity
+            invalid = self._last_invalid_remote
+            last_valid_active = self._last_valid_remote_active
+        fresh = stamp is not None and available and 0 <= now - stamp <= _REMOTE_STALE_AFTER
+        # Keep evidence of an operator until a valid neutral frame arrives.
+        if last_valid_active or (activity is not None and now - activity < _REMOTE_ACTIVITY_HOLD):
+            return {"available": available, "fresh": fresh, "active": True}
+        if stamp is None or not available or (invalid is not None and now - invalid < _REMOTE_ACTIVITY_HOLD):
+            return None
+        return {"available": True, "fresh": fresh, "active": False}
 
     @property
     def last_remote(self) -> dict | None:
@@ -1362,6 +1437,10 @@ class StatePlugin:
         self._node = _LowStateNode(
             self._imu_topic, self._battery_topic, self._joints_topic, self._remote_topic)
         executor.add_node(self._node)
+
+    @property
+    def motion_remote(self):
+        return self._node.motion_remote
 
     def get_tools(self) -> list:
         return [self._imu_tool(), self._battery_tool(), self._joints_tool(), self._remote_tool()]
@@ -1454,6 +1533,7 @@ class MotionSwitcherPlugin:
             "multiInstance": False,
             "description": "Go2 motion mode switcher — check current mode, switch between motion modes (mcf/normal/advanced/ai), release for low-level control",
             "inputSchema": {
+                "x-resource": "base",
                 "type": "object",
                 "properties": {
                     "action": {

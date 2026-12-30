@@ -366,6 +366,7 @@ class ControlledSpatialPlugin:
                 "Navigation speed: 0.2-0.8 m/s, max distance 10m, obstacles must be >= 20cm."
             ),
             "inputSchema": {
+                "x-resource": "base",
                 "type": "object",
                 "properties": {
                     "action": {
