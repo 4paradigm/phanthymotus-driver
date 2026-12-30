@@ -69,7 +69,7 @@ class PayloadTests(unittest.TestCase):
         raw = base64.b64decode(board_follow._payload(URDF))
         with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
             names = set(archive.getnames())
-            self.assertEqual({'follow_runner.py', 'play_runner.py', 'home_runner.py', 'arm_home.py',
+            self.assertEqual({'follow_runner.py', 'play_runner.py', 'home_runner.py', 'bias_runner.py', 'arm_home.py',
                               'arm_follow.py', 'arm_model.py', 'arm_collision.py', 'joint_contract.py',
                               'armlink.py', 'wrist_coupling.py',
                               'cruzr_y1.urdf'}, names - {'arm_link.c', 'arm_link.so'})

@@ -24,7 +24,7 @@ import time
 from dataclasses import replace
 
 import armlink as a
-from arm_follow import ArmFollower, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED, FOLLOW_JOINTS
+from arm_follow import ArmFollower, BiasTable, Settings, PUSH_NM, GAIN_UP, GAIN_DOWN, MAX_SPEED, FOLLOW_JOINTS
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from wrist_coupling import wrist_coupling_ok
 
@@ -43,6 +43,15 @@ def free_joints(joint):
     if joint not in FOLLOW_JOINTS:
         raise ValueError('unknown joint: ' + str(joint))
     return (FOLLOW_JOINTS.index(joint),)
+
+
+def load_bias_tables(folder):
+    path = os.path.join(folder, 'bias_table.json')
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding='utf-8') as stream:
+        data = json.load(stream)
+    return {side: BiasTable(rows) for side, rows in data['sides'].items()}
 
 
 class Observer(threading.Thread):
@@ -122,6 +131,7 @@ def main_both(folder, seconds):
     reason = 'start_failed'
     try:
         limits, _, model = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
+        tables = load_bias_tables(folder)
         starts, commands = {}, {}
         for side in sides:
             s0, c0 = a.ready(side)
@@ -185,7 +195,7 @@ def main_both(folder, seconds):
             followers[side] = ArmFollower(
                 [(min(x, edge[i][0] + 3), max(x, edge[i][1] - 3))
                  if i in FREE else (x, x) for i, x in enumerate(starts[side])],
-                allowed_for(side), settings)
+                allowed_for(side), settings, bias_table=tables.get(side))
             writers[side] = a.Writer(os.path.join(folder, 'arm_link.so'), a.SHM % (side, 'command'))
 
         end = time.monotonic() + seconds
@@ -313,6 +323,7 @@ def main():
     reason = 'start_failed'
     try:
         limits, _, model = parse_arm_urdf(open(os.path.join(folder, 'cruzr_y1.urdf'), encoding='utf-8').read())
+        tables = load_bias_tables(folder)
         s0, c0 = a.ready(side)
         names = s0['names']
         if tuple(names) != arm_joints:
@@ -359,7 +370,8 @@ def main():
         edge = [tuple(map(math.degrees, limits[n])) for n in names]
         follower = ArmFollower(
             [(min(x, edge[i][0] + 3), max(x, edge[i][1] - 3))
-             if i in free else (x, x) for i, x in enumerate(start)], allowed, settings)
+             if i in free else (x, x) for i, x in enumerate(start)], allowed, settings,
+            bias_table=tables.get(side))
         writer = a.Writer(os.path.join(folder, 'arm_link.so'), a.SHM % (side, 'command'))
 
         end = time.monotonic() + seconds

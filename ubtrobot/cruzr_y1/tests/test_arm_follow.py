@@ -4,11 +4,22 @@ import random
 import unittest
 from collections import deque
 
-from arm_follow import ArmFollower, Settings
+from arm_follow import ArmFollower, BiasTable, Settings
 
 LIMITS = [(-165., 165.), (-167., 4.), (-142., 172.), (-113., 71.), (-160., 160.), (-57., 57.), (-84., 84.)]
 START = [-75.6, -7.5, 0., 0., 0., 0., 0.]
 BIAS = [.14, 1.87, -1.86, .98, .80, 1.54, -.01]
+
+
+class BiasTableTests(unittest.TestCase):
+    def test_interpolates_and_clamps_by_shoulder_pitch(self):
+        table = BiasTable([
+            {'pitch_deg': 20., 'bias_nm': [2.] * 7},
+            {'pitch_deg': -80., 'bias_nm': [-4.] * 7},
+        ])
+        self.assertEqual([-4.] * 7, table.at(-90.))
+        self.assertEqual([2.] * 7, table.at(30.))
+        self.assertAlmostEqual(-2.2, table.at(-50.)[0])
 
 
 class Arm:

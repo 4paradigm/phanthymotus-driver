@@ -28,7 +28,7 @@ from arm_follow import FOLLOW_JOINTS
 HERE = Path(__file__).resolve().parent
 RESOURCE = HERE / 'resource'
 # Files copied into the motion container's temporary folder for one session.
-FILES = ('follow_runner.py', 'play_runner.py', 'home_runner.py', 'arm_home.py', 'arm_follow.py',
+FILES = ('follow_runner.py', 'play_runner.py', 'home_runner.py', 'bias_runner.py', 'arm_home.py', 'arm_follow.py',
          'arm_model.py', 'arm_collision.py', 'joint_contract.py', 'armlink.py', 'wrist_coupling.py')
 CONTAINER_PATTERN = '^walker-motion\\.manipulation_robot_app-'
 STOP_TIMEOUT_S = 5.0
@@ -47,7 +47,7 @@ class BoardFollowError(Exception):
         self.reason = reason
 
 
-def _payload(urdf_text):
+def _payload(urdf_text, bias_table=None):
     """The files one session needs, as a compressed tar in base64."""
     if not isinstance(urdf_text, str) or '<robot' not in urdf_text:
         raise BoardFollowError('arm_urdf_unavailable')
@@ -60,7 +60,8 @@ def _payload(urdf_text):
             info.mtime = 0
             archive.addfile(info, io.BytesIO(data))
         for name in FILES:
-            folder = RESOURCE if name in ('follow_runner.py', 'play_runner.py', 'home_runner.py') else HERE
+            folder = RESOURCE if name in (
+                'follow_runner.py', 'play_runner.py', 'home_runner.py', 'bias_runner.py') else HERE
             add(name, (folder / name).read_bytes())
         arm_link_so = RESOURCE / 'arm_link.so'
         if arm_link_so.is_file():
@@ -68,6 +69,8 @@ def _payload(urdf_text):
         else:
             add('arm_link.c', (RESOURCE / 'arm_link.c').read_bytes())
         add('cruzr_y1.urdf', urdf_text.encode())
+        if bias_table is not None:
+            add('bias_table.json', json.dumps(bias_table, ensure_ascii=False).encode())
     return base64.b64encode(buffer.getvalue()).decode('ascii')
 
 
@@ -117,14 +120,14 @@ class BoardFollow:
         self.heartbeat_stop = threading.Event()
         self.heartbeat_thread = None
 
-    def start(self, seconds=120.0, side='left', joint='all'):
+    def start(self, seconds=120.0, side='left', joint='all', bias_table=None):
         if not 0 < seconds <= MAX_SECONDS:
             raise BoardFollowError('invalid_seconds')
         if side not in ('left', 'right', 'both'):
             raise BoardFollowError('invalid_side')
         if joint not in ('all',) + FOLLOW_JOINTS:
             raise BoardFollowError('invalid_joint')
-        payload = _payload(self.urdf)
+        payload = _payload(self.urdf, bias_table)
         try:
             command = board_login.ssh_command(_remote(payload, seconds, side, joint))
         except board_login.BoardError as exc:

@@ -91,10 +91,40 @@ class Settings:
     retare_moving_s: float = 2.0
 
 
+class BiasTable:
+    """Interpolate measured rest-load offsets by shoulder pitch."""
+
+    def __init__(self, rows):
+        parsed = []
+        for row in rows:
+            pitch = float(row['pitch_deg'])
+            values = [float(value) for value in row['bias_nm']]
+            if len(values) != 7 or not all(math.isfinite(value) for value in values):
+                raise ValueError('invalid_bias_row')
+            parsed.append((pitch, values))
+        if not parsed:
+            raise ValueError('empty_bias_table')
+        self.rows = sorted(parsed)
+
+    def at(self, pitch_deg):
+        pitch = float(pitch_deg)
+        if pitch <= self.rows[0][0]:
+            return list(self.rows[0][1])
+        if pitch >= self.rows[-1][0]:
+            return list(self.rows[-1][1])
+        for (p0, b0), (p1, b1) in zip(self.rows, self.rows[1:]):
+            if p0 <= pitch <= p1:
+                if p1 == p0:
+                    return list(b0)
+                share = (pitch - p0) / (p1 - p0)
+                return [a + (b - a) * share for a, b in zip(b0, b1)]
+        return list(self.rows[-1][1])
+
+
 class ArmFollower:
     """Targets for one arm. `limits` are (low, high) in degrees; `allowed(now, next)` vets each step."""
 
-    def __init__(self, limits, allowed=lambda now, then: True, settings=Settings()):
+    def __init__(self, limits, allowed=lambda now, then: True, settings=Settings(), bias_table=None):
         self.limits, self.allowed, self.set = limits, allowed, settings
         self.count = len(limits)
         self.rest, self.bias = [], None
@@ -107,6 +137,8 @@ class ArmFollower:
         self.stamp = self.predicted_at = self.angles_then = None
         self.last_predicted = self.last_effort = None
         self.rest_angles = None
+        self.bias_table = bias_table
+        self.bias_offset = None
         self.blocked = self.waiting = self.overpushed = False
         self.fault = None
         self.telemetry = {
@@ -143,6 +175,9 @@ class ArmFollower:
         self.last_effort = list(effort)
         if self.bias is None:
             return self._take_rest(load, angles)
+        if self.bias_table is not None and self.bias_offset is not None:
+            measured = self.bias_table.at(angles[0])
+            self.bias = [value + offset for value, offset in zip(measured, self.bias_offset)]
         self.push = [value - rest for value, rest in zip(load, self.bias)]
         for i, value in enumerate(self.push):
             self.telemetry['max_push_nm'][i] = max(
@@ -196,7 +231,7 @@ class ArmFollower:
         slow_light = (max(map(abs, self.speed)) < s.retare_speed_deg_s
                       and max(map(abs, self.push)) < s.retare_push_nm
                       and moved_from_rest > s.retare_pose_deg)
-        if not self.blocked and s.retare_s > 0 and (rest or slow_light):
+        if self.bias_table is None and not self.blocked and s.retare_s > 0 and (rest or slow_light):
             # Keep a slow residual from eating the threshold; a push that is
             # moving the arm quickly is not touched.
             share = min(1.0, dt / (s.retare_s if rest else s.retare_moving_s))
@@ -211,6 +246,10 @@ class ArmFollower:
         if any(max(c) - min(c) > self.set.rest_spread_nm for c in columns):
             return self._stop('arm_not_at_rest')
         self.bias = [sum(c) / len(c) for c in columns]
+        if self.bias_table is not None:
+            measured = self.bias_table.at(angles[0])
+            self.bias_offset = [value - bias for value, bias in zip(measured, self.bias)]
+            self.bias = list(measured)
         self.target = list(angles)
         self.rest_angles = list(angles)
         return list(self.target)

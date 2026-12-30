@@ -25,7 +25,7 @@ import board_home
 import board_login
 import board_play
 from arm_home import HOME_DEGREES
-from arm_follow import FOLLOW_JOINTS
+from arm_follow import BiasTable, FOLLOW_JOINTS
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 from device import _motion_schema, _require_confirmation, _acp_notify
 from common.vendor_runtime import action_schema, tool
@@ -382,10 +382,11 @@ class TeachCard:
     when the board hand-guiding session has ended and the arms are seen at
     rest, and when a playback or home has finished or been stopped.
     """
-    MOTION_ACTIONS = ('start_trajectory', 'play', 'home')
+    MOTION_ACTIONS = ('start_trajectory', 'play', 'home', 'calibrate_bias')
 
     def __init__(self, config, worker, gate, store=None, clock=time.monotonic, urdf=None, notify=None,
-                 follower_factory=None, play_factory=None, home_factory=None, resync_factory=None):
+                 follower_factory=None, play_factory=None, home_factory=None, resync_factory=None,
+                 calibration_factory=None):
         self.gate, self.notify = gate, notify or _acp_notify
         self.robot = Robot(worker)
         # The arm model as it was given, for the board session, which reads it
@@ -394,6 +395,7 @@ class TeachCard:
         self.follower_factory = follower_factory or board_follow.BoardFollow
         self.play_factory = play_factory or board_play.BoardPlay
         self.home_factory = home_factory or board_home.BoardHome
+        self.calibration_factory = calibration_factory or board_home.BoardBiasCalibration
         self.resync_factory = resync_factory
         # How the arms are built, for checking them against the robot before a
         # move. Until it is read no arm is moved: `arm_model_error` says why not.
@@ -442,6 +444,7 @@ class TeachCard:
             'stop_trajectory': ([], '请求结束录制；使用 info 确认退出结果。'),
             'play': (['name', 'speed'], '检查轨迹，并在板端位置控制下按倍率回放；需要安全检查和确认。'),
             'home': ([], '通过板端位置控制把双臂移回 Arms down 姿态；已在位的手臂跳过，未在位置控制的远处手臂会被拒绝。不是硬件归零。会改变手臂状态。'),
+            'calibrate_bias': (['side'], '无手姿态 bias 标定：把单臂从 home 分步抬到约 60°，在每个静态点测量 observer 与 effort 的差值并保存标定表。需要工作区清空、手臂在 home 并确认；结束后自动回 home。会改变手臂状态。'),
             'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
             'delete_trajectory': (['name'], '删除一条已录制的轨迹。'),
             'start': ([], '启动卡片：开始读取关节角度。不产生运动。'),
@@ -540,7 +543,7 @@ class TeachCard:
                         raise TeachError('stop the recording or playback before deleting a trajectory')
                     record = self.store.delete(args.get('name'))
                     return {'state': 'ready', 'deleted': summary(record)}
-            if action in ('start_trajectory', 'play', 'home'):
+            if action in ('start_trajectory', 'play', 'home', 'calibrate_bias'):
                 _require_confirmation(args)
                 with self.lock:
                     if self.held:
@@ -582,6 +585,9 @@ class TeachCard:
             elif action == 'home':
                 result = self._home(args)
                 status = 'completed'
+            elif action == 'calibrate_bias':
+                result = self._calibrate(args)
+                status = 'completed'
             else:
                 result = self._play(args)
                 status = 'completed'
@@ -595,9 +601,9 @@ class TeachCard:
         finally:
             with self.lock:
                 self.active = self.playing = None
-                if action in ('play', 'home'):
+                if action in ('play', 'home', 'calibrate_bias'):
                     for arm, why in list(self.held.items()):
-                        if why in ('playing', 'homing'):
+                        if why in ('playing', 'homing', 'calibrating'):
                             self.held.pop(arm, None)
                 if self.stopping is None and not self.held:
                     self._release()
@@ -646,9 +652,13 @@ class TeachCard:
             self.following_arms = arms
         try:
             follower = self.follower_factory(self.urdf)
+            table = self._bias_table()
             with self.lock:
                 self.following = follower
-            follower.start(self.max_recording_s, side, joint)
+            if table is None:
+                follower.start(self.max_recording_s, side, joint)
+            else:
+                follower.start(self.max_recording_s, side, joint, bias_table=table)
             deadline = time.monotonic() + FOLLOW_READY_S
             ready = None
             while time.monotonic() < deadline:
@@ -786,6 +796,18 @@ class TeachCard:
         with self.lock:
             self.robot.start_reading_joints()
             self.joints_started = True
+
+    def _bias_table(self):
+        path = self.store.root / 'bias_table.json'
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise TeachError('bias_table_invalid:' + type(exc).__name__) from None
+        if not isinstance(data, dict) or not isinstance(data.get('sides'), dict):
+            raise TeachError('bias_table_invalid')
+        return data
 
     def shutdown(self):
         """Stop the card as the driver exits, which would cut short a stop left in the background."""
@@ -1080,6 +1102,82 @@ class TeachCard:
             if not stopped:
                 try:
                     homing.stop()
+                except Exception:
+                    pass
+
+    def _calibrate(self, args):
+        side = args.get('side')
+        if side not in ('left', 'right'):
+            raise TeachError('side must be left or right')
+        self.robot.check_safety()
+        self._check_cancel()
+        if self.collision_model is None:
+            raise TeachError('arm_model_unavailable:' + str(self.arm_model_error))
+        self._subscribe_joints()
+        current = self.robot.arm_angles((side,))
+        if not self._are_there((side,), HOME_DEGREES, current):
+            raise TeachError('arm_not_at_home')
+
+        with self.lock:
+            self.held[side] = 'calibrating'
+        calibration = self.calibration_factory(self.urdf)
+        ready, ended, stopped, rows = False, None, False, []
+        began = time.monotonic()
+        safety_due = began
+        try:
+            try:
+                calibration.start(side)
+            except board_home.BoardHomeError as exc:
+                raise TeachError('calibration_start_failed:' + exc.reason) from None
+            while True:
+                now = time.monotonic()
+                if self.cancel.is_set():
+                    raise TeachError('calibration_cancelled')
+                if not ready and now > began + HOME_READY_S:
+                    raise TeachError('calibration_not_ready')
+                if now >= safety_due:
+                    safety_due = now + .5
+                    self.robot.check_safety()
+                event = calibration.next_event(0.2)
+                if event is None:
+                    continue
+                kind = event.get('event')
+                if kind == 'ready':
+                    ready = True
+                elif kind == 'sample':
+                    rows.append({'pitch_deg': event.get('pitch_deg'),
+                                 'bias_nm': event.get('bias_nm')})
+                elif kind == 'ended':
+                    ended = event
+                    break
+                elif kind == 'eof':
+                    raise TeachError('calibration_session_ended:' + str(calibration.reason())[:160])
+            calibration.stop()
+            stopped = True
+            if ended is None:
+                raise TeachError('calibration_session_ended_without_result')
+            if ended.get('reason') != 'done':
+                raise TeachError('calibration_failed:' + str(ended.get('reason'))[:160])
+            table_rows = ended.get('rows') or rows
+            if len(table_rows) < 2:
+                raise TeachError('calibration_table_too_short')
+            BiasTable(table_rows)
+            path = self.store.root / 'bias_table.json'
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                data = {'version': 1, 'sides': {}}
+            if not isinstance(data, dict) or not isinstance(data.get('sides'), dict):
+                raise TeachError('bias_table_invalid')
+            data.setdefault('version', 1)
+            data['sides'][side] = table_rows
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+            return {'result': 'calibrated_bias', 'side': side, 'rows': len(table_rows),
+                    'pitch_deg': [row['pitch_deg'] for row in table_rows]}
+        finally:
+            if not stopped:
+                try:
+                    calibration.stop()
                 except Exception:
                     pass
 
