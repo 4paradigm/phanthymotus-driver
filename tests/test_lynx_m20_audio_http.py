@@ -1,5 +1,6 @@
 import io
 import os
+import struct
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ from urllib3.response import HTTPResponse
 from common.vendor_runtime import DriverBundle
 from deep_robotics.lynx_m20 import audio_common as audio, device, domain_bridge as bridge, hikvision_audio as hw
 from deep_robotics.lynx_m20.hikvision_audio import _mounted_file
+from deep_robotics.lynx_m20.hikvision_capture import ulaw_to_pcm
 
 DRIVER = Path(device.__file__).parent
 CARDS = {"microphone": ("two_way_audio", 90)}
@@ -68,6 +70,15 @@ class Camera(SimpleNamespace):
                 self.on_open()
         r.raw = HTTPResponse(body=io.BytesIO(data), preload_content=False)
         return r
+
+
+class CaptureTests(unittest.TestCase):
+    def test_ulaw_to_pcm(self):
+        frame = b"\xff" * 154 + bytes.fromhex("7f fe 7e 80 00 af")
+        expected = (0, 4, 8, 0, -8, 16058, 32124, 0, -32124, -14016, 4092, 4092)
+        self.assertEqual((0,) * 308 + expected, struct.unpack("<320h", ulaw_to_pcm(frame)))
+        for invalid in (frame[:-1], frame + b"\xff"):
+            self.assertRaises(ValueError, ulaw_to_pcm, invalid)
 
 
 class AudioTests(unittest.TestCase):
