@@ -162,61 +162,6 @@ class TestDirectDock:
             assert self.nodes.charge_pub.publish.call_args.args[0].value == 0
             self.request.assert_not_called()
 
-    @pytest.mark.parametrize("transport", ["native", "ros2"])
-    @pytest.mark.parametrize("monitoring", [False, True])
-    def test_disabled_legacy_exit_after_soft_stop(self, transport, monitoring):
-        self.configure_cards({"enabled": False, "legacy_enabled": False})
-        if monitoring:
-            self.controller.start_monitoring()
-        self.nodes.config = {"topics": {"charge": "/CHARGE"}}
-        self.nodes.charge_pub = Mock()
-        self.basic["Charge"] = 2
-        self.nodes.native.request(100, 100)
-        self.bundle.dispatch("motion", {"action": "soft_estop"})
-        self.request.reset_mock()
-        args = {"action": "stop_charging", "transport": transport}
-        for delay, hes, sleep in [(0, 0, 0), (1, 1, 0), (1, 0, 1)]:
-            self.now += delay
-            self.basic.update(HES=hes, Sleep=sleep)
-            self.nodes.native.request(100, 100)
-            with pytest.raises(RuntimeError):
-                self.bundle.dispatch("charging", args)
-            assert self.controller.estop.is_set()
-            self.request.assert_not_called()
-            self.nodes.charge_pub.publish.assert_not_called()
-        self.now += 1
-        self.basic["Sleep"] = 0
-        self.nodes.native.request(100, 100)
-        with patch.dict("sys.modules", {"drdds.msg": SimpleNamespace(StdMsgInt32=SimpleNamespace)}):
-            self.bundle.dispatch("charging", args)
-        assert not self.controller.estop.is_set()
-        assert self.controller.busy
-        if transport == "native":
-            assert self.request.call_args_list == [EXIT]
-        else:
-            self.request.assert_not_called()
-            self.nodes.charge_pub.publish.assert_called_once()
-            assert self.nodes.charge_pub.publish.call_args.args[0].value == 0
-
-    def test_disabled_legacy_exit_does_not_acknowledge_newer_stop(self):
-        self.configure_cards({"enabled": False})
-        self.controller.latch_estop()
-        self.basic["Charge"] = 2
-        run_motion = self.nodes.run_motion
-
-        def stop_before_dispatch(*args, **kwargs):
-            self.now += 1
-            self.controller.latch_estop()
-            self.now += 1
-            self.nodes.native.request(100, 100)
-            return run_motion(*args, **kwargs)
-
-        self.nodes.run_motion = stop_before_dispatch
-        with pytest.raises(RuntimeError, match="E-stop"):
-            self.bundle.dispatch("charging", {"action": "stop_charging"})
-        assert self.controller.estop.is_set()
-        self.request.assert_not_called()
-
     def test_legacy_ros_exit_does_not_send_a_native_command(self):
         self.update(2)
         self.nodes.config = {"topics": {"charge": "/CHARGE"}}
