@@ -1676,6 +1676,7 @@ class HeadGesturePlugin(_KuavoPlugin):
         self._done = None
         self._cancel_epoch = 0
         self._gesture = self._generation = None
+        self._cycles = 0
         self._last_result = None
 
     def tool(self):
@@ -1724,6 +1725,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                           'pitch_peak_speed_deg_s': gestures.PITCH_SPEED_DEG_S,
                           'head_owner': owner[1] if owner else None,
                           'gesture': self._gesture if active else None,
+                          'cycles': self._cycles,
                           'last_result': self._last_result,
                           'limits_deg': {name: [lo, hi] for name, lo, hi in HEAD_LIMITS_DEG},
                           'gesture_validation': {
@@ -1760,6 +1762,7 @@ class HeadGesturePlugin(_KuavoPlugin):
             return {'state': 'error', 'error': 'explicit_head_gesture_confirmation_required',
                     'message': '请先确认本次动作空间畅通，CONFIRM 须为布尔值 true。'}
         points = gestures.plan(action, {key: value for key, value in args.items() if key != 'confirm'})
+        cycles = 0 if action == 'reset' else args.get('cycles', gestures.FIELDS['cycles']['default'])
         for target, _ in points:
             _head_target(target)
         # Same explicit takeover as head.move_pos, after checking the form
@@ -1780,6 +1783,7 @@ class HeadGesturePlugin(_KuavoPlugin):
             self.bundle.zero_head()
             self._generation = self.ros1.connection[1]
             self._gesture = action
+            self._cycles = cycles
             self._last_result = None
             self._done = self.tracker._active[self.CHANNEL][2]
 
@@ -1796,12 +1800,13 @@ class HeadGesturePlugin(_KuavoPlugin):
                 raise InterruptedError('head gesture cancelled before admission')
             try:
                 threading.Thread(target=self._run, name='kuavo-head-gesture', daemon=True,
-                                 args=(aid, cancelled, generation, issued, action, start, points)).start()
+                                 args=(aid, cancelled, generation, issued, action, start, points, cycles)).start()
                 self.tracker.admit(self.CHANNEL, aid)
             except Exception:
                 self.tracker.cancel(self.CHANNEL, 'worker start failed', status='error')
                 raise
         return {'state': 'executing', 'action_id': gestures.AcceptedGesture(aid), 'gesture': action,
+                'cycles': cycles,
                 'speed': 'fixed', 'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
                 'pitch_peak_speed_deg_s': gestures.PITCH_SPEED_DEG_S,
                 'control_preparation': preparation}
@@ -1850,9 +1855,11 @@ class HeadGesturePlugin(_KuavoPlugin):
         result = self.bundle.pause('gesture_preparation_cancelled', expected_transition=pending)
         return result if result.get('error') else {'state': 'idle'}
 
-    def _run(self, aid, cancelled, generation, issued, action, command, points):
+    def _run(self, aid, cancelled, generation, issued, action, command, points, cycles):
         worst = relative_worst = 0.
         center = command
+        previous_measured = command
+        axis = 1 if action == 'nod' else 0
         deadline = issued + gestures.RUN_TIMEOUT
         stamp = None
         sampled_at = None
@@ -1860,7 +1867,8 @@ class HeadGesturePlugin(_KuavoPlugin):
         next_frame_at = time.monotonic() + gestures.PERIOD
         after_hold = True
         metrics = {'frames_sent': 0, 'max_frame_gap_ms': 0., 'max_send_ms': 0.,
-                   'feedback_wait_frames': 0, 'repeated_feedback_frames': 0, 'rate_limited_frames': 0}
+                   'feedback_wait_frames': 0, 'repeated_feedback_frames': 0, 'rate_limited_frames': 0,
+                   'cycles': cycles, 'completed_cycles': 0}
         try:
             for index, (target, hold) in enumerate(points):
                 amplitude = max(gestures.distance(command, gestures.HOME),
@@ -1927,12 +1935,16 @@ class HeadGesturePlugin(_KuavoPlugin):
                 relative_tolerance = min(gestures.RESIDUAL_LIMIT_DEG,
                                          gestures.RELATIVE_ERROR_FRACTION * amplitude)
                 result = self._settle(aid, cancelled, generation, deadline, stamp, target, hold,
-                    final, None if centering else center, relative_tolerance)
+                    final, None if centering else center, relative_tolerance, axis, previous_measured, origin)
                 if result is None:
                     return
                 measured, error, relative_error, stamp = result
                 if centering:
                     center = measured
+                elif ((action == 'nod' and target == gestures.HOME)
+                      or (action in ('shake', 'scan') and target[0] < 0.)):
+                    metrics['completed_cycles'] += 1
+                previous_measured = measured
                 worst = max(worst, error)
                 relative_worst = max(relative_worst, relative_error)
                 after_hold = True
@@ -1940,6 +1952,8 @@ class HeadGesturePlugin(_KuavoPlugin):
             with self.tracker.lock:
                 if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
                     return
+                if metrics['completed_cycles'] != cycles:
+                    raise RuntimeError('head gesture ended before completing the requested cycles')
                 result = {
                     'status': 'completed', 'gesture': action, 'completion_basis': 'measured_head_gesture',
                     'measured_convergence': worst <= 1., 'approximate': worst > 1.,
@@ -1958,12 +1972,18 @@ class HeadGesturePlugin(_KuavoPlugin):
                 self._last_result = {'status': 'error', 'gesture': action, 'reason': reason, **metrics}
             self.bundle.pause(reason, status='error', expected=(self.CHANNEL, aid))
 
-    def _settle(self, aid, cancelled, generation, deadline, stamp, target, hold, final, center, relative_tolerance):
+    def _settle(self, aid, cancelled, generation, deadline, stamp, target, hold, final, center,
+                relative_tolerance, axis, motion_origin, command_origin):
         sent = time.monotonic()
         exact = _StableFeedback(.3)
         # Keep the full residual observation at home/reset. Interior peaks
-        # already have an absolute and fixed-centre relative arrival check.
+        # verify absolute arrival and motion from the last measured endpoint.
         plateau = _StableFeedback(1. if final or center is None else gestures.PEAK_STABLE_S)
+        held_tolerance = relative_tolerance
+        delta = target[axis] - command_origin[axis]
+        peak = center is not None and target[axis] != 0.
+        if peak:
+            relative_tolerance = gestures.RELATIVE_ERROR_FRACTION * abs(delta)
         reached = None
         while not cancelled.wait(.02):
             with self.tracker.lock:
@@ -1974,13 +1994,23 @@ class HeadGesturePlugin(_KuavoPlugin):
                 error = gestures.tracking_error(measured, target)
                 if now > deadline:
                     raise TimeoutError('head gesture time budget exceeded')
-                relative_error = (0. if center is None else gestures.distance(
-                    tuple(value - origin for value, origin in zip(measured, center)), target))
-                relative_ok = center is None or relative_error <= relative_tolerance
+                if center is None:
+                    relative_error = 0.
+                elif peak:
+                    # A direction-dependent position residual must not be
+                    # added twice by comparing both peaks with one offset.
+                    # Verify signed motion from the last measured endpoint.
+                    progress = math.copysign(1., delta) * (measured[axis] - motion_origin[axis])
+                    relative_error = max(0., abs(delta) - progress)
+                else:
+                    relative_error = abs(measured[axis] - center[axis])
+                held_error = 0. if center is None else abs(measured[1-axis] - center[1-axis])
+                relative_ok = center is None or (relative_error <= relative_tolerance
+                                                and held_error <= held_tolerance)
                 if now - sent > gestures.SETTLE_TIMEOUT + hold:
                     raise TimeoutError(f'head gesture missed target {target}, measured_deg={measured}, '
                         f'error_deg={error:.2f}, relative_error_deg={relative_error:.2f}, '
-                        f'relative_tolerance_deg={relative_tolerance:.2f}')
+                        f'relative_tolerance_deg={relative_tolerance:.2f}, held_error_deg={held_error:.2f}')
                 if current <= stamp or captured < sent:
                     continue
                 stamp = current

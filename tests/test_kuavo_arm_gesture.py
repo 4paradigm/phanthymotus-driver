@@ -769,9 +769,19 @@ class ArmGestureTests(unittest.TestCase):
         self.assertFalse(self.callbacks)
 
     def test_stale_measurements_abort_and_block_motion(self):
-        aid = self.start('salute')
-        self.assertTrue(fixtures.wait_until(self.positions))
-        result = self.assert_terminal(aid, 'error')
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        checked = plugin._checked
+
+        def fresh_until_first_publish(*args):
+            if not self.positions():
+                self.measured(START)
+            return checked(*args)
+
+        self.measured(START)
+        with patch.object(plugin, '_checked', side_effect=fresh_until_first_publish):
+            aid = self.start('salute')
+            result = self.assert_terminal(aid, 'error')
+        self.assertTrue(self.positions())
         self.assertIn('stale', result['reason'])
         self.assertTrue(all(q == self.positions()[0] for q in self.positions()),
                         'a cached feedback sample cannot advance arm positions')

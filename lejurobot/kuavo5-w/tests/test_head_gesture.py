@@ -28,6 +28,7 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual(marked_strings(reply), [reply['action_id']])
         self.assertEqual((reply['speed'], reply['peak_speed_deg_s'], reply['pitch_peak_speed_deg_s']),
                          ('fixed', 96., 40.))
+        self.assertEqual(reply['cycles'], 0 if action == 'reset' else params.get('cycles', 2))
         self.bundle.action_response_sent(reply['action_id'])
         return reply['action_id']
 
@@ -77,6 +78,9 @@ class HeadGestureTests(unittest.TestCase):
         positions = self.targets()
         if expected == 'completed':
             self.assertEqual(positions[-1], [0., 0.])
+            result = self.callbacks[0][3]
+            self.assertEqual(result['cycles'], 0 if action == 'reset' else params.get('cycles', 2))
+            self.assertEqual(result['completed_cycles'], result['cycles'])
         return positions
 
     def test_scan_waits_at_each_side_and_returns_home(self):
@@ -96,6 +100,68 @@ class HeadGestureTests(unittest.TestCase):
             i = yaws.index(peak)
             self.assertGreaterEqual(sent[i+1][0] - sent[i][0], .2)
 
+    def test_shake_and_scan_complete_each_requested_cycle_with_direction_dependent_residual(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'head_gesture')
+        for action in ('shake', 'scan'):
+            for cycles in (1, 2, 3):
+                with self.subTest(action=action, cycles=cycles):
+                    aid, cancelled = self.bundle.tracker.begin('head', 'head_gesture', notify=False)
+                    now, command = 0., (-3.35, 4.49)
+                    sent = []
+
+                    def wait(delay):
+                        nonlocal now
+                        now += delay
+                        return cancelled.is_set()
+
+                    def sample(*_):
+                        yaw = command[0]
+                        measured_yaw = yaw - math.copysign(3., yaw) if yaw else -3.35
+                        return (measured_yaw, 4.49), now, round(now * 1e9)
+
+                    def send(pose):
+                        nonlocal now, command
+                        command = tuple(pose)
+                        sent.append(command)
+                        now += .001
+
+                    points = [(gestures.HOME, 0.)] + gestures.plan(action, {'cycles': cycles})
+                    with patch.object(fixtures.driver, 'time') as clock, \
+                            patch.object(cancelled, 'wait', wait), \
+                            patch.object(self.bundle.sensors, 'wait_for_joint_update'), \
+                            patch.object(plugin, '_checked_pose', sample), patch.object(plugin, '_send', send):
+                        clock.monotonic.side_effect = lambda: now
+                        plugin._run(aid, cancelled, self.ros.connection[1], 0., action, (-3.35, 4.49), points, cycles)
+                    self.assertEqual(plugin._last_result['status'], 'completed', plugin._last_result)
+                    self.assertEqual(plugin._last_result['cycles'], cycles)
+                    self.assertEqual(plugin._last_result['completed_cycles'], cycles)
+                    self.assertEqual([yaw for yaw, _ in sent if abs(yaw) == 25.], [25., -25.] * cycles)
+                    self.assertEqual(sent[-1], gestures.HOME)
+
+    def test_yaw_reversal_rejects_frozen_feedback_even_inside_absolute_tolerance(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'head_gesture')
+        aid, cancelled = self.bundle.tracker.begin('head', 'head_gesture', notify=False)
+        self.addCleanup(self.bundle.tracker.cancel, 'head', 'cleanup')
+        now = 0.
+
+        def wait(delay):
+            nonlocal now
+            now += delay
+            return False
+
+        # The first +5 degree command reached measured zero from centre -5.
+        # A subsequent -5 degree target is also within 5 degrees of that same
+        # frozen zero reading. It must still require actual reverse movement.
+        def sample(*_):
+            return (0., 0.), now, round(now * 1e9)
+
+        with patch.object(fixtures.driver, 'time') as clock, patch.object(cancelled, 'wait', wait), \
+                patch.object(plugin, '_checked_pose', sample):
+            clock.monotonic.side_effect = lambda: now
+            with self.assertRaisesRegex(TimeoutError, 'missed target'):
+                plugin._settle(aid, cancelled, self.ros.connection[1], 105., -1,
+                    (-5., 0.), 0., False, (-5., 0.), 2., 0, (0., 0.), (5., 0.))
+
     def test_nod_uses_downward_raw_pitch_and_returns_to_center(self):
         with patch.object(gestures, 'segment_duration', wraps=gestures.segment_duration) as duration:
             positions = self.follow_motion('nod', cycles=1, nod_amplitude_deg=25)
@@ -103,6 +169,27 @@ class HeadGestureTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs == {'fast_yaw': False} for call in duration.call_args_list))
         self.assertTrue(all(yaw == 0 and 0 <= pitch <= 25 for yaw, pitch in positions))
         self.assertAlmostEqual(max(pitch for _, pitch in positions), 25.)
+
+    def test_yaw_peak_still_rejects_drift_on_the_held_pitch_axis(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'head_gesture')
+        aid, cancelled = self.bundle.tracker.begin('head', 'head_gesture', notify=False)
+        self.addCleanup(self.bundle.tracker.cancel, 'head', 'cleanup')
+        now = 0.
+
+        def wait(delay):
+            nonlocal now
+            now += delay
+            return False
+
+        def sample(*_):
+            return (5., 3.), now, round(now * 1e9)
+
+        with patch.object(fixtures.driver, 'time') as clock, patch.object(cancelled, 'wait', wait), \
+                patch.object(plugin, '_checked_pose', sample):
+            clock.monotonic.side_effect = lambda: now
+            with self.assertRaisesRegex(TimeoutError, 'held_error_deg=3.00'):
+                plugin._settle(aid, cancelled, self.ros.connection[1], 105., -1,
+                    (5., 0.), 0., False, (0., 0.), 2., 0, (0., 0.), (0., 0.))
 
     def test_shake_from_downward_pitch_finishes_centering_before_yaw(self):
         # A previous nod may have stopped well below the centre position.
@@ -366,7 +453,7 @@ class HeadGestureTests(unittest.TestCase):
                 patch.object(plugin, '_checked_pose', feedback), patch.object(plugin, '_send', send), \
                 patch.object(plugin, '_settle', return_value=(gestures.HOME, 0., 0., 1)):
             clock.monotonic.side_effect = lambda: now
-            plugin._run(aid, cancelled, self.ros.connection[1], 0., 'reset', poses[0], [(gestures.HOME, 0.)])
+            plugin._run(aid, cancelled, self.ros.connection[1], 0., 'reset', poses[0], [(gestures.HOME, 0.)], 0)
         self.assertEqual(plugin._last_result['status'], 'completed')
         self.assertEqual(poses[-1], gestures.HOME)
         self.assertLessEqual(sent[-1], gestures.segment_duration(poses[0], gestures.HOME) + .14)
