@@ -194,16 +194,21 @@ class DeploymentTests(unittest.TestCase):
         node.destroy_subscription.assert_called_once_with(node.create_subscription.return_value)
 
     def test_stop_releases_audio_on_bridge_error(self):
-        audio=Mock()
-        audio.info.return_value={"frames":0,"frames_dropped":0,"state":"idle","last_error":None}
-        audio.stop.return_value={"state":"idle"}
-        nodes=Mock()
-        nodes.core.destroy_subscription.side_effect=RuntimeError()
-        plugin=HikvisionSpeakerPlugin(nodes,{"enabled":True},audio)
-        plugin.subscription=1
-        result=plugin.stop()
-        self.assertEqual("error",result["state"])
-        self.assertEqual("core_subscription_cleanup_unconfirmed",result["last_error"])
+        audio = Mock()
+        audio.info.return_value = {"frames": 0, "state": "idle", "last_error": None}
+        audio.stop.return_value = {"state": "idle"}
+        bridge = CoreBridge(__file__)
+        bridge._worker = Mock()
+        bridge._commands, bridge._replies = Queue(), Queue()
+        bridge._subscription = (2, AudioChunk, Mock())
+        bridge._replies.put(("unsubscribe", 1, True))  # Late reply for the previous topic.
+        plugin = HikvisionSpeakerPlugin(SimpleNamespace(core=bridge), {"enabled": True}, audio)
+        plugin.subscription = 2
+        result = plugin.stop()
+        self.assertEqual("error", result["state"])
+        self.assertEqual("core_subscription_cleanup_unconfirmed", result["last_error"])
+        self.assertTrue(result["restart_required"])
+        self.assertIsNone(bridge._subscription)
         audio.stop.assert_called_once_with()
 
     def test_speaker_info_exposes_failed_subscription_restart_requirement(self):

@@ -141,6 +141,8 @@ class HikvisionSpeakerPlugin(AudioActions):
         if self.config_error:
             return {"state": "idle"}
         with self.lock:
+            # AudioSession either cancels before joining (no failure hook)
+            # or detaches the failed worker before it can wait for this lock.
             self._generation += 1
             result = self.audio.stop()
             if not self._unsubscribe():

@@ -88,6 +88,31 @@ class Tests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual("idle", card.dispatch("info", {})["state"])
 
+    def test_worker_failing_after_cancel_does_not_wait_on_stop_lock(self):
+        card = self.card()
+        entered = threading.Event()
+
+        def transmit(stop, frame):
+            entered.set()
+            stop.wait(3)
+            raise OSError("failed during stop")
+
+        card.audio.transport.transmit = transmit
+        with patch.dict(sys.modules, modules()):
+            self.addCleanup(card.stop)
+            self.assertEqual("ready", card.dispatch("start", {"input_topic": "/test"})["state"])
+            self.assertTrue(entered.wait(1))
+            with card.lock:
+                worker = card.audio._worker[0]
+                self.assertFalse(worker.daemon)
+                join = worker.join
+                with patch.object(worker, "join", side_effect=lambda timeout: join(1)):
+                    result = card.stop()
+                self.assertFalse(worker.is_alive())
+                self.assertEqual("OSError", result["last_error"])
+            card.nodes.core.destroy_subscription.assert_called_once()
+            card.audio.transport.close.assert_called_once()
+
     def test_failed_worker_waiting_for_card_lock_is_not_joined(self):
         card = self.card()
         fail = threading.Event()

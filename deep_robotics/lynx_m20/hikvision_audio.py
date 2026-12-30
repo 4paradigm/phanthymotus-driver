@@ -345,7 +345,7 @@ class AudioSession:
             cancel = threading.Event()
             pending = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
             # Keep final close and readback alive if the bounded stop returns
-            # early during shutdown. The container still has a 30 s grace period.
+            # early during shutdown. See the service stop grace period.
             thread = threading.Thread(target=self._run,
                                       args=(cancel, pending, on_failure),
                                       name="m20-audio-tx", daemon=False)
