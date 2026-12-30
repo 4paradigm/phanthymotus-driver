@@ -8,9 +8,10 @@ from contextlib import ExitStack
 from subprocess import PIPE, Popen
 
 from common.camera_info import build as camera_info
+from common.mjpeg import jpeg_frames
 from common.snapshot_archive import terminate_process
 from common.vendor_runtime import tool
-from deep_robotics.lynx_m20.rtsp_jpeg import latest_jpeg_frames, rtsp_jpeg_command
+from deep_robotics.lynx_m20.rtsp_jpeg import rtsp_jpeg_command
 
 WIDTH, HEIGHT = 480, 360
 
@@ -63,7 +64,7 @@ class M20CameraPlugin:
                 self._thread = threading.Thread(target=self._run, name=f"m20-{self.PREFIX}", daemon=True)
                 self._thread.start()
             stream, details = self._status()
-        if stream == "stopping" and action in ("start", "stop"):
+        if stream == "stopping" and action == "start":
             details["error"] = "相机仍在停止"
         state = "error" if "error" in details else self.LIFECYCLE_STATES.get(action, "ready")
         result = dict(details, state=state, stream_state=stream, topic_out=self.topic_out)
@@ -123,7 +124,7 @@ class M20CameraPlugin:
             raise ValueError(error)
 
     def _publish_frames(self, chunks):
-        for frame in latest_jpeg_frames(chunks):
+        for frame in jpeg_frames(chunks, latest_only=True):
             if self._stop.is_set():
                 return
             image = self._image_type(format="jpeg", data=array("B", frame))

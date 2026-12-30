@@ -49,7 +49,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - Standard 和 Pro 默认注册 `camera_front`、`camera_rear`，注册和查询均不拉流。画布启动对应卡片后才运行 FFmpeg。可在 `config.yaml` 中设置 `enabled: false` 隐藏单路，也可用优先级更高的环境变量 `M20_CAMERA_FRONT_ENABLED`、`M20_CAMERA_REAR_ENABLED` 分别控制注册。
-- H.265 RTSP 接入时等待首个关键帧，等比缩放补边到 480×360 JPEG，最高 30 FPS，不补帧。出帧后遇到 FFmpeg 错误或连续 5 秒未收到新帧时重连。
+- H.265 RTSP 接入时等待首个关键帧，等比缩放补边到 480×360 JPEG，最高 30 FPS，不补帧。管道结束或连续 5 秒未收到新帧时重连，单条 FFmpeg stderr 诊断不会直接中断取流。
 - M20 Pro 实测（`release.261230.d775508`，4 核 GOS）：在容器内独立启动两路相机插件，各运行一个 FFmpeg 进程。首帧后连续采样 180 秒，前后平均 28.48 / 28.29 FPS。按 JPEG 边界检查并序列化 ROS 消息后计数，未经过 DDS 或浏览器。同期 20 次 Docker CPU 采样平均 251.55%，峰值 275.46%（单核为 100%），GOS `soc-thermal` 最高 49 °C。数据包含驱动原有负载。
 - 基线镜像的取流测试曾使用 `-xerror`。本次修复移除该参数，允许解码器在缺少参考帧时继续等待后续关键帧。stderr 只记录诊断，只有管道停止或超过 5 秒没有新帧时才重连。FFmpeg 9.0.2 离线验证了 15/25/30/50/60 FPS 输入，3 秒输出分别为 45/75/90/90/90 帧，轻微时间戳抖动不会触发额外丢帧。
 - 旧画布请先启用对应相机，再将 `video1`、`video2` 分别改绑前后相机的 `image/jpeg` 话题。直接取 RTSP 地址使用 `read` 的 `source_url` 和 `source_format`。`info` 返回 `motus.camera/1`（视场角未知），实际出帧状态见 `stream_state`。移除设备状态查询卡后，驱动不再主动查询 `1002:5`，因此不声明相机电源状态。

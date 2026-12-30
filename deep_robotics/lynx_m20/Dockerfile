@@ -14,7 +14,7 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds && \
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
 WORKDIR /work
-COPY common/requirements.media.lock common/ffmpeg.py /work/common/
+COPY common/__init__.py common/requirements.media.lock common/ffmpeg.py /work/common/
 RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
         -i ${PYPI_MIRROR} -r common/requirements.media.lock && \
     ffmpeg="$(python3 -c 'from common.ffmpeg import ffmpeg_executable; print(ffmpeg_executable())')" && \

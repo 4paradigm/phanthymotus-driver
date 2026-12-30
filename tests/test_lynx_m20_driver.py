@@ -372,7 +372,7 @@ class LynxM20ContractTests(unittest.TestCase):
         worker = Mock()
         worker.is_alive.return_value = True
         card._thread = worker
-        self.assertEqual("error", card.dispatch("stop", {})["state"])
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
         self.assertEqual("stopping", card.dispatch("info", {})["stream_state"])
         worker.is_alive.return_value = False
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
