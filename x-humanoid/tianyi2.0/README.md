@@ -1026,8 +1026,8 @@ Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
   1.44 full strokes per second. With head RGB on `RELIABLE depth=1`,
   `array('B')` JPEG buffer, and dedicated `executor_rgb`, head camera runs
   ~24 Hz and `capture_to_command_ms` measured ~126 ms typical / 192–236 ms p99
-  (`max_obs_age_ms: 300`, `watchdog_ms: 600` above observed ~384 ms jitter
-  gaps, `ema_alpha: 0.90`, `deadband: 0.025`). Inspect
-  `info.capture_to_command_ms`, `info.counters`, `info.control_stream`, and
-  `info.rejects` on commissioning.
+  (`max_obs_age_ms: 300`, `watchdog_ms: 600` chosen hold-announce and
+  arbitration-holder window, `feedback_max_age_ms: 300`, `ema_alpha: 0.90`,
+  `deadband: 0.025`). Inspect `info.capture_to_command_ms`, `info.peak_velocity`,
+  `info.counters`, `info.control_stream`, and `info.rejects` on commissioning.
 

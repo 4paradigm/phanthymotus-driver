@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, fields
 from uuid import uuid4
 
-from common.control import ControlSink
+from common.control import ControlSink, parse_descriptor
 from device import (
     FINGER_NAMES,
     INSPIRE_HAND_MAX_VELOCITIES,
@@ -32,9 +32,12 @@ POSE_INPUT_CONTRACT = {
 }
 OFFSETS = {"left": 17, "right": 38}
 OPPOSITE = {"left": "right", "right": "left"}
+HAND_RESOURCE = {"left": "hand_l", "right": "hand_r"}
 MIN_PALM_WIDTH_RATIO = 0.22
 VELOCITY_MARGIN = 0.9
-FEEDBACK_MAX_AGE_MS = 1000
+# /inspire_hand/state publishes at ~24.8 Hz (~40 ms period); 300 ms (~7 periods)
+# fails closed promptly before a stale rebase can overwrite another card's pose.
+FEEDBACK_MAX_AGE_MS = 300
 
 
 def _finite(x):
@@ -54,9 +57,9 @@ class Settings:
     thumb_rotation_max: float = 0.75
     # Measured on Tianyi 2.0 (192.168.11.9):
     # - obs_age_ms p99 = 193 ms, capture_to_command_ms max = 253 ms -> max_obs_age_ms = 300 (matches servo.py).
-    # - Brief occlusion/jitter gaps measured up to ~384 ms; in joint_position mode a
-    #   missed frame already holds position, so watchdog_ms = 600 sets the hold-announce
-    #   and arbitration-holder window above normal jitter.
+    # - In joint_position mode, a missed frame already holds position immediately;
+    #   watchdog_ms = 600 is the chosen hold-announce and arbitration-holder window
+    #   for interactive human hand imitation.
     watchdog_ms: int = 600
     max_obs_age_ms: int = 300
     future_tolerance_ms: int = 50
@@ -65,18 +68,10 @@ class Settings:
 
     @property
     def step_limits(self):
-        # Budget a single period even when observations arrive late.
+        # Single source of truth for per-step travel: one max_hz period at each
+        # finger's measured velocity ceiling, capped by max_step.
         return [
             min(self.max_step, round(v / self.max_hz, 6))
-            for v in INSPIRE_HAND_MAX_VELOCITIES
-        ]
-
-    @property
-    def min_period_steps(self):
-        # Single-period step at max_hz with 10% margin below INSPIRE_HAND_MAX_VELOCITIES
-        # (enforced on step 1 and on the first step after any hold/pause/preempt).
-        return [
-            min(self.max_step, round(VELOCITY_MARGIN * v / self.max_hz, 6))
             for v in INSPIRE_HAND_MAX_VELOCITIES
         ]
 
@@ -88,21 +83,40 @@ class Settings:
                 and self.feedback_max_age_ms >= 1
                 and 0 <= self.future_tolerance_ms <= 500
                 and 0 < self.ema_alpha <= 1 and 0 < self.max_step <= 1
-                and 0 <= self.deadband < min(self.min_period_steps)
+                and 0 <= self.deadband < VELOCITY_MARGIN * min(self.step_limits)
                 and 0 <= self.open_ref < self.fist_ref <= 1
                 and 0 <= self.thumb_bend_max <= 1.0 and 0 <= self.thumb_rotation_max <= 0.85
                 and 0 <= self.min_hand_visibility <= 1):
             raise ValueError("invalid hand_imitate rate, filter or calibration")
 
-    def descriptor(self):
+    def descriptor(self, side: str = "right"):
+        if side not in ("left", "right", "both"):
+            raise ValueError(f"invalid side: {side}")
+        sides = ("left", "right") if side == "both" else (side,)
+        joint_names = (
+            list(FINGER_NAMES) if len(sides) == 1
+            else [f"{s}_{name}" for s in sides for name in FINGER_NAMES]
+        )
+        upper_one = [1.0] * 4 + [self.thumb_bend_max, self.thumb_rotation_max]
+        groups = [
+            {
+                "name": HAND_RESOURCE[s],
+                "offset": 6 * i,
+                "count": 6,
+                "unit": "normalized",
+                "resource": HAND_RESOURCE[s],
+            }
+            for i, s in enumerate(sides)
+        ]
         return {
             "control_interface": "motus.control/1", "mode": "joint_position",
-            "dof": 6, "joint_names": list(FINGER_NAMES),
+            "dof": 6 * len(sides), "joint_names": joint_names,
             "units": {"angle": "normalized"},
-            "limits": {"lower": [0.0] * 6,
-                       "upper": [1.0] * 4 + [self.thumb_bend_max, self.thumb_rotation_max],
-                       "max_velocity": list(INSPIRE_HAND_MAX_VELOCITIES),
-                       "max_delta_per_step": list(self.step_limits)},
+            "limits": {"lower": [0.0] * (6 * len(sides)),
+                       "upper": upper_one * len(sides),
+                       "max_velocity": list(INSPIRE_HAND_MAX_VELOCITIES) * len(sides),
+                       "max_delta_per_step": list(self.step_limits) * len(sides)},
+            "groups": groups,
             # Measured camera/head ~24 Hz, pose with hands ~16-24 Hz on Tianyi 2.0.
             "rate": {"max_hz": self.max_hz, "expected_hz": self.expected_hz,
                      "watchdog_ms": self.watchdog_ms, "max_obs_age_ms": self.max_obs_age_ms},
@@ -183,13 +197,14 @@ def hand_target(hand, cfg):
 class _Hand:
     """每侧独立准入，静止手的有效观测也喂看门狗，死区内不写硬件。"""
 
-    def __init__(self, publisher, cfg, clock=time.monotonic, wall_clock=time.time):
+    def __init__(self, side, publisher, cfg, clock=time.monotonic, wall_clock=time.time):
+        self.side = side
         self.publisher = publisher
         self.cfg = cfg
         self._clock = clock
         self._wall_clock = wall_clock
         self.sink = ControlSink(
-            cfg.descriptor(), self._apply, on_watchdog=self._hold,
+            cfg.descriptor(side), self._apply, on_watchdog=self._hold,
             clock=lambda: int(self._clock() * 1000),
             wall_clock=lambda: int(self._wall_clock() * 1000),
             require_observation=True,
@@ -260,19 +275,18 @@ class _Hand:
         ema = target if self.ema is None else [
             a + alpha * (b - a) for a, b in zip(self.ema, target)
         ]
-        # Silence must not accumulate motion budget, even before watchdog expiry.
+        # Smooth inside the descriptor's per-step ceiling with a 10% margin against
+        # integer-ms dt truncation in ControlSink. Silence does not accumulate
+        # budget, and step 1 / post-hold recovery starts at one period.
         now_ms = int(now * 1000)
-        if self.last_sink_ms is None:
-            deltas = self.cfg.min_period_steps
-        else:
-            eff_dt = min(1.0 / self.cfg.max_hz, max(0.0, (now_ms - self.last_sink_ms) / 1000.0))
-            deltas = [
-                min(limit, VELOCITY_MARGIN * vel * eff_dt)
-                for limit, vel in zip(self.cfg.step_limits, INSPIRE_HAND_MAX_VELOCITIES)
-            ]
+        period_scale = (
+            1.0 if self.last_sink_ms is None
+            else min(1.0, max(0.0, (now_ms - self.last_sink_ms) / 1000.0) * self.cfg.max_hz)
+        )
         slewed = [
             old + max(-delta, min(delta, new - old))
-            for old, new, delta in zip(self.last, ema, deltas)
+            for old, new, limit in zip(self.last, ema, self.sink.descriptor.max_delta_per_step)
+            for delta in (VELOCITY_MARGIN * limit * period_scale,)
         ]
         values = [
             old if abs(new - old) < self.cfg.deadband else new
@@ -342,7 +356,7 @@ class _Stream:
         for side in self.sides:
             publisher = self.pub.create_publisher(
                 JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
-            self.hands[side] = _Hand(publisher, self.cfg, self._clock, self._wall_clock)
+            self.hands[side] = _Hand(side, publisher, self.cfg, self._clock, self._wall_clock)
             self.pub.create_subscription(
                 JointState, f"/inspire_hand/state/{side}_hand",
                 lambda msg, s=side: on_state(s, msg), state_qos)
@@ -630,7 +644,8 @@ class TianyiHandImitatePlugin:
                 },
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
-                "x-is-dangerous": True, "x-resource": ["hand_l", "hand_r"],
+                "x-is-dangerous": True,
+                "x-resource": list(parse_descriptor(self._cfg.descriptor("both")).resources),
             },
         }
 
@@ -653,7 +668,7 @@ class TianyiHandImitatePlugin:
         return {
             "instance_id": iid, "bound_side": binding[0], "mirror": binding[1],
             "input_contract": deepcopy(POSE_INPUT_CONTRACT),
-            "control_interface": self._cfg.descriptor(), "settings": vars(self._cfg).copy(),
+            "control_interface": self._cfg.descriptor(binding[0]), "settings": vars(self._cfg).copy(),
             **(stream.info() if stream else {"state": "idle", "input_ready": False}),
         }
 

@@ -4490,7 +4490,7 @@ class ArmGesturePlugin:
                 return check
             baseline_seq, baseline = self._feedback_snapshot(side)
             hand = getattr(self, "_hand", None)
-            claim = hand._claim_motion(side, "arm_gesture.reset") if hand is not None else None
+            claim = hand.claim_motion(side, "arm_gesture.reset") if hand is not None else None
             if claim is not None:
                 claim.__enter__()
             try:
@@ -4591,7 +4591,7 @@ class ArmGesturePlugin:
         baseline_seq, baseline = self._feedback_snapshot(side)
         action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
         hand = getattr(self, "_hand", None)
-        claim = hand._claim_motion(side, f"arm_gesture.{action}") if hand is not None else None
+        claim = hand.claim_motion(side, f"arm_gesture.{action}") if hand is not None else None
 
         def on_done(cancelled):
             if claim is not None:
@@ -5149,6 +5149,11 @@ class HandPlugin:
         选择 side 后逐指输入 0-100 百分比，全量下发（未填默认0=张开）。
     reset:
         先清除指定手所有手指关节错误锁，再执行力控校准（手指会自动运动）。
+
+    跨卡手部仲裁公共接口（供 arm_gesture / weigh / servo / hand_imitate 共用）：
+        register_stream_preempt(callback): 注册流式控制抢占回调 (side, reason) -> None。
+        motion_in_flight(side="both"): 查询指定侧是否有显式手部动作正在执行。
+        claim_motion(side, reason): 返回上下文管理器，进入时抢占流式卡并计数，退出时释放。
     """
 
     # Finger ID: 1=little, 2=ring, 3=middle, 4=index, 5=thumb_bend, 6=thumb_rotation
@@ -5233,7 +5238,10 @@ class HandPlugin:
                     self._claimed = False
             return False
 
-    def _claim_motion(self, side: str, reason: str):
+    def claim_motion(self, side: str, reason: str):
+        """Return a context manager that claims hand motion on `side` and pre-empts streams."""
+        if side not in ("left", "right", "both"):
+            raise ValueError(f"invalid side: {side}")
         return self._MotionClaim(self, side, reason)
 
     def get_tool(self) -> dict:
@@ -5322,7 +5330,7 @@ class HandPlugin:
             side = args.get("side", "both")
             if side not in ("left", "right", "both"):
                 return {"error": "side must be left, right, or both"}
-            with self._claim_motion(side, f"hand.{action}"):
+            with self.claim_motion(side, f"hand.{action}"):
                 result = self._send_angles(side, self._GESTURE_PRESETS[action])
             if "error" not in result:
                 result["mode"] = "gesture"
@@ -5343,7 +5351,7 @@ class HandPlugin:
                     angles.append(0)
                 else:
                     angles.append(max(0, min(100, int(v))))
-            with self._claim_motion(side, "hand.set_fingers_raw"):
+            with self.claim_motion(side, "hand.set_fingers_raw"):
                 result = self._send_angles(side, angles)
             if "error" not in result:
                 result["mode"] = "set_fingers_raw"
@@ -5355,7 +5363,7 @@ class HandPlugin:
             side = args.get("side", "both")
             if side not in ("left", "right", "both"):
                 return {"error": "side must be left, right, or both"}
-            with self._claim_motion(side, "hand.reset"):
+            with self.claim_motion(side, "hand.reset"):
                 clear_result = self._clear_error(side)
                 calib_result = self._calibrate(side)
             ok = clear_result.get("ok", False) and calib_result.get("ok", False)

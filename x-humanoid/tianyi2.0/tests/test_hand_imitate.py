@@ -176,7 +176,7 @@ def test_mapping_and_polarity(rig, side, mirror, closed):
             assert msg.position[4] <= 0.15 and msg.position[5] <= 0.35
         else:
             # Open hand matched open baseline (within deadband), so no unnecessary motion sent.
-            assert all(p >= 0.95 for m in rig.messages(robot) for p in m.position)
+            assert not rig.messages(robot)
 
 
 def test_domains_lifecycle_and_hooks(rig):
@@ -233,7 +233,7 @@ def test_gate_and_pause(rig):
     assert rig.call("execute", confirm_motion=True)["state"] == "running"
     assert not rig.messages()
     assert rig.send(person(True))
-    first_step = rig.mod.Settings().min_period_steps[0]
+    first_step = rig.mod.VELOCITY_MARGIN * rig.mod.Settings().step_limits[0]
     assert rig.messages()[-1].position[0] == pytest.approx(1.0 - first_step)
     rig.call("pause")
     assert not rig.send(person(True))
@@ -242,7 +242,7 @@ def test_gate_and_pause(rig):
     assert rig.call("resume", confirm_motion=True)["state"] == "running"
     assert len(rig.messages()) == 1
     assert rig.send(person(True))
-    # First step after pause/resume is also capped to min_period_steps (no jump after silence).
+    # First step after pause/resume is also capped to one period (no jump after silence).
     assert rig.messages()[-1].position[0] == pytest.approx(1.0 - first_step)
 
 
@@ -345,7 +345,7 @@ def test_person_lock_rate_filter_and_watchdog(rig):
     assert not rig.send(b, dt=0.01)
     info = rig.call("info")
     assert info["confirmed_person_id"] == 2 and info["commands"] == 1
-    first_step = rig.mod.Settings().min_period_steps[0]
+    first_step = rig.mod.VELOCITY_MARGIN * rig.mod.Settings().step_limits[0]
     assert info["last_target"]["right"][0] == pytest.approx(first_step)
     # Routine throttling is counted rather than drowning rejects.
     assert info["counters"]["right"]["throttled"] >= 1
@@ -426,9 +426,9 @@ def test_per_finger_limits(rig):
 def test_ema_step_and_deadband(rig):
     rig.run()
     cfg = rig.mod.Settings()
-    first = cfg.min_period_steps[0]
+    first = rig.mod.VELOCITY_MARGIN * cfg.step_limits[0]
     # Next frame arrives 100 ms later, capped to 1/max_hz * 0.9 * velocity.
-    second = min(cfg.step_limits[0], 0.9 * rig.device.INSPIRE_HAND_MAX_VELOCITIES[0] / cfg.max_hz)
+    second = rig.mod.VELOCITY_MARGIN * cfg.step_limits[0]
     steps = math.ceil(1.0 / second) + 2
     for _ in range(steps):
         rig.send(person(True))
@@ -676,7 +676,7 @@ def test_servo_hand_and_hand_imitate_arbitration(rig, monkeypatch):
         assert any("preempted by hand.open_palm" in r for r in servo.dispatch("info", {})["recent_rejects"])
 
         # While hand motion is in flight, servo refuses resume.
-        with hand._claim_motion("right", "hand.reset"):
+        with hand.claim_motion("right", "hand.reset"):
             err = servo.dispatch("resume", {})
             assert err["state"] == "error"
     finally:
@@ -818,6 +818,26 @@ def test_arm_gesture_and_weigh_arbitrate_through_hand_claim(rig, monkeypatch, tm
         release_ev.set()
         weigh._worker.join(timeout=2.0)
         assert not hand.motion_in_flight("right")
+
+        # weigh.calibrate must also claim hand motion and reject invalid sides without claiming "both".
+        rig.feed_state("right", 0.0)
+        assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+        cal_obs = {}
+
+        def fake_calibrate(args):
+            cal_obs["state"] = imitate.dispatch("info", {})["state"]
+            cal_obs["in_flight"] = hand.motion_in_flight("right")
+            return {"state": "ok"}
+
+        weigh._engine.calibrate = fake_calibrate
+        assert weigh.dispatch("calibrate", {"side": "right"})["state"] == "ok"
+        assert cal_obs["state"] == "paused" and cal_obs["in_flight"] is True
+        assert not hand.motion_in_flight("right")
+        rig.feed_state("right", 0.0)
+        assert imitate.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+        bad_side = weigh.dispatch("weigh", {"side": "invalid"})
+        assert bad_side["state"] == "error"
+        assert imitate.dispatch("info", {})["state"] == "running"
     finally:
         imitate.stop()
         rig.active_tianyi.remove(arm_g._pub_node)

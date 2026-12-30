@@ -1383,7 +1383,7 @@ class WeighPlugin:
             msg.name = [str(i + 1) for i in range(6)]
             msg.position = [(100.0 - p) / 100.0 for p in percents]
             if self._hand is not None:
-                with self._hand._claim_motion(side, "weigh.hand"):
+                with self._hand.claim_motion(side, "weigh.hand"):
                     hand_pubs[side].publish(msg)
             else:
                 hand_pubs[side].publish(msg)
@@ -1449,9 +1449,10 @@ class WeighPlugin:
 
     # ── 调用 ────────────────────────────────────────────────────────────────
 
-    def _claim_side(self, args: dict) -> str:
-        side = args.get("side") or ("right" if "right" in self._sides else self._sides[0])
-        return side if side in ("left", "right", "both") else "both"
+    def _validated_claim_side(self, args: dict) -> str:
+        side = self._engine._side_arg(args)
+        sides = self._engine._sides_of(side)
+        return "both" if len(sides) == 2 else sides[0]
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         args = {k: v for k, v in (args or {}).items() if not k.startswith("_")}
@@ -1479,16 +1480,16 @@ class WeighPlugin:
                     "error": "上一个称重动作还没结束"}
         if action in ASYNC_ACTIONS:
             return self._start_async(action, args)
-        claim = (self._hand._claim_motion(self._claim_side(args), f"weigh.{action}")
-                 if self._hand is not None and action == "weigh" else None)
-        if claim is not None:
-            claim.__enter__()
+        method = {"weigh": self._engine.weigh_placed, "calibrate": self._engine.calibrate}[action]
         try:
-            method = {"weigh": self._engine.weigh_placed, "calibrate": self._engine.calibrate}[action]
+            if self._hand is not None:
+                with self._hand.claim_motion(self._validated_claim_side(args), f"weigh.{action}"):
+                    return self._run(method, args)
             return self._run(method, args)
+        except ValueError as exc:
+            return {"state": "error", "code": "internal_error", "experimental": True,
+                    "error": str(exc)[:300]}
         finally:
-            if claim is not None:
-                claim.__exit__(None, None, None)
             self._busy.release()
 
     def _run(self, method, args) -> dict:
@@ -1503,9 +1504,15 @@ class WeighPlugin:
     def _start_async(self, action: str, args: dict) -> dict:
         action_id = f"weigh-{action}-{uuid4().hex[:8]}"
         method = {"prepare": self._engine.prepare, "reset": self._engine.reset}[action]
-        claim = (self._hand._claim_motion(self._claim_side(args), f"weigh.{action}")
-                 if self._hand is not None else None)
-        if claim is not None:
+        claim = None
+        if self._hand is not None:
+            try:
+                claim_side = self._validated_claim_side(args)
+            except ValueError as exc:
+                self._busy.release()
+                return {"state": "error", "code": "internal_error", "experimental": True,
+                        "error": str(exc)[:300]}
+            claim = self._hand.claim_motion(claim_side, f"weigh.{action}")
             claim.__enter__()
 
         def work():
