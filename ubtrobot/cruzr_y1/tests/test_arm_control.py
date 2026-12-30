@@ -238,7 +238,8 @@ class ArmControlTests(unittest.TestCase):
         next(j for j in root.findall('joint') if j.get('name') == 'R_shoulder_pitch_joint').find('axis').set('xyz', '1 1 0')
         asymmetric = ET.tostring(root, encoding='unicode')
         no_lift = self.urdf_text.replace('name="prismatic_joint"', 'name="other_joint"')
-        for bad_urdf in (None, '', '<robot/>', '<not-xml', asymmetric, no_lift,
+        other_arm = self._urdf_with_longer_upper_arm(0.004)
+        for bad_urdf in (None, '', '<robot/>', '<not-xml', asymmetric, no_lift, other_arm,
                          '<robot><joint name="L_shoulder_pitch_joint" type="fixed"/></robot>'):
             with self.subTest(bad_urdf=bad_urdf):
                 worker, gate = FakeArmWorker(), MotionGate()
@@ -260,6 +261,22 @@ class ArmControlTests(unittest.TestCase):
                     self.assertIn('arm_urdf_limits_unavailable', res['error'])
                 self.assertEqual([], worker.calls)
                 self.assertIsNone(gate.owner)
+
+    def _urdf_with_longer_upper_arm(self, extra):
+        """Both elbows moved outward along the arm by the same length, so the arms stay mirrored."""
+        root = ET.fromstring(self.urdf_text)
+        for joint in root.findall('joint'):
+            if joint.get('name') in ('L_elbow_roll_joint', 'R_elbow_roll_joint'):
+                origin = joint.find('origin')
+                xyz = [float(v) for v in origin.get('xyz').split()]
+                length = math.sqrt(sum(v * v for v in xyz))
+                origin.set('xyz', ' '.join(str(v * (1 + extra / length)) for v in xyz))
+        return ET.tostring(root, encoding='unicode')
+
+    def test_urdf_must_match_the_arm_the_collision_shapes_were_fitted_to(self):
+        with self.assertRaisesRegex(ValueError, 'arm_urdf_does_not_match_collision_shapes:arm joint 4'):
+            parse_arm_urdf(self._urdf_with_longer_upper_arm(0.004))
+        parse_arm_urdf(self._urdf_with_longer_upper_arm(0.002))
 
     def test_limit_rejection_uses_customer_field_names_and_symmetric_angles(self):
         card, worker, gate, _, _ = self._make_card()
@@ -366,7 +383,8 @@ class ArmControlTests(unittest.TestCase):
         for args, error in (
             ({}, 'left_positions or right_positions is required'),
             ({'left_positions': '0,0,0'}, 'left_positions must be 7 numbers, got 3'),
-            ({'left_positions': []}, 'left_positions must be 7 numbers, got 0'),
+            ({'left_positions': [], 'right_positions': ''}, 'left_positions or right_positions is required'),
+            ({'left_positions': '[]'}, 'left_positions must be 7 numbers, got 0'),
             ({'right_positions': '0 0 0 0 0 0 5'}, 'right_positions must be 7 numbers separated by commas'),
             ({'right_positions': '0,,0,0,0,0,0,5'}, 'right_positions must be 7 numbers separated by commas'),
             ({'left_positions': 5}, 'left_positions must be 7 numbers'),
@@ -382,6 +400,17 @@ class ArmControlTests(unittest.TestCase):
                 self.assertEqual(error, res['error'])
                 self.assertEqual([], worker.calls)
                 self.assertIsNone(gate.owner)
+
+    def test_an_arm_given_empty_keeps_still(self):
+        for empty in (None, '', []):
+            with self.subTest(empty=empty):
+                card, worker, _, _, done = self._make_card()
+                res = card.dispatch('move', {
+                    'left_positions': empty, 'right_positions': [0, 0, 0, 0, 0, 0, 5], 'confirm_motion': True})
+                self.assertEqual('running', res['state'], res)
+                self.assertTrue(done.wait(3.0))
+                args = [p['instruction'] for m, p in worker.calls if m == 'skills.start'][-1]['args']
+                self.assertEqual(['right_arm'], args['component_names'])
 
     def test_info_frees_the_motion_gate_once_an_unknown_outcome_is_settled(self):
         class LosingWorker(FakeArmWorker):

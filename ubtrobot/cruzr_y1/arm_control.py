@@ -174,8 +174,8 @@ def parse_arm_urdf(
     """Parse joint limits, mirror signs and the self-collision model from URDF XML.
 
     Fail closed: raises ValueError / ET.ParseError when the URDF is missing,
-    malformed, lacks valid limits for any of the 14 arm joints, or its arms are
-    not mirror images on the lift.
+    malformed, lacks valid limits for any of the 14 arm joints, its arms are
+    not mirror images on the lift, or they do not match the collision shapes.
     """
     if not isinstance(urdf_source, str) or not urdf_source.strip():
         raise ValueError('arm_urdf_unavailable')
@@ -475,7 +475,7 @@ class ArmControlPlugin(BuiltinSkillPlugin):
 
         targets = {
             arm_side: self._arm_target(arm_side, names, args[f'{arm_side}_positions'])
-            for arm_side, names in ARMS if args.get(f'{arm_side}_positions') is not None
+            for arm_side, names in ARMS if args.get(f'{arm_side}_positions') not in (None, '', [])
         }
         if not targets:
             raise ValueError('left_positions or right_positions is required')

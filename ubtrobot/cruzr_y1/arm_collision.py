@@ -15,6 +15,18 @@ STEP_M = 0.005
 # Above the longest lever arm of any sphere centre about a joint axis (0.855 m, summed along the URDF chain).
 ARM_REACH_M = 0.95
 
+# Left arm joints 1-7 at zero pose in the lift frame, for which the spheres below were fitted.
+ARM_JOINT_ORIGINS = (
+    (0.0, 0.086, 0.0),
+    (0.0, 0.2005, 0.0),
+    (0.125, 0.2005, 0.0),
+    (0.353, 0.2005, 0.0),
+    (0.458, 0.2005, 0.0),
+    (0.6895, 0.2005, 0.0),
+    (0.6895, 0.2005, 0.0),
+)
+# Estimated: well inside MARGIN_M, above rounding differences between URDF exports.
+ORIGIN_TOLERANCE_M = 0.003
 # (joint that moves it, x, y, z, radius): left arm, all joints at 0, lift frame.
 ARM_SPHERES = (
     (0, 0.001, 0.184, 0.029, 0.070),
@@ -102,10 +114,14 @@ class ArmCollisionModel:
     """Distances between both arms and the body.
 
     chains maps 'left' and 'right' to the (position, unit axis) of the 7 joints
-    in the lift frame at zero pose; the right arm mirrors the left one.
+    in the lift frame at zero pose; the right arm mirrors the left one. Raises
+    ValueError if the arm is not the one the spheres were fitted to.
     """
 
     def __init__(self, chains, lift_origin):
+        for number, ((origin, _), fitted) in enumerate(zip(chains['left'], ARM_JOINT_ORIGINS), 1):
+            if math.dist(origin, fitted) > ORIGIN_TOLERANCE_M:
+                raise ValueError(f'arm_urdf_does_not_match_collision_shapes:arm joint {number}')
         self.chains = chains
         self.lift_origin = lift_origin
 
