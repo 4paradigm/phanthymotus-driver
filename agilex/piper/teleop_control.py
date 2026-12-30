@@ -19,7 +19,7 @@ from agilex.piper.completion import submit_action
 from agilex.piper.intent_motion import fresh
 from agilex.piper.monitor import InputSession, RosPublisher, fresh_gripper, teleop_status
 from agilex.piper.teleop_kinematics import (
-    TIP_OFFSET_Z_M, WORKSPACE_GUARDS, _PiperKinematics,
+    SHOULDER_Z_M, TIP_OFFSET_Z_M, WORKSPACE_GUARDS, _PiperKinematics,
     _soft_bounds_rad, follows_pivot, line_origin, path_reference, workspace_margins, workspace_violation,
 )
 from agilex.piper.user_motion import euler
@@ -82,7 +82,7 @@ ALLOWED_TELEOP_KEYS = frozenset({
     'linear_speed_m_s', 'angular_speed_rad_s', 'boost_linear_m_s', 'boost_angular_rad_s',
     'max_linear_accel_m_s2', 'max_angular_accel_rad_s2', 'hardware_rate_hz', 'speed_percent',
     'max_hardware_step_deg', 'max_lead_deg', 'max_tracking_error_deg',
-    'hardware_gripper_enabled', 'gripper_torque_nm', 'invert_x', 'invert_y',
+    'hardware_gripper_enabled', 'gripper_torque_nm', 'invert_x', 'invert_y', 'rotation_frame',
     'workspace', 'joint_margin_deg',
 })
 
@@ -117,7 +117,22 @@ def _validate_pair(value, name, *, low_min=None, high_max=None):
     return [low, high]
 
 
-def _slew_twist(current, target, dt, max_lin_accel, max_ang_accel):
+def _arm_request(request, j1_deg, speed):
+    # Arm vertical plane from measured J1: RY down (<0) pitches nose toward base -Z;
+    # RX right (>0) tilts a downward-angled gripper to the arm's right (-u_t).
+    # D-pad Roll stays base-relative.
+    roll, ry, rx = request[3:]
+    if roll or not (rx or ry):
+        return request
+    angle = math.radians(float(j1_deg))
+    u_r = np.array([math.cos(angle), math.sin(angle), 0.0])
+    u_t = np.array([-u_r[1], u_r[0], 0.0])
+    omega = (-ry) * u_t + (-rx) * u_r
+    omega *= speed / max(speed, math.hypot(rx, ry))
+    return (*request[:3], *omega.tolist())
+
+
+def _slew_twist(current, target, dt, max_lin_accel, max_ang_accel, *, vector_rotation=False):
     """Rate-limit Cartesian velocity changes smoothly."""
     if dt <= 0.0:
         return tuple(current)
@@ -125,9 +140,18 @@ def _slew_twist(current, target, dt, max_lin_accel, max_ang_accel):
     max_da = max_ang_accel * dt
     out = []
     for i, (cur, tgt) in enumerate(zip(current, target)):
+        if vector_rotation and i == 3:
+            break
         limit = max_dl if i < 3 else max_da
         delta = max(-limit, min(limit, tgt - cur))
         out.append(cur + delta)
+    if vector_rotation:
+        # Clipping each component separately would distort the tilt axis.
+        delta = np.asarray(target[3:], dtype=float) - current[3:]
+        norm = float(np.linalg.norm(delta))
+        if norm > max_da:
+            delta *= max_da / norm
+        out.extend((np.asarray(current[3:]) + delta).tolist())
     return tuple(out)
 
 
@@ -157,6 +181,38 @@ def _coordinated_target(goal, previous, measured, bounds, step, lead):
         for change, prev, actual, (low, high) in zip(delta, previous, measured, bounds)
     )
     return target, scale
+
+
+def _nudge_workspace_rounding(kin, clamped, previous, measured, bounds, step, lead,
+                              lo_deg, hi_deg, before_margins, workspace):
+    """Flip at most 1 millidegree outward when SDK rounding crosses a workspace guard."""
+    pos, rot, jac = kin.fk_and_jacobian(np.radians(clamped))
+    violation = workspace_violation(before_margins, workspace_margins(pos, **workspace))
+    if not violation or clamped == previous:
+        return clamped, pos, rot, violation
+    base_top_m, r_min_m = workspace.get('base_top_m'), workspace['r_min_m']
+    normal_guard = violation
+    if (normal_guard == 'base_guard' and base_top_m is not None
+            and pos[2] - base_top_m > math.hypot(*pos[:2]) - r_min_m):
+        normal_guard = 'floor_guard'
+    normal = (np.array([0., 0., 1.]) if normal_guard == 'floor_guard'
+              else np.array([*pos[:2], 0.]) if normal_guard == 'base_guard'
+              else np.array([0., 0., SHOULDER_Z_M]) - pos)
+    grad = normal @ jac[:3]
+    for idx in np.argsort(-np.abs(grad)):
+        idx = int(idx)
+        if abs(grad[idx]) < 1e-6:
+            break
+        cand_val = round((clamped[idx] + 0.001 * (1 if grad[idx] > 0 else -1)) * 1000) / 1000
+        low = max(bounds[idx][0], min(previous[idx], lo_deg[idx]))
+        high = min(bounds[idx][1], max(previous[idx], hi_deg[idx]))
+        if cand_val != _bounded_target(cand_val, previous[idx], measured[idx], low, high, step, lead):
+            continue
+        cand = (*clamped[:idx], cand_val, *clamped[idx + 1:])
+        p_cand, r_cand, _ = kin.fk_and_jacobian(np.radians(cand))
+        if not workspace_violation(before_margins, workspace_margins(p_cand, **workspace)):
+            return cand, p_cand, r_cand, None
+    return clamped, pos, rot, violation
 
 
 def _stalled_joint(watches, target, measured, now, threshold):
@@ -301,6 +357,9 @@ class TeleopControl:
         self.can_interface = config.get('can_interface', 'can0')
         self.tip_offset_z_m = _cfg_num(cfg, 'tip_offset_z_m', TIP_OFFSET_Z_M, 0.0, 0.30)
         self.lin_speed = _cfg_num(cfg, 'linear_speed_m_s', DEFAULT_LIN_SPEED, 0.01, MAX_LIN_SPEED)
+        self.rotation_frame = cfg.get('rotation_frame', 'base')
+        if self.rotation_frame not in ('base', 'arm'):
+            raise ValueError('rotation_frame must be base or arm.')
         self.ang_speed = _cfg_num(cfg, 'angular_speed_rad_s', DEFAULT_ANG_SPEED, 0.05, MAX_ANG_SPEED)
         self.boost_lin = _cfg_num(cfg, 'boost_linear_m_s', max(DEFAULT_BOOST_LIN, self.lin_speed),
                                   self.lin_speed, MAX_LIN_SPEED)
@@ -413,6 +472,7 @@ class TeleopControl:
         self.twist = (0.0,) * 6
         self._hw_target_twist = (0.0,) * 6
         self._wrist_dir = 0
+        self._tool_tilt = False
         self._cartesian_used = False
         self._hw_pending_gripper = None
         self.guards = []
@@ -793,6 +853,7 @@ class TeleopControl:
                 self._hw_pending_gripper = None
                 self._hw_target_twist = (0.0,) * 6
                 self._wrist_dir = 0
+                self._tool_tilt = False
                 self._cartesian_used = False
                 self._queue_event_locked(
                     'arm_requested',
@@ -862,6 +923,7 @@ class TeleopControl:
             self._hw_target_twist = (0.0,) * 6
             self._hw_pending_gripper = None
             self._wrist_dir = 0
+            self._tool_tilt = False
             self._cartesian_used = False
             self.hardware_gripper_enabled = self._default_hw_gripper
             self.invert_x = self._default_invert_x
@@ -977,7 +1039,11 @@ class TeleopControl:
                     if not self._input_fault and needs_release_hold and epoch != submitted_epoch:
                         card_state = 'ready'  # even a short release between ticks requires a hold
                     target_twist = self._hw_target_twist
+                    if self.rotation_frame == 'arm':
+                        target_twist = _arm_request(target_twist, feedback_q[0],
+                                                    self.boost_ang if self.boost_active else self.ang_speed)
                     wrist = self._wrist_dir
+                    tool_tilt = self._tool_tilt
                     # Preserve the last movement through prolonged neutral input.
                     if (self._trace and card_state != 'active' and self._trace[-1]['input_state'] != 'active'
                             and self._trace[-1]['previous_target_deg'] is None):
@@ -1049,31 +1115,41 @@ class TeleopControl:
                             q_next, applied, guards, limited = self._wrist_step(
                                 last_target, cur_tgt_rot, cur_twist, wrist, period, lo_deg[5], hi_deg[5])
                         else:
-                            slewed = _slew_twist(cur_twist, target_twist, period, self.lin_accel, self.ang_accel)
+                            slewed = _slew_twist(cur_twist, target_twist, period, self.lin_accel, self.ang_accel,
+                                                 vector_rotation=tool_tilt)
                             q_next, _, _, tgt_pos, tgt_rot, applied, guards, limited, _ = self._kin.step(
                                 np.radians(last_target), cur_tgt_pos, cur_tgt_rot, slewed, period,
                                 lo_rad, hi_rad,
                                 **self.workspace,
+                                max_step_rad=math.radians(self.max_hw_step_deg),
+                                **({'tool_tilt': True} if tool_tilt else {}),
                             )
                         clamped, scale = _coordinated_target(
                             np.degrees(q_next), last_target, measured.joints_deg, bounds,
                             self.max_hw_step_deg, self.max_lead_deg,
                         )
                         # Rounding and per-axis lead/step clamps can change the Cartesian direction.
-                        pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
-                        if wrist:
-                            # Keep the original pivot and synchronize the rounded orientation.
-                            tgt_pos, tgt_rot = cur_tgt_pos, rot
                         if last_target == feedback_q:
                             before, before_rot = measured_pos, measured_rot
                         else:
                             before, before_rot, _ = self._kin.fk_and_jacobian(np.radians(last_target))
-                        violation = workspace_violation(workspace_margins(before, **self.workspace),
-                                                        workspace_margins(pos, **self.workspace))
+                        if not wrist and any(applied) and clamped != last_target:
+                            clamped, pos, rot, violation = _nudge_workspace_rounding(
+                                self._kin, clamped, last_target, measured.joints_deg, bounds,
+                                self.max_hw_step_deg, self.max_lead_deg, lo_deg, hi_deg,
+                                workspace_margins(before, **self.workspace), self.workspace,
+                            )
+                        else:
+                            pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
+                            violation = workspace_violation(workspace_margins(before, **self.workspace),
+                                                            workspace_margins(pos, **self.workspace))
+                        if wrist:
+                            # Keep the original pivot and synchronize the rounded orientation.
+                            tgt_pos, tgt_rot = cur_tgt_pos, rot
                         if not violation and not any(applied) and clamped != last_target:
                             violation = 'path_guard'
                         if (not violation and clamped != last_target and not any(applied[:3])
-                                and not follows_pivot(cur_tgt_pos, pos, before_rot, rot, applied[3:], period)):
+                                and not follows_pivot(cur_tgt_pos, pos, before_rot, rot, applied[3:], period, tool_tilt)):
                             violation = 'path_guard'
                         if not violation and clamped != last_target and any(applied[:3]):
                             eff_vel = np.asarray(applied[:3], dtype=float)
@@ -1273,6 +1349,7 @@ class TeleopControl:
             self._release_epoch += 1
         self._drop_gripper(reason)
         self._wrist_dir = 0
+        self._tool_tilt = False
         self._cartesian_used = False
         # A following neutral frame must not erase a fault between worker ticks.
         if self._hw_state in ('arming', 'armed', 'streaming') and (
@@ -1380,6 +1457,7 @@ class TeleopControl:
                 if wrist:
                     return self._block('release_required', error='center_dpad_before_enable')
                 self._wrist_dir = 0
+                self._tool_tilt = False
                 self._cartesian_used = False
                 if self.input_state == 'active':
                     self._release_epoch += 1
@@ -1418,9 +1496,17 @@ class TeleopControl:
                         or any(curr_buttons[b] for b in ('circle', 'square', 'cross', 'triangle'))):
                     return self._block('release_required', error='wrist_requires_neutral_enable')
                 self._wrist_dir = int(wrist)
+                self._tool_tilt = False
                 self.boost_active = self.boost_toggled = False
                 self._hw_target_twist = (0.0,) * 6
                 return
+            if self.rotation_frame == 'arm' and axes['dpad_x'] and (axes['rx'] or axes['ry']):
+                return self._block('release_required', error='mixed_rotation_frames')
+            if self.rotation_frame == 'arm':
+                if axes['rx'] or axes['ry']:
+                    self._tool_tilt = True
+                elif axes['dpad_x']:
+                    self._tool_tilt = False
             if any(axes.values()) or any(curr_buttons[b] for b in ('circle', 'square', 'cross')):
                 self._cartesian_used = True
             if curr_buttons['triangle'] and not prev_buttons.get('triangle', False):
@@ -1462,6 +1548,7 @@ class TeleopControl:
         clearance = workspace_margins(p, **self.workspace)
         return p, rot, pose, {
             'source': 'last_feedback',
+            'tilt_from_down_deg': round(math.degrees(math.acos(float(np.clip(-rot[2, 2], -1, 1)))), 2),
             'soft_margin_deg': margins.round(3).tolist(),
             'nearest_joint': f'J{int(np.argmin(margins)) + 1}',
             'base_margin_mm': round(clearance['base_guard'] * 1000, 1),
@@ -1502,6 +1589,7 @@ class TeleopControl:
                 'hold_submitted': self._hw_hold_submitted,
                 'hold_error': self._hw_hold_error,
                 'mode': 'cartesian',
+                'rotation_frame': self.rotation_frame,
                 'deadman_side': self.deadman_side,
                 'can_interface': self.can_interface if self.runtime is not None else None,
                 'input_topic': self.topic,

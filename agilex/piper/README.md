@@ -23,6 +23,23 @@ set `tip_offset_z_m` for the installed fingers/tool, or `0.0` for the Joint 6 fl
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
 - `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
 
+Optional `teleop_control.rotation_frame: arm` (default `base`, fixed at startup):
+the right stick tilts the gripper in the **measured `J1` vertical arm plane**
+(parallel to the `J2/J3` pitch axis, independent of `J1` azimuth and `J6` wrist
+trim, with no vertical-down pole flip). Pulling `RY` down pitches the gripper
+nose toward base `−Z`; pushing `RY` up pitches up; pushing `RX` right/left tilts
+a downward-angled gripper to the arm's right/left. Translation and D-pad
+horizontal Roll stay base-relative. Mixing Roll and right-stick tilt requires
+release and recenter. Diagonal tilt is capped to the selected angular speed,
+with vector slew limiting. Before takeover, `info.twist` is a stick preview
+(last three slots: Roll, RY, RX scaled to rad/s); during streaming and in trace
+it is base-relative. The status angle compares tool +Z to base −Z, not a
+calibrated table normal. Vertical reach depends on pose, TCP and site limits.
+If a joint starts inside its soft margin, Cartesian targets may hold that joint
+or retreat toward the interior, never push deeper. This is not automatic recovery:
+a request may still be rejected by the pivot, path or workspace guards.
+Effective joint limits still apply. Verify directions, TCP and clearance unloaded.
+
 For wrist trim, first hold **only** the selected deadman with all controls
 centered. Then press Up or Down. Do not combine with translation, other
 rotations, the other deadman, or gripper buttons. Release both deadmen and

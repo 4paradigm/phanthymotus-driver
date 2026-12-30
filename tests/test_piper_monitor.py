@@ -450,7 +450,7 @@ class RosTransportTests(unittest.TestCase):
             'hardware_state': 'disarmed', 'input_state': 'disconnected', 'input_error': None,
             'hold_error': None, 'hold_submitted': False, 'hardware_reason': None,
             'limits': None, 'guards': [], 'limited_joints': [], 'age_ms': None,
-            'joints_deg': None, 'gripper_mm': None, 'wrist_direction': 0,
+            'joints_deg': None, 'gripper_mm': None, 'wrist_direction': 0, 'rotation_frame': 'base',
             'tracking_error_deg': 0.0,
             'recent_events': [{'ts_ms': 1000, 'event': 'input_disconnected'}],
         }

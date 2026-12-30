@@ -70,10 +70,21 @@ def path_reference(start, tip, reference, velocity, dt):
     return projected if np.linalg.norm(tip - projected) <= CROSS_TRACK_M else None
 
 
-def follows_pivot(pivot, tip, before, after, angular, dt):
-    """Rotation in the base frame must not walk the tip away from the pivot."""
-    return (np.linalg.norm(tip - pivot) <= CROSS_TRACK_M
-            and _progress_direction(_log_so3(after @ before.T), angular, dt) is not None)
+def follows_pivot(pivot, tip, before, after, angular, dt, tool_tilt=False):
+    """Rotation around a fixed TCP must keep the pivot and follow the guarded axis."""
+    if np.linalg.norm(tip - pivot) > CROSS_TRACK_M:
+        return False
+    delta = _log_so3(after @ before.T)
+    if not tool_tilt:
+        return _progress_direction(delta, angular, dt) is not None
+    speed = float(np.linalg.norm(angular))
+    if not math.isfinite(speed) or speed == 0 or dt <= 0:
+        return False
+    direction = np.asarray(angular, dtype=float) / speed
+    travel = float(delta @ direction)
+    # 5e-5 rad (~0.0029 deg) covers 6-axis 0.001 deg SDK millidegree quantization.
+    return (0 < travel <= speed * dt + 5e-5
+            and float(np.linalg.norm(delta - travel * direction)) <= .25 * travel + 3e-5)
 
 
 def workspace_margins(pos, *, z_min_m, r_min_m, r_max_m, base_top_m=None):
@@ -199,7 +210,7 @@ class _PiperKinematics:
         return pos, tip[:3, :3], jac
 
     def step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad, *,
-             z_min_m, r_min_m, r_max_m, base_top_m=None):
+             z_min_m, r_min_m, r_max_m, base_top_m=None, tool_tilt=False, max_step_rad=MAX_STEP_RAD):
         workspace = dict(z_min_m=z_min_m, r_min_m=r_min_m, r_max_m=r_max_m, base_top_m=base_top_m)
         pos, rot, jac = self.fk_and_jacobian(q_rad)
         sigma_min = float(np.linalg.svd(jac, compute_uv=False)[-1])
@@ -208,20 +219,30 @@ class _PiperKinematics:
         if dt <= 0 or not any(twist):
             return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, [], [], sigma_min
 
+        # Outside a soft margin, hold or retreat from this tick's starting target.
+        # Never snap back across the margin. SDK/deployment bounds remain independent.
+        lo_rad = np.minimum(lo_rad, q_rad)
+        hi_rad = np.maximum(hi_rad, q_rad)
+
         # A rotation-only command keeps its original pivot, even on a rejected tick.
         reference = line_origin(pos, target_pos, velocity / speed) if speed else target_pos
+        extra = {}
+        if tool_tilt:
+            extra['tool_tilt'] = True
+        if max_step_rad != MAX_STEP_RAD:
+            extra['max_step_rad'] = max_step_rad
         for scale in (1., .5):
             # Retry rotation locally if returning to the exact pivot would deepen
             # a boundary violation. Both candidates are checked against the original pivot.
             origin = pos if not speed and scale < 1 else reference
             result = self._step(q_rad, origin, target_rot if speed else rot, twist, dt * scale, lo_rad, hi_rad,
-                                pos, rot, jac, sigma_min, workspace)
+                                pos, rot, jac, sigma_min, workspace, **extra)
             q, tip, rotation, _, goal_rot, applied, guards, limited, _ = result
             ws_guarded = any(g in WORKSPACE_GUARDS for g in guards)
             if any(applied[:3]):
                 path_ref = pos if ws_guarded else reference
                 projected = path_reference(pos, tip, path_ref, applied[:3], dt * scale)
-            elif not speed and follows_pivot(reference, tip, rot, rotation, applied[3:], dt * scale):
+            elif not speed and follows_pivot(reference, tip, rot, rotation, applied[3:], dt * scale, tool_tilt):
                 projected, goal_rot = reference, rotation
             elif ws_guarded and speed:
                 return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
@@ -235,8 +256,9 @@ class _PiperKinematics:
         return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
 
     def _step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad,
-              pos, rot, jac, sigma_min, workspace):
+              pos, rot, jac, sigma_min, workspace, *, tool_tilt=False, max_step_rad=MAX_STEP_RAD):
         base_top_m, r_min_m = workspace['base_top_m'], workspace['r_min_m']
+        step_cap = max(1e-6, min(MAX_STEP_RAD, float(max_step_rad)))
         guarded_twist, guards = _guard_workspace(pos, twist, dt, **workspace)
         lam = DAMPING
         if sigma_min < SINGULARITY_SIGMA_MIN:
@@ -254,12 +276,10 @@ class _PiperKinematics:
 
         # Weight position in the mixed metre/radian residual. A pivot has
         # zero requested translation; prioritize it over angular travel.
-        position_weight = 1
-        if not any(guarded_twist[:3]):
-            position_weight = 40
-        elif not any(guarded_twist[3:]):
-            position_weight = 10
-        q_cur, limited = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight)
+        pure_rot = not any(guarded_twist[:3])
+        position_weight = 40 if pure_rot else 10
+        q_cur, limited = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight,
+                                     max_step_rad=step_cap)
         new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
         if limited:
             guards.append('joint_limit_guard')
@@ -268,7 +288,8 @@ class _PiperKinematics:
                 v = np.asarray(guarded_twist[:3]) * (dt / 2)
                 w = np.asarray(guarded_twist[3:]) * (dt / 2)
                 next_tgt_pos, next_tgt_rot = target_pos + v, _exp_so3(w) @ rot
-                q_cur, retry_limits = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight)
+                q_cur, retry_limits = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight,
+                                                  max_step_rad=step_cap)
                 limited = sorted(set(limited).union(retry_limits))
                 new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
                 if (np.linalg.norm(next_tgt_pos - new_pos) > MAX_CONSTRAINED_POS_ERR_M
@@ -277,11 +298,24 @@ class _PiperKinematics:
                     return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
                 guarded_twist = tuple(x * .5 for x in guarded_twist)
                 next_tgt_pos = new_pos.copy()
-            elif (not any(guarded_twist[:3])
-                  and np.dot(_log_so3(new_rot @ rot.T), guarded_twist[3:])
-                  <= 1e-9 * np.linalg.norm(guarded_twist[3:])):
+            elif pure_rot and (np.dot(_log_so3(new_rot @ rot.T), guarded_twist[3:])
+                               <= 1e-9 * np.linalg.norm(guarded_twist[3:])):
                 return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
             # Do not integrate wrist error while yielding at a joint limit.
+            next_tgt_rot = new_rot.copy()
+        elif pure_rot and tool_tilt and sigma_min < SINGULARITY_SIGMA_MIN:
+            # Bound damped rotation near a singularity without redefining the request.
+            req_w = np.asarray(guarded_twist[3:], dtype=float)
+            req_norm = float(np.linalg.norm(req_w))
+            actual_rot = _log_so3(new_rot @ rot.T)
+            act_norm = float(np.linalg.norm(actual_rot))
+            if act_norm > req_norm * dt:
+                q_cur = np.clip(q_rad + (q_cur - q_rad) * ((req_norm * dt) / act_norm), lo_rad, hi_rad)
+                new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
+            # Preserve the requested axis for both pivot checks, including after rounding.
+            next_tgt_rot = new_rot.copy()
+        elif any(guarded_twist[:3]) and any(guarded_twist[3:]):
+            # Sync orientation target during combined motion so damped wrist lag cannot wind up.
             next_tgt_rot = new_rot.copy()
 
         # Validate FK rather than relying solely on the commanded velocity.
@@ -297,7 +331,7 @@ class _PiperKinematics:
             if correction is not None and np.linalg.norm(correction) <= .1 * np.linalg.norm(q_cur - q_rad):
                 candidate = q_cur + correction
                 if (np.all(candidate >= lo_rad) and np.all(candidate <= hi_rad)
-                        and np.max(np.abs(candidate - q_rad)) <= MAX_STEP_RAD):
+                        and np.max(np.abs(candidate - q_rad)) <= step_cap):
                     p, r, _ = self.fk_and_jacobian(candidate)
                     if (not workspace_violation(margins, workspace_margins(p, **workspace))
                             and np.linalg.norm(p - next_tgt_pos) <= MAX_CONSTRAINED_POS_ERR_M
@@ -310,7 +344,9 @@ class _PiperKinematics:
             return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
         return q_cur, new_pos, new_rot, next_tgt_pos, next_tgt_rot, guarded_twist, guards, limited, sigma_min
 
-    def _solve(self, q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight):
+    def _solve(self, q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight, *,
+               max_step_rad=MAX_STEP_RAD):
+        step_cap = max(1e-6, min(MAX_STEP_RAD, float(max_step_rad)))
         tolerance = 1e-8 if position_weight > 1 else 1e-4
         q_cur = q_rad.copy()
         limited_set = set()
@@ -328,7 +364,7 @@ class _PiperKinematics:
                     dq = np.zeros(6, dtype=float)
                     break
                 j_sub = j_cur[:, idx]
-                if len(idx) < 6:
+                if len(idx) < 6 and position_weight < 40:
                     j_w = j_sub * POS_PRIORITY_WEIGHT[:, None]
                     e_w = err * POS_PRIORITY_WEIGHT
                 else:
@@ -342,9 +378,15 @@ class _PiperKinematics:
                 dq_sub = j_w.T @ np.linalg.solve(j_w @ j_w.T + (lam * lam) * np.eye(6), e_w)
                 dq = np.zeros(6, dtype=float)
                 dq[idx] = dq_sub
-                largest = float(np.max(np.abs(dq)))
-                if largest > MAX_STEP_RAD:
-                    dq *= MAX_STEP_RAD / largest
+                if step_cap < MAX_STEP_RAD:
+                    total = (q_cur + dq) - q_rad
+                    largest = float(np.max(np.abs(total)))
+                    if largest > step_cap:
+                        dq = q_rad + total * (step_cap / largest) - q_cur
+                else:
+                    largest = float(np.max(np.abs(dq)))
+                    if largest > MAX_STEP_RAD:
+                        dq *= MAX_STEP_RAD / largest
                 q_raw = q_cur + dq
                 viol = [int(i) for i in idx if q_raw[i] < lo_rad[i] - 1e-6 or q_raw[i] > hi_rad[i] + 1e-6]
                 if not viol:

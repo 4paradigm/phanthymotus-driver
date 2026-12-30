@@ -310,3 +310,97 @@ def test_blocked_pure_rotation_reports_actual_guard_without_path_guard(monkeypat
     *_, applied, guards, _, _ = kin.step(q_pivot, pos_p, rot_p, (0.0, 0.0, 0.0, 0.0, 0.0, 0.15), 0.05, lo, hi, **SITE)
     assert not any(applied)
     assert 'path_guard' in guards
+
+
+@pytest.mark.parametrize('ry,blocked', [(0., True), (.25, False)])
+def test_pure_rotation_at_joint_limit_must_follow_requested_axis(ry, blocked):
+    import math
+    from agilex.piper.teleop_control import _arm_request, _slew_twist
+    from agilex.piper.teleop_kinematics import CROSS_TRACK_M, _log_so3
+
+    kin = _PiperKinematics()
+    lo, hi = _soft_bounds_rad([(-150, 150), (0, 180), (-170, 0), (-100, 100), (-69.901, 69.901), (-120, 120)], 2)
+    q_deg = (-20.5, 35.7, -25.1, -98.0, -18.7, 94.4)
+    q = np.radians(q_deg)
+    pivot, rot, _ = kin.fk_and_jacobian(q)
+    request = _arm_request((0.0, 0.0, 0.0, 0.0, ry * .35, 0.35), q_deg[0], 0.35)
+    vel = _slew_twist((0.0,) * 6, request, 0.05, 0.6, 2.0, vector_rotation=True)
+    _, tip, after, _, _, applied, guards, limited, _ = kin.step(
+        q, pivot, rot, vel, 0.05, lo, hi, tool_tilt=True, max_step_rad=math.radians(1.5), **SITE)
+    assert 'joint_limit_guard' in guards and 'J4' in limited
+    if blocked:
+        # Pure RX would turn ~20 degrees off axis; do not reinterpret that as the request.
+        assert 'path_guard' in guards and not any(applied)
+        np.testing.assert_array_equal(after, rot)
+        return
+    assert 'path_guard' not in guards
+    assert np.linalg.norm(tip - pivot) <= CROSS_TRACK_M
+    req_w = np.asarray(vel[3:])
+    assert float(_log_so3(after @ rot.T) @ req_w) > 0.0
+    assert float(np.linalg.norm(applied[3:])) <= float(np.linalg.norm(req_w)) + 1e-6
+
+
+@pytest.mark.parametrize('sign', [-1, 1])
+def test_soft_margin_does_not_snap_or_deepen_and_can_retreat(sign):
+    from agilex.piper.teleop_control import _arm_request, _coordinated_target
+
+    kin = _PiperKinematics()
+    bounds = [(-150, 150), (0, 180), (-170, 0), (-100, 100), (-69.901, 69.901), (-120, 120)]
+    lo, hi = _soft_bounds_rad(bounds, 2)
+    q = (6.13, 16.03, -46.91, 2.69, 69.49 * sign, 15.35)
+    pivot, rot, _ = kin.fk_and_jacobian(np.radians(q))
+    ws = dict(z_min_m=.01, r_min_m=.15, r_max_m=.56, base_top_m=.22)
+    for direction in (0, -1, 1):
+        req = _arm_request((0., 0., 0., 0., direction * sign * .1, 0.), q[0], .35)
+        result = kin.step(np.radians(q), pivot, rot, req, .05, lo, hi,
+                          tool_tilt=True, max_step_rad=np.radians(1.5), **ws)
+        target, _ = _coordinated_target(np.degrees(result[0]), q, q, bounds, 1.5, 4.)
+        assert 0 <= sign * (q[4] - target[4]) <= 1.5
+        assert np.max(np.abs(np.degrees(result[0]) - q)) <= 1.5 + 1e-8
+        if not direction:
+            assert target == q
+        if direction == 1:
+            assert sign * target[4] < 69.49
+    assert np.degrees(hi[4]) == pytest.approx(67.901)
+    assert np.degrees(lo[4]) == pytest.approx(-67.901)
+
+
+def test_simultaneous_reach_and_arm_tilt_reaches_vertical_down_without_path_guard():
+    import math
+    from agilex.piper.teleop_control import _arm_request, _coordinated_target, _slew_twist
+
+    kin = _PiperKinematics()
+    bounds = [(-150, 150), (0, 180), (-170, 0), (-100, 100), (-69.901, 69.901), (-120, 120)]
+    lo, hi = _soft_bounds_rad(bounds, 2.0)
+    ws = dict(z_min_m=0.01, r_min_m=0.15, r_max_m=0.56, base_top_m=0.22)
+    cap_rad = math.radians(1.5)
+    q = (-3.98, 7.98, -29.39, -30.46, 63.45, -27.42)
+    p, r, _ = kin.fk_and_jacobian(np.radians(q))
+    ref, rot = p.copy(), r.copy()
+    v = (0.0,) * 6
+    for tk in range(140):
+        p, r, _ = kin.fk_and_jacobian(np.radians(q))
+        bm = workspace_margins(p, **ws)
+        j1r = math.radians(q[0])
+        u_r = np.array([math.cos(j1r), math.sin(j1r), 0.0])
+        u_t = np.array([-u_r[1], u_r[0], 0.0])
+        vx = 0.06 if p[0] < 0.27 else 0.0
+        vz = -0.06 if p[2] > 0.08 else 0.0
+        # Pull RY down (-1) while reaching; after reaching, level lateral J4 roll with RX.
+        ry = -1.0 if float(r[:, 2] @ u_r) > 0.02 else 0.0
+        rx = max(-1.0, min(1.0, float(r[:, 2] @ u_t) * 4.0)) if tk >= 80 else 0.0
+        req = _arm_request((vx, 0.0, vz, 0.0, ry * 0.35, rx * 0.35), q[0], 0.35)
+        vel = _slew_twist(v, req, 0.05, 0.6, 2.0, vector_rotation=True)
+        tgt, _, _, ref2, rot2, app, guards, _, _ = kin.step(
+            np.radians(q), ref, rot, vel, 0.05, lo, hi, tool_tilt=True, max_step_rad=cap_rad, **ws)
+        assert 'path_guard' not in guards
+        nxt, scale = _coordinated_target(np.degrees(tgt), q, q, bounds, 1.5, 4.0)
+        pos, r_next, _ = kin.fk_and_jacobian(np.radians(nxt))
+        assert np.all(lo - 1e-4 <= np.radians(nxt)) and np.all(np.radians(nxt) <= hi + 1e-4)
+        for name, margin in workspace_margins(pos, **ws).items():
+            assert margin >= min(0.0, bm[name]) - 1e-5
+        v = tuple(float(x * scale) for x in app)
+        q, ref, rot = nxt, ref2, r_next if scale < 1 else rot2
+    _, r_end, _ = kin.fk_and_jacobian(np.radians(q))
+    tilt_end = math.degrees(math.acos(float(np.clip(-r_end[2, 2], -1.0, 1.0))))
+    assert tilt_end < 5.0

@@ -23,6 +23,110 @@ def session(monkeypatch):
         env.cleanup()
 
 
+def test_arm_tilt_config_and_diagonal_speed():
+    assert pad.TeleopControl(None, {}).rotation_frame == 'base'
+    for bad in ('camera', 'tool'):
+        with pytest.raises(ValueError, match='rotation_frame'):
+            pad.TeleopControl(None, {'teleop_control': {'rotation_frame': bad}})
+    roll = (.01, .02, .03, .35, 0., 0.)
+    assert pad._arm_request(roll, 45.0, .35) == roll
+    # Right-hand rule in the J1 vertical arm plane (J1=0 forward, J1=45 left):
+    # pulling RY down (-1) pitches tool +Z toward base -Z; pushing RX right (+1) tilts to arm right (-u_t).
+    kin = pad._PiperKinematics()
+    for j1 in (0.0, 45.0):
+        _, rot, _ = kin.fk_and_jacobian(np.radians([j1, 60.0, -45.0, 0.0, 40.0, 30.0]))
+        u_t = np.array([-np.sin(np.radians(j1)), np.cos(np.radians(j1)), 0.0])
+        w_down = np.asarray(pad._arm_request((0., 0., 0., 0., -.35, 0.), j1, .35)[3:])
+        w_right = np.asarray(pad._arm_request((0., 0., 0., 0., 0., .35), j1, .35)[3:])
+        assert float(np.cross(w_down, rot[:, 2]) @ np.array([0., 0., -1.])) > 0.1
+        assert float(np.cross(w_right, rot[:, 2]) @ (-u_t)) > 0.1
+    request = pad._arm_request((*roll[:3], 0., .35, .35), 90.0, .35)
+    assert request[:3] == roll[:3]
+    assert np.linalg.norm(request[3:]) == pytest.approx(.35)
+    limited = pad._slew_twist((0.,) * 6, request, .05, 1., 1., vector_rotation=True)
+    # At J1=90 deg: u_r=[0,1,0], u_t=[-1,0,0]; (-ry)*u_t + (-rx)*u_r = [+1, -1, 0] / sqrt(2)
+    assert np.allclose(limited[3:], np.array([1.0, -1.0, 0.0]) * .05 / np.sqrt(2))
+
+
+@pytest.mark.parametrize('axis,sign', [('rx', 1), ('rx', -1), ('ry', 1), ('ry', -1)])
+def test_arm_tilt_worker_uses_measured_axes_and_requires_release(monkeypatch, axis, sign):
+    from agilex.piper.teleop_kinematics import _log_so3
+
+    env = _make_hw_env(monkeypatch, {'rotation_frame': 'arm', 'hardware_rate_hz': 20})
+    try:
+        gate = _StepGate(monkeypatch, env.card)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, dict(action='arm', workspace_clear=True, take_control=True))
+        gate.wait_boundary()
+        fk = env.card._kin.fk_and_jacobian
+        p, start, _ = fk(np.radians(np.array(env.sdk.raw) / 1000))
+        j1 = env.sdk.raw[0] / 1000.0
+        u_r = np.array([np.cos(np.radians(j1)), np.sin(np.radians(j1)), 0.0])
+        u_t = np.array([-u_r[1], u_r[0], 0.0])
+        expected = (-sign * u_r) if axis == 'rx' else (-sign * u_t)
+        for _ in range(10):
+            env.feed(True, {axis: sign})
+            gate.step()
+            pos, rot, _ = fk(np.radians(np.array(env.sdk.raw) / 1000))
+            assert np.linalg.norm(pos - p) <= .00051
+        assert float(_log_so3(rot @ start.T) @ expected) > .03
+        assert env.card.snapshot_info()['rotation_frame'] == 'arm'
+        conflict = env.feed(True, {'rx': 1, 'dpad_x': -1})
+        assert conflict['input_error'] == 'mixed_rotation_frames'
+        gate.step()
+        assert env.feed(True, {'ry': 1})['input_state'] == 'release_required'
+        assert env.feed(False)['input_state'] == 'ready'
+        assert env.card.snapshot_info()['recent_events'][-1]['event'] == 'release_hold'
+    finally:
+        env.cleanup()
+
+
+def test_arm_tilt_rounding_nudge_and_dpad_roll_flag_separation(monkeypatch):
+    import math
+    from agilex.piper.teleop_kinematics import _soft_bounds_rad, workspace_margins, workspace_violation
+
+    env = _make_hw_env(monkeypatch, {'rotation_frame': 'arm', 'hardware_rate_hz': 20})
+    try:
+        gate = _StepGate(monkeypatch, env.card)
+        start = (-3.2, 2.68, -42.99, 6.23, 66.72, -3.65)
+        env.sdk.raw = tuple(round(v * 1000) for v in start)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, dict(action='arm', workspace_clear=True, take_control=True))
+        gate.wait_boundary()
+        fk = env.card._kin.fk_and_jacobian
+        p0, r0, _ = fk(np.radians(start))
+        bm = workspace_margins(p0, **env.card.workspace)
+        assert bm['base_guard'] < 0.0
+        lo, hi = _soft_bounds_rad(env.card.bounds, env.card.joint_margin_deg)
+        lo_deg, hi_deg = np.degrees(lo), np.degrees(hi)
+        req = pad._arm_request((0.0, 0.0, 0.0, 0.0, 0.35, 0.0), start[0], 0.35)
+        vel = pad._slew_twist((0.0,) * 6, req, 0.05, 0.6, 2.0, vector_rotation=True)
+        qn, *_ = env.card._kin.step(np.radians(start), p0, r0, vel, 0.05, lo, hi,
+                                    tool_tilt=True, max_step_rad=math.radians(1.5), **env.card.workspace)
+        raw_cl, _ = pad._coordinated_target(np.degrees(qn), start, start, env.card.bounds, 1.5, 4.0)
+        raw_p, _, _ = fk(np.radians(raw_cl))
+        assert workspace_violation(bm, workspace_margins(raw_p, **env.card.workspace)) == 'base_guard'
+        nudged, p_ok, _, wv = pad._nudge_workspace_rounding(
+            env.card._kin, raw_cl, start, start, env.card.bounds, 1.5, 4.0, lo_deg, hi_deg, bm, env.card.workspace)
+        assert wv is None and nudged != raw_cl
+        assert workspace_margins(p_ok, **env.card.workspace)['base_guard'] >= bm['base_guard'] - 1e-10
+
+        env.feed(True, {'ry': 1})
+        assert env.card._tool_tilt is True
+        gate.step()
+        assert env.card.snapshot_info()['applied_frames'] == 1
+        assert 'base_guard' not in env.card.snapshot_info()['guards']
+        env.feed(True)
+        assert env.card._tool_tilt is True  # preserve vector ramp-down after releasing right stick
+        gate.step()
+        env.feed(True, {'dpad_x': 1})
+        assert env.card._tool_tilt is False
+        env.feed(True)
+        assert env.card._tool_tilt is False  # D-Pad X ramp-down stays base-frame 3-DoF
+    finally:
+        env.cleanup()
+
+
 def test_cross_reverses_last_submission_not_half_width(session):
     env = session
     env.sdk.follow = False

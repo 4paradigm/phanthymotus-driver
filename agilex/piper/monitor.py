@@ -366,6 +366,7 @@ _INPUT_HINTS = {
     'waiting_for_peer_settle': '松开使能，等待另一臂停稳',
     'waiting_for_arm_settle': '松开使能，等待本臂停稳',
     'waiting_for_both_arms_armed': '双臂未全部接管，检查另一臂',
+    'mixed_rotation_frames': '右摇杆与十字键左右不能混用，松开使能并回中',
     'center_dpad_before_enable': '十字键回中，松开使能',
     'release_after_wrist_trim': '微调结束，松开使能并回中',
     'wrist_requires_neutral_enable': '松开使能并回中，微调不可混用其他输入',
@@ -434,6 +435,8 @@ def teleop_status(arms, motion_enabled):
             '底座 / 高度 / 伸展余量 mm': ([limits['base_margin_mm'], limits['floor_margin_mm'],
                                       limits['reach_margin_mm']] if limits else None),
             '关节 J1–J6 °': state['joints_deg'], '夹爪 mm': state['gripper_mm'],
+            '右摇杆坐标系': state['rotation_frame'],
+            '偏离基座下方 °': limits['tilt_from_down_deg'] if limits else None,
             'J6 微调请求': state['wrist_direction'],
             '跟踪误差 °': state['tracking_error_deg'] if current else None,
             '历史事件': (f"{datetime.fromtimestamp(recent['ts_ms']/1000, timezone.utc):%H:%M:%SZ} "
