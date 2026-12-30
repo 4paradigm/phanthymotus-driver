@@ -79,12 +79,22 @@ _LOW_LAT_QOS = QoSProfile(
     durability=DurabilityPolicy.VOLATILE,
 )
 
-_RELIABLE_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.RELIABLE,
-    history=HistoryPolicy.KEEP_LAST,
-    depth=10,
-    durability=DurabilityPolicy.VOLATILE,
-)
+def _reliable_qos(depth: int) -> QoSProfile:
+    return QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=depth,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+
+
+_RELIABLE_QOS = _reliable_qos(10)
+
+# Latest-value RELIABLE (depth=1): prevents 2.7 MB raw-frame UDP fragment loss
+# on head RGB (which dropped BEST_EFFORT to 1-6 Hz under load) and prevents a
+# 10-message FIFO backlog of stale frames/targets on high-rate streaming topics.
+_LATEST_RELIABLE_QOS = _reliable_qos(1)
+_CAMERA_LATEST_QOS = _LATEST_RELIABLE_QOS
 
 # ── Motor ID → Joint Name 映射 ───────────────────────────────────────────────
 
@@ -982,7 +992,7 @@ class CameraPlugin:
         self._watchdog_gave_up = False   # 已经报过「放弃」，别刷屏
 
         self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
-        ros2.executor_tianyi.add_node(self._sub_node)
+        ros2.executor_rgb.add_node(self._sub_node)
 
         self._pub_node = Node("tianyi2_camera_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
@@ -1056,10 +1066,10 @@ class CameraPlugin:
             if self._pub is None:
                 self._pub = self._pub_node.create_publisher(CompressedImage, self._topic, _LOW_LAT_QOS)
 
-            # Subscribe - callback just grabs the frame, doesn't encode
+            # Subscribe - callback just grabs the latest frame, doesn't encode
             if self._subscription is None:
                 self._subscription = self._sub_node.create_subscription(
-                    Image, "/ob_camera_head/color/image_raw", self._on_image_grab, _RELIABLE_QOS)
+                    Image, "/ob_camera_head/color/image_raw", self._on_image_grab, _CAMERA_LATEST_QOS)
 
             self._running = True
             self._armed_at = time.time()
@@ -1235,6 +1245,7 @@ else:
 
     def _encode_loop(self):
         """Separate thread: encode and publish the latest frame. Always processes newest, skips stale."""
+        from array import array
         np = self._np
         cv2 = self._cv2
         from sensor_msgs.msg import CompressedImage
@@ -1260,7 +1271,8 @@ else:
                 if hasattr(msg, "header"):
                     out.header = msg.header
                 out.format = "jpeg"
-                out.data = bytes(jpeg)
+                # Typed byte buffer avoids rclpy's per-byte Python validation (~17.5 ms -> 0.02 ms).
+                out.data = array("B", bytes(jpeg))
                 # A publish already in progress cannot be recalled, and a bridge
                 # write may block. Lifecycle cancellation must never wait for it.
                 # Check this session on either side; only its own output may
@@ -4318,9 +4330,10 @@ class ArmGesturePlugin:
     }
     _CLARIFY_MAX_SPEED = 0.35
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_arbiter=None):
         self._pub_node = Node("tianyi2_arm_gesture_pub", context=ros2.ctx_tianyi)
         ros2.executor_tianyi.add_node(self._pub_node)
+        self._hand_arbiter = hand_arbiter
         self._publisher = None
         self._hand_publishers = {}
         self._sequence = _ActionSequence("ArmGesturePlugin")
@@ -4420,6 +4433,19 @@ class ArmGesturePlugin:
         except ImportError as e:
             print(f"[ArmGesturePlugin] WARNING: hand msg import failed ({e})")
 
+    class _NoopClaim:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def _hand_claim(self, side: str, reason: str):
+        arbiter = getattr(self, "_hand_arbiter", None)
+        if arbiter is None:
+            return self._NoopClaim()
+        return arbiter.claim_motion(side, reason)
+
     def _open_palms(self, side: str) -> dict:
         """Open the selected hands. Best effort: the arm never waits on the hands."""
         opened, missing = [], []
@@ -4477,12 +4503,13 @@ class ArmGesturePlugin:
             if check is not None:
                 return check
             baseline_seq, baseline = self._feedback_snapshot(side)
-            palms = self._open_palms(side)
-            result = self._publish_pose(side, self._NEUTRAL, speed)
-            if "error" in result:
-                return result
-            return {**self._wait_for_arm_feedback(
-                side, self._NEUTRAL, baseline_seq, baseline), **palms}
+            with self._hand_claim(side, "arm_gesture.reset"):
+                palms = self._open_palms(side)
+                result = self._publish_pose(side, self._NEUTRAL, speed)
+                if "error" in result:
+                    return result
+                return {**self._wait_for_arm_feedback(
+                    side, self._NEUTRAL, baseline_seq, baseline), **palms}
         if action not in self._GESTURES:
             return {"error": f"unknown action: {action}"}
         if not self._publisher:
@@ -4570,16 +4597,24 @@ class ArmGesturePlugin:
 
         baseline_seq, baseline = self._feedback_snapshot(side)
         action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
+        # Claim spans the async sequence lifetime; __exit__ is idempotent and runs in on_done.
+        claim = self._hand_claim(side, f"arm_gesture.{action}")
 
         def on_done(cancelled):
+            claim.__exit__(None, None, None)
             info = {"gesture": action, "side": side}
             if failure:
                 _acp_notify(action_id, "error", {**failure, **info}, "arm_gesture")
             else:
                 _acp_notify(action_id, "cancelled" if cancelled else "completed", info, "arm_gesture")
 
-        palms = self._open_palms(side)
-        self._sequence.start(_worker, on_done=on_done)
+        claim.__enter__()
+        try:
+            palms = self._open_palms(side)
+            self._sequence.start(_worker, on_done=on_done)
+        except Exception:
+            claim.__exit__(None, None, None)
+            raise
         feedback = self._wait_for_arm_feedback(
             side, frames[0][0], baseline_seq, baseline)
         if feedback.get("state") == "error":
@@ -5064,6 +5099,80 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Shared conservative finger speed ceiling (normalised closure / s, full travel
+# in 0.5 s) for both streaming hand cards (`servo` and `hand_imitate`). Because
+# the Inspire hands report no force-torque (`force_torque: None`), both cards
+# enforce one deliberately conservative last-line guard rather than commanding
+# up to firmware capability. Measured native firmware sustained 100 ms mid-stroke
+# speeds on Tianyi 2.0 (192.168.11.9, /inspire_hand/state, 24.8 Hz, 2,297 samples
+# during hand.open_palm <-> hand.fist, full 0->1 close 0.48 s):
+#   little=3.49, ring=3.63, middle=3.61, index=3.10, thumb_bend=3.92, thumb_rotation=2.58
+# Every finger's hardware capability sits well above 2.0 /s.
+HAND_MAX_VELOCITY = 2.0
+
+
+class HandMotionArbiter:
+    """Standalone cross-card hand motion arbiter for `/inspire_hand/ctrl/*`.
+
+    Kept independent of `HandPlugin` so `arm_gesture`, `weigh`, `servo`, and
+    `hand_imitate` still mutually arbitrate even when `plugins.hand.enabled` is
+    false.
+    """
+
+    class _MotionClaim:
+        def __init__(self, arbiter: "HandMotionArbiter", side: str, reason: str):
+            self._arbiter = arbiter
+            self._side = side
+            self._sides = ("left", "right") if side == "both" else (side,)
+            self._reason = reason
+            self._claimed = False
+
+        def __enter__(self):
+            with self._arbiter._motion_lock:
+                for s in self._sides:
+                    self._arbiter._active_sides[s] += 1
+                self._claimed = True
+                callbacks = list(self._arbiter._stream_preempts)
+            try:
+                for cb in callbacks:
+                    cb(self._side, self._reason)
+            except Exception:
+                self.__exit__(None, None, None)
+                raise
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if self._claimed:
+                with self._arbiter._motion_lock:
+                    for s in self._sides:
+                        self._arbiter._active_sides[s] = max(0, self._arbiter._active_sides[s] - 1)
+                    self._claimed = False
+            return False
+
+    def __init__(self):
+        self._motion_lock = threading.Lock()
+        self._active_sides = {"left": 0, "right": 0}
+        self._stream_preempts = []
+
+    def register_stream_preempt(self, callback) -> None:
+        with self._motion_lock:
+            if callback not in self._stream_preempts:
+                self._stream_preempts.append(callback)
+
+    def motion_in_flight(self, side: str = "both") -> bool:
+        if side not in ("left", "right", "both"):
+            raise ValueError(f"invalid side: {side}")
+        sides = ("left", "right") if side == "both" else (side,)
+        with self._motion_lock:
+            return any(self._active_sides[s] > 0 for s in sides)
+
+    def claim_motion(self, side: str, reason: str):
+        """Return a context manager that claims hand motion on `side` and pre-empts streams."""
+        if side not in ("left", "right", "both"):
+            raise ValueError(f"invalid side: {side}")
+        return self._MotionClaim(self, side, reason)
+
+
 def _inspire_hand_command(angles: list):
     """Inspire hand target from percentages (0=open, 100=closed) in HandPlugin._FINGER_NAMES order.
 
@@ -5076,6 +5185,30 @@ def _inspire_hand_command(angles: list):
     return msg
 
 
+def _inspire_hand_state_to_closure(msg) -> list[float] | None:
+    """Inverse of `_inspire_hand_command`: JointState (1.0=open..0.0=closed) -> 6-DOF closure [0..1].
+
+    Returns None when any of finger IDs 1..6 is missing or non-finite.
+    """
+    names = list(getattr(msg, "name", []) or [])
+    positions = list(getattr(msg, "position", []) or [])
+    values = {}
+    for index, raw_name in enumerate(names):
+        if index >= len(positions):
+            break
+        try:
+            finger_id = int(raw_name)
+        except (TypeError, ValueError):
+            finger_id = index + 1
+        val = float(positions[index])
+        if not math.isfinite(val):
+            return None
+        values[finger_id] = min(1.0, max(0.0, 1.0 - val))
+    if any(i not in values for i in range(1, 7)):
+        return None
+    return [values[i] for i in range(1, 7)]
+
+
 class HandPlugin:
     """Inspire 灵巧手控制.
 
@@ -5085,6 +5218,11 @@ class HandPlugin:
         选择 side 后逐指输入 0-100 百分比，全量下发（未填默认0=张开）。
     reset:
         先清除指定手所有手指关节错误锁，再执行力控校准（手指会自动运动）。
+
+    跨卡手部仲裁公共接口（供 arm_gesture / weigh / servo / hand_imitate 共用）：
+        register_stream_preempt(callback): 注册流式控制抢占回调 (side, reason) -> None。
+        motion_in_flight(side="both"): 查询指定侧是否有显式手部动作正在执行。
+        claim_motion(side, reason): 返回上下文管理器，进入时抢占流式卡并计数，退出时释放。
     """
 
     # Finger ID: 1=little, 2=ring, 3=middle, 4=index, 5=thumb_bend, 6=thumb_rotation
@@ -5111,7 +5249,7 @@ class HandPlugin:
         "open_palm": "张开手掌",
     }
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_arbiter=None):
         self._ns = namespace
         self._ros2 = ros2
         self._pub_node = Node("tianyi2_hand_pub", context=ros2.ctx_tianyi)
@@ -5123,6 +5261,17 @@ class HandPlugin:
         self._left_calibrate = None
         self._right_calibrate = None
         self._srv_timeout = plugin_config.get("call_timeout", 3.0)
+        self._arbiter = hand_arbiter if hand_arbiter is not None else HandMotionArbiter()
+
+    def register_stream_preempt(self, callback) -> None:
+        self._arbiter.register_stream_preempt(callback)
+
+    def motion_in_flight(self, side: str = "both") -> bool:
+        return self._arbiter.motion_in_flight(side)
+
+    def claim_motion(self, side: str, reason: str):
+        """Return a context manager that claims hand motion on `side` and pre-empts streams."""
+        return self._arbiter.claim_motion(side, reason)
 
     def get_tool(self) -> dict:
         _GESTURE_ACTIONS = list(self._GESTURE_PRESETS.keys())
@@ -5210,7 +5359,8 @@ class HandPlugin:
             side = args.get("side", "both")
             if side not in ("left", "right", "both"):
                 return {"error": "side must be left, right, or both"}
-            result = self._send_angles(side, self._GESTURE_PRESETS[action])
+            with self.claim_motion(side, f"hand.{action}"):
+                result = self._send_angles(side, self._GESTURE_PRESETS[action])
             if "error" not in result:
                 result["mode"] = "gesture"
                 result["gesture"] = action
@@ -5230,7 +5380,8 @@ class HandPlugin:
                     angles.append(0)
                 else:
                     angles.append(max(0, min(100, int(v))))
-            result = self._send_angles(side, angles)
+            with self.claim_motion(side, "hand.set_fingers_raw"):
+                result = self._send_angles(side, angles)
             if "error" not in result:
                 result["mode"] = "set_fingers_raw"
                 result["angles"] = {k: a for k, a in zip(keys, angles)}
@@ -5241,8 +5392,9 @@ class HandPlugin:
             side = args.get("side", "both")
             if side not in ("left", "right", "both"):
                 return {"error": "side must be left, right, or both"}
-            clear_result = self._clear_error(side)
-            calib_result = self._calibrate(side)
+            with self.claim_motion(side, "hand.reset"):
+                clear_result = self._clear_error(side)
+                calib_result = self._calibrate(side)
             ok = clear_result.get("ok", False) and calib_result.get("ok", False)
             return {"ok": ok, "card": "hand", "action": "reset",
                     "clear_error": clear_result, "calibrate": calib_result}
@@ -5318,6 +5470,12 @@ class HandPlugin:
                 results[s] = {"ok": False, "message": str(e)}
                 ok = False
         return {"ok": ok, "card": "hand", "action": "calibrate", "results": results}
+
+
+# Public alias of the 6-finger joint-order contract shared by device.py,
+# servo.py, and hand_imitate.py (defined after HandPlugin so AST-only tests
+# extracting HandPlugin remain self-contained).
+FINGER_NAMES = HandPlugin._FINGER_NAMES
 
 
 # ══════════════════════════════════════════════════════════════════════════════

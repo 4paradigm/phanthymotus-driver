@@ -53,8 +53,12 @@ import time
 from common.control import ControlSink, Verdict, parse_descriptor
 
 from device import (
+    FINGER_NAMES,
+    HAND_MAX_VELOCITY,
+    _LATEST_RELIABLE_QOS,
     _RATED_MOTOR_CURRENT_A,
     _RELIABLE_QOS,
+    _inspire_hand_state_to_closure,
     ArmPlugin,
     HandPlugin,
 )
@@ -64,16 +68,12 @@ from device import (
 # and sends a calmer value as the per-command speed.
 ARM_MAX_VELOCITY = 1.5
 ARM_COMMAND_SPEED = 0.5
-# Fingers: full travel in half a second. There is no vendor figure for this, so
-# it is deliberately conservative rather than invented precision.
-HAND_MAX_VELOCITY = 2.0
 
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 50.0
 WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
 
-FINGER_NAMES = HandPlugin._FINGER_NAMES
 ARM_JOINTS = ArmPlugin._JOINT_NAMES
 
 LEFT_ARM = slice(0, 7)
@@ -162,9 +162,11 @@ class TianyiServoPlugin:
 
     PREFIX = "servo"
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, hand_arbiter=None):
         self._ns = namespace
         self._ros2 = ros2
+        self._hand = hand_arbiter
+        self._stream_preempts: list = []
         config = plugin_config or {}
         self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
         if not math.isfinite(self._expected_hz) or not 0 < self._expected_hz <= MAX_HZ:
@@ -198,8 +200,33 @@ class TianyiServoPlugin:
         self._right_hand_pub = None
         self._input_topic = ""
         self._running = False
+        self._pause_epoch = 0
         self._last_outcome = None
         self._rejects: list = []
+        if self._hand is not None:
+            self._hand.register_stream_preempt(self.preempt_from_hand)
+
+    def is_streaming(self) -> bool:
+        with self._lock:
+            return self._running and not self._paused
+
+    def register_stream_preempt(self, callback) -> None:
+        with self._lock:
+            if callback not in self._stream_preempts:
+                self._stream_preempts.append(callback)
+
+    def preempt_from_hand(self, side: str, reason: str) -> bool:
+        should_hold = False
+        with self._lock:
+            if self._running:
+                self._pause_epoch += 1
+                if not self._paused:
+                    self._paused = True
+                    should_hold = True
+        if should_hold:
+            self._hold()
+            self._record(Verdict.ABORTED.value, f"preempted by {reason} ({side})")
+        return should_hold
 
     # ── tool ─────────────────────────────────────────────────────────────────
 
@@ -310,14 +337,19 @@ class TianyiServoPlugin:
         if self._ros2 is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
 
+        if self._hand is not None and self._hand.motion_in_flight("both"):
+            return {"state": "error",
+                    "message": "hand 正在执行显式动作，请等待完成后再启动 servo"}
+
         sink = ControlSink(
             self._descriptor,
             self._apply,
             on_watchdog=self._hold,
             on_abort=self._hold,
         )
-        # Registered before started, so a concurrent stop can find and cancel
-        # it — same rule as every other plugin holding per-instance state.
+        # Registered before started (paused until subscriptions open and
+        # competing hand streams are pre-empted), so a concurrent stop can find
+        # it while a failed _open never disturbs a running hand_imitate stream.
         with self._lock:
             if self._running:
                 return {"state": "error",
@@ -325,16 +357,32 @@ class TianyiServoPlugin:
             self._sink = sink
             self._input_topic = topic
             self._running = True
-            self._paused = False
+            self._paused = True
+            pause_snap = self._pause_epoch
+            preempts = list(self._stream_preempts)
 
         try:
             self._open(topic)
         except Exception as exc:
             with self._lock:
                 self._running = False
+                self._paused = False
                 self._sink = None
+                self._input_topic = ""
             return {"state": "error", "message": f"启动失败: {exc}"}
 
+        for cb in preempts:
+            cb("both", "servo.start")
+        with self._lock:
+            if not self._running:
+                return {"state": "idle"}
+            if self._pause_epoch == pause_snap:
+                self._paused = False
+            paused = self._paused
+
+        if paused:
+            return {"state": "paused", "input": topic,
+                    "control_interface": self._descriptor_raw}
         print(f"[servo] streaming from {topic}", flush=True)
         return {"state": "running", "input": topic,
                 "control_interface": self._descriptor_raw}
@@ -348,9 +396,21 @@ class TianyiServoPlugin:
         would put it on whatever is underneath, which is a worse answer to
         "wait" than stillness.
         """
+        if not halted:
+            if self._hand is not None and self._hand.motion_in_flight("both"):
+                return {"state": "error",
+                        "message": "hand 正在执行显式动作，请等待完成后再恢复 servo"}
+            with self._lock:
+                if not self._running:
+                    return {"state": "idle", "message": "卡片未在运行"}
+                preempts = list(self._stream_preempts)
+            for cb in preempts:
+                cb("both", "servo.resume")
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
+            if halted:
+                self._pause_epoch += 1
             self._paused = bool(halted)
         if halted:
             self._hold()
@@ -441,10 +501,12 @@ class TianyiServoPlugin:
         pub_node = Node("tianyi2_servo_pub", context=self._ros2.ctx_tianyi)
         arm_pub = pub_node.create_publisher(
             CmdSetMotorPosition, "/arm/cmd_pos", _RELIABLE_QOS)
+        # Depth-1 RELIABLE on streaming hand control prevents stale targets
+        # from queueing behind subscriber lag.
         left_hand = pub_node.create_publisher(
-            JointState, "/inspire_hand/ctrl/left_hand", _RELIABLE_QOS)
+            JointState, "/inspire_hand/ctrl/left_hand", _LATEST_RELIABLE_QOS)
         right_hand = pub_node.create_publisher(
-            JointState, "/inspire_hand/ctrl/right_hand", _RELIABLE_QOS)
+            JointState, "/inspire_hand/ctrl/right_hand", _LATEST_RELIABLE_QOS)
         # 本体反馈：订在域 0（机器人自己发的），发布到域 42（agent-core 那侧）。
         pub_node.create_subscription(
             MotorStatusMsg, ARM_STATUS_TOPIC, self._on_arm_status, _RELIABLE_QOS)
@@ -557,24 +619,17 @@ class TianyiServoPlugin:
         """域 0 的 JointState。
 
         `position` 是**张开比例**（1.0 张开、0.0 闭合），而 descriptor 用的是
-        闭合度（0 张开、1 闭合）—— 所以这里取 1-x，正好是 `_publish_hand` 发出
-        去时做的那次取反的逆运算。两处必须互为逆运算，所以放在同一个文件里，
-        并且有一条测试把这个往返钉住。
+        闭合度（0 张开、1 闭合）—— 通过 `device._inspire_hand_state_to_closure`
+        统一反演，与 `_inspire_hand_command` / `_publish_hand` 共享同一套极性
+        约定，避免 servo 与 hand_imitate 各自实现后漂移。
 
         这个极性今天刚在别处咬过人：device.py 的 hand_state 卡把同一个数字读反
         了，于是 LLM 问"手张开了吗"得到的是相反的答案。
         """
-        names = list(getattr(message, "name", []) or [])
-        positions = list(getattr(message, "position", []) or [])
-        values = {}
-        for index, raw_name in enumerate(names):
-            if index >= len(positions):
-                break
-            try:
-                finger_id = int(raw_name)
-            except (TypeError, ValueError):
-                finger_id = index + 1
-            values[finger_id] = 1.0 - float(positions[index])
+        closure = _inspire_hand_state_to_closure(message)
+        if closure is None:
+            return
+        values = {index + 1: value for index, value in enumerate(closure)}
         with self._state_lock:
             self._hand_closure[side] = values
             self._hand_seen_ms[side] = int(time.time() * 1000)

@@ -978,3 +978,57 @@ It uses pyalsaaudio when a working one is installed and otherwise captures
 through `arecord`, so PC1 needs no pip install and no internet. If its capture
 fails, the process exits rather than keep an empty port open, and the next
 health check restarts it.
+
+## Hand imitation card (`hand_imitate`)
+
+`hand_imitate` maps 21-point 2D hand landmarks from perception's `pose` card
+(`sensor/pose2d`, domain 42) to continuous 6-DOF finger closure commands on the
+Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
+`common.control.ControlSink`.
+
+- **Canvas wiring**: connect `camera_head` → `pose` → `hand_imitate`. Enable
+  `hands: true`, `hand_interval_s: 0`, and `hand_hold_s: 0` on `pose` (lower
+  `hand_confidence` to `0.30` if back-of-hand tracking is needed).
+- **Capture-time freshness**: requires `image_stamp` on the skeleton payload and
+  matching per-hand `hand_image_stamp[side]` (no publish-time fallback; cached
+  landmarks held across frames are ignored so the hand holds safely).
+- **Measured first-step rebase**: subscribes to `/inspire_hand/state/{left,right}_hand`
+  on domain 0, converts wire polarity (`1.0 - position`) via the shared helper in
+  `device.py`, and timestamps feedback on receipt using `time.monotonic()`
+  (measured on Tianyi 2.0 `192.168.11.9`: the x86 motion board's `header.stamp`
+  leads Jetson wall time by ~182.5 s, matching `HandStatePlugin` and `servo.py`).
+  `execute`, `resume`, and post-watchdog recovery fail closed without fresh
+  feedback and call `ControlSink.rebase(measured)` so the very first write is
+  step-clamped from the robot's actual finger pose.
+- **Single-operator binding**: each `confirm_motion: true` locks tracking to one
+  `confirmed_person_id` (the currently visible operator, or the first operator to
+  enter if confirmed before stepping into frame). Bystanders cannot take over
+  control; call `pause` then `resume(confirm_motion=True)` to switch operators.
+- **Arbitration & lifecycle**: `start` subscribes only and returns
+  `{"state": "ready", "armed": true}`; `stop` is canvas-only (omitted from
+  `x-action-params`); `pause` is the model halt and interrupt hook target.
+  Explicit `hand` / `arm_gesture` / `weigh` calls and `servo` `start`/`resume`
+  preempt active `hand_imitate` streams through a standalone `HandMotionArbiter`
+  (active even when `plugins.hand.enabled: false`), and `hand_imitate` refuses
+  `execute`/`resume` while any hand motion is in flight or `servo` is streaming.
+- **Shared conservative speed ceiling & thresholds (`192.168.11.9`)**: enforces
+  the same conservative `HAND_MAX_VELOCITY = 2.0` (normalised closure / s, full
+  travel in 0.5 s) declared in `device.py` and shared with `servo.py` because
+  the Inspire hands report `force_torque: None`. Measured native firmware
+  sustained 100 ms mid-stroke speeds on `/inspire_hand/state` (24.8 Hz, 2,297
+  samples during `hand.open_palm` ↔ `hand.fist`: `little=3.49`, `ring=3.63`,
+  `middle=3.61`, `index=3.10`, `thumb_bend=3.92`, `thumb_rotation=2.58`; full
+  0→1 close in 0.48 s) confirm every finger's hardware capability sits well
+  above `2.0 /s`. `max_delta_per_step` is derived as
+  `min(max_step=0.20, HAND_MAX_VELOCITY / max_hz)` at 30 Hz (`~0.067`), and
+  the controller budgets at most `0.9 * max_delta_per_step` per frame, including
+  gaps shorter than the 600 ms watchdog. Both `/inspire_hand/ctrl/*` streaming
+  publishers and head RGB use `RELIABLE depth=1` (`_LATEST_RELIABLE_QOS`), and
+  head RGB uses an `array('B')` JPEG buffer on a dedicated `executor_rgb` so
+  head camera runs ~24 Hz and `capture_to_command_ms` measured ~126 ms typical /
+  192–236 ms p99 (`max_obs_age_ms: 300`, `watchdog_ms: 600` chosen hold-announce
+  and arbitration-holder window, `feedback_max_age_ms: 300`, `ema_alpha: 0.90`,
+  `deadband: 0.025`). Inspect `info.capture_to_command_ms`, `info.peak_velocity`,
+  `info.counters`, `info.control_stream`, `info.rejects`, and
+  `info.reject_counts` on commissioning.
+

@@ -457,6 +457,11 @@ class WeighEngine:
         value = (args or {}).get("side")
         return "right" if value in (None, "") else str(value)
 
+    def validate_side(self, args: dict) -> str:
+        """Validate requested side against enabled sides and return 'left', 'right', or 'both'."""
+        sides = self._sides_of(self._side_arg(args))
+        return "both" if len(sides) == 2 else sides[0]
+
     def _wait_stable_multi(self, sides, duration, timeout, extra_fatal=()):
         """轮询直到所有手的窗口都稳定、遇到致命问题或超时。返回 ({side: analysis}, waited_s, timed_out)。
 
@@ -1236,10 +1241,11 @@ class WeighPlugin:
 
     PREFIX = "weigh"
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2, acp_notify=None):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, acp_notify=None, hand_arbiter=None):
         self._acp_notify = acp_notify or _default_acp_notify
         self._ns = namespace
         self._ros2 = ros2
+        self._hand = hand_arbiter
         self._engine = WeighEngine(plugin_config, publish_arm=None, publish_hand=None)
         self._sides = self._engine.cfg["sides"]
         self._node = None
@@ -1377,7 +1383,8 @@ class WeighPlugin:
             arm_pub.publish(msg)
 
         def publish_hand(side, percents):
-            # 与 hand 卡 set_fingers_raw 相同：0=张开 100=握紧，硬件里 1.0=张开，所以取反
+            # 与 hand 卡 set_fingers_raw 相同：0=张开 100=握紧，硬件里 1.0=张开，所以取反。
+            # 所有会调用这里的动作（prepare / reset / weigh / calibrate）都已在 dispatch / _start_async 持有手部仲裁。
             msg = JointState()
             msg.name = [str(i + 1) for i in range(6)]
             msg.position = [(100.0 - p) / 100.0 for p in percents]
@@ -1470,8 +1477,19 @@ class WeighPlugin:
                     "error": "上一个称重动作还没结束"}
         if action in ASYNC_ACTIONS:
             return self._start_async(action, args)
+        method = {"weigh": self._engine.weigh_placed, "calibrate": self._engine.calibrate}[action]
+        claim_side = None
+        if self._hand is not None:
+            try:
+                claim_side = self._engine.validate_side(args)
+            except ValueError as exc:
+                self._busy.release()
+                return {"state": "error", "code": "internal_error", "experimental": True,
+                        "error": str(exc)[:300]}
         try:
-            method = {"weigh": self._engine.weigh_placed, "calibrate": self._engine.calibrate}[action]
+            if claim_side is not None:
+                with self._hand.claim_motion(claim_side, f"weigh.{action}"):
+                    return self._run(method, args)
             return self._run(method, args)
         finally:
             self._busy.release()
@@ -1488,18 +1506,42 @@ class WeighPlugin:
     def _start_async(self, action: str, args: dict) -> dict:
         action_id = f"weigh-{action}-{uuid4().hex[:8]}"
         method = {"prepare": self._engine.prepare, "reset": self._engine.reset}[action]
+        claim = None
+        if self._hand is not None:
+            try:
+                claim_side = self._engine.validate_side(args)
+            except ValueError as exc:
+                self._busy.release()
+                return {"state": "error", "code": "internal_error", "experimental": True,
+                        "error": str(exc)[:300]}
+            try:
+                # Claim spans the async worker lifetime; __exit__ is idempotent
+                # and released in work()'s finally block.
+                claim = self._hand.claim_motion(claim_side, f"weigh.{action}")
+                claim.__enter__()
+            except Exception:
+                self._busy.release()
+                raise
 
         def work():
             try:
                 res = self._run(method, args)
             finally:
+                if claim is not None:
+                    claim.__exit__(None, None, None)
                 self._busy.release()
             status = ("completed" if res.get("state") != "error"
                       else "cancelled" if res.get("code") == "cancelled" else "error")
             print(f"[weigh] {action} {res.get('side')}: {res.get('state')} {res.get('code') or ''}", flush=True)
             self._acp_notify(action_id, status, res, self.PREFIX)
 
-        self._worker = threading.Thread(target=work, name=action_id, daemon=True)
-        self._worker.start()
+        try:
+            self._worker = threading.Thread(target=work, name=action_id, daemon=True)
+            self._worker.start()
+        except Exception:
+            if claim is not None:
+                claim.__exit__(None, None, None)
+            self._busy.release()
+            raise
         return {"state": "moving", "action_id": action_id, "action": action,
                 "side": args.get("side") or "right", "experimental": True}

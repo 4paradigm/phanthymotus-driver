@@ -285,25 +285,47 @@ class DualDomainROS2:
         rclpy.init(context=self.ctx_core, domain_id=42)
         self.executor_core = rclpy.executors.MultiThreadedExecutor(context=self.ctx_core)
 
+        # Keep high-rate 720p RGB frames off the body-telemetry executor.
+        self.executor_rgb = rclpy.executors.SingleThreadedExecutor(context=self.ctx_tianyi)
         self._spin_threads = []
 
     def start_spin(self):
-        """Start spinning both executors in background threads."""
+        """Start spinning all executors in background threads."""
+        self._spin_errors = {}
+
         def _spin(executor, name):
-            try:
-                while rclpy.ok(context=executor.context):
+            failures = 0
+            suppressed = 0
+            last_log = 0.0
+            while rclpy.ok(context=executor.context):
+                try:
                     executor.spin_once(timeout_sec=0.1)
-            except Exception:
-                pass
+                except Exception as exc:
+                    if not rclpy.ok(context=executor.context):
+                        break
+                    failures += 1
+                    self._spin_errors[name] = failures
+                    now = time.monotonic()
+                    if failures == 1 or now - last_log >= 5.0:
+                        extra = f" (+{suppressed} suppressed)" if suppressed else ""
+                        print(f"[ros2] {name} spin failed (count={failures}{extra}): {exc!r}", flush=True)
+                        last_log = now
+                        suppressed = 0
+                    else:
+                        suppressed += 1
+                    time.sleep(0.05)
             print(f"[ros2] {name} spin exited")
 
         t1 = threading.Thread(target=_spin, args=(self.executor_tianyi, "domain0"), daemon=True)
         t2 = threading.Thread(target=_spin, args=(self.executor_core, "domain42"), daemon=True)
+        t3 = threading.Thread(target=_spin, args=(self.executor_rgb, "rgb"), daemon=True)
         t1.start()
         t2.start()
-        self._spin_threads = [t1, t2]
+        t3.start()
+        self._spin_threads = [t1, t2, t3]
 
     def shutdown(self):
+        self.executor_rgb.shutdown()
         self.executor_tianyi.shutdown()
         self.executor_core.shutdown()
         rclpy.shutdown(context=self.ctx_tianyi)
@@ -405,6 +427,18 @@ class TianyiDeviceBundle:
             self._plugins.append(self._head_gesture)
             print("[bundle] HeadGesturePlugin loaded")
 
+        # Standalone hand arbiter: always exists even when plugins.hand.enabled
+        # is false, so arm_gesture, weigh, servo, and hand_imitate never lose
+        # cross-card hand arbitration.
+        from device import HandMotionArbiter
+        hand_arbiter = HandMotionArbiter()
+
+        if plugins_cfg.get("hand", {}).get("enabled", False):
+            from device import HandPlugin
+            self._plugins.append(HandPlugin(
+                plugins_cfg["hand"], namespace, ros2, hand_arbiter=hand_arbiter))
+            print("[bundle] HandPlugin loaded")
+
         if plugins_cfg.get("arm", {}).get("enabled", False):
             from device import ArmPlugin
             self._plugins.append(ArmPlugin(plugins_cfg["arm"], namespace, ros2))
@@ -413,7 +447,7 @@ class TianyiDeviceBundle:
         if plugins_cfg.get("arm_gesture", {}).get("enabled", False):
             from device import ArmGesturePlugin
             self._plugins.append(ArmGesturePlugin(
-                plugins_cfg["arm_gesture"], namespace, ros2))
+                plugins_cfg["arm_gesture"], namespace, ros2, hand_arbiter=hand_arbiter))
             print("[bundle] ArmGesturePlugin loaded")
 
         if plugins_cfg.get("waist", {}).get("enabled", False):
@@ -421,18 +455,23 @@ class TianyiDeviceBundle:
             self._plugins.append(WaistPlugin(plugins_cfg["waist"], namespace, ros2))
             print("[bundle] WaistPlugin loaded")
 
-        if plugins_cfg.get("hand", {}).get("enabled", False):
-            from device import HandPlugin
-            self._plugins.append(HandPlugin(plugins_cfg["hand"], namespace, ros2))
-            print("[bundle] HandPlugin loaded")
-
+        servo_plugin = None
         if plugins_cfg.get("servo", {}).get("enabled", False):
             from servo import TianyiServoPlugin
             # Stream-shaped control of both arms and both hands (motus.control/1).
             # Present but inert: it subscribes to nothing until someone wires it
             # on the canvas and confirms.
-            self._plugins.append(TianyiServoPlugin(plugins_cfg["servo"], namespace, ros2))
+            servo_plugin = TianyiServoPlugin(
+                plugins_cfg["servo"], namespace, ros2, hand_arbiter=hand_arbiter)
+            self._plugins.append(servo_plugin)
             print("[bundle] TianyiServoPlugin loaded")
+
+        if plugins_cfg.get("hand_imitate", {}).get("enabled", False):
+            from hand_imitate import TianyiHandImitatePlugin
+            self._plugins.append(TianyiHandImitatePlugin(
+                plugins_cfg["hand_imitate"], namespace, ros2,
+                hand_arbiter=hand_arbiter, servo_plugin=servo_plugin))
+            print("[bundle] TianyiHandImitatePlugin loaded")
 
         if plugins_cfg.get("tts", {}).get("enabled", False):
             from device import TtsPlugin
@@ -480,7 +519,8 @@ class TianyiDeviceBundle:
             # It must never take the rest of the driver down with it.
             try:
                 from weigh import WeighPlugin
-                self._plugins.append(WeighPlugin(plugins_cfg["weigh"], namespace, ros2))
+                self._plugins.append(WeighPlugin(
+                    plugins_cfg["weigh"], namespace, ros2, hand_arbiter=hand_arbiter))
                 print("[bundle] WeighPlugin loaded (weigh)")
             except Exception as e:
                 print(f"[bundle] WeighPlugin NOT loaded: {e}", flush=True)

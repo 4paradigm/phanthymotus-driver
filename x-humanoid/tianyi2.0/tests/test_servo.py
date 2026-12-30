@@ -87,10 +87,14 @@ def _stub_ros():
     class Node:
         def __init__(self, *args, **kwargs):
             self.subscriptions_made = []
+            self.publishers_made = {}
             self.timers = []
 
         def create_publisher(self, *args, **kwargs):
-            return _Publisher(args[1] if len(args) > 1 else "")
+            topic = args[1] if len(args) > 1 else ""
+            qos = args[2] if len(args) > 2 else kwargs.get("qos_profile")
+            self.publishers_made[topic] = qos
+            return _Publisher(topic)
 
         def create_subscription(self, msg_type, topic, callback, qos):
             self.subscriptions_made.append(topic)
@@ -103,10 +107,13 @@ def _stub_ros():
 
     class QoSProfile:
         def __init__(self, **kwargs):
-            pass
+            vars(self).update(kwargs)
 
     class Enum:
-        BEST_EFFORT = RELIABLE = KEEP_LAST = VOLATILE = 0
+        BEST_EFFORT = 1
+        RELIABLE = 2
+        KEEP_LAST = 3
+        VOLATILE = 4
 
     rclpy.node.Node = Node
     rclpy.qos.QoSProfile = QoSProfile
@@ -269,6 +276,13 @@ def test_hands_are_normalised_closure():
     assert d["limits"]["upper"][14:] == [1.0] * 12
 
 
+def test_servo_shares_conservative_hand_velocity_ceiling():
+    limits = servo_mod.build_descriptor()["limits"]
+    assert servo_mod.HAND_MAX_VELOCITY == device_mod.HAND_MAX_VELOCITY == 2.0
+    assert limits["max_velocity"][14:] == [2.0] * 12
+    assert limits["max_delta_per_step"][14:] == [2.0 / servo_mod.DEFAULT_EXPECTED_HZ] * 12
+
+
 def test_finger_names_follow_the_hand_tools_order():
     d = servo_mod.build_descriptor()
     assert d["joint_names"][14:20] == [f"left_{n}" for n in HandPlugin._FINGER_NAMES]
@@ -348,6 +362,10 @@ def test_commands_are_taken_on_core_and_published_on_tianyi():
     # And the watchdog has a heartbeat of its own, since silence produces no
     # callbacks and silence is what it exists to notice.
     assert ros2.core_nodes[0].timers
+    # Streaming hand control publishers use RELIABLE depth=1 to avoid stale FIFO backlogs.
+    for side in ("left", "right"):
+        qos = ros2.tianyi_nodes[0].publishers_made[f"/inspire_hand/ctrl/{side}_hand"]
+        assert qos.depth == 1 and qos.reliability == 2
 
 
 # ── radians in, radians out; closure inverted ────────────────────────────────
@@ -460,3 +478,57 @@ def test_releasing_on_silence_is_available_but_opt_in():
     plugin._hold()
     assert plugin._left_hand_pub.published[0].position == [1.0] * 6   # open
     assert plugin._right_hand_pub.published[0].position == [1.0] * 6
+
+
+def test_hand_state_roundtrip_and_malformed_messages_dropped():
+    """`_on_hand_state` uses `device._inspire_hand_state_to_closure` to invert
+    `_publish_hand` and drops partial or non-finite messages without corrupting
+    valid feedback."""
+    plugin = wired_plugin()
+    for base in (11, 21):
+        for offset in range(7):
+            plugin._arm_pos[base + offset] = 0.0
+
+    for closure in (0.0, 0.25, 0.5, 1.0):
+        plugin._publish_hand(plugin._left_hand_pub, [closure] * 6)
+        plugin._publish_hand(plugin._right_hand_pub, [closure] * 6)
+        plugin._on_hand_state("left", plugin._left_hand_pub.published[-1])
+        plugin._on_hand_state("right", plugin._right_hand_pub.published[-1])
+        vec = plugin.state_vector()
+        assert vec[servo_mod.LEFT_HAND] == pytest.approx([closure] * 6)
+        assert vec[servo_mod.RIGHT_HAND] == pytest.approx([closure] * 6)
+
+    # Partial (<6 fingers) and non-finite JointState messages must be dropped,
+    # leaving the last valid state intact.
+    partial = types.SimpleNamespace(name=["1", "2", "3"], position=[0.0, 0.0, 0.0])
+    non_finite = types.SimpleNamespace(
+        name=["1", "2", "3", "4", "5", "6"],
+        position=[0.0, float("nan"), 0.0, 0.0, 0.0, 0.0],
+    )
+    plugin._on_hand_state("left", partial)
+    plugin._on_hand_state("right", non_finite)
+    vec = plugin.state_vector()
+    assert vec[servo_mod.LEFT_HAND] == pytest.approx([1.0] * 6)
+    assert vec[servo_mod.RIGHT_HAND] == pytest.approx([1.0] * 6)
+
+
+def test_pause_during_start_open_is_preserved():
+    """A pause / interrupt hook landing while `_open()` runs unlocked must stick
+    instead of being overwritten to running when `_start()` finishes."""
+    plugin = make_plugin()
+    orig_open = plugin._open
+
+    def open_with_concurrent_pause(topic):
+        orig_open(topic)
+        assert plugin.dispatch("pause", {})["state"] == "paused"
+
+    plugin._open = open_with_concurrent_pause
+    result = plugin.dispatch("start", {"input_topic": "/actucore/vla/cmd"})
+    assert result["state"] == "paused"
+    assert plugin.dispatch("info", {})["state"] == "paused"
+    assert not plugin.is_streaming()
+    # Commands arriving while paused must be dropped.
+    plugin._arm_pub = _Publisher("/arm/cmd_pos")
+    plugin._on_message(types.SimpleNamespace(data='{"values": [0] * 26}'))
+    assert plugin._arm_pub.published == []
+    assert plugin.dispatch("stop", {})["state"] == "idle"
