@@ -124,7 +124,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。通道状态读取与写入不是原子操作，同时启动两个容器会绕过空闲判断。
 
 1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建 root 所有的空目录。正式启用前由部署方预置目录与文件并核实服务账户读取权限。不要把凭据写入镜像、YAML 或日志。
-2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
+2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。若报告 `invalid credential file`，先查只读目录是否为空、挂载路径和读取权限，再查 JSON 结构及 8 KiB 上限。排障时不要输出文件内容。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
 3. 仅支持同机 Core，使用 host 网络和回环地址。
 4. 确认解析为 Pro。音频变量与 `M20_MODEL_VARIANT` 一样由 Compose 项目环境传入。正式项目使用 `/opt/phanthy-motus/.env`。独立 PR 项目需要在启动进程中显式传入已批准的值，不能只依赖服务的 `env_file`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。当前固件的证书只有 CN，因此仅对指定设备名允许 CN 回退。固件提供带匹配 SAN 的证书后应移除此兼容处理并重新验证。
 5. 通过 `M20_MICROPHONE_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。
@@ -132,7 +132,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 开关只接受去掉首尾空白、不区分大小写的 true，拼写错误视为关闭，缺省沿用镜像内 `config.yaml`。撤销授权时先 stop 并确认恢复，再将开关改为 false 并重新部署。
 
-- `microphone.enabled: true` 开启注册。显式 start 后，首个完整 PCM 包进入桥接队列才报告 running。10 秒内未入队时停止本方向并报错。输出端口以 format 标明音频格式，message_type 标明对应的 DDS 类型。按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。时间戳是首个设备帧到达 Driver 的时间，`capture_timestamp_trusted=false`，不能用于 `sound_direction` 唤醒方向对齐。桥接队列丢弃等待超过 200 毫秒的包。过载时下游会听到间断，每个过期包对应 40 毫秒的缺口。启用验收需在目标 Core 实测并记录首包和停止用时、最大排队时长 `bridge_max_queue_wait_ms`（含过期包）、丢包总数 `bridge_queue_dropped` 及其中的过期数 `bridge_queue_expired`。停止时撤销发布代次，清空半包，不保存录音。
+- `microphone.enabled: true` 开启注册。显式 start 后，首个完整 PCM 包进入桥接队列才报告 running。10 秒内未入队时停止本方向并报错。输出端口以 format 标明音频格式，message_type 标明对应的 DDS 类型。按序输出 16 kHz 单声道 S16_LE AudioChunk（audio/pcm-16k，每 40 ms 1280 字节）。时间戳是首个设备帧到达 Driver 的时间，`capture_timestamp_trusted=false`，不能用于 `sound_direction` 唤醒方向对齐。桥接队列丢弃等待超过 200 毫秒的包。过载时下游会听到间断，每个过期包对应 40 毫秒的缺口。启用验收需在目标 Core 实测并记录首包和停止用时、最大排队时长 `bridge_max_queue_wait_ms`（含过期包）、丢包总数 `bridge_queue_dropped` 及其中的过期数 `bridge_queue_expired`。停止时撤销发布代次，清空半包，不保存录音。等待正在执行的 DDS 发布最多 0.5 秒，这是防止子进程失联后无限阻塞的估算值，队列等待时间无法衡量锁持有时长。若返回 `worker_stop_timeout`，说明 20 秒内线程仍未退出，应确认会话关闭和恢复回读。显式停止成功会清除卡片此前的启动错误。
 
 Core 的 `/api/acp/complete` 只接受同机 Driver 回调。`AGENT_CORE_URL` 默认 `https://localhost:15678`，仅支持 localhost、127.0.0.1 或 [::1] 的 HTTP(S) 根地址。非回环地址即使配置了 CA 也拒绝开流。若为 HTTPS 显式提供 `AGENT_CORE_CA_CERT`，启动前检查 CA 能否加载。停止与恢复不依赖回调可达。
 

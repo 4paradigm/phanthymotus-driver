@@ -745,34 +745,6 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             bridge._publish_core("core.xml", 42, lanes, stop, Mock())
         self.assertEqual([True, False], errors)
 
-    def test_audio_epoch_and_expiration_reject_stale_packets(self):
-        from queue import Queue
-        bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
-        node, pub = Mock(), Mock()
-        node.create_publisher.return_value = pub
-        modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node)),
-                   "rclpy.serialization": Mock(serialize_message=str, deserialize_message=lambda b, cls: b),
-                   "rosidl_runtime_py.utilities": Mock()}
-        with patch.dict(sys.modules, modules), patch("common.logsafe.install"), patch.dict(os.environ):
-            core = bridge.CoreBridge(__file__)
-            with patch.object(core._context, "Queue", return_value=Queue()):
-                lane = core.create_publisher(str, "/mic", 4, ordered_audio=True)
-            with core._lanes[0][4].publishing:
-                self.assertFalse(lane.set_active(True))
-            self.assertFalse(lane.publish("disabled"))
-            with patch.object(bridge.time, "monotonic", return_value=10):
-                self.assertTrue(lane.set_active(True) and lane.publish("old"))
-                self.assertTrue(lane.set_active(False))
-                self.assertFalse(lane.publish("stopped"))
-                self.assertTrue(lane.set_active(True) and lane.publish("expired"))
-            stop = Mock()
-            stop.is_set.side_effect = [False, False, False, True]
-            with patch.object(bridge.time, "monotonic", return_value=10.201):
-                self.assertTrue(lane.publish("fresh"))
-                bridge._publish_core("core.xml", 42, core._lanes, stop, Mock())
-            pub.publish.assert_called_once_with("fresh")
-            self.assertEqual((1, 201), (lane.expired(), lane.max_wait_ms()))
-
     def test_dead_dds_worker_marks_stream_and_requests_restart_once(self):
         bridge = load("m20_bridge", DRIVER / "domain_bridge.py")
         with patch.object(bridge.multiprocessing, "get_context") as context, patch.dict(sys.modules, {"rclpy.serialization": Mock()}):

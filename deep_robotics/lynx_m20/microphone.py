@@ -154,6 +154,8 @@ class HikvisionMicrophonePlugin(AudioActions):
         if self.config_error:
             return {"state": "idle"}
         with self.lock:
+            # AudioSession removes a failed worker before its card callback.
+            # If stop finds it instead, cancellation suppresses that callback.
             try:
                 confirmed = self._set_publishing(False)
             finally:
@@ -165,6 +167,6 @@ class HikvisionMicrophonePlugin(AudioActions):
             self._partial = bytearray()
             if not confirmed:
                 return {**self._info(), "state": "error"}
-            if self.error == "core_publication_unconfirmed":
+            if result["state"] == "idle":
                 self.error = None
             return {**self._info(), **result}
