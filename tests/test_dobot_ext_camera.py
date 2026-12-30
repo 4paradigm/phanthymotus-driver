@@ -123,6 +123,23 @@ def rig():
         assert all(s.closed == 1 for s in sdk.streams)
 
 
+def test_direct_dispatch_returns_plain_json_without_mcp_wrapping(rig):
+    def invoke(action, **fields):
+        result = rig.bundle.dispatch("ext_camera", {"action": action, "instance_id": "direct", **fields})
+        assert isinstance(result, dict) and result["instance_id"] == "direct"
+        assert "content" not in result and "jsonrpc" not in result
+        assert json.loads(json.dumps(result, allow_nan=False)) == result
+        return result
+
+    assert invoke("config", channel="depth")["state"] == "idle"
+    assert invoke("start")["state"] == "running"
+    wait(lambda: len(rig.sdk.streams) == 1)
+    rig.sdk.streams[0].send(depth=DEPTH)
+    wait(lambda: invoke("info")["fresh"])
+    assert invoke("info")["camera_info"][0]["vendor"]["content_xywh"] == [0, 0, 640, 480]
+    assert invoke("stop")["state"] == "idle"
+
+
 def test_card_fields_binding_replay_and_no_open_on_save(rig):
     r = rig
     wait(lambda: len(r.call()["available_devices"]) == 2)

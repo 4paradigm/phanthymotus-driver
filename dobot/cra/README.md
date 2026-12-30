@@ -10,7 +10,7 @@
 | `joint_move` | actuator | 绝对/相对关节运动、停止、暂停及继续 |
 | `joints` | sensor | 六轴实际角度驱动的 CR3A 结构骨架、逐关节转角 JSON，以及共享连接配置 |
 | `teach` | actuator | 驱动控制的拖拽录制、按名称管理轨迹、到起点运动、ServoJ 流式回放及暂停/恢复 |
-| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU 外接相机，按实例选择设备及彩色或深度。需另备 ARM64 RGB-D SDK。参见[卡片设计](docs/ext_camera/DESIGN.md)和[验收记录](docs/ext_camera/ACCEPTANCE.md) |
+| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU，每个实例选择一路彩色或深度，需另备 ARM64 RGB-D SDK。**实机取流仅验证到 `96737109`。修订版镜像已通过模拟输入验证，仍待实机复测。** 参见[卡片设计](docs/ext_camera/DESIGN.md)和[验收记录](docs/ext_camera/ACCEPTANCE.md) |
 
 `model` 为渲染器内部读取的 resource，不是可见卡片。
 本版不注册 `safe_skin` 或 `safe_skin_control`，不发布安全皮肤 topic。
@@ -90,7 +90,7 @@ bash build.sh --mirror none dobot/cra
 
 SDK 及构建工具固定版本，源码校验 SHA-256；构建机需访问 GitHub codeload。
 两阶段构建仅在 builder 中安装构建工具，运行镜像按 [requirements.txt](requirements.txt) 安装越疆 SDK、NumPy、Pillow、requests 和 PyYAML。外接相机的彩色 JPEG 编码与校验依赖 `Pillow==12.2.0`。
-这些运行依赖会增加镜像体积；本次未测量实际 ARM64 镜像体积。
+只启用机械臂时也会安装 Pillow。旧版 ARM64 镜像 `release.261230.9673710` 的本机 Docker 报告大小为 1,230,483,388 字节，未单独测量 Pillow 所占空间。
 部署使用 `/deploy/service.yml`、host 网络、平台 DDS loopback 配置，domain 42，
 MCP 端口 `15746`，容器名 `embodied-dobot-cra`。机械臂组件无需主机 SDK 或 privileged。相机所需的厂商库、模式参数和 USB 访问条件见[外接相机说明](EXT_CAMERA.md)。
 相机联调使用临时 Compose 覆盖配置。USB 节点、SDK 目录、`PYTHONPATH` 或 `LD_LIBRARY_PATH` 变动后，需重新生成并核对合并配置。
