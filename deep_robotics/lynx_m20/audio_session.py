@@ -1,4 +1,4 @@
-"""One physical audio channel with independently stoppable capture and playback."""
+"""One physical channel, with independently stoppable capture and playback."""
 
 import threading
 import time
@@ -9,91 +9,80 @@ from requests import exceptions as http_errors
 from deep_robotics.lynx_m20.audio_common import AudioDeviceError, public_error
 from deep_robotics.lynx_m20.hikvision_audio import AudioStreamEnded
 
-WORKER_JOIN_TIMEOUT = 11
+# Stream exit plus two cleanup attempts including Digest replay: 6 + 6 + 6 s.
+# Socket timeouts estimate inactivity, not a wall-clock bound.
+WORKER_JOIN_TIMEOUT = 19
 
 
 class AudioSession:
-    """One channel, independent RX and TX workers; fail closed on cleanup errors."""
-
     def __init__(self, transport):
         self.transport = transport
-        # Serialize ownership changes separately from frame delivery and status.
-        self._lifecycle = threading.Lock()
-        self._lock = threading.RLock()
+        self._lifecycle = threading.Lock()  # Serializes device ownership, never held across join.
+        self._lock = threading.RLock()  # Status and cancellation never wait on device I/O.
         self._workers = {}
         self.driver_stopped = threading.Event()
         self.start_events = {d: threading.Event() for d in transport.profiles}
         self._stats = {d: self._initial() for d in transport.profiles}
-        self._open = False
-        self._closing = False
+        self._open = self._closing = self._retry_exhausted = False
         self._cleanup_error = None
-        self._cleanup_retried = False
 
     @staticmethod
-    def _initial():
-        return {"state": "idle", "frames": 0, "last_frame_at": None,
-                "last_error": None, "reconnect_attempts": 0}
+    def _initial(state="idle"):
+        return dict(state=state, frames=0, last_frame_at=None, last_error=None, reconnect_attempts=0)
 
     def info(self, direction):
-        if direction not in self._stats:
-            raise ValueError("invalid audio direction")
         with self._lock:
-            return {**self._stats[direction], "backend": "hikvision",
-                    "closing": self._closing, "session_open": self._open, "session_error": self._cleanup_error,
-                    "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
+            return {**self._stats[direction], "backend": "hikvision", "closing": self._closing,
+                    "session_open": self._open, "session_error": self._cleanup_error,
+                    "cleanup_failures": list(getattr(self.transport, "cleanup_failures", ()))}
 
     def request_cleanup_retry(self):
-        # A new MCP stop can retry a failed restore. Queued stop handlers and
-        # Driver shutdown share one retry, even when several cards stop.
+        # Only a fresh MCP stop may rearm a failed retry, never a queued Driver shutdown.
         with self._lock:
-            if self._cleanup_error and not self._closing:
-                self._cleanup_retried = False
+            if not self._closing:
+                self._retry_exhausted = False
 
-    def _close_if_idle(self, *, retry=False):
-        # The lifecycle lock protects the snapshot until readback succeeds.
+    def _close_if_idle(self):
+        # The last worker owns the full close and retry, even during stop_all.
         with self._lock:
-            if self._workers or not self._open:
-                return
-            if retry and self._cleanup_retried:
+            if self._workers or not self._open or self._retry_exhausted:
                 return
             self._closing = True
-        failure = None
-        try:
-            self.transport.close()
-        except Exception as exc:
-            failure = public_error(exc)
+        # A failed open already attempted rollback in the transport.
+        for _ in range(1 if self._cleanup_error else 2):
+            try:
+                self.transport.close()
+                failure = None
+                break
+            except Exception as exc:
+                failure = public_error(exc)
         with self._lock:
-            self._cleanup_retried = retry and failure is not None
             self._cleanup_error = failure
-            self._open = failure is not None
+            self._open = self._retry_exhausted = failure is not None
             self._closing = False
 
     def start(self, direction, transfer, *, cancelled=None, on_failure=None):
         if direction not in self._stats:
             raise ValueError("invalid audio direction")
+
+        def stopped():
+            return self.driver_stopped.is_set() or (cancelled is not None and cancelled.is_set())
+
         with self._lock:
             if self._closing:
                 raise AudioDeviceError("audio channel closing")
         with self._lifecycle:
-            if self.driver_stopped.is_set() or (cancelled is not None and cancelled.is_set()):
-                return self.info(direction)
-            if direction in self._workers:
+            if stopped() or direction in self._workers:
                 return self.info(direction)
             if self._cleanup_error:
-                self._close_if_idle()
-                if self._cleanup_error:
-                    raise AudioDeviceError("previous audio cleanup unresolved")
+                raise AudioDeviceError("previous audio cleanup unresolved, stop to retry")
             cancel = threading.Event()
-            # Keep final close and readback alive if the bounded stop returns
-            # early during shutdown. See the service stop grace period.
-            thread = threading.Thread(target=self._run,
-                                      args=(direction, cancel, transfer, on_failure),
-                                      name="m20-audio-"+direction, daemon=False)
+            thread = threading.Thread(target=self._run, args=(direction, cancel, transfer, on_failure),
+                                      name="m20-audio-" + direction, daemon=False)
             if not self._open:
                 try:
                     self.transport.open(cancelled)
                 except CancelledError:
-                    # open() has already rolled back any temporary profile.
                     return self.info(direction)
                 except Exception:
                     if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
@@ -105,20 +94,18 @@ class AudioSession:
                     self._open = True
             try:
                 with self._lock:
-                    stopped = self.driver_stopped.is_set() or (cancelled is not None and cancelled.is_set())
-                    if not stopped:
-                        self._stats[direction] = self._initial()
-                        self._stats[direction]["state"] = "starting"
+                    if not stopped():
+                        self._stats[direction] = self._initial("starting")
                         self._workers[direction] = (thread, cancel)
                         thread.start()
-                if stopped:
-                    self._close_if_idle()
+                        return self.info(direction)
             except BaseException:
                 with self._lock:
                     self._workers.pop(direction, None)
                     self._stats[direction]["state"] = "error"
                 self._close_if_idle()
                 raise
+            self._close_if_idle()
             return self.info(direction)
 
     def _run(self, direction, cancel, transfer, on_failure):
@@ -135,8 +122,7 @@ class AudioSession:
 
         failure = None
         try:
-            # Estimated short dropout budget: two retries after 0.5 s and 1 s.
-            for attempt in range(3):
+            for delay in (0.5, 1, None):
                 if cancel.is_set():
                     break
                 try:
@@ -150,34 +136,29 @@ class AudioSession:
                         raise
                     if cancel.is_set():
                         break
-                    if attempt == 2:
+                    if delay is None:
                         raise
                     with self._lock:
                         state["state"] = "reconnecting"
                         state["reconnect_attempts"] += 1
-                    cancel.wait(0.5 * (attempt + 1))
+                    cancel.wait(delay)
         except Exception as exc:
-            # Only the transport may classify an expected network termination
-            # during cancellation. An arbitrary worker error is never success.
             failure = public_error(exc)
         finally:
             with self._lifecycle:
                 with self._lock:
+                    # A worker selected for join must never wait for the card lock.
                     self._workers.pop(direction)
-                    # The same lifecycle lock guards stop's lookup and cancel.
-                    # A worker selected for join can never enter the card hook.
                     notify = on_failure if not cancel.is_set() else None
-                    state["last_error"] = failure
-                    state["state"] = "stopping"
+                    state.update(state="stopping", last_error=failure)
                 self._close_if_idle()
                 with self._lock:
-                    state["state"] = "error" if state["last_error"] or self._cleanup_error else "idle"
+                    state["state"] = "error" if failure or self._cleanup_error else "idle"
             if notify:
                 notify()
 
     def shutdown(self):
-        # DriverBundle stops cards one by one. Wake all pending opens and
-        # blocked transfers now. MCP stop still cancels only its own direction.
+        # DriverBundle stops cards serially. Cancel both directions before the first join.
         with self._lock:
             self.driver_stopped.set()
             for event in self.start_events.values():
@@ -189,21 +170,17 @@ class AudioSession:
         if direction not in self._stats:
             raise ValueError("invalid audio direction")
         with self._lifecycle:
-            with self._lock:
-                item = self._workers.get(direction)
-                if item:
-                    item[1].set()
-                    self._stats[direction]["state"] = "stopping"
+            item = self._workers.get(direction)
             if not item:
-                if self._cleanup_error:
-                    self._close_if_idle(retry=True)
+                self._close_if_idle()
                 with self._lock:
                     self._stats[direction]["state"] = "error" if self._cleanup_error else "idle"
-                return self.info(direction)
-        # Stream exit and three cleanup requests with Digest: 2 * (3 + 3 * 0.75) = 10.5 s.
-        # This only estimates socket inactivity, not a wall-clock bound.
-        item[0].join(WORKER_JOIN_TIMEOUT)
-        with self._lock:
-            if item[0].is_alive():
-                return {**self.info(direction), "state": "error", "last_error": "worker_stop_timeout"}
-            return self.info(direction)
+                    return self.info(direction)
+            thread, cancel = item
+            with self._lock:
+                cancel.set()
+                self._stats[direction]["state"] = "stopping"
+        thread.join(WORKER_JOIN_TIMEOUT)
+        if thread.is_alive():
+            return {**self.info(direction), "state": "error", "last_error": "worker_stop_timeout"}
+        return self.info(direction)

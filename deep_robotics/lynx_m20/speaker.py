@@ -1,10 +1,11 @@
 """Opt-in HIKMICRO playback from the isolated Core audio subscription."""
 
 from common.vendor_runtime import action_schema, tool
-from deep_robotics.lynx_m20.audio_common import AudioActions, public_error, FORMAT, MESSAGE_TYPE
+from deep_robotics.lynx_m20.audio_common import ACTIVE, FORMAT, AudioActions, public_error
 
 # The older Core file player uses a different label for the same byte layout.
 _PCM_FORMATS = frozenset((FORMAT, "pcm_16k_16bit_mono"))
+_UNCONFIRMED = "core_subscription_cleanup_unconfirmed"
 # perception/plugins/tts.py::_publish_eof ends an utterance, not the subscription.
 AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff" * 2
 
@@ -18,7 +19,7 @@ class HikvisionSpeakerPlugin(AudioActions):
         self._volume = 100
         self._output = self._new_output() if audio is not None else None
         self.subscription = self.topic = None
-        self.dropped = self._generation = self._bridge_drop_start = 0
+        self.dropped = self._bridge_drop_start = 0
 
     def _new_output(self):
         from deep_robotics.lynx_m20.hikvision_playback import Playback
@@ -37,25 +38,13 @@ class HikvisionSpeakerPlugin(AudioActions):
                        "description": "Software gain. 0 mutes playback. 100 preserves the source level."},
         })
         schema["x-resource"] = ["mouth", "two_way_audio"]
-        # Topic change (~86 s) plus two full close/restore/readback attempts.
         schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 120}
-        schema["properties"]["action"]["oneOf"] = [
-            {"const": name, "title": "Status" if name == "info" else name.replace("_", " ").title()}
-            for name in schema["properties"]["action"]["enum"]
-        ]
         return tool(self.PREFIX, "actuator", "Plays connected audio with software volume control.",
-                    schema, topic_in=[{"format": FORMAT, "message_type": MESSAGE_TYPE}])
+                    schema, topic_in=[{"format": FORMAT}])
 
     def _bridge_fault(self):
-        fault = getattr(getattr(self.nodes, "core", None), "audio_subscription_fault", None)
-        status = fault() if callable(fault) else False
-        return status if type(status) is bool else False
-
-    def _start_action(self, args, cancelled):
-        result = self._open(args.get("input_topic"), cancelled)
-        if result.get("state") in ("starting", "running", "reconnecting"):
-            return {**result, "playback_state": result["state"], "state": "ready"}
-        return result
+        fault = getattr(self.nodes.core, "audio_subscription_fault", None)
+        return self.error == _UNCONFIRMED or (callable(fault) and fault() is True)
 
     def dispatch(self, action, args):
         # Core starts unwired Canvas cards without a topic. Leave any existing
@@ -72,43 +61,41 @@ class HikvisionSpeakerPlugin(AudioActions):
         return {"state": "ready", "volume": self._volume}
 
     def _bridge_drops(self):
-        count = getattr(getattr(self.nodes, "core", None), "audio_in_dropped", None)
-        if not callable(count):
-            return 0
-        value = count()
-        return int(value) if isinstance(value, (int, float)) else 0
+        count = getattr(self.nodes.core, "audio_in_dropped", None)
+        value = count() if callable(count) else 0
+        return value if isinstance(value, int) else 0
 
-    def _info(self):
-        result = self.audio.info("tx")
+    def _info(self, result=None, *, starting=False):
+        result = result or self.audio.info("tx")
+        restart = self._bridge_fault()
+        if restart:
+            result["state"] = "error"
+        elif starting and result["state"] in ACTIVE:
+            result.update(playback_state=result["state"], state="ready")
         return {**result, **self._output.info(), "input_topic": self.topic, "frames_written": result["frames"],
-                "volume": self._volume,
-                "chunks_rejected": self.dropped,
+                "volume": self._volume, "chunks_rejected": self.dropped,
                 "bridge_queue_dropped": max(0, self._bridge_drops() - self._bridge_drop_start),
-                "last_error": self.error or result["last_error"],
-                "restart_required": self._bridge_fault(),
-                "topic_in": [{"topic": self.topic, "format": FORMAT, "message_type": MESSAGE_TYPE}]
-                if self.topic else []}
+                "restart_required": restart, "last_error": self.error or result["last_error"],
+                "topic_in": [{"topic": self.topic, "format": FORMAT}] if self.topic else []}
 
-    def _open(self, topic, cancelled=None):
+    def _start_action(self, args, cancelled):
         from deep_robotics.lynx_m20.domain_bridge import valid_audio_topic
 
+        topic = args.get("input_topic")
         if not valid_audio_topic(topic):
             return {"state": "error", "error": "valid absolute input_topic required"}
-        current = self._info()
-        if current["state"] in ("starting", "running", "reconnecting") and self.topic == topic:
+        current = self._info(starting=True)
+        if self.topic == topic and current["state"] == "ready":
             return current
-        stopped = self.stop(cancel_pending=False)
+        stopped = self._stop()
         if stopped["state"] == "error":
             return stopped
-        if self._bridge_fault():
-            return {**self._info(), "state": "error", "error": "restart required"}
         self.topic, self.dropped, self.error = topic, 0, None
         self._bridge_drop_start = self._bridge_drops()
-        generation = self._generation
         output = self._output = self._new_output()
 
         def receive(msg):
-            if generation != self._generation:
+            if self._output is not output or self.topic is None:
                 return
             data = bytes(msg.data)
             if msg.format not in _PCM_FORMATS or not data or len(data) % 2 or len(data) > 6400:
@@ -120,7 +107,7 @@ class HikvisionSpeakerPlugin(AudioActions):
 
         def failed():
             with self.lock:
-                if generation == self._generation:
+                if self._output is output:
                     self._unsubscribe()
 
         try:
@@ -128,40 +115,30 @@ class HikvisionSpeakerPlugin(AudioActions):
             # Make the bounded playback queue available before DDS can deliver
             # the upstream's initial TTS burst inside subscription setup.
             state = self.audio.start("tx", output.run, cancelled=cancelled, on_failure=failed)["state"]
-            if state not in ("starting", "running", "reconnecting") or (cancelled and cancelled.is_set()):
-                return self.stop(cancel_pending=False)
+            if state not in ACTIVE or cancelled.is_set():
+                return self._stop()
             self.subscription = self.nodes.core.create_subscription(AudioChunk, topic, receive, 10)
-            return self._info()
+            return self._info(starting=True)
         except Exception as exc:
-            self.stop(cancel_pending=False)
+            self._stop()
             self.error = ("core_audio_subscription_unconfirmed_restart_required"
                           if self._bridge_fault() else public_error(exc))
             return {**self._info(), "state": "error"}
 
-    def stop(self, *, cancel_pending=True):
-        if cancel_pending:
-            self._shutdown()
-        if self.config_error:
-            return {"state": "idle"}
-        with self.lock:
-            # AudioSession either cancels before joining (no failure hook)
-            # or detaches the failed worker before it can wait for this lock.
-            self._generation += 1
-            result = self.audio.stop("tx")
-            if not self._unsubscribe():
-                return {**self._info(), "state": "error"}
-            return {**self._info(), "state": result["state"], "last_error": result.get("last_error") or self.error}
+    def _stop(self):
+        self.topic = None
+        result = self.audio.stop("tx")
+        self._unsubscribe()
+        return self._info(result)
 
     def _unsubscribe(self):
         self.topic = None
-        if self.subscription is None:
-            return True
+        token, self.subscription = self.subscription, None
+        if token is None:
+            return
         try:
-            if self.nodes.core.destroy_subscription(self.subscription) is False:
-                raise RuntimeError("subscription release not confirmed")
-            return True
+            removed = self.nodes.core.destroy_subscription(token)
         except Exception:
-            self.error = "core_subscription_cleanup_unconfirmed"
-            return False
-        finally:
-            self.subscription = None
+            removed = False
+        if removed is not True:
+            self.error = _UNCONFIRMED

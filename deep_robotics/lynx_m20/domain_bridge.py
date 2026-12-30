@@ -132,9 +132,6 @@ class CoreBridge:
         return self._sub_fault
 
     def create_subscription(self, msg_type, topic, callback, depth):
-        """Only Core AudioChunk enters this bridge. The child imports that type
-        independently and never accepts a message class or robot command via IPC.
-        """
         from audio_msgs.msg import AudioChunk
         if (msg_type is not AudioChunk or not valid_audio_topic(topic)
                 or not callable(callback) or not 1 <= int(depth) <= 32):
@@ -173,16 +170,11 @@ class CoreBridge:
                 return
             with self._sub_lock:
                 item = self._subscription
-                if item is None or item[0] != token:
-                    self._input_rejected += 1
-                    continue
-                # Linux CLOCK_MONOTONIC is shared by both processes.
-                if (time.monotonic() - queued_at) * 1000 > AUDIO_IPC_MAX_AGE_MS:
+                age_ms = (time.monotonic() - queued_at) * 1000
+                if item is None or item[0] != token or age_ms > AUDIO_IPC_MAX_AGE_MS:
                     self._input_rejected += 1
                     continue
                 try:
-                    # Callback must only validate and enqueue. Device I/O would
-                    # stall unsubscribe while this generation is locked.
                     item[2](deserialize_message(encoded, item[1]))
                 except Exception:
                     self._input_rejected += 1
@@ -256,6 +248,32 @@ class CoreBridge:
             pending.close()
 
 
+def _audio_command(node, active, command, audio_in, dropped):
+    """Child process only. Keep the subscription and its generation together."""
+    operation, token, topic, depth = command
+    if operation == "unsubscribe":
+        if active and active[0] == token and node.destroy_subscription(active[1]):
+            return None, True
+        return active, False
+    if operation != "subscribe" or active is not None:
+        return active, None
+
+    from audio_msgs.msg import AudioChunk
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from rclpy.serialization import serialize_message
+
+    def forward(message):
+        if len(message.data) <= 6400:
+            sample = (token, time.monotonic(), serialize_message(message))
+            if enqueue_sample(audio_in, sample, latest_only=False):
+                return
+        dropped.value += 1
+
+    qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
+    handle = node.create_subscription(AudioChunk, topic, forward, qos)
+    return (None, False) if handle is None else ((token, handle), True)
+
+
 def _publish_core(profile, domain, lanes, stop, ready,
                   commands=None, replies=None, audio_in=None, audio_in_dropped=None):
     from common import logsafe
@@ -283,52 +301,21 @@ def _publish_core(profile, domain, lanes, stop, ready,
             msg_type = get_message(type_name)
             # Preserve the existing integer-depth (reliable) publisher QoS.
             publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), topic, failed))
-        subscription = None
-        active_token = None
+        active = None
         ready.set()
         while not stop.is_set():
             if commands is not None:
                 try:
-                    operation, token, topic, depth = commands.get_nowait()
+                    command = commands.get_nowait()
                 except Empty:
                     pass
                 else:
-                    success = False
                     try:
-                        if operation == "subscribe" and subscription is None:
-                            from rclpy.serialization import serialize_message
-                            from audio_msgs.msg import AudioChunk
-                            from rclpy.qos import QoSProfile, ReliabilityPolicy
-                            def forward(message, generation=token):
-                                if len(message.data) <= 6400:
-                                    try:
-                                        audio_in.put_nowait((generation, time.monotonic(), serialize_message(message)))
-                                        return
-                                    except Full:
-                                        pass
-                                if audio_in_dropped is not None:
-                                    audio_in_dropped.value += 1
-
-                            qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
-                            subscription = node.create_subscription(AudioChunk, topic, forward, qos)
-                            if subscription is not None:
-                                active_token = token
-                                success = True
-                        elif operation == "subscribe":
-                            # A conflicting live subscription is not a clean refusal.
-                            success = None
-                        elif operation == "unsubscribe" and token == active_token:
-                            success = bool(node.destroy_subscription(subscription))
-                            if success:
-                                subscription = None
-                                active_token = None
+                        active, ok = _audio_command(node, active, command, audio_in, audio_in_dropped)
                     except Exception:
-                        success = False
-                    try:
-                        replies.put_nowait((operation, token, success))
-                    except Full:
-                        pass
-                if subscription is not None:
+                        ok = None  # No confirmation. Parent must stop and require restart.
+                    enqueue_sample(replies, (*command[:2], ok), latest_only=False)
+                if active is not None:
                     rclpy.spin_once(node, timeout_sec=0.0)
             for pending, msg_type, publisher, topic, failed in publishers:
                 try:

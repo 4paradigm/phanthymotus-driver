@@ -47,7 +47,7 @@ def _encode(sample):
     # G.711 mu-law with 16-bit PCM input (bias 132 before segment selection).
     mask = 255 if sample >= 0 else 127
     x = min(32767, abs(sample) + 132)
-    segment = min(7, max(0, x.bit_length() - 8))
+    segment = x.bit_length() - 8  # 132..32767 maps to segments 0..7.
     return ((segment << 4) | ((x >> (segment + 3)) & 15)) ^ mask
 
 
@@ -56,9 +56,8 @@ def pcm_to_ulaw(pcm, *, volume=100):
         raise ValueError("expected 20 ms Core PCM frame")
     if volume == 0:
         return b"\xff" * WIRE_BYTES
-    samples = struct.unpack("<320h", pcm)
     # A two-sample average is a minimal speech downsampler with limited alias rejection.
-    mono = ((samples[i] + samples[i+1]) // 2 for i in range(0, 320, 2))
+    mono = ((left + right) // 2 for left, right in struct.iter_unpack("<hh", pcm))
     if volume != 100:
         mono = (int(sample * volume / 100) for sample in mono)
     return bytes(map(_encode, mono))
@@ -87,8 +86,7 @@ class Playback:
                 return
             now = time.monotonic()
             for offset in range(0, len(pcm), FRAME_BYTES):
-                frame = pcm[offset:offset + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")
-                self._queue.append((now, frame))
+                self._queue.append((now, pcm[offset:offset + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")))
             high = self._stats["buffer_high_water_frames"]
             self._stats["buffer_high_water_frames"] = max(high, len(self._queue))
 
@@ -146,11 +144,10 @@ def transmit(transport, stop, frame):
             if prepared is None:
                 raise AudioDeviceError("audio upload must not buffer during preparation")
             deadline = time.monotonic()
-            while not stop.is_set():
-                if stop.wait(max(0, deadline - time.monotonic())):
-                    break
+            while not stop.wait(max(0, deadline - time.monotonic())):
                 yield frame()
                 deadline = max(deadline + .02, time.monotonic())
+
         request = requests.Request("PUT", transport.base + CHANNEL + "/audioData", data=frames(),
                                    headers={"Content-Type": "application/octet-stream",
                                             "Content-Length": "0"})
