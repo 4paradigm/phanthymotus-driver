@@ -17,7 +17,7 @@ plugins:
     # Continue with subtle rhythmic face/head beats (`nod`, `smile`, `got_it`)
     # during long spoken replies so the robot stays visibly alive until speech ends.
     speaking_keepalive: true
-    speaking_beat_pause_sec: 1.2
+    speaking_beat_pause_sec: 0.3
     # Measured preset durations / RPC latency on Shenzhen U1 Pro (10.120.26.242):
     #   blink=0.89s, nod=2.44s, smile=6.40s, thinking=7.32s,
     #   interrupt_action_audio=~0.61s.
@@ -39,9 +39,9 @@ plugins:
       on_kws_wakeup: "off"
       on_hearing: "tilt"
       on_thinking: "thinking"
-      on_speaking: "happy"
+      on_speaking: "smile"
       on_error: "shake"
       # Closing happy runs on silent turns and long speech (after
-      # `on_speaking` completes); shorter utterances let `happy` finish
+      # `on_speaking` completes); shorter utterances let `smile` finish
       # naturally instead of hard-cutting the servos.
       on_idle: "happy"

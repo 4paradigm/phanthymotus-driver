@@ -1884,7 +1884,7 @@ class U1CardContractTests(unittest.TestCase):
         clock[0] += 1.5
         preempted = face_play.dispatch("effect", {"hook_id": "on_speaking"})
         self.assertEqual(preempted["state"], "playing")
-        self.assertEqual(preempted["expression"], "happy")
+        self.assertEqual(preempted["expression"], "smile")
         self.assertEqual(face_play.arbiter.showing, "on_speaking")
 
     def test_face_play_holds_speaking_while_speaker_pcm_stream_is_active(self):

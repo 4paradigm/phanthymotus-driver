@@ -51,14 +51,13 @@ DEFAULT_EFFECTS: dict[str, str] = {
     "on_kws_wakeup": OFF_CHOICE,
     "on_hearing": "tilt",
     "on_thinking": "thinking",
-    "on_speaking": "happy",
+    "on_speaking": "smile",
     "on_error": "shake",
     "on_idle": "happy",
 }
 # Fallbacks when a catalog exposes only facial presets (no head gestures).
 DEFAULT_EFFECT_FALLBACKS: dict[str, tuple[str, ...]] = {
     "on_hearing": ("gaze",),
-    "on_speaking": ("smile",),
     "on_error": ("confused",),
     "on_idle": ("nod", "blink"),
 }
@@ -84,9 +83,9 @@ DEFAULT_MANUAL_HOLD_SEC = 10.0
 DEFAULT_ERROR_HOLD_SEC = 3.0
 DEFAULT_SPEECH_END_GRACE_SEC = 0.4
 DEFAULT_SPEAKING_KEEPALIVE = True
-DEFAULT_SPEAKING_BEAT_PAUSE_SEC = 1.2
-MAX_SPEAKING_BEATS = 4
-SPEAKING_KEEPALIVE_CYCLE: tuple[str, ...] = ("nod", "smile", "got_it", "happy")
+DEFAULT_SPEAKING_BEAT_PAUSE_SEC = 0.3
+MAX_SPEAKING_BEATS = 20
+SPEAKING_KEEPALIVE_CYCLE: tuple[str, ...] = ("laugh", "smile")
 AUTO_STALE_TIMEOUT_SEC = 20.0
 TURN_STAGE_TIMEOUT_SEC = 60.0
 SPEECH_IDLE_FALLBACK_SEC = 15.0
@@ -931,9 +930,7 @@ class U1FaceArbiter:
             if not candidates:
                 return {"state": "skipped", "reason": "unconfigured"}
             beat_idx = max(0, self._speech_beats - 1)
-            next_expr = candidates[beat_idx % len(candidates)]
-            if next_expr == self._last_auto_expression and len(candidates) > 1:
-                next_expr = candidates[(beat_idx + 1) % len(candidates)]
+            next_expr = candidates[beat_idx] if beat_idx < len(candidates) else candidates[-1]
             action_code, _label = self.available[next_expr]
             self._op_seq += 1
             op_seq = self._op_seq

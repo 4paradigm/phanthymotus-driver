@@ -1728,6 +1728,10 @@ class AudioPlugin:
             self._finish_active_action(settled_early, early_result)
         if rpc_failed_reason is not None:
             return {"accepted": False, "reason": rpc_failed_reason}
+        print(
+            f"[face_play] auto hook={hook} expression={expression_name} motion={legacy_action} preempt={bool(preempted)}",
+            flush=True,
+        )
         return {"accepted": True, "action_id": action_id, "vendor_uuid": final_uuid, "request": result}
 
     def queue_action(
@@ -2834,12 +2838,17 @@ class FacePlayPlugin:
                     else returned_uuid
                 )
                 self.arbiter.note_manual_play(resolved_name, vendor_uuid, action_id=action_id)
+                step_names = [step_key for step_key, _mid, _lbl in steps]
+                print(
+                    f"[face_play] manual play={resolved_name} steps={step_names} motion={first_id}",
+                    flush=True,
+                )
                 return {
                     **queued,
                     "expression": resolved_name,
                     "motion_id": first_id,
                     "label": desc if len(steps) > 1 else first_label,
-                    "steps": [step_key for step_key, _mid, _lbl in steps],
+                    "steps": step_names,
                 }
             return queued
         if action == "effect":
