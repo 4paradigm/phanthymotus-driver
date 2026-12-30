@@ -98,14 +98,6 @@ DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WZ    # 0.45 rad/s (head_se
 DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WY  # 0.35 rad/s (head_servo.DEFAULT_MAX_WY)
 DEFAULT_HEAD_MAX_SPEED_RAD_S = DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S
 
-# Lower-body /lb_leg_traj steady-state streaming cadence cap (s), measured on Kuavo 5-W #026:
-# Kuavo's lower-body MPC treats each /lb_leg_traj message as a fresh setpoint ramp; on #026,
-# 50 Hz micro-increments caused continuous visible waist/leg jitter, whereas 0.12 s (~8.33 Hz)
-# eliminated jitter while holding torso convergence within ~1 mm. Declared on the torso group
-# in build_descriptor() so downstream planners can inspect the effective cadence. Hold/baseline
-# frames bypass this cap and flush immediately.
-LEG_STREAM_MIN_INTERVAL_S = 0.12
-
 CARD_CONTROL_MODE = 3
 DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 100.0
@@ -773,7 +765,6 @@ class WholeBodyServo:
                 "active_leases": sorted(self._leases.keys()),
                 "applied_count": self._applied_count,
                 "hold_count": self._hold_count,
-                "leg_stream_min_interval_s": LEG_STREAM_MIN_INTERVAL_S,
                 "holding": bool(self._sink.stats().get("holding", False)) if self._sink is not None else False,
                 "hold_frame_policy": "unclamped_measured_pose",
                 "stood_down": bool(self._sink.stats().get("stood_down", False)) if self._sink is not None else False,
@@ -1320,25 +1311,33 @@ class WholeBodyServo:
             ros1 = getattr(self.bundle, "ros1", None)
             if ros1 is None:
                 raise RuntimeError("ROS 1 bridge unavailable")
-            # Lock-serialized sequential dispatch across the 3 ROS 1 topics; if the bridge drops
-            # mid-tick, the exception escalates to bundle.pause() + motion_send_uncertain.
-            # On steady-state 50 Hz streaming frames (count_as_applied=True):
+            # Lock-serialized sequential dispatch across the 3 ROS 1 topics at full 50 Hz;
+            # if the bridge drops mid-tick, the exception escalates to bundle.pause() + motion_send_uncertain.
+            # On steady-state frames (count_as_applied=True):
             # - Only publish channels whose target actually changed (> 1e-3 deg) so arm-only
             #   motion never spams /lb_leg_traj or /robot_head_motion_data.
-            # - Throttle /lb_leg_traj to <= ~8.3 Hz (120 ms min interval) during streaming
-            #   because Kuavo's lower-body MPC treats each /lb_leg_traj message as a new
-            #   setpoint ramp; 50 Hz micro-increments cause visible waist/leg jitter.
-            #   Hold/baseline frames (force_all=True) always flush immediately.
+            # - Populate /lb_leg_traj velocity feedforward (deg/s, clamped to torso_max_speed)
+            #   consumed by Kuavo ControlDataManager::legJointTrajCallback for smooth continuous
+            #   50 Hz WBC tracking without cross-channel tearing or low-rate staircase stutter.
+            # - Hold/baseline frames (force_all=True) flush all 3 channels with empty velocity.
             cur_session = self._session if expected_session is None else expected_session
             prev = self._last_pub_deg
             force_all = (not count_as_applied) or (prev is None) or (prev[0] != cur_session)
             eps_deg = 1e-3
             now_mono = time.monotonic()
-            leg_changed = force_all or any(abs(a - b) > eps_deg for a, b in zip(leg_deg, prev[1]))
-            pub_leg = force_all or (leg_changed and (now_mono - self._last_leg_pub_mono >= LEG_STREAM_MIN_INTERVAL_S))
+            pub_leg = force_all or any(abs(a - b) > eps_deg for a, b in zip(leg_deg, prev[1]))
             pub_arm = force_all or any(abs(a - b) > eps_deg for a, b in zip(arm_deg, prev[2]))
             pub_head = force_all or any(abs(a - b) > eps_deg for a, b in zip(head_deg, prev[3]))
             if pub_leg:
+                leg_vel_deg_s: list[float] = []
+                if not force_all and self._last_leg_pub_mono > 0.0:
+                    dt_leg = now_mono - self._last_leg_pub_mono
+                    if dt_leg >= 1e-3:
+                        v_cap = math.degrees(self._torso_max_speed)
+                        leg_vel_deg_s = [
+                            max(-v_cap, min(v_cap, (a - b) / dt_leg))
+                            for a, b in zip(leg_deg, prev[1])
+                        ]
                 ros1.publish(
                     "/lb_leg_traj",
                     "sensor_msgs/JointState",
@@ -1346,7 +1345,7 @@ class WholeBodyServo:
                         "header": {"seq": 0, "stamp": {"secs": 0, "nsecs": 0}, "frame_id": ""},
                         "name": [f"joint{i}" for i in range(1, TORSO_DOF + 1)],
                         "position": leg_deg,
-                        "velocity": [],
+                        "velocity": leg_vel_deg_s,
                         "effort": [],
                     },
                 )

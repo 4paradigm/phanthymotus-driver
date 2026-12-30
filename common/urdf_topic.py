@@ -62,11 +62,12 @@ class LatchedUrdfPublisher:
             return self._last_error
 
     def read_urdf(self) -> str:
-        if self._urdf_getter is None:
-            return ""
         try:
             xml = self._urdf_getter()
-        except Exception:
+        except Exception as exc:
+            err = str(exc).encode("unicode_escape").decode("ascii")[:300]
+            with self._lock:
+                self._last_error = err
             return ""
         return xml if isinstance(xml, str) and xml.strip() else ""
 

@@ -551,7 +551,6 @@ def test_head_bounds_match_mechanical_stops():
     from whole_body_servo import (
         HEAD_BASELINE_BOUNDS_RAD,
         HEAD_BOUNDS_RAD,
-        LEG_STREAM_MIN_INTERVAL_S,
         _check_baseline_in_bounds,
         _parse_urdf_head_bounds,
         build_descriptor,
@@ -992,26 +991,32 @@ def test_worker_failure_hold_fenced_against_concurrent_preempt():
         servo.close()
 
 
-def test_leg_traj_streaming_cadence_throttled_but_hold_flushes_immediately():
-    """Steady-state streaming throttles /lb_leg_traj to <= ~8.3 Hz while _hold() flushes immediately."""
+def test_leg_traj_streaming_publishes_in_lockstep_with_velocity_feedforward():
+    """Steady-state streaming publishes /lb_leg_traj in 50 Hz lockstep with bounded velocity feedforward; hold sends []."""
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         bundle.ros1.published.clear()
-        # First streaming frame (force_all on new session) publishes all 3 topics
+        # First streaming frame (force_all on new session) publishes all 3 topics with empty velocity
         servo._publish_atomic([0.0] * DOF, count_as_applied=True)
-        assert sum(1 for t, _, _ in bundle.ros1.published if t == "/lb_leg_traj") == 1
-        # Immediate second streaming frame with leg delta is throttled (< 120 ms), while arm still publishes
+        leg_msgs = [m for t, _, m in bundle.ros1.published if t == "/lb_leg_traj"]
+        assert len(leg_msgs) == 1 and leg_msgs[0]["velocity"] == []
+        # Second streaming frame with leg + arm delta publishes BOTH in lockstep (zero cross-channel tearing)
+        # and populates bounded velocity feedforward (deg/s) on /lb_leg_traj
+        time.sleep(0.02)
         q2 = [0.0] * DOF
-        q2[0] = 0.01
+        q2[0] = 0.005
         q2[TORSO_DOF] = 0.01
         servo._publish_atomic(q2, count_as_applied=True)
-        assert sum(1 for t, _, _ in bundle.ros1.published if t == "/lb_leg_traj") == 1
+        leg_msgs = [m for t, _, m in bundle.ros1.published if t == "/lb_leg_traj"]
+        assert len(leg_msgs) == 2
+        assert len(leg_msgs[1]["velocity"]) == TORSO_DOF and leg_msgs[1]["velocity"][0] > 0.0
         assert sum(1 for t, _, _ in bundle.ros1.published if t == "/kuavo_arm_traj") == 2
-        # Hold frame (count_as_applied=False) flushes /lb_leg_traj immediately regardless of interval
+        # Hold frame (count_as_applied=False) flushes /lb_leg_traj immediately with empty velocity
         servo._publish_atomic(q2, count_as_applied=False)
-        assert sum(1 for t, _, _ in bundle.ros1.published if t == "/lb_leg_traj") == 2
+        leg_msgs = [m for t, _, m in bundle.ros1.published if t == "/lb_leg_traj"]
+        assert len(leg_msgs) == 3 and leg_msgs[2]["velocity"] == []
         # Unknown action returns structured error dict instead of None
         bad = servo.dispatch("typo_action")
         assert isinstance(bad, dict) and bad["state"] == "error" and "unknown action" in bad["error"]
