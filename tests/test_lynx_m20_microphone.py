@@ -184,12 +184,21 @@ class Tests(unittest.TestCase):
             worker.join(1)
             self.assertFalse(worker.is_alive())
 
+    def test_info_uses_one_first_chunk_snapshot(self):
+        from unittest.mock import PropertyMock
+        card = self.card()
+        # The first chunk can arrive between status fields.
+        with patch.object(type(card), "capture_chunks", create=True, new_callable=PropertyMock, side_effect=(0, 1)), \
+                patch.object(card.audio, "info", return_value={"state": "running", "last_error": None}):
+            view = card.dispatch("info", {})
+        self.assertEqual(("starting", 0), (view["state"], view["capture_chunks"]))
+
     def test_contract(self):
         card=self.card()
         definition=card.get_tool()
         self.assertEqual("microphone",definition["name"])
         self.assertEqual(90, definition["inputSchema"]["x-completion"]["timeout"])
-        self.assertNotIn("x-resource", definition["inputSchema"])
+        self.assertEqual("two_way_audio", definition["inputSchema"]["x-resource"])
         self.assertEqual("idle", DriverBundle([card]).dispatch("microphone", {})["state"])
         self.assertEqual(FORMAT,definition["topic_out"][0]["format"])
         self.assertEqual(MESSAGE_TYPE,definition["topic_out"][0]["message_type"])

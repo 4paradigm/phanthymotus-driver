@@ -1197,8 +1197,8 @@ def build_plugins(config, namespace, ros2):
             logging.getLogger(__name__).warning(
                 "Skipping optional audio during registration (%s in %s)", type(exc).__name__, module
             )
-        # DriverBundle stops in reverse order. Release audio after the motion
-        # stop, while the state plugin still owns the running DDS bridge.
+        # Keep M20StatePlugin first. DriverBundle stops in reverse order:
+        # motion before audio cleanup, then state closes the DDS bridge.
         plugins[1:1] = audio_cards
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)

@@ -1,5 +1,6 @@
 """Opt-in HIKMICRO capture for the ordered Core PCM lane."""
 
+import threading
 import time
 
 from common.vendor_runtime import action_schema, tool
@@ -19,6 +20,9 @@ class HikvisionMicrophonePlugin(AudioActions):
                         "format": FORMAT, "message_type": MESSAGE_TYPE}
         self.publisher = None
         self._partial = bytearray()
+        # Start waits for the worker while holding the lifecycle lock. Keep
+        # status snapshots independent of that lock and of blocking I/O.
+        self._counts_lock = threading.Lock()
         self.partial_frames_dropped = self.capture_chunks = 0
 
     def prepare_core(self):
@@ -33,6 +37,8 @@ class HikvisionMicrophonePlugin(AudioActions):
             "stop": ([], "Stop capture"),
             "info": ([], "Capture status"),
         }, {})
+        # Capture and playback reconfigure the same physical channel at start/stop.
+        schema["x-resource"] = "two_way_audio"
         schema["x-completion"] = {"actions": ["start", "stop"], "timeout": 90}
         return tool(self.PREFIX, "sensor", "Opt-in HIKMICRO microphone. Start to publish Core PCM.",
                     schema, topic_out=[self._output.copy()])
@@ -48,17 +54,23 @@ class HikvisionMicrophonePlugin(AudioActions):
 
     def _info(self):
         result = self.audio.info()
-        if result["state"] == "running" and not self.capture_chunks:
+        with self._counts_lock:
+            captured, dropped = self.capture_chunks, self.partial_frames_dropped
+        if result["state"] == "running" and not captured:
             result["state"] = "starting"
         return {**result, "capture_timestamp_trusted": False,
                 "chunk_bytes": CAPTURE_BYTES, "chunk_ms": 40,
-                "capture_chunks": self.capture_chunks,
-                "partial_frames_dropped": self.partial_frames_dropped,
+                "capture_chunks": captured, "partial_frames_dropped": dropped,
                 "bridge_queue_dropped": getattr(self.publisher, "dropped", lambda: 0)(),
                 "bridge_queue_expired": getattr(self.publisher, "expired", lambda: 0)(),
                 "bridge_max_queue_wait_ms": getattr(self.publisher, "max_wait_ms", lambda: 0)(),
                 "last_error": self.error or result["last_error"],
                 "topic_out": [self._output.copy()]}
+
+    def _drop_partial(self, pending):
+        with self._counts_lock:
+            self.partial_frames_dropped += len(pending) // FRAME_BYTES
+        pending.clear()
 
     def _open(self, cancelled):
         # Direct use outside the driver factory must also opt in to capture.
@@ -77,7 +89,8 @@ class HikvisionMicrophonePlugin(AudioActions):
             if current["state"] == "error":
                 self._set_publishing(False)
             self._partial = pending = bytearray()
-            self.partial_frames_dropped = self.capture_chunks = 0
+            with self._counts_lock:
+                self.partial_frames_dropped = self.capture_chunks = 0
             first_at = None
             last_received = None
             def publish(data):
@@ -85,8 +98,7 @@ class HikvisionMicrophonePlugin(AudioActions):
                 received = time.monotonic()
                 # A reconnect can leave one 20 ms wire frame in this accumulator.
                 if last_received is not None and received - last_received > .2:
-                    self.partial_frames_dropped += len(pending) // FRAME_BYTES
-                    pending.clear()
+                    self._drop_partial(pending)
                     first_at = None
                 last_received = received
                 if not pending:
@@ -99,22 +111,23 @@ class HikvisionMicrophonePlugin(AudioActions):
                 msg.format, msg.data = FORMAT, bytes(pending)
                 pending.clear()
                 if self.publisher.publish(msg) is not False:
-                    self.capture_chunks += 1
+                    with self._counts_lock:
+                        self.capture_chunks += 1
 
             def failed():
                 with self.lock:
                     if self._partial is pending:
                         self._set_publishing(False)
-                        self.partial_frames_dropped += len(pending) // FRAME_BYTES
-                        pending.clear()
+                        self._drop_partial(pending)
 
             if not self._set_publishing(True):
                 return {**self._info(), "state": "error"}
             state = self.audio.start(publish, cancelled=cancelled, on_failure=failed)["state"]
             deadline = time.monotonic() + FIRST_CHUNK_TIMEOUT
             while state in ("starting", "running", "reconnecting"):
-                if state == "running" and self.capture_chunks:
-                    return {"state": "running", "topic_out": [self._output.copy()]}
+                with self._counts_lock:
+                    if state == "running" and self.capture_chunks:
+                        return {"state": "running", "topic_out": [self._output.copy()]}
                 # A wire frame is 20 ms. Stop must interrupt even a silent input.
                 if cancelled.wait(.02):
                     return self.stop(cancel_pending=False)
@@ -148,7 +161,7 @@ class HikvisionMicrophonePlugin(AudioActions):
             # A timed-out worker can still hold its accumulator. Detach it
             # without clearing a live buffer or counting an unconfirmed drop.
             if result.get("last_error") != "worker_stop_timeout":
-                self.partial_frames_dropped += len(self._partial) // FRAME_BYTES
+                self._drop_partial(self._partial)
             self._partial = bytearray()
             if not confirmed:
                 return {**self._info(), "state": "error"}

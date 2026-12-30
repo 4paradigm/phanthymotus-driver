@@ -91,14 +91,18 @@ class AudioConfigurationTests(unittest.TestCase):
 
     def test_core_preflight_matches_runtime_loopback_and_named_policy(self):
         from deep_robotics.lynx_m20 import audio_common
-        for url, allowed in (("https://127.0.0.2", True), ("https://[::1]", True),
-                             ("https://core.test", False), ("http://core.test", False)):
-            with self.subTest(url=url), patch.dict(os.environ, AGENT_CORE_URL=url, AGENT_CORE_CA_CERT=""), \
+        from certifi import where
+        for url, ca, allowed in (("https://127.0.0.2", "", True), ("https://[::1]", "", True),
+                                 ("https://core.test", "", False), ("http://core.test", where(), False),
+                                 ("https://core.test", where(), True), ("https://core.test", os.devnull, False)):
+            with self.subTest(url=url, ca=ca), patch.dict(os.environ, AGENT_CORE_URL=url, AGENT_CORE_CA_CERT=ca), \
                     patch("urllib.request.urlopen") as send:
                 self.assertEqual(allowed, audio_common._callback_error() is None)
                 delivered = audio_common.acp_notify("test", "completed", {}, "audio", verify_hostname=True)
                 self.assertEqual(allowed, delivered)
                 self.assertEqual(allowed, send.called)
+                if allowed:
+                    self.assertEqual(bool(ca), send.call_args.kwargs["context"].check_hostname)
 
     @patch.dict(os.environ, {}, clear=True)
     def test_service_env_only_overrides_audio_and_fails_closed(self):
