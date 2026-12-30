@@ -17,8 +17,10 @@ WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py domain_bridge.py m20_model.py battery.py battery_plugin.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
 COPY resource/ /work/deep_robotics/lynx_m20/resource/
-COPY hikvision_camera.py hikvision_client.py hikvision_config.py hikvision_video.py requirements.arm64.lock /work/deep_robotics/lynx_m20/
+COPY hikvision_*.py requirements.arm64.lock /work/deep_robotics/lynx_m20/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]
+# Container start is the only point where no previous decoder can still own this cache.
+ENV M20_PYAV_TMP=/work/.m20-pyav
+CMD ["/bin/bash", "-c", "rm -rf -- /work/.m20-pyav; source /opt/ros/humble/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]

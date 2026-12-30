@@ -4,6 +4,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -24,6 +25,13 @@ MAX_FRAME = 8 * 1024 * 1024
 CLOSE_STEP_S = 0.5
 FRAME_TIMEOUT_S = 8
 MJPEG_QSCALE = 5
+AUTH, CHANNEL, CONNECTION, CODEC = 71, 72, 73, 74
+EXIT_ERRORS = {
+    AUTH: "RTSP authentication or access denied",
+    CHANNEL: "RTSP channel not found",
+    CONNECTION: "RTSP connection failed",
+    CODEC: "RTSP video decode or encode failed",
+}
 PYAV_ROOT = Path("/opt/lynx-m20/pyav")
 PYAV_VERSION = "15.1.0"
 PYAV_WHEEL = f"av-{PYAV_VERSION}-cp310-cp310-manylinux_2_28_aarch64.whl"
@@ -90,7 +98,10 @@ def _unpack_decoder(package: Path) -> tempfile.TemporaryDirectory:
     # Extract the same bytes we checked, even if the host replaces the file meanwhile.
     with zipfile.ZipFile(io.BytesIO(data)) as wheel:
         wheel.getinfo("av/_core" + EXTENSION_SUFFIXES[0])
-        private = tempfile.TemporaryDirectory(prefix="m20-pyav-")
+        root = os.environ.get("M20_PYAV_TMP")
+        if root:
+            Path(root).mkdir(mode=0o700, exist_ok=True)
+        private = tempfile.TemporaryDirectory(prefix="m20-pyav-", dir=root)
         try:
             wheel.extractall(private.name)
         except BaseException:
@@ -185,10 +196,14 @@ class Video:
                 sample, self.pending = self.pending, None
                 return sample
         status = self.process.poll()
+        if status is None and not self.reader.is_alive():
+            # EOF can precede the child exit status by a few milliseconds.
+            with suppress(subprocess.TimeoutExpired):
+                status = self.process.wait(timeout=0.05)
         if status == DecoderUnavailable.EXIT_CODE:
             raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
         if status is not None:
-            raise VideoError("RTSP decoder exited")
+            raise VideoError(EXIT_ERRORS.get(status, "RTSP decoder exited"))
         if not self.reader.is_alive():
             raise VideoError("RTSP reader exited")
         if time.monotonic() - self.last >= FRAME_TIMEOUT_S:
@@ -243,8 +258,6 @@ def _load_av(decoder_dir):
 
 def decode() -> None:
     """The only process importing libav; no impact on other Cards' logging."""
-    from fractions import Fraction
-
     data = json.loads(sys.stdin.buffer.read())
     try:
         av = _load_av(data.get("decoder_dir"))
@@ -252,6 +265,21 @@ def decode() -> None:
         sys.exit(DecoderUnavailable.EXIT_CODE)
 
     av.logging.set_level(av.logging.PANIC)
+    try:
+        _stream(av, data)
+    except (av.error.HTTPUnauthorizedError, av.error.HTTPForbiddenError):
+        sys.exit(AUTH)
+    except av.error.HTTPNotFoundError:
+        sys.exit(CHANNEL)
+    except (ConnectionError, TimeoutError, av.error.ExitError):
+        sys.exit(CONNECTION)
+    except (av.error.InvalidDataError, av.error.DecoderNotFoundError, av.error.EncoderNotFoundError):
+        sys.exit(CODEC)
+
+
+def _stream(av, data):
+    from fractions import Fraction
+
     settings = data["settings"]
     user, password = (quote(value, safe="") for value in data["credentials"])
     url = f"rtsp://{user}:{password}@{data['host']}:{data['port']}/Streaming/Channels/{data['channel']}"

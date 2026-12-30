@@ -59,24 +59,25 @@ class CoreBridge:
         dropped = 0
         lock = threading.Lock()
 
-        def publish(message):
+        def publish(message) -> bool:
             nonlocal dropped
             if self._stop.is_set() or (self._worker is not None and not self._worker.is_alive()):
                 # The watchdog initiates safe shutdown; telemetry failures must
                 # not prevent the existing motion-stop and resource cleanup.
-                return
+                return False
             encoded = serialize_message(message)
             with lock:
                 try:
                     accepted = enqueue_sample(pending, encoded, latest_only=latest_only)
                 except ValueError:
                     if self._stop.is_set():
-                        return
+                        return False
                     raise
                 if not accepted:
                     dropped += 1
                     if dropped == 1 or dropped % 100 == 0:
                         print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
+                return accepted
 
         return SimpleNamespace(publish=publish)
 

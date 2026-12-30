@@ -69,7 +69,7 @@ def test_stop_during_credentials_cancels_pending_start(card):
 def test_preview_and_live_reconfiguration(card):
     sent = Event()
     stream = camera.Video.return_value
-    card.pub.publish.side_effect = [OSError("private detail"), None, None]
+    card.pub.publish.side_effect = [OSError("private detail"), False, True, True]
 
     def read():
         if not card.count:
@@ -82,9 +82,15 @@ def test_preview_and_live_reconfiguration(card):
     assert sent.wait(2)
     assert card.dispatch("start", {})["state"] == "running"
     camera.Video.assert_called_once()
-    assert card.pub.publish.call_count == 2 and card.info()["retries"] == 0
+    assert card.pub.publish.call_count == 3 and card.info()["retries"] == 0
+    assert card.info()["dropped_frames"] == 2 and card.count == 1
     card.pub.publish.assert_called_with(JPEG)
     assert card.info()["preview_dimensions"] == [3, 2]
+    card.nodes = Mock()
+    card.nodes.core.errors.return_value = {card.topic: "publish_failed"}
+    assert not card.info()["ready"] and card.info()["error"] == "publish_failed"
+    card.nodes.core.errors.return_value = {"other": "publish_failed"}
+    assert card.info()["ready"] and card.info()["error"] is None
     card.client.credentials.side_effect = OSError("private detail")
     with pytest.raises(ValueError, match="credentials unavailable"):
         card.dispatch("config", {"target_fps": 10})
@@ -165,6 +171,23 @@ def test_blocked_reader_owns_pipe_until_decoder_is_killed(card):
         process.poll.return_value = 0
         stream.close()
     process.stdout.close.assert_called_once()
+
+
+def test_decoder_errors_are_redacted():
+    av = pytest.importorskip("av")
+    with (
+        patch.object(video, "_load_av", return_value=av),
+        patch.object(av.logging, "set_level"),
+        patch.object(video, "_stream") as stream,
+    ):
+        for error, code in [(av.error.HTTPUnauthorizedError, video.AUTH),
+                            (av.error.HTTPNotFoundError, video.CHANNEL),
+                            (ConnectionRefusedError, video.CONNECTION),
+                            (av.error.InvalidDataError, video.CODEC)]:
+            stream.side_effect = error(1, "private detail")
+            with patch.object(sys, "stdin", Mock(buffer=io.BytesIO(b"{}"))), pytest.raises(SystemExit) as exc:
+                video.decode()
+            assert exc.value.code == code and "private detail" not in video.EXIT_ERRORS[code]
 
 
 def test_decode_scales_and_limits_real_jpegs(card):

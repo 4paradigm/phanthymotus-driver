@@ -133,6 +133,7 @@ class Camera:
             alive = self.worker is not None and self.worker.is_alive()
             cancelled = self.cancel.is_set()
             running = alive and not cancelled
+            bridge_error = self.nodes.core.errors().get(self.topic) if running and self.nodes else None
             age = time.monotonic() - self.last if self.last is not None else None
             duration = self.last - self.metrics_start if age is not None else 0
             channel = self.cfg.get("rtsp_channel_id")
@@ -147,10 +148,10 @@ class Camera:
                 state = "idle"
             return {
                 "state": state,
-                "ready": running and age is not None and age <= 3,
+                "ready": running and not bridge_error and age is not None and age <= 3,
                 "frames": self.count,
                 "last_frame_age_s": age,
-                "error": self.error,
+                "error": self.error or bridge_error,
                 "retries": self.retries,
                 "preview_dimensions": self.dimensions,
                 "source": "rtsp" if self.dimensions else None,
@@ -171,8 +172,10 @@ class Camera:
             return
         queue_age = time.monotonic() - captured
         try:
-            self.pub.publish(self._message(frame))
+            accepted = self.pub.publish(self._message(frame))
         except Exception:
+            accepted = False
+        if accepted is False:
             # The next frame can still be delivered over this same RTSP connection.
             with self.lock:
                 self.last = None

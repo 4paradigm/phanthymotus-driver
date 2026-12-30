@@ -692,7 +692,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             publisher = core.create_publisher(str, "/core/lidar", 1)
         core._worker = Mock(exitcode=1)
         core._worker.is_alive.return_value = False
-        publisher.publish("lost")
+        self.assertIs(publisher.publish("lost"), False)
         context.return_value.Queue.return_value.put_nowait.assert_not_called()
         self.assertEqual("publish_error", self.nodes.lidar_status("lidar")["state"])
         self.assertEqual({"/core/lidar": "worker_exited"}, self.nodes.snapshot()["publish_errors"])
