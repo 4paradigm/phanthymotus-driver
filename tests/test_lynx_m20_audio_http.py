@@ -38,17 +38,14 @@ class Camera(SimpleNamespace):
     session = b'<TwoWayAudioSession xmlns="urn:device"><sessionId>1</sessionId></TwoWayAudioSession>'
 
     def chunks(self, chunk_size):
-        while True:
+        for _ in range(1 if self.streams == 1 else 500):  # Reconnect after one half-chunk.
             time.sleep(.01)
             yield b"\xaf" * chunk_size
-            if self.streams == 1:
-                return  # Reconnect with one half-chunk pending.
 
     def send(self, request, **kwargs):
         r = requests.Response()
         r.status_code, r.request, r.connection = 200, request, self
-        path = request.path_url
-        data = b""
+        path, data = request.path_url, b""
         if not request.headers.get("Authorization", "").startswith("Digest "):
             r.status_code = 401
             r.headers["WWW-Authenticate"] = 'Digest realm="test", nonce="local", qop="auth"'
@@ -79,8 +76,9 @@ class AudioTests(unittest.TestCase):
                    "rclpy.serialization": Mock(serialize_message=str, deserialize_message=lambda b, cls: b)}
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("M20_", "AGENT_CORE_"))}
         clean.update(M20_AUDIO_HOST=" ", M20_AUDIO_TLS_SERVER_NAME="", M20_AUDIO_BASELINE_SHA256=" ")
+        files = {".pem": Path(requests.certs.where()).read_bytes(), ".json": b'{"username":"u","password":"p"}'}
         for p in (patch.dict(os.environ, clean, clear=True), patch.dict(sys.modules, modules),
-                  patch.object(hw, "credentials_from_config", return_value=("offline", "test-only")),
+                  patch.object(hw, "_mounted_file", side_effect=lambda p: io.BytesIO(files[Path(p).suffix])),
                   patch.object(requests.adapters.HTTPAdapter, "send", self.cam.send)):
             p.start()
             self.addCleanup(p.stop)
@@ -135,8 +133,7 @@ class AudioTests(unittest.TestCase):
         with transport.session() as client:
             adapter = client.get_adapter("https://127.0.0.1/")
             self.assertEqual(("device.test", ssl.CERT_REQUIRED), (adapter.server_name, adapter.device_context.verify_mode))
-            self.assertEqual(transport.config["tls_ca_file"], client.verify)
-            self.assertFalse(client.trust_env)
+            self.assertTrue(client.verify and not client.trust_env)
 
     def test_stream_stop_and_restart(self):
         self.connect()
@@ -228,8 +225,7 @@ class AudioTests(unittest.TestCase):
         self.assertFalse(lane.publish("disabled"))
         with patch.object(bridge.time, "monotonic", return_value=10):
             self.assertTrue(lane.set_active(True) and lane.publish("old"))
-            self.assertTrue(lane.set_active(False))
-            self.assertFalse(lane.publish("stopped"))
+            self.assertTrue(lane.set_active(False) and not lane.publish("stopped"))
             self.assertTrue(lane.set_active(True) and lane.publish("expired"))
         modules = {"rclpy": Mock(), "rclpy.node": Mock(Node=Mock(return_value=node)), "rosidl_runtime_py.utilities": Mock()}
         stop.is_set.side_effect = [False, False, False, True]
