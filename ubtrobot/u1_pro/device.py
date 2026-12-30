@@ -1849,7 +1849,21 @@ class AudioPlugin:
         settled_early = None
         early_result: dict | None = None
         err_msg: str | None = None
-        with self._rpc_lock:
+        if not self._rpc_lock.acquire(timeout=STOP_RPC_LOCK_TIMEOUT_S):
+            with self._lock:
+                if self._active is not placeholder:
+                    return
+                self._active = None
+            self._finish_active_action(
+                placeholder,
+                {
+                    "success": False,
+                    "state_name": "FAILED",
+                    "message": "U1 Pro action queue is busy (rpc_busy)",
+                },
+            )
+            return
+        try:
             with self._lock:
                 if self._active is not placeholder:
                     return
@@ -1884,6 +1898,8 @@ class AudioPlugin:
                             if early_result is not None:
                                 settled_early = placeholder
                                 self._active = None
+        finally:
+            self._rpc_lock.release()
         if err_msg is not None:
             self._finish_active_action(
                 placeholder,
@@ -2817,13 +2833,25 @@ class FacePlayPlugin:
                 if not str(k).startswith("_") and k != "instance_id"
             }
             applied = self.arbiter.configure(clean)
+            cancel_deferred: str | None = None
             if not applied["auto_enabled"]:
                 stopped = self.audio.cancel_auto()
                 if stopped.get("state") in ("error", "busy"):
-                    return {**stopped, "config": applied}
-                self.arbiter.note_auto_cancelled()
+                    cancel_deferred = str(
+                        stopped.get("reason")
+                        or stopped.get("interrupt_error")
+                        or stopped.get("state")
+                    )
+                else:
+                    self.arbiter.note_auto_cancelled()
             info = self.arbiter.info()
-            return {"state": "ready" if info["canvas_active"] else "idle", "config": applied}
+            result: dict[str, Any] = {
+                "state": "ready" if info["canvas_active"] else "idle",
+                "config": applied,
+            }
+            if cancel_deferred is not None:
+                result["cancel_deferred"] = cancel_deferred
+            return result
         if action == "list":
             info = self.arbiter.info()
             expressions = self.expressions

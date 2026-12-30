@@ -2506,7 +2506,7 @@ class U1CardContractTests(unittest.TestCase):
             "face_play",
         )
 
-    def test_combo_preempted_before_step2_reports_error_and_auto_busy_reports_reason(self):
+    def test_combo_preempted_before_step2_reports_cancelled_and_auto_busy_reports_reason(self):
         import device
 
         nodes = FakeNodes()
@@ -2606,8 +2606,32 @@ class U1CardContractTests(unittest.TestCase):
                 busy_cfg = face.dispatch("config", {"auto_enabled": False})
             finally:
                 audio._rpc_lock.release()
-        self.assertEqual(busy_cfg["state"], "busy")
+        self.assertEqual(busy_cfg["state"], "ready")
+        self.assertEqual(busy_cfg["cancel_deferred"], "rpc_busy")
         self.assertEqual(face.arbiter.showing, "on_thinking")
+
+        # Combo follow-up step bounds _rpc_lock wait, drops placeholder, and notifies ACP error on timeout.
+        placeholder = {
+            "action_id": "combo-busy-1",
+            "vendor_uuid": None,
+            "kind": "play_action",
+            "tool_name": "face_play",
+            "auto": False,
+            "started_at": 100.0,
+            "dispatching": False,
+            "pending_step": True,
+            "follow_up": [],
+        }
+        audio._active = placeholder
+        with mock.patch.object(device, "STOP_RPC_LOCK_TIMEOUT_S", 0.05), mock.patch.object(device, "_acp_notify") as notify:
+            audio._rpc_lock.acquire()
+            try:
+                audio._run_follow_up_step(placeholder, "play_action", {"action": "A014"})
+            finally:
+                audio._rpc_lock.release()
+        self.assertIsNone(audio.active_snapshot())
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], ("combo-busy-1", "error"))
 
 
 if __name__ == "__main__":
