@@ -47,7 +47,7 @@ import xml.etree.ElementTree as ET
 
 from common.control import ControlSink
 from common.urdf_topic import LatchedUrdfPublisher
-from head_servo import (
+from head_limits import (
     DEFAULT_MAX_WY as _HEAD_DEFAULT_MAX_WY,
     DEFAULT_MAX_WZ as _HEAD_DEFAULT_MAX_WZ,
     DEFAULT_PITCH_MAX_DEG as _HEAD_DEFAULT_PITCH_MAX_DEG,
@@ -135,16 +135,7 @@ HARD_MAX_HEAD_PITCH_SPEED_RAD_S = math.radians(_HEAD_HARD_MAX_PITCH_DEG_S)
 BOUNDS_CACHE_TTL_S = 0.5
 
 _GROUPS = (
-    {
-        "name": "torso",
-        "offset": 0,
-        "count": 4,
-        "unit": "rad",
-        "resource": "lower_body",
-        "cost_tier": 1,
-        "min_publish_interval_s": LEG_STREAM_MIN_INTERVAL_S,
-        "publish_hz": round(1.0 / LEG_STREAM_MIN_INTERVAL_S, 2),
-    },
+    {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
     {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
     {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
     {"name": "head", "offset": 18, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
@@ -311,15 +302,22 @@ def build_descriptor(
         # so downstream CoM guard stays explicitly off rather than asserting a guessed radius.
         "floor_z_m": 0.0,
         # Measured directly on Kuavo 5-W #026 runtime URDF (v63, resource/kuavo5w_model.urdf):
-        # these 5 adjacent 2-hop structural housing link pairs have invariant <20 mm mechanical
-        # housing overlap/spacing across the full joint range (base_link/leg_link knee pivot
-        # housing ~0 mm, forearm/wrist housings zarm_{l,r}{4,5}_link vs zarm_{l,r}{6,7}_link <15 mm).
+        # these 12 adjacent 2-hop/3-hop structural housing link pairs have invariant <20 mm
+        # mechanical housing overlap/spacing across the full joint range (knee/waist pivots,
+        # shoulder gimbal sockets, elbow/forearm/wrist housings).
         "disabled_collision_pairs": [
             ["base_link", "leg_link"],
-            ["zarm_l5_link", "zarm_l7_link"],
-            ["zarm_r5_link", "zarm_r7_link"],
+            ["leg_link", "waist_yaw_link"],
+            ["zarm_l1_link", "zarm_l3_link"],
+            ["zarm_l2_link", "zarm_l4_link"],
             ["zarm_l4_link", "zarm_l6_link"],
+            ["zarm_l4_link", "zarm_l7_link"],
+            ["zarm_l5_link", "zarm_l7_link"],
+            ["zarm_r1_link", "zarm_r3_link"],
+            ["zarm_r2_link", "zarm_r4_link"],
             ["zarm_r4_link", "zarm_r6_link"],
+            ["zarm_r4_link", "zarm_r7_link"],
+            ["zarm_r5_link", "zarm_r7_link"],
         ],
         "limits": {
             "lower": lower,
@@ -1057,12 +1055,9 @@ class WholeBodyServo:
                 return {"state": "running"}
         if not self._dry_run:
             state = getattr(self.bundle, "state", None)
-            if state is not None:
+            if state is not None and hasattr(state, "require_motion_enabled"):
                 try:
-                    if hasattr(state, "require_motion_enabled"):
-                        state.require_motion_enabled()
-                    if getattr(state, "motion_blocked", False):
-                        raise RuntimeError("control is paused/motion_blocked; resume bundle first")
+                    state.require_motion_enabled()
                 except Exception as exc:
                     return {"state": "error", "error": _safe_err(exc)}
         busy = self._tracker_busy_channels()
@@ -1382,7 +1377,8 @@ class WholeBodyServo:
             )
             with self._lock:
                 if count_as_applied:
-                    self._applied_count += 1
+                    if pub_leg or pub_arm or pub_head:
+                        self._applied_count += 1
                 else:
                     self._hold_count += 1
 

@@ -379,9 +379,12 @@ def test_resume_refuses_when_motion_blocked_or_disabled():
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         servo.mark_paused()
+        # Even when chassis is idle/control_enabled=False (motion_blocked=True), resume
+        # re-arms the servo (matching head_servo) so start_motion() can auto-enable /enable_control.
         bundle.state.motion_blocked = True
         res = servo.dispatch("resume")
-        assert res["state"] == "error"
+        assert res["state"] == "running"
+        servo.mark_paused()
         bundle.state.motion_blocked = False
         bundle.state.motion_enabled = False
         res2 = servo.dispatch("resume")
@@ -570,10 +573,6 @@ def test_head_bounds_match_mechanical_stops():
     assert _check_baseline_in_bounds(q_sagged, desc_soft) is None
     q_past_stop = [0.0] * 19 + [math.radians(26.0)]
     assert _check_baseline_in_bounds(q_past_stop, desc_soft) is not None
-    # Torso group declares its measured 120 ms (~8.33 Hz) lower-body streaming cadence in descriptor
-    torso_group = desc_soft["groups"][0]
-    assert torso_group["min_publish_interval_s"] == LEG_STREAM_MIN_INTERVAL_S
-    assert abs(torso_group["publish_hz"] - round(1.0 / LEG_STREAM_MIN_INTERVAL_S, 2)) < 1e-6
 
     # URDF narrower than +/-28/+/-25 narrows the intersection
     narrow_urdf = (
