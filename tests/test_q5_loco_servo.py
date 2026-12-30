@@ -216,7 +216,7 @@ def test_descriptor_matches_q5_differential_wheeled_contract():
     assert raw["footprint"]["half_length"] == pytest.approx(0.291)
     assert raw["footprint"]["front"] == pytest.approx(0.291)
     assert raw["footprint"]["rear"] == pytest.approx(0.291)
-    assert raw["footprint"]["turn_radius_m"] == pytest.approx(0.33)
+    assert raw["footprint"]["turn_radius_m"] == pytest.approx(0.30)
     assert raw["footprint"]["height"] == pytest.approx(1.65)
     assert raw["rate"]["watchdog_ms"] == 500
     assert raw["rate"]["max_obs_age_ms"] == 600

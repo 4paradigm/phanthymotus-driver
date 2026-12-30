@@ -92,8 +92,8 @@ DEFAULT_FOOTPRINT_REAR_M = DEFAULT_FOOTPRINT_HALF_LENGTH_M
 # Estimated rounded-corner turning radius for Q5's 582 x 519 mm wheeled base
 # (semi-major axis 0.291 m; avoids inflating a sharp-box 0.390 m diagonal;
 # refine via config.yaml after measuring the corner fillet; navi adds its own
-# 10% dynamic clearance margin -> 0.356 m turn circle).
-DEFAULT_FOOTPRINT_TURN_RADIUS_M = 0.33
+# 10% dynamic clearance margin -> 0.326 m turn circle).
+DEFAULT_FOOTPRINT_TURN_RADIUS_M = 0.30
 DEFAULT_FOOTPRINT_HEIGHT_M = 1.65       # 1650 mm
 DEFAULT_FOOTPRINT_SOURCE = "vendor-spec"
 VALID_FOOTPRINT_SOURCES = ("estimate", "vendor-spec", "measured")
