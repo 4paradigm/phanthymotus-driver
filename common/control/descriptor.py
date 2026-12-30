@@ -539,6 +539,13 @@ def _parse_groups(raw, *, dof: int, default_mode: str = "") -> tuple:
             raise DescriptorError(
                 f"descriptor.groups[{i}] ({name}).cost_tier must be a non-negative integer"
             )
+        for cadence_key in ("min_publish_interval_s", "publish_hz"):
+            if cadence_key in entry and entry[cadence_key] is not None:
+                cval = entry[cadence_key]
+                if isinstance(cval, bool) or not isinstance(cval, (int, float)) or not math.isfinite(float(cval)) or float(cval) <= 0.0:
+                    raise DescriptorError(
+                        f"descriptor.groups[{i}] ({name}).{cadence_key} must be a positive finite number"
+                    )
         groups.append(Group(name=name, offset=offset, count=count,
                             unit=str(entry.get("unit") or ""),
                             resource=str(entry.get("resource") or ""),

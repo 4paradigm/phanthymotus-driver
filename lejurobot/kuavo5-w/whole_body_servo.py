@@ -50,6 +50,8 @@ from common.urdf_topic import LatchedUrdfPublisher
 from head_servo import (
     DEFAULT_MAX_WY as _HEAD_DEFAULT_MAX_WY,
     DEFAULT_MAX_WZ as _HEAD_DEFAULT_MAX_WZ,
+    DEFAULT_PITCH_MAX_DEG as _HEAD_DEFAULT_PITCH_MAX_DEG,
+    DEFAULT_PITCH_MIN_DEG as _HEAD_DEFAULT_PITCH_MIN_DEG,
     DEFAULT_YAW_MAX_DEG as _HEAD_DEFAULT_YAW_MAX_DEG,
     DEFAULT_YAW_MIN_DEG as _HEAD_DEFAULT_YAW_MIN_DEG,
     HARD_MAX_PITCH_DEG_S as _HEAD_HARD_MAX_PITCH_DEG_S,
@@ -78,22 +80,30 @@ DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
 # Kuavo 5-W v63 head command limits imported from head_servo.py (single source of truth):
 # - Yaw: +/-28 deg soft limit (head_servo.DEFAULT_YAW_*, 2 deg braking margin inside +/-30 deg
-#   mechanical stop; nominal resting yaw on #026 is ~0 deg).
-# - Pitch: +/-25 deg (head_servo.HARD_PITCH_*, matching HeadPlugin firmware limit at
-#   device.py:1119, inside URDF +/-30.14 deg mechanical stop). Nominal resting pitch on #026
-#   is ~0 deg (~0.0009 rad); when previously driven to the down-limit, measured pitch rests
-#   at +24.8 deg, so narrowing below +/-25 deg would reject valid in-band commands.
+#   mechanical stop).
+# - Pitch: +/-22 deg soft limit (head_servo.DEFAULT_PITCH_*, 3 deg braking margin inside +/-25 deg
+#   HeadPlugin firmware limit). Commands are strictly capped at HEAD_BOUNDS_RAD (+/-22 deg);
+#   only rest-pose admission (_check_baseline_in_bounds) allows up to HEAD_BASELINE_BOUNDS_RAD
+#   (+/-25 deg, matching head_servo.HARD_PITCH_*) so a previously sagged rest pitch (+24.8 deg on
+#   #026) is still admitted and steered inward instead of locking out start().
 HEAD_BOUNDS_RAD = (
     (math.radians(_HEAD_DEFAULT_YAW_MIN_DEG), math.radians(_HEAD_DEFAULT_YAW_MAX_DEG)),
+    (math.radians(_HEAD_DEFAULT_PITCH_MIN_DEG), math.radians(_HEAD_DEFAULT_PITCH_MAX_DEG)),
+)
+HEAD_BASELINE_BOUNDS_RAD = (
+    HEAD_BOUNDS_RAD[0],
     (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
 )
 DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WZ    # 0.45 rad/s (head_servo.DEFAULT_MAX_WZ)
 DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WY  # 0.35 rad/s (head_servo.DEFAULT_MAX_WY)
 DEFAULT_HEAD_MAX_SPEED_RAD_S = DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S
 
-# Lower-body /lb_leg_traj steady-state streaming cadence cap (s): Kuavo's lower-body MPC
-# treats each /lb_leg_traj message as a fresh setpoint ramp, so 50 Hz micro-increments cause
-# visible waist/leg jitter. Hold/baseline frames bypass this cap and flush immediately.
+# Lower-body /lb_leg_traj steady-state streaming cadence cap (s), measured on Kuavo 5-W #026:
+# Kuavo's lower-body MPC treats each /lb_leg_traj message as a fresh setpoint ramp; on #026,
+# 50 Hz micro-increments caused continuous visible waist/leg jitter, whereas 0.12 s (~8.33 Hz)
+# eliminated jitter while holding torso convergence within ~1 mm. Declared on the torso group
+# in build_descriptor() so downstream planners can inspect the effective cadence. Hold/baseline
+# frames bypass this cap and flush immediately.
 LEG_STREAM_MIN_INTERVAL_S = 0.12
 
 CARD_CONTROL_MODE = 3
@@ -125,7 +135,16 @@ HARD_MAX_HEAD_PITCH_SPEED_RAD_S = math.radians(_HEAD_HARD_MAX_PITCH_DEG_S)
 BOUNDS_CACHE_TTL_S = 0.5
 
 _GROUPS = (
-    {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
+    {
+        "name": "torso",
+        "offset": 0,
+        "count": 4,
+        "unit": "rad",
+        "resource": "lower_body",
+        "cost_tier": 1,
+        "min_publish_interval_s": LEG_STREAM_MIN_INTERVAL_S,
+        "publish_hz": round(1.0 / LEG_STREAM_MIN_INTERVAL_S, 2),
+    },
     {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
     {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
     {"name": "head", "offset": 18, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
@@ -206,17 +225,27 @@ def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
 
 
 def _check_baseline_in_bounds(q0: list[float], desc: dict) -> str | None:
-    """Fail closed if the measured rest pose is outside verified [lower, upper] bounds."""
+    """Fail closed if the measured rest pose is outside verified bounds.
+
+    Command limits for head pitch stay at head_servo.DEFAULT_PITCH_* (+/-22 deg), while
+    rest-pose admission widens ONLY zhead_2_joint to HEAD_BASELINE_BOUNDS_RAD (+/-25 deg)
+    so a sagged rest pose (+24.8 deg on #026) can still start and steer inward.
+    """
     limits = desc.get("limits") or {}
     lower = limits.get("lower") or ()
     upper = limits.get("upper") or ()
     names = desc.get("joint_names") or WHOLE_BODY_JOINT_NAMES
+    pitch_lo, pitch_hi = HEAD_BASELINE_BOUNDS_RAD[1]
     for i, val in enumerate(q0):
         if i < len(lower) and i < len(upper):
-            if val < lower[i] or val > upper[i]:
+            lo, hi = lower[i], upper[i]
+            if names[i] == "zhead_2_joint":
+                lo = min(lo, pitch_lo)
+                hi = max(hi, pitch_hi)
+            if val < lo or val > hi:
                 return (
                     f"measured baseline for {names[i]} ({val:.4f} rad) "
-                    f"outside verified bounds [{lower[i]:.4f}, {upper[i]:.4f}] (fail-closed)"
+                    f"outside verified bounds [{lo:.4f}, {hi:.4f}] (fail-closed)"
                 )
     return None
 
@@ -447,6 +476,18 @@ class WholeBodyServo:
             active = dict(getattr(tracker, "_active", None) or {})
         return [ch for ch in _TRACKER_CHANNELS if ch in active]
 
+    def _finish_lease_map(self, leases: dict[str, str], reason: str) -> None:
+        if not leases:
+            return
+        tracker = getattr(self.bundle, "tracker", None)
+        if tracker is None or not hasattr(tracker, "finish"):
+            return
+        for ch, aid in leases.items():
+            try:
+                tracker.finish(ch, aid, self.PREFIX, reason, {"state": reason})
+            except Exception:
+                pass
+
     def _release_leases(self, reason: str = "paused", *, expected_session: int | None = None) -> None:
         with self._lock:
             if expected_session is not None and self._session != expected_session:
@@ -454,17 +495,7 @@ class WholeBodyServo:
             leases = dict(self._leases)
             self._leases.clear()
             self._generation = None
-        if not leases:
-            return
-        tracker = getattr(self.bundle, "tracker", None)
-        if tracker is None:
-            return
-        for ch, aid in leases.items():
-            try:
-                if hasattr(tracker, "finish"):
-                    tracker.finish(ch, aid, self.PREFIX, reason, {"state": reason})
-            except Exception:
-                pass
+        self._finish_lease_map(leases, reason)
 
     def _acquire_leases(self, *, expected_session: int | None = None) -> None:
         """Acquire arms/lower_body/head ownership via bundle.start_motion.
@@ -523,9 +554,17 @@ class WholeBodyServo:
                 zero_head = getattr(self.bundle, "zero_head", None)
                 if callable(zero_head):
                     zero_head()
-                self._publish_atomic(q_now, expected_session=expected_session, count_as_applied=False)
+                # If head pitch sagged slightly past the +/-22 deg soft command bound (up to +/-25 deg
+                # admitted by _check_baseline_in_bounds), pull ONLY head pitch inward to the soft bound
+                # before ControlSink rebase so inward commands are never deadlocked by step clamping.
+                q_init = list(q_now)
+                pitch_idx = TORSO_DOF + ARM_DOF + 1
+                p_lo, p_hi = HEAD_BOUNDS_RAD[1]
+                if q_init[pitch_idx] < p_lo or q_init[pitch_idx] > p_hi:
+                    q_init[pitch_idx] = max(p_lo, min(p_hi, q_init[pitch_idx]))
+                self._publish_atomic(q_init, expected_session=expected_session, count_as_applied=False)
                 if sink is not None:
-                    sink.rebase(q_now)
+                    sink.rebase(q_init)
                 published_initial = True
             except InterruptedError:
                 skip_reason = "superseded"
@@ -534,17 +573,7 @@ class WholeBodyServo:
         # Acquire secondary channels (lower_body, head) with a no-op publish BEFORE acquiring
         # primary 'arms' with _publish_initial, so all three channels are owned before the first
         # 20-DoF frame is published across /lb_leg_traj, /kuavo_arm_traj, /robot_head_motion_data.
-        tracker = getattr(self.bundle, "tracker", None)
         secondary_leases: dict[str, str] = {}
-
-        def _finish_leases(lease_map: dict[str, str], reason: str) -> None:
-            if tracker is None or not hasattr(tracker, "finish"):
-                return
-            for ch_name, aid_val in lease_map.items():
-                try:
-                    tracker.finish(ch_name, aid_val, self.PREFIX, reason, {"state": reason})
-                except Exception:
-                    pass
 
         try:
             for ch in _TRACKER_CHANNELS:
@@ -587,10 +616,10 @@ class WholeBodyServo:
                         exc._bundle_paused = True  # type: ignore[attr-defined]
                     except Exception:
                         pass
-                _finish_leases(secondary_leases, "error")
-                _finish_leases({exc_channel: exc_aid}, "error")
+                self._finish_lease_map(secondary_leases, "error")
+                self._finish_lease_map({exc_channel: exc_aid}, "error")
                 raise
-            _finish_leases(secondary_leases, "cancelled")
+            self._finish_lease_map(secondary_leases, "cancelled")
             foreign_busy = bool(self._tracker_busy_channels())
             if not published_initial and isinstance(exc, RuntimeError):
                 ros1 = getattr(self.bundle, "ros1", None)
@@ -625,9 +654,9 @@ class WholeBodyServo:
             # Never call _hold() when superseded: preempt()/pause() already held & released,
             # and another card (e.g. leg.move_joints) may already own /lb_leg_traj.
             if not is_fenced and skip_reason == "baseline_unavailable":
-                _finish_leases(all_leases, "cancelled")
+                self._finish_lease_map(all_leases, "cancelled")
                 raise _TransientLeaseError("measured 20-DoF joint baseline unavailable")
-            _finish_leases(all_leases, "preempted")
+            self._finish_lease_map(all_leases, "preempted")
             raise InterruptedError("whole_body_servo superseded during start_motion")
 
     def _check_live_ownership(

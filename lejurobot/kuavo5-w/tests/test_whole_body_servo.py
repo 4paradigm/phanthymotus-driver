@@ -545,12 +545,35 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
 def test_head_bounds_match_mechanical_stops():
     from pathlib import Path
     import xml.etree.ElementTree as ET
-    from whole_body_servo import HEAD_BOUNDS_RAD, _parse_urdf_head_bounds, build_descriptor
+    from whole_body_servo import (
+        HEAD_BASELINE_BOUNDS_RAD,
+        HEAD_BOUNDS_RAD,
+        LEG_STREAM_MIN_INTERVAL_S,
+        _check_baseline_in_bounds,
+        _parse_urdf_head_bounds,
+        build_descriptor,
+    )
 
-    # Yaw uses head_servo.DEFAULT_YAW_* (+/-28 deg soft braking margin); pitch matches
-    # HeadPlugin & head_servo.HARD_PITCH_* (+/-25 deg, admitting #026's +24.8 deg rest).
+    # Yaw & pitch command bounds match head_servo.DEFAULT_* (+/-28 deg yaw, +/-22 deg pitch),
+    # while rest-pose admission widens only pitch to HEAD_BASELINE_BOUNDS_RAD (+/-25 deg) so a
+    # sagged +24.8 deg rest pose is admitted without weakening command limits.
     assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 28.0) < 1e-6
-    assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
+    assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 22.0) < 1e-6
+    assert abs(math.degrees(HEAD_BASELINE_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
+
+    desc_soft = build_descriptor(
+        leg_bounds=[(-1.0, 1.0)] * 4,
+        arm_bounds=[(-1.0, 1.0)] * 14,
+        head_bounds=list(HEAD_BOUNDS_RAD),
+    )
+    q_sagged = [0.0] * 19 + [math.radians(24.8)]
+    assert _check_baseline_in_bounds(q_sagged, desc_soft) is None
+    q_past_stop = [0.0] * 19 + [math.radians(26.0)]
+    assert _check_baseline_in_bounds(q_past_stop, desc_soft) is not None
+    # Torso group declares its measured 120 ms (~8.33 Hz) lower-body streaming cadence in descriptor
+    torso_group = desc_soft["groups"][0]
+    assert torso_group["min_publish_interval_s"] == LEG_STREAM_MIN_INTERVAL_S
+    assert abs(torso_group["publish_hz"] - round(1.0 / LEG_STREAM_MIN_INTERVAL_S, 2)) < 1e-6
 
     # URDF narrower than +/-28/+/-25 narrows the intersection
     narrow_urdf = (
@@ -619,8 +642,8 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
     finally:
         servo_no_node.close()
 
-    # 3. When head rests at +24.8 deg pitch (inside +/-25 deg mechanical stops), info() and sink
-    #    enforce +/-25 deg hard bounds without widening and slew smoothly inward from +24.8 deg.
+    # 3. When head rests at +24.8 deg pitch (inside +/-25 deg baseline admission), info() and sink
+    #    keep +/-22 deg soft command bounds without widening and slew smoothly inward from +24.8 deg.
     q_rest = [0.0] * DOF
     q_rest[TORSO_DOF + ARM_DOF + 1] = math.radians(24.8)
     bundle2 = _FakeBundle(verified=True)
@@ -631,13 +654,13 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         info = servo2.dispatch("info")
         assert info["hold_frame_policy"] == "unclamped_measured_pose"
         ci = info["control_interface"]
-        assert abs(math.degrees(ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1]) - 25.0) < 1e-6
+        assert abs(math.degrees(ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1]) - 22.0) < 1e-6
         assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] == pytest.approx(servo2._sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])
         assert "support_radius_m" not in ci
-        # Feeding a command at +26.0 deg pitch is REJECTED (exceeds +/-25 deg hard stop);
+        # Feeding a command at +24.0 deg pitch is REJECTED (exceeds +/-22 deg soft command bound);
         # feeding a command at +22.0 deg from +24.8 deg resting pose is APPLIED and slewed smoothly.
         q_over = list(q_rest)
-        q_over[TORSO_DOF + ARM_DOF + 1] = math.radians(26.0)
+        q_over[TORSO_DOF + ARM_DOF + 1] = math.radians(24.0)
         cmd_over = _make_cmd(q_over, seq=1)
         servo2._on_ros_msg(_FakeMsg(cmd_over))
         deadline = time.monotonic() + 1.0
@@ -648,17 +671,17 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
             time.sleep(0.01)
         assert servo2.dispatch("info")["last_outcome"]["verdict"] == "rejected"
         q_in_band = list(q_rest)
-        q_in_band[TORSO_DOF + ARM_DOF + 1] = math.radians(22.0)
+        q_in_band[TORSO_DOF + ARM_DOF + 1] = math.radians(20.0)
         bundle2.ros1.published.clear()
         info_ok = _feed_and_wait(servo2, _make_cmd(q_in_band, seq=2), want_applied=1)
         assert info_ok["applied_count"] >= 1
-        # First published head frame must stay within max_delta_per_step of RAW measured +24.8 deg
-        # (walks inward at declared 0.35 rad/s rate instead of jumping 2.8 deg in one tick).
+        # First published head frame must stay within max_delta_per_step of the +22.0 deg soft rebase
+        # and move smoothly inward toward 20.0 deg.
         head_first = [msg for topic, _, msg in bundle2.ros1.published if topic == "/robot_head_motion_data"]
         assert len(head_first) >= 1
         max_step_deg = math.degrees(servo2._sink.descriptor.max_delta_per_step[TORSO_DOF + ARM_DOF + 1])
-        assert abs(head_first[0]["joint_data"][1] - 24.8) <= max_step_deg + 1e-4
-        assert head_first[0]["joint_data"][1] < 24.8  # moving inward toward 22.0 deg
+        assert abs(head_first[0]["joint_data"][1] - 22.0) <= max_step_deg + 1e-4
+        assert head_first[0]["joint_data"][1] < 22.0  # moving inward toward 20.0 deg
         # Hold publishes raw unclamped measured pose (+24.8 deg pitch) and rebases ControlSink
         # directly to the confirmed raw hold pose (+24.8 deg) with zero baseline divergence.
         bundle2.ros1.published.clear()
