@@ -2429,6 +2429,78 @@ class TestGo1SdkClientAndPackaging(unittest.TestCase):
         self.assertIn("diagnostics_error", nan_summary)
         self.assertLess(len(json.dumps(nan_summary, ensure_ascii=True)), 600)
 
+    def test_late_timed_move_reasserts_emergency_posture_after_damp(self):
+        import controllers
+        in_move = threading.Event()
+        release_move = threading.Event()
+        calls = []
+
+        class _RacingClient:
+            def __init__(self):
+                self._move_count = 0
+
+            def move(self, vx, vy, vyaw):
+                self._move_count += 1
+                calls.append(("move", self._move_count))
+                if self._move_count == 2:
+                    in_move.set()
+                    release_move.wait(timeout=2.0)
+                return {"gait": 1}
+
+            def set_posture(self, mode):
+                calls.append(("set_posture", mode))
+                return {"mode": mode}
+
+            def stop_move(self):
+                calls.append(("stop_move",))
+                return {"stopped": True}
+
+            def snapshot(self):
+                return {"fresh": True, "mode": 7, "received_monotonic_s": time.monotonic()}
+
+        loco = controllers.LocoPlugin({}, "unitree5990", None, _RacingClient())
+        res = loco.dispatch("move", {"vx": 0.2, "duration": 2.0})
+        self.assertTrue(res["ok"])
+        self.assertTrue(in_move.wait(timeout=2.0))
+
+        # damp joins for 0.2 s, times out while worker is blocked in move(), and sends set_posture(7).
+        damp_res = loco.dispatch("damp", {})
+        self.assertTrue(damp_res["ok"])
+        release_move.set()
+        if loco._thread is not None:
+            loco._thread.join(timeout=2.0)
+
+        # After the late move() returns, the worker must immediately re-assert damp (mode=7).
+        self.assertEqual(calls[-1], ("set_posture", 7))
+        self.assertGreaterEqual(calls.count(("set_posture", 7)), 2)
+
+    def test_standing_posture_settles_on_walk_mode_and_reports_clear_action(self):
+        import controllers
+
+        class _SnapClient:
+            def __init__(self):
+                self.snap = {"fresh": False, "mode": 0}
+
+            def set_posture(self, mode):
+                return {"mode": mode}
+
+            def stop_move(self):
+                return {"stopped": True}
+
+            def snapshot(self):
+                return dict(self.snap)
+
+        client = _SnapClient()
+        loco = controllers.LocoPlugin({}, "unitree5990", None, client)
+        res = loco.dispatch("stand_up", {})
+        self.assertTrue(res["ok"])
+        self.assertTrue(loco.is_busy())
+        self.assertIn("loco.stop", loco.busy_reason())
+
+        # Fresh HighState showing walk (mode=2) clears the pending stand_up latch.
+        client.snap = {"fresh": True, "mode": 2, "received_monotonic_s": time.monotonic() + 1.0}
+        self.assertFalse(loco.is_busy())
+
 
 if __name__ == "__main__":
     unittest.main()

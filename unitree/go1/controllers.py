@@ -37,13 +37,14 @@ _TROT = 1
 VX_MAX_LOCO, VY_MAX_LOCO = 1.0, 0.8
 VYAW_MAX_DEG_LOCO = 90.0
 DURATION_MAX_LOCO = 300.0
-M_FORCE_STAND_LOCO, M_STAND_DOWN_LOCO, M_STAND_UP_LOCO, M_DAMP_LOCO, M_RECOVERY_LOCO = 1, 5, 6, 7, 8
+M_FORCE_STAND_LOCO, M_WALK_LOCO, M_STAND_DOWN_LOCO, M_STAND_UP_LOCO, M_DAMP_LOCO, M_RECOVERY_LOCO = 1, 2, 5, 6, 7, 8
 _POSTURE_SETTLED_MODES_LOCO = {
     # Exclude idle (mode 0): an idle HighState packet received milliseconds after
     # set_posture() can reflect the pre-command state before the robot finishes standing.
-    M_STAND_UP_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO}),
-    M_FORCE_STAND_LOCO: frozenset({M_FORCE_STAND_LOCO}),
-    M_RECOVERY_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO}),
+    # Include walk (mode 2) for standing postures as forward-progress confirmation.
+    M_STAND_UP_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO, M_WALK_LOCO}),
+    M_FORCE_STAND_LOCO: frozenset({M_FORCE_STAND_LOCO, M_WALK_LOCO}),
+    M_RECOVERY_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO, M_WALK_LOCO}),
     M_STAND_DOWN_LOCO: frozenset({M_STAND_DOWN_LOCO}),
     M_DAMP_LOCO: frozenset({M_DAMP_LOCO}),
 }
@@ -85,6 +86,7 @@ class LocoPlugin:
         self._pending_posture_mode = None
         self._pending_posture_since = 0.0
         self._emergency_epoch = 0
+        self._emergency_posture_mode = None
 
     def is_busy(self, snapshot=None):
         return self._check_busy(snapshot=snapshot, include_move_watchdog=True)
@@ -135,7 +137,10 @@ class LocoPlugin:
             if time.monotonic() < self._move_busy_until:
                 return "velocity watchdog active"
             if self._pending_posture_mode is not None:
-                return f"posture mode={self._pending_posture_mode} awaiting HighState confirmation"
+                return (
+                    f"posture mode={self._pending_posture_mode} awaiting HighState confirmation "
+                    "(call loco.stop to clear)"
+                )
         return ""
 
     def start(self):
@@ -186,15 +191,31 @@ class LocoPlugin:
                 self._thread = self._cancel = None
             return True
 
-    def _timed_move(self, vx, vy, vyaw, duration, cancel):
+    def _timed_move(self, vx, vy, vyaw, duration, cancel, start_epoch):
         end = time.monotonic() + duration
         while not cancel.is_set() and time.monotonic() < end:
+            with self._tlock:
+                if self._emergency_epoch != start_epoch:
+                    return
             reply = self._client.move(vx, vy, vyaw)
+            with self._tlock:
+                preempted = self._emergency_epoch != start_epoch
+                reassert_mode = self._emergency_posture_mode if preempted else None
+            if preempted:
+                if reassert_mode is not None:
+                    try:
+                        self._client.set_posture(reassert_mode)
+                    except Exception:
+                        pass
+                return
             if isinstance(reply, dict) and reply.get("error"):
                 # Stop immediately on explicit SDK refusal (e.g. protected posture)
                 # without issuing a trailing stop_move().
                 return
             if cancel.wait(0.1):
+                return
+        with self._tlock:
+            if self._emergency_epoch != start_epoch:
                 return
         if not cancel.is_set():
             self._stop_velocity()
@@ -204,8 +225,9 @@ class LocoPlugin:
             if self._thread is not None and self._thread.is_alive():
                 return False
             cancel = threading.Event()
+            start_epoch = self._emergency_epoch
             worker = threading.Thread(target=self._timed_move,
-                                      args=(vx, vy, vyaw, duration, cancel),
+                                      args=(vx, vy, vyaw, duration, cancel, start_epoch),
                                       daemon=True, name="go1_loco_timed_move")
             worker.start()
             self._thread, self._cancel = worker, cancel
@@ -338,9 +360,15 @@ class LocoPlugin:
             return None
 
         if action in ("stop", "damp", "stand_down"):
-            if not emergency_preempt:
-                with self._tlock:
+            emergency_mode = (
+                M_DAMP_LOCO if action == "damp"
+                else M_STAND_DOWN_LOCO if action == "stand_down"
+                else None
+            )
+            with self._tlock:
+                if not emergency_preempt:
                     self._emergency_epoch += 1
+                self._emergency_posture_mode = emergency_mode
         elif start_epoch is not None:
             with self._tlock:
                 preempted = self._emergency_epoch != start_epoch
@@ -365,7 +393,10 @@ class LocoPlugin:
             if pending_mode is not None and not stop_unconfirmed and not has_worker:
                 return {"ok": False, "card": CARD_LOCO, "action": action,
                         "code": "PRECONDITION_FAILED",
-                        "error": f"posture mode={pending_mode} awaiting HighState confirmation"}
+                        "error": (
+                            f"posture mode={pending_mode} awaiting HighState confirmation "
+                            "(call loco.stop to clear)"
+                        )}
         else:
             snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
             was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=True)
