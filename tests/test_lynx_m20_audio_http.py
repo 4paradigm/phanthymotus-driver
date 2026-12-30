@@ -124,7 +124,7 @@ class AudioTests(unittest.TestCase):
     def test_opt_in_and_ports(self):
         self.assertFalse(self.cards())
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
-        self.assertEqual("30s", service["stop_grace_period"])
+        self.assertEqual("45s", service["stop_grace_period"])
         mounts = [v["target"] for v in service["volumes"] if isinstance(v, dict) and v["read_only"]]
         self.assertIn("/run/secrets/hikvision", mounts)
         for name, (resource, timeout) in CARDS.items():

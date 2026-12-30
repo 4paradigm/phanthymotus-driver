@@ -38,4 +38,4 @@ deep-robotics-lynx-m20:
       max-size: "10m"
       max-file: "3"
   restart: always
-  stop_grace_period: 30s
+  stop_grace_period: 45s
