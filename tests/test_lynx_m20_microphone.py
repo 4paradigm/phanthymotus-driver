@@ -176,6 +176,7 @@ class Tests(unittest.TestCase):
             self.assertEqual("running", card.dispatch("start", {})["state"])
             with card.lock:
                 worker = card.audio._worker[0]
+                self.assertFalse(worker.daemon)
                 fail.set()
                 self.assertTrue(wait_for(lambda: card.audio.info()["state"] == "error"))
                 self.assertTrue(worker.is_alive())
@@ -205,6 +206,7 @@ class Tests(unittest.TestCase):
         with patch.object(card, "get_tool", side_effect=AssertionError("status rebuilt tool schema")):
             info = card.dispatch("info", {})
         self.assertEqual("idle", info["state"])
+        self.assertEqual(0, info["bridge_queue_dropped"])
         self.assertEqual(definition["topic_out"], info["topic_out"])
         info["topic_out"][0].clear()
         self.assertEqual(definition["topic_out"], card.dispatch("info", {})["topic_out"])
@@ -244,7 +246,8 @@ class AudioFlowTests(unittest.TestCase):
         audio = Audio()
         published = []
         core = Mock()
-        core.create_publisher.return_value = types.SimpleNamespace(publish=published.append, set_active=Mock())
+        core.create_publisher.return_value = types.SimpleNamespace(
+            publish=published.append, set_active=Mock(), dropped=lambda: 2, expired=lambda: 1, max_wait_ms=lambda: 203)
         card = HikvisionMicrophonePlugin(types.SimpleNamespace(core=core), "test",
                                         {"enabled": True}, audio)
         with patch.dict(sys.modules, modules()):
@@ -270,6 +273,9 @@ class AudioFlowTests(unittest.TestCase):
             self.assertEqual(1, card.partial_frames_dropped)
             self.assertEqual(2, card.capture_chunks)
             self.assertGreater(message.header.stamp.sec, 1_000_000_000)
+            info = card.dispatch("info", {})
+            self.assertEqual((2, 1, 203), (info["bridge_queue_dropped"], info["bridge_queue_expired"],
+                                            info["bridge_max_queue_wait_ms"]))
             card.stop()
 
     def test_ordered_bridge_discards_stopped_generation_and_keeps_new_frames(self):

@@ -58,12 +58,13 @@ class HikvisionMicrophonePlugin(AudioActions):
             captured, dropped = self.capture_chunks, self.partial_frames_dropped
         if result["state"] == "running" and not captured:
             result["state"] = "starting"
+        publisher = self.publisher
         return {**result, "capture_timestamp_trusted": False,
                 "chunk_bytes": CAPTURE_BYTES, "chunk_ms": 40,
                 "capture_chunks": captured, "partial_frames_dropped": dropped,
-                "bridge_queue_dropped": getattr(self.publisher, "dropped", lambda: 0)(),
-                "bridge_queue_expired": getattr(self.publisher, "expired", lambda: 0)(),
-                "bridge_max_queue_wait_ms": getattr(self.publisher, "max_wait_ms", lambda: 0)(),
+                "bridge_queue_dropped": publisher.dropped() if publisher is not None else 0,
+                "bridge_queue_expired": publisher.expired() if publisher is not None else 0,
+                "bridge_max_queue_wait_ms": publisher.max_wait_ms() if publisher is not None else 0,
                 "last_error": self.error or result["last_error"],
                 "topic_out": [self._output.copy()]}
 

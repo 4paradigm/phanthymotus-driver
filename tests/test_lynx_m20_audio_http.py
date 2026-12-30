@@ -85,6 +85,7 @@ def device_server():
             self.send_response(200)
             self.send_header("Content-Type", "audio/basic")
             self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
             self.end_headers()
             try:
                 while not state.end.wait(.02):

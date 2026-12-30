@@ -318,7 +318,7 @@ class AudioSession:
                     raise AudioDeviceError("previous audio cleanup unresolved")
             cancel = threading.Event()
             # Keep final close and readback alive if the bounded stop returns
-            # early during shutdown. The container still has a 30 s grace period.
+            # early during shutdown. See the service stop grace period.
             thread = threading.Thread(target=self._run, args=(cancel, emit, on_failure),
                                       name="m20-audio-rx", daemon=False)
             try:
