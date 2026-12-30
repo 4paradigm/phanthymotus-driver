@@ -8,6 +8,8 @@
 - 导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；正常驱动无需 SSH 私钥。SSH 仅供操作员维护，私钥留在 Jetson 用户 `~/.ssh/`，权限0600，不放镜像。
 - 使用 `deploy/service.yml`；MCP `http://localhost:15751/mcp`，**只监听127.0.0.1:15751**，不在eno1/Wi-Fi等LAN地址上接受直接MCP连接；同机host-network Core继续走localhost注册。父进程只加入 loopback DDS domain42；独立 reader 从 eno1/domain23 接收 `/odom`、`/imu`、`/scan`、可选 `/slam/pose`。
 - reader RPC `127.0.0.1:18748` 只允许本机；原生 gRPC 动态端口从 Registry 发现，rosbridge 位于 `.112:9090`。不向外网转发这些端口。
+- 接收进程按本机单调时钟检查 `/scan`、`/odom` 和 `/imu`。默认持续 5 秒没有新帧后，等有线链路和同网段地址可用再重建失效的订阅。三路都中断或地址变化时重建整个机器人侧 DDS 上下文，保留本地 RPC 和相机会话。连续未发现数据时重试间隔最长 30 秒。地图和可选位姿不参与断流判定。
+- 重连不会延长旧数据的有效期。整组重建后如原厂时钟明显回退，需要多帧时间戳连续前进并与本机收帧间隔相符。用 `/health` 的 `sources_age_s`、雷达卡的 `clouds_published` 增量和 Navi 的 `lidar_age_ms` 核实恢复。订阅重建本身不代表导航已收到点云，也不提供断流停车保护。
 - `CRUZR_Y1_ROBOT_INTERFACE/IP/DOMAIN`、`CRUZR_Y1_WORKER_URL` 可覆盖部署设置；源模型用 `plugins.model.urdf_path` 或 `CRUZR_Y1_URDF_PATH`，主进程与 reader 使用同一模型路径。
 
 ### 生命周期与升级
