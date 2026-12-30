@@ -766,25 +766,64 @@ class WaistTests(unittest.TestCase):
             self.assertFalse(self.card.last["acp_sent"])
             notify.assert_called_once()
 
-    def test_replay_cannot_refresh_any_state_plugin_joint_reader(self):
+    def test_source_clock_reset_does_not_freeze_receipt_based_readers(self):
         self.sample(2)
         self.sample(3)
         self.assertAlmostEqual(self.state.joint_positions()[12], math.radians(3))
         self.sample(4, stamp=100)
         _, received = self.state.joint_sample()
         with patch.object(time, "monotonic", return_value=received + 2):
-            for stamp in (100, 99, 0):
-                self.sample(-8, stamp=stamp)
-                self.assertAlmostEqual(self.state.joint_positions()[12], math.radians(4))
+            for angle, stamp in ((-8, 100), (-7, 99), (-6, 0), (-5, 1), (-4, 2)):
+                self.sample(angle, stamp=stamp)
+                self.assertAlmostEqual(self.state.joint_positions()[12], math.radians(angle))
                 for frame in (self.state.dispatch("joints", {}),
                               self.state.dispatch("robot_snapshot", {})["joints"]):
-                    self.assertAlmostEqual(frame["joints"][12]["q"], math.radians(4))
-                    self.assertTrue(frame["stale"])
+                    self.assertAlmostEqual(frame["joints"][12]["q"], math.radians(angle))
+                    self.assertFalse(frame["stale"])
                 self.assertEqual(self.state.joint_sample()[1], received)
                 self.assertIsNone(self.call("status")["angle_deg"])
             self.sample(5, stamp=101)
             self.assertAlmostEqual(self.state.joint_positions()[12], math.radians(5))
-            self.assertAlmostEqual(self.call("status")["angle_deg"], 5)
+            status = self.call("status")
+            self.assertFalse(status["stamp_stalled"])
+            self.assertAlmostEqual(status["angle_deg"], 5)
+
+    def test_constant_positive_stamp_blocks_waist_but_hold_current_gets_latest_positions(self):
+        self.sample(4, stamp=100)
+        _, received = self.state.joint_sample()
+        self.sample(3, stamp=100)
+        self.assertIn("timestamp", self.call("center", confirm=True)["error"])
+        with patch.object(time, "monotonic", return_value=received + 2):
+            for _ in range(300):
+                self.sample(-8, stamp=100)
+            self.assertEqual(self.state.joint_sample()[1], received)
+            status = self.call("status")
+            self.assertIsNone(status["angle_deg"])
+            self.assertTrue(status["stamp_stalled"])
+            self.assertFalse(self.plan._publisher.messages)
+            result = self.bundle.dispatch("joint_plan", {"action": "hold_current"})
+            self.assertTrue(result["published"])
+            self.assertAlmostEqual(self.plan._publisher.messages[-1].target_positions[12], math.radians(-8))
+
+    def test_constant_positive_stamp_cancels_once_and_cannot_release_lease(self):
+        self.sample(0, stamp=100)
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.2))
+        deadline = time.monotonic() + 1
+        while not self.done.wait(0.01) and time.monotonic() < deadline:
+            self.sample(2, stamp=100)
+        self.assertTrue(self.done.is_set())
+        self.assertIn("timestamp", self.reports[0][2]["error"])
+        self.assertFalse(self.reports[0][2]["settled"])
+        self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.2))
+        for _ in range(12):
+            self.sample(2, stamp=100)
+            time.sleep(0.01)
+        self.assertEqual(self.call("status")["planner_owner"], "waist")
+        self.assertIn("error", self.plan.dispatch("hold_current", {}))
+        self.settle(2, stamp=101)
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        self.assertEqual([r[1] for r in self.reports], ["error"])
 
     def test_repeated_source_stamp_cannot_prove_settling(self):
         rid = self.begin()["request_id"]

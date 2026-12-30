@@ -658,9 +658,11 @@ class StatePlugin:
             return list(self._last_joint_positions)
 
     def joint_sample(self) -> tuple[dict, float]:
-        """Keep the frame and its monotonic receipt time together for settling checks."""
+        """Return the last source-ordered sample and its original monotonic receipt time."""
         with self._lock:
-            return self._snapshot("joints"), self._updated.get("joints", 0.0)
+            sample = self._snapshot("ordered_joints")
+            sample["stamp_stalled"] = self._cache.get("ordered_joints") is not self._cache.get("joints")
+            return sample, self._updated.get("ordered_joints", 0.0)
 
     def register_health_provider(self, name: str, callback) -> None:
         """Add non-StatePlugin streams to the driver_health aggregation."""
@@ -1100,13 +1102,16 @@ class StatePlugin:
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
         source_ns = stamp.sec * 1_000_000_000 + stamp.nanosec if stamp else 0
         with self._lock:
-            # Unstamped firmware uses local receipt time. Once a positive stamp
-            # arrives, all readers must keep the same last accepted frame.
-            if source_ns < self._joint_stamp or (source_ns > 0 and source_ns == self._joint_stamp):
-                return
-            self._joint_stamp = source_ns
+            # Existing tools (including hold_current) need the latest arrival
+            # even if the source clock resets. Never freeze their positions.
             self._last_joint_positions[: len(msg.position)] = list(msg.position)
             self._set("joints", payload)
+            # Settling requires distinct source samples. Share the payload and
+            # receipt time, accepting zero stamps only on unstamped streams.
+            if source_ns > self._joint_stamp or source_ns == self._joint_stamp == 0:
+                self._joint_stamp = source_ns
+                self._cache["ordered_joints"] = payload
+                self._updated["ordered_joints"] = self._updated["joints"]
 
     def _on_imu(self, msg) -> None:
         self._set(

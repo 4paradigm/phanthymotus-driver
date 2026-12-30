@@ -188,13 +188,17 @@ class WaistPlugin:
         sample = waist_feedback(frame) if age is not None and age <= MAX_AGE_S else None
         return sample, received, frame
 
-    def _guard(self, sample, frame, motion):
+    def _guard(self, sample, frame, motion, *, starting=False):
         if self.closed:
             return "waist plugin closed"
         if not self.enabled:
             return "waist motion disabled"
         if motion.get("stale", True) or motion.get("current_motion_task") != "lower_body_balance":
             return "fresh lower_body_balance required"
+        # Never admit on a replay. During motion a transient duplicate cannot
+        # extend the lifetime of the previous sample or advance settling.
+        if frame["stamp_stalled"] and (starting or sample is None):
+            return "J12 source timestamp did not advance"
         if sample is None:
             if frame.get("age_sec") is None or len(frame.get("joints", ())) <= INDEX:
                 return "missing J12 waist feedback"
@@ -222,7 +226,7 @@ class WaistPlugin:
         return ""
 
     def _start_error(self, sample, frame, motion, action):
-        error = self._guard(sample, frame, motion)
+        error = self._guard(sample, frame, motion, starting=True)
         if error:
             return error
         if not self.armed:
@@ -259,7 +263,8 @@ class WaistPlugin:
                 motion = self.state.dispatch("motion_state", {})
                 move = self.active
                 result = {"state": "ready", "angle_deg": math.degrees(sample[0]) if sample else None,
-                          "age_s": frame.get("age_sec"), "motion_enabled": self.enabled, "last_result": dict(self.last),
+                          "age_s": frame.get("age_sec"), "stamp_stalled": frame["stamp_stalled"],
+                          "motion_enabled": self.enabled, "last_result": dict(self.last),
                           "motion": motion.get("current_motion_task"), "armed": self.armed}
                 if action == "start":
                     return result
