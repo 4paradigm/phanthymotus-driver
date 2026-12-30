@@ -112,10 +112,11 @@ class ArmGestureTests(unittest.TestCase):
         self.assertEqual({topic for topic, _, _ in self.ros.published}, {ARM_TOPIC})
         self.assertFalse(self.ros.sent_services)
         targets = self.positions()
+        self.assertEqual(result['frames_sent'], len(targets))
         previous = start
         for target in targets:
             step = max(abs(a-b) for a, b in zip(previous, target))
-            self.assertLessEqual(step, speed * fixtures.driver.ArmGesturePlugin.PERIOD + 1e-9)
+            self.assertLessEqual(step, speed * fixtures.driver.ArmGesturePlugin.MAX_ADVANCE_S + 1e-9)
             previous = target
         return targets
 
@@ -249,13 +250,68 @@ class ArmGestureTests(unittest.TestCase):
         self.assertGreater(targets[-1][1], 1.5)
 
     def test_reset_reaches_zero_on_both_arms(self):
-        # At the card default, 30 Hz must deliver the same path with a
-        # maximum step of 0.010 rad instead of the old 0.015 rad.
         targets = self.follow('reset', START, speed=.3)
-        self.assertEqual(len(targets), math.ceil(max(map(abs, START)) * math.pi / 2 / .3 * 30))
+        # Even a late frame advances at most 25 ms at the requested speed.
+        self.assertGreaterEqual(len(targets), math.ceil(max(map(abs, START)) * math.pi / 2 / .3 / .025))
         for a, b in zip([START, *targets], targets):
-            self.assertLessEqual(max(abs(x-y) for x, y in zip(a, b)), .010 + 1e-9)
+            self.assertLessEqual(max(abs(x-y) for x, y in zip(a, b)), .0075 + 1e-9)
         self.assert_pose(targets[-1], [0.] * 14)
+
+    def test_delayed_publish_does_not_burst_or_add_a_pause_at_the_next_waypoint(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        tracker = self.bundle.tracker
+        aid, cancelled = tracker.begin('arms', 'arm_gesture', notify=False)
+        self.addCleanup(tracker.cancel, 'arms', 'cleanup')
+        now = 0.
+        times = []
+        poses = [START]
+        target = START[:-1] + [.01]
+        plan = {'runtime_urdf_sha256': 'fixture', 'action': 'welcome', 'speed': .3,
+                'start_positions_rad': START, 'waypoints': [
+                    {'positions_rad': target, 'hold_s': 0.},
+                    {'positions_rad': START, 'hold_s': .2},
+                    {'positions_rad': target, 'hold_s': 0.}]}
+
+        def wait(delay):
+            nonlocal now
+            now += delay
+            if len(times) == 1:
+                now += .05  # Scheduler stall before the second publish.
+            elif len(times) == 2:
+                now += .003  # Ordinary scheduling jitter.
+            return cancelled.is_set()
+
+        def send(pose):
+            nonlocal now
+            if len(times) == 5:
+                now += .03  # The transport itself stalls in the second segment.
+            times.append(now)
+            poses.append(pose)
+
+        def feedback(*_):
+            return {'q': [0.] * 4 + poses[-1] + [0., 0.], 'captured_at': now,
+                    'capture_ns': round(now * 1e9)}
+
+        with patch.object(fixtures.driver, 'time') as clock, patch.object(cancelled, 'wait', wait), \
+                patch.object(plugin, '_checked', feedback), patch.object(plugin, '_send', send):
+            clock.monotonic.side_effect = lambda: now
+            plugin._run(aid, cancelled, self.ros.connection[1], 0., plan)
+
+        result = self.call('info')['last_result']
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(len(times), 12)  # Four cosine samples per segment.
+        self.assertEqual(result['max_frame_gap_ms'], 66.67)
+        # Discard excess delay, then advance by actual elapsed time. Never
+        # carry the lost time forward into a later frame.
+        self.assertAlmostEqual(poses[2][-1], .005 * (1-math.cos(math.pi * 2.5/4)))
+        self.assertAlmostEqual(poses[3][-1], .005 * (1-math.cos(math.pi * 3.68/4)))
+        for i, (a, b) in enumerate(zip(times, times[1:])):
+            if i == 7:
+                self.assertGreaterEqual(b - a, .2)
+            else:
+                self.assertAlmostEqual(b - a, 1/60 + {0: .05, 1: .003, 4: .03}.get(i, 0.))
+        for a, b in zip(poses, poses[1:]):
+            self.assertLessEqual(abs(a[-1] - b[-1]), .0075)
 
     def test_unconfirmed_reset_cannot_cancel_or_replace_an_active_action(self):
         aid = self.start('salute')

@@ -1052,10 +1052,12 @@ class _AcceptedArmGesture(str):
 class ArmGesturePlugin(_KuavoPlugin):
     """Kuavo model-bound presets on the existing arm channel and wire format."""
     PREFIX, CHANNEL = 'arm_gesture', 'arms'
-    # Match the live arm stream. Keep the requested joint speed and send
-    # smaller steps, never a burst of overdue frames after a delayed publish.
-    PERIOD = 1. / 30
-    SETTLE_PERIOD = .02
+    # Match the arm playback interpolator on /kuavo_arm_traj.
+    PERIOD = 1. / 60
+    # Allow half a tick of scheduler jitter in the trajectory clock. Longer
+    # stalls stretch the motion instead of advancing through the missed time.
+    MAX_ADVANCE_S = 1.5 * PERIOD
+    SETTLE_PERIOD = PERIOD
     SETTLE_TIMEOUT = 5.
     RUN_TIMEOUT = 105.
     CONVERGENCE_RAD = .035  # Same endpoint policy as arm.set/zero.
@@ -1280,7 +1282,9 @@ class ArmGesturePlugin(_KuavoPlugin):
     def _run(self, aid, cancelled, generation, issued, plan):
         model_sha = plan['runtime_urdf_sha256']
         worst = 0.
-        sent_once = False
+        sent = None
+        frames_sent = 0
+        max_frame_gap = 0.
         try:
             with self.tracker.lock:
                 if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
@@ -1291,27 +1295,44 @@ class ArmGesturePlugin(_KuavoPlugin):
                     raise RuntimeError('arm gesture starting posture changed before first frame')
             for point in plan['waypoints']:
                 target = point['positions_rad']
-                count = self._frame_count(command, target, plan['speed'])
+                duration = self._frame_count(command, target, plan['speed']) * self.PERIOD
                 origin = list(command)
-                for index in range(1, count + 1):
-                    if cancelled.wait(self.PERIOD):
+                elapsed = 0.
+                while elapsed < duration:
+                    # Count waypoint verification toward the next interval.
+                    # A late frame never triggers catch-up publishes.
+                    delay = self.PERIOD if sent is None else max(0., sent + self.PERIOD - time.monotonic())
+                    if cancelled.wait(delay):
                         return
                     with self.tracker.lock:
                         if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
                             return
                         sample = self._checked(generation, model_sha)
                         error = max(abs(a-b) for a, b in zip(sample['q'][4:18], command))
-                        if not sent_once and error > self.CONVERGENCE_RAD:
+                        if sent is None and error > self.CONVERGENCE_RAD:
                             raise RuntimeError('arm gesture starting posture changed before first frame')
                         if error > self.TRACKING_LIMIT_RAD:
                             raise RuntimeError(f'arm gesture tracking error {error:.4f} rad exceeds software limit')
-                        if time.monotonic()-issued > self.RUN_TIMEOUT:
+                        now = time.monotonic()
+                        if now-issued > self.RUN_TIMEOUT:
                             raise TimeoutError('arm gesture time budget exceeded')
-                        ratio = .5 * (1-math.cos(math.pi * index/count))
-                        command = [a+(b-a)*ratio for a, b in zip(origin, target)]
+                        # Sample by elapsed time, excluding the previous
+                        # waypoint's settle/hold from both motion and metrics.
+                        first = elapsed == 0.
+                        advance = self.PERIOD if first else min(now - sent, self.MAX_ADVANCE_S)
+                        elapsed = min(duration, elapsed + advance)
+                        if math.isclose(elapsed, duration):
+                            elapsed = duration
+                            command = list(target)
+                        else:
+                            ratio = .5 * (1-math.cos(math.pi * elapsed/duration))
+                            command = [a+(b-a)*ratio for a, b in zip(origin, target)]
                         self._send(command)
-                        sent_once = True
-                        sent = time.monotonic()
+                        completed_at = time.monotonic()
+                        if not first:
+                            max_frame_gap = max(max_frame_gap, completed_at - sent)
+                        sent = completed_at
+                        frames_sent += 1
                 error = self._settle(aid, cancelled, generation, model_sha, target, sent, point['hold_s'], issued)
                 if error is None:
                     return
@@ -1321,6 +1342,7 @@ class ArmGesturePlugin(_KuavoPlugin):
                     return
                 result = {'status': 'completed', 'gesture': plan['action'],
                           'completion_basis': 'measured_arm_waypoints', 'max_waypoint_error_rad': worst,
+                          'frames_sent': frames_sent, 'max_frame_gap_ms': round(max_frame_gap * 1000, 2),
                           'holding_target': plan['action'] == 'arms_out',
                           'hardware_validated': False, 'collision_checked': False}
                 self._last_result = result
