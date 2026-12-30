@@ -145,6 +145,7 @@ class JointServoCard:
         self._last_target = None
         self._last_error = None
         self._run_status = None
+        self._stream_session = None
         self._wait_for_trajectory_s = WAIT_FOR_TRAJECTORY_S
 
     def get_tool(self):
@@ -211,12 +212,20 @@ class JointServoCard:
                 return self._stop_subscription()
         return None
 
+    def ik_session(self, topic):
+        """Return the current stream identity only while it can accept IK frames."""
+        with self._lock:
+            if self._enabled and self._authority and self._topic == topic:
+                return self._stream_session
+            return None
+
     def _info(self):
         with self._lock:
             return {
                 "state": "running" if self._topic else "idle",
                 "control_enabled": self._enabled,
                 "has_authority": self._authority,
+                "ik_ready": self._enabled and self._stream_session is not None,
                 "input": self._topic,
                 "input_topics": [self._topic] if self._topic else [],
                 "control_interface": self._descriptor,
@@ -327,6 +336,8 @@ class JointServoCard:
                 with self._lock:
                     self._last_error = str(exc)
         finally:
+            with self._lock:
+                self._stream_session = None
             try:
                 if acquired:
                     reply = self._link.release()
@@ -346,9 +357,6 @@ class JointServoCard:
         desired = last
         start = None
         peak_delta = (0.0,) * len(last)
-        with self._lock:
-            self._run_status = {"phase": "waiting_for_ik"}
-
         def accept(values, _gripper):
             nonlocal desired
             desired = values
@@ -360,6 +368,9 @@ class JointServoCard:
         vendor_period = 1 / VENDOR_RATE_HZ
         previous_send = time.monotonic() - vendor_period
         expires = None
+        with self._lock:
+            self._run_status = {"phase": "waiting_for_ik"}
+            self._stream_session = object()
         while not cancel.is_set():
             tick = time.monotonic()
             with self._lock:

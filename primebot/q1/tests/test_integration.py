@@ -19,6 +19,7 @@ class IntegratedEntryContract(unittest.TestCase):
                  "Q1TeleopLinkClient", "Q1TeleopControlCard", "JointServoCard", "Q1IKCard",
                  "make_joints_reader", "make_motion_reader")
         scope = {name: Mock(name=name, return_value=name) for name in names}
+        scope["JointServoCard"].return_value = type("JointServoCard", (), {"ik_session": Mock()})()
         # Cards whose attributes are read need named objects instead of strings.
         mic = type("MicCard", (), {})()
         mic.pulse_server = "tcp:test-mic"

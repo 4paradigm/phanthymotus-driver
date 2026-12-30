@@ -30,11 +30,13 @@ class Q1IKTest(unittest.TestCase):
             plan_circle(model, [0.005, -0.203, 0.02, 1.047], (0.0, 0.0), cancel)
 
     def test_draw_cannot_start_without_an_output_subscription(self):
-        card = Q1IKCard("test", None, Mock(), "/missing/q1.urdf")
+        card = Q1IKCard("test", None, Mock(), "/missing/q1.urdf", Mock(return_value=None))
         self.assertFalse(card.dispatch("draw_circle", {"text": "右臂画园"})["ok"])
         card._publisher = Mock()
         card._publisher.get_subscription_count.return_value = 0
         card._running = True
+        self.assertFalse(card.dispatch("draw_circle", {"text": "右臂画园"})["ok"])
+        card._publisher.get_subscription_count.return_value = 1
         self.assertFalse(card.dispatch("draw_circle", {"text": "右臂画园"})["ok"])
         card._publisher.publish.assert_not_called()
 
@@ -44,7 +46,9 @@ class Q1IKTest(unittest.TestCase):
                 q = [0.0] * len(JOINT_NAMES)
                 for index, angle in zip(DUAL_ARM_INDICES[4:], [0.005, -0.203, 0.02, 1.047]):
                     q[index] = angle
-                card = Q1IKCard("test", None, lambda: (q, None, 0.001), "/missing/q1.urdf")
+                session = object()
+                card = Q1IKCard("test", None, lambda: (q, None, 0.001), "/missing/q1.urdf",
+                                lambda topic: session)
                 card._cancel.wait = Mock()
                 card._message_type = lambda *, data: json.loads(data)
 
@@ -55,7 +59,7 @@ class Q1IKTest(unittest.TestCase):
 
                 card._publisher = Mock()
                 card._publisher.publish.side_effect = publish
-                card._draw()
+                card._draw(session)
                 result = card.dispatch("trajectory", {})
                 self.assertEqual(bool(result["closure"] and result["closure"]["ok"]), follows)
                 self.assertGreater(len(result["samples"]), RATE_HZ)

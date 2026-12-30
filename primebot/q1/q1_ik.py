@@ -83,7 +83,8 @@ def plan_circle(model, right, waist, cancelled):
 class Q1IKCard:
     PREFIX = "q1_ik"
 
-    def __init__(self, namespace, ros, read_joints, urdf_path):
+    def __init__(self, namespace, ros, read_joints, urdf_path, ik_session):
+        self._ik_session = ik_session
         self._ros = ros
         self._read_joints = read_joints
         self._model = Q1ArmKinematics(urdf_path)
@@ -150,12 +151,15 @@ class Q1IKCard:
                     return {"ok": False, "error": "请启动画布并连接 joint_servo"}
                 if self._worker is not None and self._worker.is_alive():
                     return {"ok": False, "error": "右臂画圆正在执行"}
+                session = self._ik_session(self._topic)
+                if session is None:
+                    return {"ok": False, "error": "请先启用 joint_servo 并确认 ik_ready=true，再发送画圆指令"}
                 self._cancel.clear()
                 self._error = None
                 self._closure = None
                 self._trace = []
                 self._published = 0
-                self._worker = Thread(target=self._draw, name="q1-ik-circle", daemon=True)
+                self._worker = Thread(target=self._draw, args=(session,), name="q1-ik-circle", daemon=True)
                 self._worker.start()
                 return {"ok": True, "accepted": True, "arm": "right", "radius_m": RADIUS_M}
             return {"state": "running" if self._running else "idle", "topic_out": self._output,
@@ -168,7 +172,7 @@ class Q1IKCard:
             raise ValueError(error or "Q1 关节反馈已过期")
         return np.asarray([q[i] for i in WAIST_INDICES + DUAL_ARM_INDICES]), age
 
-    def _draw(self):
+    def _draw(self, session):
         try:
             start, _ = self._feedback()
             waist, left, right = start[:2], start[2:6], start[6:]
@@ -186,11 +190,14 @@ class Q1IKCard:
             for index in range(len(frames) + CLOSE_TIMEOUT_FRAMES):
                 if self._cancel.is_set():
                     return
+                if self._ik_session(self._topic) is not session:
+                    raise ValueError("关节伺服已停止或控制权已变更，画圆终止")
                 tick = time.monotonic()
                 measured, age = self._feedback()
-                if (np.max(np.abs(measured[:6] - start[:6])) > 0.06
-                        or np.max(np.abs(measured[6:] - previous)) > 0.08):
-                    raise ValueError("关节未跟随或非活动关节偏移")
+                if np.max(np.abs(measured[:6] - start[:6])) > 0.06:
+                    raise ValueError("腰部或左臂偏移超过 0.06 rad")
+                if np.max(np.abs(measured[6:] - previous)) > 0.08:
+                    raise ValueError("右臂跟随误差超过 0.08 rad")
                 closing = index >= len(frames)
                 goal = right if closing else frames[index]
                 actual = self._model.fk_arm("right", measured[6:], waist=measured[:2])["position"]

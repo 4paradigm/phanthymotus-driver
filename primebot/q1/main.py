@@ -40,6 +40,8 @@ def build_plugins(config, namespace, ros):
     )
     joints = JointsCard(namespace, ros, config["ros"]["robot_domain_id"], publish_angles=True)
     read_joints = make_joints_reader(joints)
+    servo = JointServoCard(namespace, ros, Q1TeleopLinkClient(link, owner="joint_servo"),
+                           read_joints, joints.model_path)
     teleop_cfg = config.get("teleop_control", {})
     teleop_client = Q1TeleopLinkClient(
         link,
@@ -63,9 +65,8 @@ def build_plugins(config, namespace, ros):
         WaistCard(link),
         joints,
         JointCommandCard(link),
-        Q1IKCard(namespace, ros, read_joints, joints.model_path),
-        JointServoCard(namespace, ros, Q1TeleopLinkClient(link, owner="joint_servo"),
-                       read_joints, joints.model_path),
+        Q1IKCard(namespace, ros, read_joints, joints.model_path, servo.ik_session),
+        servo,
         Q1TeleopControlCard(
             {**teleop_cfg, "core_domain_id": config["ros"].get("core_domain_id", 42)},
             ros,
