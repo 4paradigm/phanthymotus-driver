@@ -112,6 +112,7 @@ class ArmKinematics:
         rotation_tolerance_rad: float,
         orientation_weight: float = 0.08,
         damping: float = 0.05,
+        adaptive_damping: bool = False,
         max_iterations: int = 40,
         position_tolerance_m: float = 0.005,
         reachable_tolerance_m: float = 0.08,
@@ -148,6 +149,10 @@ class ArmKinematics:
             n = len(origins)
             jac_r = np.asarray(axes).T
             jac_p = np.cross(jac_r.T, pos - np.asarray(origins)).T
+            if adaptive_damping:
+                # PR #558 motion_core/qp_solver: increase regularization near a singularity.
+                sigma = np.linalg.svd(jac_p, compute_uv=False)[-1]
+                lam2 = (damping + 0.015 * math.exp(-((sigma / 0.025) ** 2))) ** 2
 
             # Null-space priority CLIK: 3-DOF wrist position has full priority;
             # redundant motion softly aligns forearm orientation.

@@ -151,9 +151,10 @@ class JointServoCard:
 
     def get_tool(self):
         schema = action_schema({
-            "start": (["input_topic"], "订阅连接的 IK 输出，保持执行停用"),
+            "start": (["input_topic"], "可选订阅 IK 输出，独立画圆无需话题"),
             "enable": (["confirm", "wait_for_ik_s"], "现场确认后启用双臂执行"),
             "draw_right_circle": (["confirm"], "独立执行右腕水平画圆一圈，半径 6 毫米"),
+            "preview_right_circle": ([], "只检查当前姿态和画圆轨迹，不接管电机"),
             "pause": ([], "停止执行并释放上肢控制权"),
             "stop": ([], "释放控制权并停止订阅"),
             "info": ([], "查看控制接口和执行状态"),
@@ -204,7 +205,11 @@ class JointServoCard:
             if action in (self.PREFIX, "info", "status"):
                 return self._info()
             if action == "start":
+                if not args.get("input_topic") and not args.get("input_topics"):
+                    return self._info()
                 return self._subscribe(args)
+            if action == "preview_right_circle":
+                return self._preview_circle()
             if action in ("enable", "draw_right_circle"):
                 return self._enable(args, circle=action == "draw_right_circle")
             if action == "pause":
@@ -270,6 +275,19 @@ class JointServoCard:
             self._topic = ""
         return self._info()
 
+    def _preview_circle(self):
+        from q1_ik import RADIUS_M, plan_circle
+
+        if self._enabled or not self._model.from_urdf:
+            return {"ok": False, "error": "请在伺服空闲且 Q1 URDF 已加载时预检"}
+        try:
+            waist, arms = self._positions()
+            path = plan_circle(self._model, arms[4:], waist, Event())
+        except (ValueError, RuntimeError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "radius_m": RADIUS_M, "steps": len(path),
+                "duration_s": round(len(path) / RATE_HZ, 2), "start_rad": list(arms[4:])}
+
     def _enable(self, args, *, circle=False):
         if args.get("confirm") is not True:
             return {"state": "error", "message": "请在现场确认机器人站稳且两臂周围无障碍后传入 confirm=true"}
@@ -282,12 +300,16 @@ class JointServoCard:
             return {"state": "error", "message": "wait_for_ik_s 必须在 8 至 25 秒之间"}
         if self._worker is not None and self._worker.is_alive():
             return {"state": "error", "message": "执行已经启用或正在释放控制权"}
+        if circle:
+            preview = self._preview_circle()
+            if not preview["ok"]:
+                return {"state": "error", "message": preview["error"]}
         with self._lock:
             self._packet = None
             self._circle = circle
             self._enabled = True
             self._last_error = None
-            self._run_status = {"phase": "acquiring"}
+            self._run_status = {"phase": "acquiring", "action": "draw_right_circle" if circle else "enable"}
             self._wait_for_trajectory_s = wait_s
             self._cancel = Event()
         self._worker = Thread(target=self._run, args=(self._cancel,), name="q1-joint-servo", daemon=True)

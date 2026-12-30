@@ -20,6 +20,12 @@ class JointServoContract(unittest.TestCase):
         card = JointServoCard("test", None, link, lambda: (q, None, 0.001), "/missing/q1.urdf")
         card._node = Mock()
         card._model.from_urdf = True
+        self.assertEqual(card.dispatch("start", {})["input_topics"], [])
+        preview = card.dispatch("preview_right_circle", {})
+        self.assertTrue(preview["ok"])
+        self.assertGreater(preview["steps"], 0)
+        link.acquire.assert_not_called()
+        link.send_command.assert_not_called()
         self.assertEqual(card.dispatch("draw_right_circle", {})["state"], "error")
         link.acquire.assert_not_called()
         link.acquire.return_value = link.release.return_value = {"ok": True}

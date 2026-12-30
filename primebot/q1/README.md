@@ -471,6 +471,22 @@ been measured. The joint leans right for positive `waist_roll_joint`, so the car
 both ways.
 `/aima/hal/joint/state` arrives at about 19 Hz.
 
+## Standalone right wrist circle with `joint_servo`
+
+Place `joint_servo` on the canvas by itself. With the Q1 URDF loaded and live joint
+feedback, `preview_right_circle` checks the current posture and plans a 6 mm radius
+horizontal circle without acquiring control. After confirming the robot is stable,
+both arms are clear and emergency stop is available, run `draw_right_circle` with
+`confirm=true`. The card acquires and releases upper-body control automatically.
+Use `pause` to stop. Check `info.last_run.closure` for measured sweep and endpoint
+error, and `info.last_error` for interruptions.
+
+The Q1 planner uses position-only IK, minimum-jerk timing and zero-phase smoothing
+from [ActuCore PR #544](https://github.com/4paradigm/phanthymotus/pull/544)
+and the measured arc start and singularity-aware damping from
+[PR #558](https://github.com/4paradigm/phanthymotus/pull/558). The Q1 arm uses
+four joints and retains its own workspace and tracking limits.
+
 ## Single-joint control with `joint_command`
 
 `move_joint` accepts one exact joint name and one absolute target. It supports

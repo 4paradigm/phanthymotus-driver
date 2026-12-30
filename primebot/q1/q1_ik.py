@@ -36,13 +36,17 @@ def plan_circle(model, right, waist, cancelled):
     if y > shoulder_y - 0.06 or not -0.02 <= z <= 0.18:
         raise ValueError("请先让右臂处于自然下垂、手腕位于身体右侧的姿态")
 
+    # PR #558 spatial/planner.plan_arc: anchor the sweep at the measured wrist.
+    center_y = y - RADIUS_M
+    theta0 = math.atan2(y - center_y, 0.0)
     waypoints = [start]
     for index in range(1, SEGMENTS):
         phase = math.tau * index / SEGMENTS
-        target = (x + RADIUS_M * math.sin(phase), y - RADIUS_M * (1 - math.cos(phase)), z)
+        theta = theta0 - phase
+        target = (x + RADIUS_M * math.cos(theta), center_y + RADIUS_M * math.sin(theta), z)
         result = model.solve_arm_ik(
             "right", target, pose["orientation_xyzw"], waypoints[-1], waist=waist,
-            orientation_weight=0.0, damping=0.008, max_iterations=40,
+            orientation_weight=0.0, damping=0.008, adaptive_damping=True, max_iterations=40,
             position_tolerance_m=POSITION_TOLERANCE_M / 2, max_iter_step_rad=0.03,
         )
         if cancelled.is_set():
@@ -61,8 +65,11 @@ def plan_circle(model, right, waist, cancelled):
     duration = max(4.0, 1.875 * travel[-1] / PLAN_SPEED_RAD_S)
     if duration > MAX_DURATION_S:
         raise ValueError("当前姿态不适合右腕画圆")
-    frames = []
     steps = math.ceil(duration * RATE_HZ)
+    # PR #544 ik/trajectory: minimum-jerk time law and zero-phase smoothing.
+    # Verify the smoothed samples, including endpoints, before any motion.
+    frames = []
+    phases = []
     for index in range(steps + 1):
         t = index / steps
         distance = travel[-1] * t**3 * (10 + t * (-15 + 6 * t))
@@ -70,14 +77,20 @@ def plan_circle(model, right, waist, cancelled):
         segment = min(int(position), SEGMENTS - 1)
         fraction = position - segment
         q = points[segment] + fraction * (points[segment + 1] - points[segment])
+        frames.append(q)
+        phases.append(math.tau * position / SEGMENTS)
+    frames = np.asarray(frames)
+    for _ in range(3):
+        frames[1:-1] = 0.25 * frames[:-2] + 0.5 * frames[1:-1] + 0.25 * frames[2:]
+    if np.max(np.abs(np.diff(frames, axis=0))) * RATE_HZ > PLAN_SPEED_RAD_S + 1e-9:
+        raise ValueError("画圆轨迹超出关节速度限制")
+    for q, angle in zip(frames, phases):
         current = model.fk_arm("right", q, waist=waist)
-        angle = math.tau * position / SEGMENTS
         expected = (x + RADIUS_M * math.sin(angle), y - RADIUS_M * (1 - math.cos(angle)), z)
         if (math.dist(current["position"], expected) > POSITION_TOLERANCE_M
                 or any(p[1] > shoulder_y - 0.03 for p in current["chain_points"][3:])):
             raise ValueError("右腕圆轨迹超出精度或外侧工作区限制")
-        frames.append(q.tolist())
-    return frames
+    return frames.tolist()
 
 
 def circle_steps(model, feedback, cancel, valid):
