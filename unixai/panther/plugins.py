@@ -33,6 +33,7 @@ from contracts import (
     odom_interface,
 )
 from panther_media import ENCODE_TIMEOUT_S, MAX_DURATION_S
+from spatial_inputs import LASER_SELF_FILTER_BOX
 
 
 ARM_JOINT_TITLES = (
@@ -94,6 +95,26 @@ class SensorPlugin:
             state = "running" if data.get("fresh") else "unavailable"
         return {"state": state, "armed": action == "start", "data": data,
                 "topic_out": [self.device.topics[card] for card in self.topic_cards]}
+
+
+class LaserScanPlugin(SensorPlugin):
+    def dispatch(self, action, args):
+        result = super().dispatch(action, args)
+        if action == "stop":
+            return result
+        if not result["data"].get("available"):
+            result["state"] = "waiting_for_data" if action == "start" else "unavailable"
+        # The wire frame is invariant even before the first scan. Only
+        # base_link samples are forwarded; the URDF pose is already applied.
+        result["scan_interface"] = {
+            "schema": "motus.scan/1",
+            "points_topic": result["topic_out"][0]["topic"],
+            "frame_id": "base_link",
+            "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "urdf"},
+            "self_filter_box": dict(LASER_SELF_FILTER_BOX),
+            "rate_hz": 5.0,
+        }
+        return result
 
 
 class JointsPlugin(SensorPlugin):
@@ -318,7 +339,7 @@ def build_plugins(config, namespace, device):
             cls = ImuPlugin if name == "imu" else OdomPlugin if name == "odom" else SensorPlugin
             plugins.append(cls(device, name, description, [name]))
     if on("laser_scan"):
-        plugins.append(SensorPlugin(
+        plugins.append(LaserScanPlugin(
             device, "laser_scan", "Panther planar XYZ point cloud projected from /scan",
             ["laser_scan"],
         ))
@@ -388,6 +409,17 @@ def build_plugins(config, namespace, device):
         relative_move = LocoRelativeMovePlugin(device, enabled["loco_relative_move"])
         device._loco_relative_move = relative_move
         plugins.append(relative_move)
+
+    if on("head_servo") and not on("head"):
+        print(
+            "[head_servo] plugins.head is disabled; skipping head_servo registration",
+            flush=True,
+        )
+    if on("head") and on("head_servo"):
+        from head_servo import HeadServoPlugin
+        head_servo = HeadServoPlugin(device, enabled["head_servo"])
+        device._head_servo = head_servo
+        plugins.append(head_servo)
 
     if on("base_drive"):
         cfg = enabled["base_drive"]
@@ -549,7 +581,7 @@ def build_plugins(config, namespace, device):
                          "description": f"[{yaw_min:g}, {yaw_max:g}] deg; +left, -right"},
              "pitch_deg": {"type": "number", "minimum": pitch_min,
                            "maximum": pitch_max,
-                           "description": f"[{pitch_min:g}, {pitch_max:g}] deg; +down, -up"},
+                           "description": f"[{pitch_min:g}, {pitch_max:g}] deg; +up, -down"},
              "speed": {"type": "string", "enum": ["low", "high"], "default": "high",
                        "description": f"low={enabled['head'].get('low_speed_deg_s', 10.0):g} deg/s; high={enabled['head'].get('high_speed_deg_s', 20.0):g} deg/s"}},
             {"look": {"params": ["yaw_deg", "pitch_deg", "speed"], "description": "Move smoothly to a pan/tilt target"},

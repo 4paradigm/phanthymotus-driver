@@ -283,7 +283,9 @@ class PantherDriverTest(unittest.TestCase):
             {"yaw_deg": 30.0, "pitch_deg": -10.0}, current
         )
         self.assertAlmostEqual(target[0], math.radians(30.0))
-        self.assertAlmostEqual(target[1], math.radians(-10.0))
+        self.assertAlmostEqual(target[1], math.radians(10.0))
+        current["joint_head1"] = 0.25
+        self.assertEqual(contracts.head_target_from_degrees({"yaw_deg": 30.0}, current)[1], 0.25)
         self.assertEqual(contracts.HEAD_YAW_JOINT, "joint_head0")
         self.assertEqual(contracts.HEAD_PITCH_JOINT, "joint_head1")
 
@@ -751,7 +753,7 @@ class PantherDriverTest(unittest.TestCase):
         topics = core_bridge.output_topics("test")
         self.assertEqual(topics["robot_state"]["format"], "data/json")
         self.assertEqual(topics["battery"]["topic"], "/test/panther/battery")
-        self.assertEqual(topics["laser_scan"]["topic"], "/test/panther/laser_scan/pointcloud")
+        self.assertEqual(topics["laser_scan"]["topic"], "/test/panther/laser_scan/points")
         self.assertEqual(topics["laser_scan"]["format"], "sensor/pointcloud")
         self.assertNotIn("laser_view", topics)
         self.assertEqual(topics["camera_color"]["format"], "image/jpeg")
@@ -828,7 +830,8 @@ class PantherDriverTest(unittest.TestCase):
         }
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=False):
             core_bridge._run_lane(Messages(), "/profile.xml", 42, "test", "laser_scan")
-        self.assertEqual(created["publishers"], [(UInt8MultiArray, "/test/panther/laser_scan/pointcloud")])
+        self.assertEqual(created["publishers"], [(UInt8MultiArray, "/test/panther/laser_scan/points"),
+                                                 (UInt8MultiArray, "/test/panther/laser_scan/pointcloud")])
         self.assertEqual(created["subscriptions"], [])
         self.assertEqual(bytes(created["messages"][0].data),
                          b"\x0c\x00\x00\x00\x01\x00\x00\x00" + bytes(12))
@@ -940,7 +943,7 @@ class PantherDriverTest(unittest.TestCase):
             clock.return_value = 100.0
             device._on_laser(self._scan("link_front_radar", stamp))
             self.assertEqual(device.published[-1].header.frame_id, "link_front_radar")
-            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+            self.assertFalse(device.bridged)
             info = device.sensor_info("laser_scan")
             self.assertEqual(info["cloud_frame"], "link_front_radar")
             self.assertEqual(info["mount_error"], "waiting for the live robot model")
@@ -954,12 +957,21 @@ class PantherDriverTest(unittest.TestCase):
             info = device.sensor_info("laser_scan")
             self.assertEqual(info["cloud_frame"], "base_link")
             self.assertNotIn("mount_error", info)
+            from plugins import LaserScanPlugin
+            device._topics = {"laser_scan": {"topic": "/test/laser_scan/points", "format": "sensor/pointcloud"}}
+            card = LaserScanPlugin(device, "laser_scan", "laser", ["laser_scan"])
+            for action in ("info", "start"):
+                interface = card.dispatch(action, {})["scan_interface"]
+                self.assertEqual(interface["schema"], "motus.scan/1")
+                self.assertEqual(interface["points_topic"], device._topics["laser_scan"]["topic"])
+                self.assertEqual(interface["frame_id"], "base_link")
+                self.assertEqual(interface["mount_to_base"], {"x": 0, "y": 0, "yaw": 0, "source": "urdf"})
             # A scan in any other frame is never given this mount.
             clock.return_value = 102.0
             other = self._scan("some_other_laser", stamp)
             device._on_laser(other)
             self.assertIs(device.published[-1].header, other.header)
-            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+            self.assertEqual(len(device.bridged), 1)
             # A live model that loses the joint drops the mount rather than keeping a stale one.
             device._on_robot_description(SimpleNamespace(data="<robot><link name=\"base_link\"/></robot>"))
             clock.return_value = 103.0
@@ -991,7 +1003,7 @@ class PantherDriverTest(unittest.TestCase):
             clock.return_value = 10.5
             device._on_laser_topic(self._scan("unmounted_laser"), front)
             self.assertEqual(device.published[-1].header.frame_id, "unmounted_laser")
-            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+            self.assertEqual(len(device.bridged), 1)
 
     def test_laser_mounts_reject_anything_but_a_fixed_body_mount(self):
         live, mounts = self.LIVE_RADAR_URDF, {"link_front_radar": "joint_front_radar"}
@@ -1212,7 +1224,7 @@ class PantherDriverTest(unittest.TestCase):
         self.assertIn('cmd_topics: ["/cmd_vel", "/cmd_vel_teleop"]', config)
         self.assertIn("min_position_m: 0.4", config)
         self.assertIn("max_position_m: 0.65", config)
-        self.assertIn("yaw_min_deg: -90.0", config)
+        self.assertIn("yaw_min_deg: -85.0", config)
         self.assertIn("pitch_min_deg: -86.0", config)
         self.assertIn("home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}", config)
         self.assertIn("executor.spin_once", main)

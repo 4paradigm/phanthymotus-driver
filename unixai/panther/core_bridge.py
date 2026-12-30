@@ -21,7 +21,7 @@ TOPIC_SUFFIXES = {
     "body_mount": ("camera/body_mount", "state/extrinsic"),
     "odom": ("state/odom", "state/odom"),
     # Keep the binary type off the legacy laser_scan JSON topic.
-    "laser_scan": ("laser_scan/pointcloud", "sensor/pointcloud"),
+    "laser_scan": ("laser_scan/points", "sensor/pointcloud"),
     "camera_color": ("camera/rgb", "image/jpeg"),
     "camera_depth": ("camera/depth", "image/depth-zlib"),
     "camera_left": ("camera/left", "image/jpeg"),
@@ -199,7 +199,7 @@ def _run_lane(messages, profile: str, domain: int, namespace: str, card: str) ->
     rclpy.init(domain_id=domain)
     node = Node(f"panther_core_{card}", enable_rosout=False, start_parameter_services=False)
     qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
-                     history=HistoryPolicy.KEEP_LAST, depth=1)
+                     history=HistoryPolicy.KEEP_LAST, depth=4 if card == "body_mount" else 1)
     spec = output_topics(namespace)[card]
     if spec["format"] == "sensor/pointcloud":
         from std_msgs.msg import UInt8MultiArray
@@ -209,12 +209,22 @@ def _run_lane(messages, profile: str, domain: int, namespace: str, card: str) ->
     else:
         message_type = String
     publisher = node.create_publisher(message_type, spec["topic"], qos)
+    # Saved canvases may still subscribe to the original binary topic.
+    legacy = None
+    if card == "laser_scan":
+        legacy = node.create_publisher(message_type, f"/{namespace}/panther/laser_scan/pointcloud", qos)
     print(f"[bridge] ready lane={card} domain={domain} topic={spec['topic']}", flush=True)
     try:
         while True:
             payload = messages.get()
             if payload is None:
                 break
+            if card == "body_mount" and isinstance(payload, list):
+                for sample in payload:
+                    message = String()
+                    message.data = encode_bridge_payload(card, sample)["data"]
+                    publisher.publish(message)
+                continue
             wire = encode_bridge_payload(card, payload)
             if wire["kind"] == "pointcloud":
                 message = message_type()
@@ -231,6 +241,8 @@ def _run_lane(messages, profile: str, domain: int, namespace: str, card: str) ->
                 message = String()
                 message.data = wire["data"]
             publisher.publish(message)
+            if legacy is not None:
+                legacy.publish(message)
     finally:
         node.destroy_node()
         if rclpy.ok():

@@ -2,6 +2,7 @@
 import sys
 import threading
 import unittest
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -158,6 +159,76 @@ class DepthTest(unittest.TestCase):
 
 
 class RuntimeContractTest(unittest.TestCase):
+    def test_verified_rgbd_pair_retains_capture_stamps_and_both_mounts(self):
+        from camera import PantherCameraRuntime
+
+        runtime = object.__new__(PantherCameraRuntime)
+        runtime._lock = threading.RLock()
+        runtime._closed = False
+        runtime._active = {"rgb", "depth"}
+        runtime._config = {}
+        runtime._geometry = {"frame_id": "optical", "K": np.array(info().k).reshape(3, 3)}
+        runtime._epoch = runtime._mount_epoch = "epoch"
+        runtime._mount_error = runtime._geometry_error = runtime._capture_clock_error = ""
+        runtime._capture_clock_verified = True
+        runtime._capture_stamps = {"rgb": 0, "depth": 0}
+        runtime._last_frame_at = {"rgb": 0, "depth": 0}
+        runtime._last_publish_at = {"rgb": 0, "depth": 0}
+        runtime._pair_candidates = {kind: deque(maxlen=4) for kind in runtime._active}
+        runtime._rgbd_pair = None
+        published, lookup_stamps = [], []
+        runtime._bridge = NS(_namespace="test", publish=lambda name, payload: published.append((name, payload)))
+        runtime._encode_rgb = runtime._encode_depth = (
+            lambda msg: (runtime._header_payload(msg), runtime._geometry))
+
+        def lookup(target, source, msg):
+            lookup_stamps.append(msg.header.stamp)
+            return np.eye(4)
+
+        runtime._lookup_matrix = lookup
+        depth_ns = 1_795_000_000_000_000_000
+        rgb_ns = depth_ns + 13_250_000
+        rgb, depth = NS(header=header(rgb_ns)), NS(header=header(depth_ns))
+        with patch("camera.time.time_ns", return_value=depth_ns + 80_000_000):
+            runtime._store_frame("depth", depth)
+            runtime._store_frame("depth", NS(header=header(depth_ns + 33_333_333)))
+            runtime._store_frame("rgb", rgb)
+            runtime._store_frame("rgb", NS(header=header(rgb_ns)))  # Duplicate cannot consume the pair.
+            runtime._store_frame("rgb", NS(header=header(depth_ns + 500_000_000)))  # Future stamp.
+        self.assertIsNone(runtime._take_latest("rgb", 10))
+        self.assertEqual(runtime._take_latest("depth", 8), (rgb, depth))
+        runtime._publish_rgbd(rgb, depth)
+        self.assertEqual([name for name, _ in published], ["body_mount", "camera_color", "camera_depth"])
+        mounts = {m["stamp_ns"]: m for m in published[0][1]}
+        self.assertEqual(set(mounts), {rgb_ns, depth_ns})
+        self.assertEqual(lookup_stamps, [rgb.header.stamp, depth.header.stamp])
+        for kind, (_, payload), ns, fmt in zip(
+            ("rgb", "depth"), published[1:], (rgb_ns, depth_ns), ("image/jpeg", "image/depth-zlib")
+        ):
+            declaration = runtime.declaration(kind, {"topic": "/test/" + kind, "format": fmt})["vendor"]
+            self.assertEqual(declaration["timestamp_semantics"], "source_capture_mapped")
+            self.assertEqual(declaration["clock_reference"]["timestamp_basis"], "host_realtime")
+            self.assertEqual(mounts[ns]["clock_id"], declaration["clock_id"])
+            self.assertEqual(payload["stamp"]["sec"] * 10**9 + payload["stamp"]["nanosec"], ns)
+
+    def test_ground_origin_is_specific_to_panther_base_link(self):
+        from camera import PantherCameraRuntime
+        runtime = object.__new__(PantherCameraRuntime)
+        runtime._lock = threading.RLock()
+        runtime._bridge = NS(_namespace='test')
+        runtime._epoch = 'epoch'
+        runtime._mount_error = runtime._geometry_error = ''
+        runtime._geometry = {'frame_id': 'optical', 'K': np.array(info().k).reshape(3, 3)}
+        runtime._config = {'body_frame': 'base_link'}
+        for kind, fmt in [('rgb', 'image/jpeg'), ('depth', 'image/depth-zlib')]:
+            with self.subTest(kind=kind):
+                declaration = runtime.declaration(kind, {'topic': '/test/' + kind, 'format': fmt})
+                mount = declaration['vendor']['body_mount']
+                self.assertEqual(mount['parent_frame'], 'base_link')
+                self.assertEqual(mount['origin'], 'ground_projected')
+        runtime._config['body_frame'] = 'body_link'
+        self.assertNotIn('origin', runtime.mount_declaration())
+
     def test_estimated_mount_composes_both_capture_time_chains_and_native_wins(self):
         from camera import PantherCameraRuntime
         runtime = object.__new__(PantherCameraRuntime)
@@ -181,11 +252,13 @@ class RuntimeContractTest(unittest.TestCase):
         packet = packets[-1]
         np.testing.assert_allclose(np.array(packet['matrix'])[:3, 3], [1.1, 2.2, 3.])
         self.assertEqual(packet['source'], 'configured_cad_estimate')
+        self.assertEqual(packet['origin'], 'ground_projected')
         self.assertFalse(packet['accuracy_validated'])
         self.assertTrue(all(c[2] is msg.header.stamp for c in calls))
         runtime._lookup_matrix = lambda *args: np.eye(4)
         runtime._publish_mount(msg)
         self.assertEqual(packets[-1]['source'], 'tf')
+        self.assertEqual(packets[-1]['origin'], 'ground_projected')
         np.testing.assert_array_equal(packets[-1]['matrix'], np.eye(4))
 
     def test_missing_optional_imu_does_not_restart_camera_service(self):

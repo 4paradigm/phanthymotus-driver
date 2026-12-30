@@ -9,6 +9,42 @@ import math
 import numpy as np
 
 CLOCK_ID = "ros_domain_0"
+LASER_SELF_FILTER_BOX = {"front": 0.15, "rear": 0.15, "half_width": 0.14}
+
+
+def filter_laser_speckles(points: bytes, previous: bytes) -> bytes:
+    """Reject isolated, unconfirmed echoes just outside the base_link self box.
+
+    Both inputs are unfiltered packed XYZ scans. Compare positions, not beam
+    indices, so neighbouring returns also count across the +/-pi seam.
+    """
+    xyz = np.frombuffer(points, dtype="<f4").reshape(-1, 3)
+    prior = np.frombuffer(previous, dtype="<f4").reshape(-1, 3)
+
+    def outside_box(cloud):
+        x, y = cloud[:, 0], cloud[:, 1]
+        box = LASER_SELF_FILTER_BOX
+        return np.maximum.reduce((x - box["front"], -x - box["rear"],
+                                  np.abs(y) - box["half_width"]))
+
+    edge = outside_box(xyz)
+    candidates = np.flatnonzero((edge > 0) & (edge <= .01))
+    # Require other environmental returns in both scans. A dropout or a
+    # dense patch at the boundary is not evidence of an isolated reflection.
+    if not 0 < len(candidates) <= 16:
+        return points
+    if not (edge > .01).any() or not (outside_box(prior) > .01).any():
+        return points
+    keep = np.ones(len(xyz), dtype=bool)
+    for i in candidates:
+        x, y = xyz[i, :2]
+        distance = np.hypot(xyz[:, 0] - x, xyz[:, 1] - y)
+        if np.count_nonzero(distance <= .03) > 1:
+            continue
+        # Allow for translation and rotation between consecutive 10 Hz scans.
+        if not (np.hypot(prior[:, 0] - x, prior[:, 1] - y) <= .08).any():
+            keep[i] = False
+    return points if keep.all() else xyz[keep].tobytes()
 
 
 def mount_offset_matrix(config):

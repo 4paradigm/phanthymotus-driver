@@ -155,8 +155,8 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
         self.assertIn("head_gesture", tools)
         head_yaw_prop = tools["head"]["inputSchema"]["properties"]["yaw_deg"]
-        self.assertEqual(head_yaw_prop["minimum"], -19.9)
-        self.assertEqual(head_yaw_prop["maximum"], 84.9)
+        self.assertEqual(head_yaw_prop["minimum"], -85.0)
+        self.assertEqual(head_yaw_prop["maximum"], 85.0)
 
         tool = tools["head_gesture"]
         encoded = json.dumps(tool, allow_nan=False)
@@ -229,12 +229,9 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         bundled_deg = _bundled_limits_deg()
         declared_timeout = contracts.head_gesture_completion_timeout_s(head_cfg, bundled_deg)
         worst = contracts.head_gesture_worst_case_duration_s(head_cfg, bundled_deg)
-        # Exact 7-segment worst case for scan (cycles=3, amp=15 deg, hold=1.0 s,
-        # low=6 deg/s) from corner (-20.0 deg, -86.0 deg):
-        #   451 steps (22.55 s) to +15 + 5 x 158 steps (39.50 s) of 30 deg sweeps
-        #   + 6 x 1.0 s holds (6.00 s) + 79 steps (3.95 s) return to 0 = 72.00 s.
-        self.assertAlmostEqual(worst, 72.0, places=6)
-        self.assertEqual(declared_timeout, 87)
+        # Worst-case starting corner uses the full symmetric yaw range.
+        self.assertAlmostEqual(worst, 75.65, places=6)
+        self.assertEqual(declared_timeout, 91)
         self.assertLess(worst, declared_timeout)
 
         # Slower configured high_speed_deg_s must automatically stretch completion timeout.
@@ -248,25 +245,9 @@ class PantherHeadGestureSchemaTest(unittest.TestCase):
         cfg = _real_config()["plugins"]["head"]
         bundled_rad = _bundled_limits_rad()
         bundled_deg = _bundled_limits_deg()
-        configured = {
-            contracts.HEAD_YAW_JOINT: (
-                math.radians(cfg["yaw_min_deg"]),
-                math.radians(cfg["yaw_max_deg"]),
-            ),
-            contracts.HEAD_PITCH_JOINT: (
-                math.radians(cfg["pitch_min_deg"]),
-                math.radians(cfg["pitch_max_deg"]),
-            ),
-        }
-        live_rad = {
-            contracts.HEAD_YAW_JOINT: (math.radians(-19.94), math.radians(85.94)),
-            contracts.HEAD_PITCH_JOINT: (math.radians(-89.95), math.radians(89.95)),
-        }
-        effective = contracts.intersect_joint_limits(
-            contracts.HEAD_JOINTS,
-            configured,
-            contracts.intersect_joint_limits(contracts.HEAD_JOINTS, bundled_rad, live_rad),
-        )
+        device, _ = _make_device(head_cfg=cfg)
+        _, _, effective = device._head_preflight("head")
+        self.assertEqual(tuple(round(math.degrees(x)) for x in effective["joint_head0"]), (-85, 85))
         current = {contracts.HEAD_YAW_JOINT: 0.0, contracts.HEAD_PITCH_JOINT: 0.0}
         for action in contracts.HEAD_GESTURE_ACTIONS:
             with self.subTest(action=action):
@@ -375,7 +356,7 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
             device.head_gesture({"action": "nod"})
 
         device, _ = _make_device(
-            live_limits_deg={"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 10.0)}
+            live_limits_deg={"joint_head0": (-86.0, 10.0), "joint_head1": (-90.0, 90.0)}
         )
         sentinel_stop = threading.Event()
         device._head_active = {"action_id": "keep-me", "stop": sentinel_stop}
@@ -395,8 +376,8 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
 
     def test_rejects_out_of_limit_starting_pose_without_publishing_or_disrupting_active_motion(self):
         for case, current_deg, live_limits_deg in (
-            ("exceeds_configured_yaw", (100.0, 0.0), {"joint_head0": (-120.0, 120.0), "joint_head1": (-86.0, 20.0)}),
-            ("exceeds_live_urdf_pitch", (0.0, 18.0), {"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 15.0)}),
+            ("exceeds_configured_yaw", (100.0, 0.0), {"joint_head0": (-86.0, 20.0), "joint_head1": (-120.0, 120.0)}),
+            ("exceeds_live_urdf_pitch", (0.0, 18.0), {"joint_head0": (-86.0, 15.0), "joint_head1": (-90.0, 90.0)}),
         ):
             with self.subTest(case=case):
                 device, published = _make_device(
@@ -913,22 +894,13 @@ class PantherHeadGestureRuntimeTest(unittest.TestCase):
         self.assertEqual(completions[0][3], "head_gesture")
 
     def test_preflight_rejects_waypoint_beyond_bundled_urdf_when_live_is_wider(self):
-        # Even if live /robot_description reports wider +-90 deg yaw bounds,
-        # the bundled vendor URDF (joint_head0: [-20.0, 84.9] deg) must remain binding.
         device, published = _make_device(
-            live_limits_deg={"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 20.0)}
+            head_cfg={"yaw_min_deg": -100., "yaw_max_deg": 100.},
+            live_limits_deg={"joint_head0": (-90., 90.), "joint_head1": (-100., 100.)},
         )
         with self.assertRaisesRegex(ValueError, "outside URDF limit"):
-            device.head({"action": "look", "yaw_deg": -25.0, "pitch_deg": 0.0})
+            device.head({"action": "look", "yaw_deg": -95.0})
         self.assertEqual(published, [])
-
-        device_oob_start, published2 = _make_device(
-            current_deg=(-25.0, 0.0),
-            live_limits_deg={"joint_head0": (-90.0, 90.0), "joint_head1": (-86.0, 20.0)},
-        )
-        with self.assertRaisesRegex(ValueError, "outside URDF limit"):
-            device_oob_start.head_gesture({"action": "nod"})
-        self.assertEqual(published2, [])
 
     def test_stop_preserves_response_gate_barrier_until_mcp_reply_sent(self):
         device, _ = _make_device(

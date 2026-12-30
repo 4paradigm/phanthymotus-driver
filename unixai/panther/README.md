@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Actuators: `base_drive`, `base_servo`, `loco_relative_move`, `arm_control`, `gripper`, `lifting`, `head`, `head_gesture`, and `head_servo`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -126,7 +126,24 @@ Camera declarations advertise the optional `state/extrinsic` sidecar
 `P/camera/body_mount` under `vendor.body_mount`. It carries
 `motus.camera_mount/1`, a capture-time `body_from_camera` 4x4 transform in metres,
 or an explicit unavailable status without a retained matrix. Lookups use the
-actual image timestamp, never latest TF. The development robot's camera and
+actual image timestamp, never latest TF. For Panther's default `base_link`,
+both RGB-D declarations and each mount sample carry `origin: ground_projected`
+because the lift model uses z=0 as the floor. The transform already includes
+the current lift and head pose. Other configured parent frames receive no
+origin assertion.
+
+With `use_orbbec_capture_clock` enabled, the driver checks Orbbec
+`time_domain=global`, `enable_frame_sync=true` and `use_sim_time=false` before
+declaring host-realtime capture time. It rejects nonmonotonic timestamps and
+timestamps outside a 250 ms past / 5 ms future window at receipt. When both
+streams are active, it emits RGB-D pairs within 16 ms at the lower configured
+stream rate. Each image retains its own original capture stamp and has a
+dynamic mount evaluated at that exact stamp. On the Panther Pro used for
+validation, the nearest RGB and depth stamps differed by approximately 13.25 ms.
+If source settings cannot be verified, the card retains the source ROS clock
+declaration and ordinary independent streams.
+
+The development robot's camera and
 `base_link` TF trees are disconnected. `estimated_body_mount` now explicitly
 connects them numerically inside this driver: capture-time `base_link <-
 link_rgbd`, a configured installation offset, then vendor `camera_link <-
@@ -222,6 +239,53 @@ a sustained-overspeed latch on measured `/odom` twist (if an external vendor or
 remote-control authority drives the base simultaneously on `/cmd_vel`, the card
 relies on its jump/stall/timeout guards and operator stop rather than an
 overspeed abort).
+## Continuous head velocity control: head_servo
+
+`head_servo` accepts a `control/head_velocity` (`motus.control/1`, 6-DOF `twist`)
+stream over an isolated FastDDS domain-42 receiver shared with `base_servo` in
+`servo_stream.py` (default input `/actucore/navi/head_cmd`, matching the
+ActuCore Navi port 2 producer contract in `4paradigm/phanthymotus#476`; using
+`control/head_velocity` prevents canvas auto-wiring from binding the chassis
+`control/velocity` stream; `start(input_topic)` selects another canvas wire).
+Only `wy` (pitch angular velocity, `+` = down / `+joint_head1`) and `wz` (yaw
+angular velocity, `+` = left / `+joint_head0`) are actuated; nonzero
+`vx`/`vy`/`vz`/`wx` are rejected. Accepted velocities are integrated into
+bounded `[joint_head0, joint_head1]` position targets on
+`/head_forward_position_controller/commands`, clamped directionally per axis to
+`min(max_lead_deg, |w| * LEAD_HORIZON_S)` (`LEAD_HORIZON_S = 0.20 s`,
+`max_lead_deg = 5.0°` hard cap, with zero-velocity axis latching during
+single-axis motion) around live `/joint_states` feedback (`FEEDBACK_MAX_AGE_S =
+0.15 s`, `MAX_OBS_AGE_MS = 500 ms` — sized from the measured `4–312 ms` live
+Navi/VOP observation age plus `128.6 ms` arrival jitter, a `441 ms` lease floor,
+matching `base_servo` and ActuCore Navi's `500 ms` gate) and to the intersection of configured
+head bounds, bundled URDF, and live `/robot_description` limits.
+The position card uses positive-up pitch. The servo uses positive-down controller
+pitch, so its pitch limits are the negated, reordered position bounds.
+
+`head_servo` is enabled by default (`enabled: true`, `dry_run: false`, capped
+at the hardware-validated `max_wy_rad_s = max_wz_rad_s = 0.30 rad/s` ceiling
+measured on `t-desktop` on 2026-12-28; see `VALIDATION.md`). Registration
+requires `plugins.head.enabled: true` (matching `head_gesture`), so disabling
+`head` disables all head motion cards. Operators can
+still switch `dry_run: true` via `config` while paused or stopped. On explicit
+zero commands, command TTL/observation expiry, 300 ms watchdog silence, `pause`,
+`stop`, receiver exit, or explicit `head`/`head_gesture` handover, the hold path
+latches the measured pose **once** on entry (clamped to effective limits) and
+re-publishes that fixed setpoint so `head_forward_position_controller` maintains
+restoring torque rather than drifting with measured motion; stop confirmation
+requires both a matched subscriber and a fresh active
+`head_forward_position_controller`. If `/joint_states` is stale on entry, the
+live path publishes the last verified safe measured pose from the current
+session while surfacing `stop_unconfirmed` and the feedback error; if no
+verified pose was cached yet in the current session (`_last_safe_hold is None`),
+nothing is published (never replaying a previous session's pose), the
+controller retains its last forward-lead setpoint (up to `max_lead_deg` ahead),
+and the card reports `stop_unconfirmed`. `head`,
+`head_gesture`, and `head_servo` share `_head_arb_lock`: explicit `head`
+(`look`/`home`) and `head_gesture` motions pause `head_servo` and refuse
+handover if hold confirmation fails, while explicit `head` / `head_gesture`
+`stop`/`cancel` always stop active motion and report `head_servo` hold state
+without failing on an unconfirmed servo hold.
 
 ## Controlled mapping and navigation
 
@@ -344,13 +408,38 @@ frame in the robot's live `/robot_description` (`link_front_radar` ->
 ROS `PointCloud2` carries `base_link` with the original scan timestamp. The choice
 depends only on each message's own `frame_id`, so concurrent scan callbacks cannot
 mix frames. Until the live model arrives, or if it lacks that joint, scans keep
-their own frame; `info` reports `cloud_frame` and the reason in `mount_error`.
+their own frame on ROS only. Core receives only `base_link` points; `info` reports `cloud_frame` and the reason in `mount_error`.
 The vendor URDF bundled with the driver is not used for this: it names the link
 `link_front_lidar` and places it about 2-3 cm from the live pose. The card publishes `sensor/pointcloud` at up to 5 Hz on
-`/<namespace>/panther/laser_scan/pointcloud`, keeping the binary stream separate
+`/<namespace>/panther/laser_scan/points`, keeping the binary stream separate
 from the legacy JSON topic. ROS consumers on
 the body domain can subscribe to `/<namespace>/panther/laser_scan/points`
-as `sensor_msgs/msg/PointCloud2`, with the source frame and scan timestamp.
+as `sensor_msgs/msg/PointCloud2` with the scan timestamp.
+
+Core domain 42 publishes binary XYZ on `/laser_scan/points` (suffix) and mirrors it to the legacy `/laser_scan/pointcloud`. Refresh saved edges to resolve the new port. Domain 0 uses PointCloud2.
+
+Wire `laser_scan` port 0 directly to Navi's `sensor/pointcloud` input alongside
+VOP (from `camera_color`), registered `camera_depth` and `odom`. Connect Navi
+`cmd` to `base_servo`. The top-level `scan_interface` in info/start describes
+`motus.scan/1` at up to 5 Hz. The live URDF fixed joint is applied once (observed
+xyz 0.22584, 0, 0.26558 m; zero RPY); the residual mount is identity. This is
+nominal geometry, not a measured calibration. The filter uses the same central
+0.30 × 0.28 m region as controlled_spatial. Verify actual coverage and self
+returns on the target chassis before relying on obstacle avoidance.
+
+With `plugins.laser_scan.filter_self_edge_speckles` enabled, the driver checks
+only the 10 mm strip immediately outside that box in `base_link`. It drops a
+point only when no other return lies within 30 mm in the current scan and no
+return lies within 80 mm in the preceding raw scan. Both scans must contain
+returns beyond the strip. The first scan, changes of source or mount, gaps over
+110 ms and non-increasing timestamps bypass filtering. A new single-beam
+obstacle in the strip can therefore be missed on its first publication.
+Persistent echoes and points farther from the chassis remain visible.
+
+The ROS and Core point clouds use the same filtered data. Native scan topics
+and the card's `info` ranges stay raw. `data.last_cloud_filter` reports the
+published scan's `stamp_ns`, number of points `removed` and `removed_total`
+since startup. Set the flag to `false` to bypass this step.
 
 The first camera card started on the canvas reuses an already-active host
 `panther_orbbec.service` without taking ownership. Otherwise it creates a
@@ -451,7 +540,7 @@ Motion-card angles are exposed in degrees. The ROS messages and live URDF still
 use radians, so conversion happens only at the robot boundary. The head mapping
 follows physical-robot testing rather than the vendor URDF axis labels:
 `yaw_deg` controls the first head channel (`joint_head0`) and `pitch_deg`
-controls the second (`joint_head1`). Both `head` and `head_gesture` serialize
+controls the second (`joint_head1`). Card pitch is positive up and negative down; the controller uses the opposite sign. The default card range −86° to +20° maps to −20° to +86° on the controller. Both `head` and `head_gesture` serialize
 stopping the previous head worker, waiting for it to exit, and starting the
 replacement under `_head_arb_lock` after input/limit validation; if a prior head
 worker has not finished stopping within the join timeout, the new command is
@@ -474,15 +563,14 @@ controller active state are re-checked during execution (controller cache
 freshness allows `3.5 s` — >2 cycles of the `1.0 s` poll timer — and fails
 closed on stale/missing/inactive state). Schema amplitude bounds and defaults
 are derived via `device.schema_joint_limits_deg()` inside the verified Panther
-envelope (`joint_head0` `[-0.349, 1.482] rad` / `[-20.0, 84.9] deg`, live
-`[-19.94, 85.94] deg`): `nod` `[5, 20]°` (default `12°`), `shake` and `scan`
+envelope (model Z axis `joint_head1`, yaw capped at ±85°): `nod` `[5, 20]°` (default `12°`), `shake` and `scan`
 `[5, 15]°` (default `15°`), and `scan_hold_s` `[0.2, 1.0] s` (default `0.8 s`).
 Every field description and the `speed` title show the active defaults directly
 on the card, and `cancel` exposes a visible stop action in the canvas dropdown.
 Only `head_gesture` rejects an out-of-limit starting pose (`head home` remains
 the recovery path). `x-completion.timeout` is derived from the configured
-worst-case duration (with the shipped config and bundled URDF, `72.0 s` for
-`cycles: 3` at `low` speed) plus a conservative 15 s delivery buffer (`87 s`
+worst-case duration (with the shipped config and bundled URDF, `75.65 s` for
+`cycles: 3` at `low` speed) plus a conservative 15 s delivery buffer (`91 s`
 total; only the 5 s HTTP response barrier is on the critical path;
 `_notify_completion` retries run in a detached thread), and ACP completion
 waits behind `CompletionGate` until the MCP HTTP response carrying the
@@ -492,7 +580,7 @@ runtime freshness or controller abort ends the gesture with `status="error"`
 and leaves `head_forward_position_controller` holding its last commanded
 setpoint rather than returning home. The `head` card's schema bounds likewise
 reflect `config ∩ bundled URDF` (rounded inward to `0.1°`, so `yaw_deg`
-advertises `[-19.9, 84.9]°` instead of `[-90, 90]°`).
+advertises `[-85, 85]°` instead of `[-90, 90]°`).
 Offline unit tests cover bundled URDF validation, limit intersection, planning,
 arbitration, runtime aborts, response ordering, hold timing, and cancellation.
 

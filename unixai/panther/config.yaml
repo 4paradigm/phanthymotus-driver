@@ -15,6 +15,8 @@ plugins:
   odom: {enabled: true}
   laser_scan:
     enabled: true
+    # Suppress only isolated single-scan speckles at the chassis self-box edge.
+    filter_self_edge_speckles: true
     # Prefer the robot's fused scan; also support units with only a front scanner.
     topics: ["/scan", "/lidar_front/scan"]
     # Scan frame_id -> fixed joint base_link -> that frame in the robot's live
@@ -38,6 +40,8 @@ plugins:
     # Vendor ROS depth is uint16 millimetres; float32 input is always metres.
     source_depth_unit_mm: 1.0
     body_frame: "base_link"
+    # Orbbec global mode maps hardware capture time onto host realtime.
+    use_orbbec_capture_clock: true
     estimated_body_mount:
       enabled: true
       model_frame: "link_rgbd"
@@ -99,6 +103,7 @@ plugins:
       shape: "circle"
       half_width: 0.33
       radius: 0.37
+      turn_radius_m: 0.37
       source: "configured"
       provenance: "Operator-selected 0.33 m chassis half-width, checked against vendor CAD; retain vendor Nav2 0.37 m turning radius"
   loco_relative_move:
@@ -170,8 +175,8 @@ plugins:
     home_position_m: 0.6
   head:
     enabled: true
-    yaw_min_deg: -90.0
-    yaw_max_deg: 90.0
+    yaw_min_deg: -85.0
+    yaw_max_deg: 85.0
     pitch_min_deg: -86.0
     pitch_max_deg: 20.0
     high_speed_deg_s: 20.0
@@ -183,6 +188,21 @@ plugins:
   # VALIDATION.md); shake/scan bounds derive from bundled + live URDF limits.
   head_gesture:
     enabled: true
+  # Continuous head velocity control calibrated on Panther hardware t-desktop
+  # (2026-12-28, VALIDATION.md): /joint_states ~100-104.7 Hz (max dt 15.1 ms),
+  # verified +wz=left / +wy=down polarities, validated speed ceiling 0.30 rad/s,
+  # 0.43-1.24 deg stop distances, 105-110 ms settling, 0.00 deg 1.5 s pitch hold drift.
+  # Fleet default for hardware-verified Panther motion cards (matching base_servo):
+  # ControlStreamPlugin.start() is inert until an explicit MCP start, and operators
+  # can toggle dry_run: true at runtime via config while paused or stopped.
+  head_servo:
+    enabled: true
+    dry_run: false
+    expected_hz: 10.0
+    max_wy_rad_s: 0.30
+    max_wz_rad_s: 0.30
+    angular_acceleration_rad_s2: 1.0
+    max_lead_deg: 5.0
 
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.
