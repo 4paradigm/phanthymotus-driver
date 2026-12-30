@@ -11,6 +11,99 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
+| `vision_capture` | Actuator | Save a fresh RGB JPEG or record a silent H.264 MP4 |
+
+## Photo and video capture
+
+Start the RGB `ext_camera` streams, then choose a camera in the photo or
+record action on `vision_capture`. The menu lists only running RGB streams
+with fresh frames when Core reads the tool schema. If the streams change,
+use `list_cameras` to check availability and refresh the canvas after Core
+updates the schema. Capture rechecks the selection and rejects a stale ID.
+
+`vision_capture.camera_labels` maps full RealSense serials to menu titles in
+display order (`top`, `left`, `right` for this installation). Update the map
+when moving a camera. Unmapped cameras show their instance IDs. Routes that
+share a title include their IDs to distinguish them. The value sent as
+`external_instance_id` is always the instance ID.
+
+Direct calls may omit the instance when exactly one fresh RGB source is
+available. Stopping the capture card leaves the camera stream running.
+With multiple fresh RGB sources, `info` reports
+`ready` and asks for an explicit `external_instance_id`. An enabled card
+reports `waiting_for_camera` only when no RGB source is fresh.
+
+`capture_photo` returns the saved JPEG path after a new frame arrives.
+`record_video` accepts an integer `duration_s` from 1 to the configured limit
+(30 seconds by default), with a default recording of 5 seconds. It returns an
+`action_id` and a planned `file_path` on admission, as on RM75. Only use the
+file once ACP or `info.last_recording` reports `completed` for that action ID.
+Only one video can record at a time. While completion delivery is pending,
+`info.active_recording.state` is `stopping` even if `last_recording` already
+contains the result. Wait for `active_recording` to clear before recording
+again. A photo can be taken from the same source during recording.
+`cancel` targets only the video. `stop` disables capture and reports
+`stopping` while a photo or recording is still being cleaned up. Check
+`info.state` for `idle` before restarting a stopped card.
+
+The photo and video `captured_at` values use the ROS publication timestamp of
+the first saved RGB frame. The camera stream has no hardware shutter timestamp.
+Recording stops with an error if the input stalls for 0.5 seconds, equivalent
+to three frame periods at the slowest supported RGB rate of 6 Hz. This limit
+also applies when the video encoder samples fewer frames per second.
+
+When an HTTP or HTTPS proxy is configured, the FR3 driver adds the Core
+endpoint from `AGENT_CORE_URL` to its process's `no_proxy` list at startup.
+Set `FRANKA_AGENT_CORE_URL` in the deployment to override the service default.
+The driver preserves existing exclusions and includes the port when specified.
+Custom Core endpoints must be reachable directly.
+
+The service puts completed files in the persistent
+`/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. Core sees the
+archive root `/opt/phanthy-motus/data/vision_capture` at
+`/work/resource/vision_capture`. If Core mounts the archive elsewhere, set
+`PHANTHY_CHANNEL_OUTPUT_DIR` in the **FR3 driver container** to the absolute
+path visible inside Core. For example, an override of
+`/mnt/archive` maps a photo to `/mnt/archive/franka/fr3/photos/<name>.jpg`.
+Both media types keep their local `file_path`. A directory outside the
+archive root has no known channel mapping, so the driver omits
+`channel_reply_path`.
+
+Completed files persist across driver restarts until an operator removes them.
+Monitor free space on the host data volume, especially during repeated video
+captures. Archive files you need before removing old completed files from
+`photos/` or `videos/`. Wait for active recordings and attachment transfers
+to finish and leave hidden temporary files alone.
+
+The FR3 image installs Ubuntu's FFmpeg runtime for libx264 encoding and
+ffprobe validation. The shared ROS base omits these tools. OpenCV's bundled
+libraries do not supply the ffprobe CLI, and the encoder-only wheel used by
+A3 also lacks ffprobe. FR3 uses ffprobe to verify the codec, dimensions,
+frame count and duration before publishing a video.
+
+The ARM64 manifests for `release.261216.4ef55b6` and `release.261216.336e8c3`
+have identical digests for all 16 layers preceding the runtime package
+installation. The recorded install commands differ only by the addition
+of `ffmpeg`. The compressed package layer grew from 68,817,190 to
+172,935,371 bytes (+99.3 MiB). This compares layers on the same base across
+two builds. Package repository updates can affect the exact delta.
+
+Both `joint_control` and `vision_capture` deliver ACP completions through the
+shared `common.snapshot_archive.acp_notify` with `verify_hostname=True` and
+`allow_nan=False`. That mode requires `https://` and `AGENT_CORE_CA_CERT` and
+verifies the certificate hostname for named Core services; literal loopback
+hosts (`localhost` or a numeric loopback address) skip the hostname check,
+verify the certificate when a CA is configured, and keep the legacy unverified
+path when none is. Payloads are strict JSON: non-finite numbers and non-JSON
+values are rejected before sending, and the response must acknowledge the
+action ID.
+
+The default Core endpoint is `https://phanthy-motus:15678`. Both cards verify
+the certificate against the mounted CA and check the hostname even though
+the service maps `phanthy-motus` to loopback. Before deploying, verify that
+the certificate covers the configured hostname. If it does not, use a Core
+URL matching the certificate or provision a certificate with the correct
+DNS subject alternative name.
 
 ## PNP Teach
 
@@ -182,9 +275,10 @@ Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Gra
 
 Motion calls return `state=running` and a unique `action_id`. On termination,
 the driver posts `completed`, `cancelled`, or `error` to `/api/acp/complete`
-using the same ID. Loopback callbacks (`localhost` and numeric loopback IPs)
-follow the Core example without TLS certificate verification. Remote HTTPS
-callbacks require `AGENT_CORE_CA_CERT` and retain certificate/hostname verification.
+using the same ID. Named HTTPS endpoints such as `phanthy-motus` require
+`AGENT_CORE_CA_CERT` and hostname verification. Only `localhost` and numeric
+loopback addresses skip hostname verification. They verify the certificate
+when a CA is configured and retain legacy compatibility without a CA.
 
 Motion cards have no monitor output and do not send extra `/api/event`
 notifications. Core handles the initial MCP response and the standard ACP

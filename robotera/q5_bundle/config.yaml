@@ -15,6 +15,42 @@ plugins:
     max_duration_s: 5.0
     publish_rate_hz: 10.0
     stop_repetitions: 3
+  loco_relative_move:
+    enabled: true
+    # Shared /wr1_base_drive_controller/cmd_vel publisher settings (frame_id,
+    # publish_rate_hz, stop_repetitions) are owned by plugins.base_drive via BaseCommandRouter.
+    max_linear_x_mps: 0.50
+    max_angular_z_degps: 45.0
+    speed_m_s: 0.25
+    min_speed_m_s: 0.05
+    reverse_speed_m_s: 0.18
+    reverse_correction_speed_m_s: 0.08
+    yaw_speed_deg_s: 25.0
+    min_yaw_speed_deg_s: 6.0
+    distance_scale: 1.0          # 1.0 = uncalibrated wheel odometry; tune after tape-measure calibration
+    yaw_scale: 1.0               # 1.0 = uncalibrated wheel odometry; tune after tape-measure calibration
+    stop_lead_s: 0.0             # estimated/field-tunable coasting lead time; 0.0 s verified sufficient at 0.25 m/s on Q5 #010
+    lease_s: 0.35
+    loop_hz: 10.0                # matches plugins.base_drive.publish_rate_hz (verified 10 Hz direct stream)
+    stop_confirm_timeout_s: 2.5  # estimated stop-confirmation wait budget
+    handoff_timeout_s: 4.0       # estimated worker shutdown handoff budget
+    stop_speed_m_s: 0.03         # stricter than G1/Bunker 0.05; verified on Q5 #010 (odom 0.000 m/s at rest across 6 moves)
+    stop_yaw_rate_rad_s: 0.05    # matches G1/Bunker 0.05 rad/s; verified 0.000 rad/s at rest on Q5 #010
+    settle_s: 0.5                # verified on Q5 #010 (6 real moves settled cleanly)
+    stall_s: 10.0                # estimated per-phase non-progress abort window
+    max_motion_s: 120.0
+    diagnostics_dir: "/opt/phanthy-motus/data/relative_motion"
+    safety:
+      feedback_timeout_s: 0.5    # verified on Q5 #010 (~50 Hz odom, no false trips)
+      tilt_threshold_deg: 20.0   # estimated sustained anti-tip threshold
+      tilt_stop_deg: 30.0        # estimated immediate anti-tip cutoff
+      tilt_hold_s: 0.15          # estimated persistence window for tilt_threshold_deg
+      speed_factor: 1.5          # estimated multiplier above commanded speed
+      speed_margin_m_s: 0.1      # matches common.motion.relative.MotionSafety.DEFAULTS
+      yaw_margin_rad_s: 0.2      # matches common.motion.relative.MotionSafety.DEFAULTS
+      overspeed_hold_s: 0.2      # estimated persistence window for overspeed trip
+      position_jump_slack_m: 0.08  # stricter than canonical 0.1 m per-sample jump slack
+      angle_jump_slack_deg: 10.0   # matches common.motion.relative.MotionSafety.DEFAULTS
   joints:
     enabled: true
   joints_state:
@@ -37,6 +73,7 @@ plugins:
     enabled: true
     sample_rate_hz: 16000
     channels: 1
+    xos_http_base: "http://192.168.8.100:1888"
   speaker:
     enabled: true
     device: "hw:2,0"

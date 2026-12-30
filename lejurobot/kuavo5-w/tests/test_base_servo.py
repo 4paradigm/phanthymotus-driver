@@ -48,6 +48,7 @@ class BaseServoTests(unittest.TestCase):
     def test_descriptor_and_lifecycle_do_not_move_without_input(self):
         descriptor = parse_descriptor(build_descriptor())
         self.assertEqual(descriptor.mode, 'twist')
+        self.assertTrue(descriptor.zero_immediate)
         self.assertEqual(self.call('base_servo', 'start')['state'], 'error')
         result = self.start()
         self.assertEqual(result['state'], 'ready')
@@ -393,3 +394,125 @@ class BaseServoTests(unittest.TestCase):
         self.assertAlmostEqual(driver.LINEAR_LIMIT,.8)
         self.assertAlmostEqual(driver.ANGULAR_LIMIT,1.)
         self.assertEqual(self.call('base_drive','move',vx=.8,vy=.8,duration=1)['state'],'error')
+
+    def test_start_stays_running_and_applies_when_upper_route_already_ready(self):
+        spatial = self.bundle.spatial
+        with patch.object(spatial, 'preserve_upper_route', return_value=True), \
+                patch.object(spatial, 'startup_status', return_value={'state': 'idle'}), \
+                patch.object(spatial, 'start_chassis', return_value={'state': 'ready', 'preparation_deferred': True}):
+            started = self.start()
+            self.assertEqual(started['state'], 'ready')
+            self.assertEqual(started['stream_state'], 'running')
+            self.assertFalse(self.servo._paused)
+            self.send(values=(.2, 0., 0., 0., 0., 0.))
+            self.assertTrue(wait_until(lambda: self.nonzero()))
+            self.assertEqual(self.servo._applied, 1)
+
+    def test_start_recovers_stale_upper_bridge_stop_unconfirmed_via_guarded_prepare(self):
+        from controlled_spatial import ControlledSpatialPlugin, SpatialStore
+        from test_controlled_spatial import Client
+        spatial = self.bundle.spatial
+        with tempfile.TemporaryDirectory() as folder:
+            spatial.store = SpatialStore(folder + '/db')
+            spatial.client = Client()
+            spatial._restored = True
+            spatial._preparation = {'delivery_uncertain': False, 'stage': 'upper_bridge_stop_unconfirmed'}
+            spatial._persist()
+            self.assertTrue(spatial.preparation_recoverable())
+            with patch.object(spatial, 'start_chassis', side_effect=lambda: ControlledSpatialPlugin.start_chassis(spatial)), \
+                    patch.object(spatial, 'startup_status', side_effect=lambda: ControlledSpatialPlugin.startup_status(spatial)):
+                started = self.start()
+                self.assertEqual(started['state'], 'ready')
+                self.assertFalse(self.servo._paused)
+                spatial._startup_thread.join(2)
+                self.assertEqual(spatial.startup_status()['state'], 'running')
+                self.assertIsNone(spatial._preparation)
+                self.assertFalse(spatial.unresolved())
+            spatial.store.close()
+
+    def test_speed_presets_config_schema_and_dry_run(self):
+        from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
+        tool = self.servo.tool()
+        cfg_props = tool['configSchema']['properties']
+        self.assertEqual(cfg_props['speed_preset']['enum'], list(SPEED_FRACTIONS))
+        self.assertEqual(cfg_props['speed_preset']['default'], 'low')
+        self.assertIs(cfg_props['dry_run']['default'], False)
+        # Never copy form defaults into action inputSchema (PR #790 contract).
+        self.assertNotIn('default', tool['inputSchema']['properties']['speed_preset'])
+        self.assertNotIn('default', tool['inputSchema']['properties']['dry_run'])
+        self.assertNotIn('topic', tool['topic_in'][0])
+        # Switch speed preset via config action and verify descriptor limits update.
+        for name, frac in SPEED_FRACTIONS.items():
+            res = self.call('base_servo', 'config', speed_preset=name)
+            self.assertEqual(res['speed_preset'], name)
+            upper = res['control_interface']['limits']['upper']
+            self.assertAlmostEqual(upper[0], LINEAR_LIMIT * frac, places=5)
+            self.assertAlmostEqual(upper[5], ANGULAR_LIMIT * frac, places=5)
+        self.assertEqual(self.call('base_servo', 'config', speed_preset='turbo')['state'], 'error')
+        self.assertEqual(self.call('base_servo', 'config', dry_run='yes')['state'], 'error')
+        # dry_run counts/validates frames without publishing /cmd_vel or calling services.
+        with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}):
+            started = self.call('base_servo', 'start', input_topic='/actucore/navi/cmd',
+                                dry_run=True, speed_preset='low')
+        self.assertEqual(started['state'], 'ready')
+        self.assertTrue(started['dry_run'])
+        self.assertTrue(started['control_interface']['dry_run'])
+        self.send(values=(.2, 0., 0., 0., 0., .2))
+        self.assertTrue(wait_until(lambda: self.servo._dry_run_applied == 1))
+        self.assertFalse(self.ros.published)
+        self.assertFalse(self.ros.sent_services)
+        # Idempotent same-topic start can toggle dry_run off in place.
+        with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}):
+            live = self.call('base_servo', 'start', input_topic='/actucore/navi/cmd',
+                             dry_run=False, speed_preset='medium')
+        self.assertEqual(live['state'], 'ready')
+        self.assertFalse(live['dry_run'])
+        self.assertEqual(live['speed_preset'], 'medium')
+
+    def test_chassis_driver_disabled_is_rejected_before_motion(self):
+        from controlled_spatial import ControlledSpatialPlugin
+        obs = {'agvState': {'estopButtonEvent': False, 'bumperEvent': False,
+                            'driverError': False, 'isEnable': False}}
+        with self.assertRaisesRegex(RuntimeError, 'chassis_driver_disabled_press_reset'):
+            ControlledSpatialPlugin._check_chassis_faults(obs)
+        obs['agvState']['isEnable'] = True
+        ControlledSpatialPlugin._check_chassis_faults(obs)
+
+    def test_chassis_coordinator_boot_handoff_and_uncertain_refusal(self):
+        from unittest.mock import Mock
+        self.assertNotIn('enable_remote', self.servo.tool()['inputSchema']['properties']['action']['enum'])
+        self.ros.emit('/enable_control_state', False)
+        self.bundle.state.motion_blocked = True
+        self.bundle.spatial._preparation = {'delivery_uncertain': False, 'stage': 'observe_chassis_auto'}
+        self.assertTrue(self.bundle.spatial.preparation_recoverable())
+        self.assertEqual(self.bundle.control_ownership()['remote_block_reason'], 'recoverable_chassis_preparation')
+
+        self.bundle.spatial.prepare_chassis = Mock(
+            side_effect=lambda **_: setattr(self.bundle.spatial, '_preparation', None))
+        self.bundle.upper_bridge.ensure = Mock()
+        self.bundle.upper_bridge.info = Mock(return_value={'state': 'ready', 'remote_state': 'ready'})
+        res = self.bundle.chassis.enable_remote_for_boot()
+        self.assertEqual(res['state'], 'ready')
+        self.bundle.spatial.prepare_chassis.assert_called_once()
+        self.assertNotIn('base', self.bundle.tracker._active)
+        self.assertIsNone(res['control_ownership']['remote_block_reason'])
+
+        self.bundle.spatial._preparation = {'delivery_uncertain': True, 'stage': 'native_upper_handoff'}
+        self.assertFalse(self.bundle.spatial.preparation_recoverable())
+        self.assertEqual(self.bundle.control_ownership()['remote_block_reason'],
+                         'unresolved_chassis_operation_call_stop_nav')
+        with self.assertRaisesRegex(RuntimeError, 'stop_nav'):
+            self.bundle.chassis.enable_remote_for_boot()
+
+    def test_control_ownership_remote_block_reason_transitions(self):
+        from unittest.mock import Mock
+        self.ros.emit('/enable_control_state', False)
+        self.assertEqual(self.bundle.control_ownership()['remote_block_reason'], 'control_disabled')
+        self.ros.emit('/enable_control_state', True)
+        self.bundle.state.motion_blocked = True
+        self.assertEqual(self.bundle.control_ownership()['remote_block_reason'], 'motion_blocked')
+        self.bundle.state.motion_blocked = False
+        self.ros.emit('/enable_vel_control_state', True)
+        self.bundle._upper_route_key = (self.bundle._stop_epoch, self.bundle.ros1.connection)
+        self.bundle.upper_bridge.info = Mock(return_value={'state': 'ready', 'remote_state': 'ready'})
+        self.assertIsNone(self.bundle.control_ownership()['remote_block_reason'])
