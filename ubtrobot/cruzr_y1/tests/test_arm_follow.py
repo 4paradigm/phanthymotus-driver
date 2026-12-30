@@ -245,6 +245,7 @@ class FollowTests(unittest.TestCase):
         for _ in range(50):
             arm.step(hand(0, 10.))
         self.assertIsNone(arm.f.fault)
+        self.assertFalse(arm.f.overpushed)
         self.assertGreater(arm.f.target[0], held[0] + 1)
 
     def grip(self, settings, stiffness, lag):

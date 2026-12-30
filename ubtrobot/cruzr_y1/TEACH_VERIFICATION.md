@@ -30,10 +30,13 @@ Verified on the robot:
 - left-arm follow threshold measurement
 - duplicate joint-feedback retry and a measured prediction-age budget
 - pose-dependent torque-bias calibration for both arms, and follow using the table
+- jam hold/resume at temporary test thresholds, plus board-session SIGTERM/SIGKILL faults
 
 Not verified:
 
-- fault injection on the arm, board or chassis
+- motor/controller hardware fault injection
+- jam at the final 50/20 Nm thresholds on the robot (covered by simulation)
+- physical e-stop during follow (the recorded physical e-stop was during playback)
 - a formal deploy-approval record or video
 - a vendor-native planner state handoff that does not restart the arm app
 - a final 5° calibration table; the recorded table uses 7.5°
@@ -216,6 +219,39 @@ table is estimated at roughly 0.04–0.07 Nm. The home point differed by about
 0.47 Nm between the two calibration runs, so repeatability and longer
 sampling matter as much as grid density.
 
+## Jam and fault injection (2026-12-30)
+
+The final 50/20 Nm hold/resume path is covered in simulation by
+`test_an_unlikely_push_holds_and_following_goes_on_without_letting_go`:
+80 and 200 Nm hold the target, 30 Nm keeps it held, and 10 Nm resumes it.
+Hand force alone peaked at 44.1 Nm, so the real-machine jam test used lower
+thresholds.
+
+`jam-hold-test` used hold 5 / resume 3 Nm and was too stiff: normal raising
+force triggered hold immediately. It was discarded. `jam-hold-test2` used
+hold 20 / resume 8 Nm. With one hand blocking and one pushing, shoulder pitch
+reached -21.7 Nm: `hard=true`, target held at 62.06°. After force dropped
+below 8 Nm, `hard=false` and the target resumed. The operator was still
+pressing downward afterward, so the following descent was the negative push,
+not a fault. The final 50/20 Nm threshold was not jammed physically; that
+state machine is covered by simulation, and the real test covers the sensor
+and state-machine path.
+
+Board-session faults:
+
+- SIGTERM to the runner (`fault-session-loss-test`): the card marked the
+  recording incomplete with `hand_guiding_ended:stopped`, cleared `held`, and
+  returned to ready. The arm held its last targets; no motion was commanded.
+- SIGKILL to the runner (`fault-runner-kill-test`): the card returned
+  `hand_guiding_stop_unconfirmed:ssh_exit:137` and kept `held={left:
+  following}`. The arm stayed under position control at its last targets and
+  no motion was commanded. Recovery required restarting the driver. This is
+  the existing fail-closed stop-confirmation behavior.
+- The physical e-stop was already verified during playback; it was not
+  repeated during follow. Unit tests cover stale prediction (1.5 s), invalid
+  and duplicate/gap feedback, `arm_does_not_follow`, and a slow safety monitor.
+  Motor/controller hardware fault injection remains pending.
+
 ## Follow and home
 
 ### Left arm
@@ -337,8 +373,9 @@ driver; the factory lead-through code was then removed from the teach card.
 - Follow limits are based on the three recorded sessions above:
   `hold_push_nm=50`, `resume_push_nm=20`, `max_prediction_age_s=1.5`, and
   `max_moved_since_prediction=(4.5,4.5,4.5,4.5,4.5,3.0,3.0)`. The normal-push
-  peak was `44.1 Nm`; the hold/resume path was not triggered and a jam test is
-  still pending.
+  peak was `44.1 Nm`; hold/resume was exercised on the robot at temporary
+  20/8 Nm thresholds and the final 50/20 Nm path is covered by simulation.
+  A physical jam at the final thresholds is still pending.
 - Follow uses the measured shoulder-pitch bias table when one is present. The
   current left and right tables each have nine points measured at 7.5°
   intervals. Without a table, follow falls back to the initial rest bias and
@@ -355,6 +392,11 @@ driver; the factory lead-through code was then removed from the teach card.
   recorder must end `incomplete` rather than continue. The shared arm-safety
   subscription removes the previous per-poll WebSocket/lock overlap with the
   estop card; the real-robot timing budget still needs measurement.
+- If the board runner is killed abruptly (SIGKILL), the card cannot confirm
+  that the session stopped: it reports
+  `hand_guiding_stop_unconfirmed:ssh_exit:137` and keeps the arm held until
+  the driver is restarted. The arm remains under position control at its last
+  targets; this is the current fail-closed behavior.
 - The card remains default-off in the image and is absent from
   `driver.yaml`; enabling it requires both the config flag and the manifest
   entry.
