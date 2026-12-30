@@ -10,7 +10,6 @@ import zlib
 
 
 DEPTH_WIDTH, DEPTH_HEIGHT = 640, 480
-_DEPTH_FORMATS = {"16UC1": "<u2", "16UC1_BE": ">u2", "32FC1": "<f4"}
 
 
 @dataclass(frozen=True)
@@ -33,14 +32,6 @@ class EncodedFrame:
     height: int
     source_size: tuple[int, int]
     content_xywh: tuple[int, int, int, int]
-
-
-def _row_stride(frame: RawFrame, bytes_per_pixel: int) -> int:
-    packed = frame.width * bytes_per_pixel
-    stride = frame.stride or packed
-    if stride < packed or len(frame.data) != stride * frame.height:
-        raise ValueError("Invalid camera row stride or buffer length")
-    return stride
 
 
 def _yuv_to_rgb(frame: RawFrame, fmt: str):
@@ -97,10 +88,7 @@ def _jpeg_bytes(frame: RawFrame) -> bytes:
                     raise ValueError("Unexpected color JPEG dimensions or mode")
                 image.load()
             return frame.data
-        if fmt in ("rgb8", "bgr8"):
-            order = "RGB" if fmt == "rgb8" else "BGR"
-            image = Image.frombytes("RGB", size, frame.data, "raw", order, _row_stride(frame, 3), 1)
-        elif fmt == "rgb8_planar":
+        if fmt == "rgb8_planar":
             pixels = frame.width * frame.height
             if frame.stride not in (0, frame.width) or len(frame.data) != 3 * pixels:
                 raise ValueError("Invalid planar RGB stride or length")
@@ -124,17 +112,19 @@ def _jpeg_bytes(frame: RawFrame) -> bytes:
 def _depth(frame: RawFrame) -> EncodedFrame:
     import numpy as np
 
-    fmt = _DEPTH_FORMATS.get(frame.pixel_format)
-    if fmt is None:
+    if frame.pixel_format != "16UC1":
         raise ValueError("Unsupported depth pixel format")
     scale = frame.depth_scale_m
     if (not isinstance(scale, Real) or isinstance(scale, bool)
             or not math.isfinite(scale) or scale <= 0):
         raise ValueError("A positive, finite depth scale in metres per unit is required")
-    dtype = np.dtype(fmt)
-    stride = _row_stride(frame, dtype.itemsize)
-    raw = np.ndarray((frame.height, frame.width), dtype=dtype, buffer=frame.data,
-                     strides=(stride, dtype.itemsize))
+    # Hikrobot C16 is one little-endian unsigned 16-bit sample per pixel.
+    row_bytes = frame.width * 2
+    stride = frame.stride or row_bytes
+    if stride < row_bytes or len(frame.data) != stride * frame.height:
+        raise ValueError("Invalid depth row stride or buffer length")
+    raw = np.ndarray((frame.height, frame.width), dtype="<u2", buffer=frame.data,
+                     strides=(stride, 2))
 
     ratio = min(DEPTH_WIDTH / frame.width, DEPTH_HEIGHT / frame.height)
     w = max(1, int(frame.width * ratio + 0.5))
@@ -149,8 +139,8 @@ def _depth(frame: RawFrame) -> EncodedFrame:
 
     preview = np.zeros((DEPTH_HEIGHT, DEPTH_WIDTH), dtype="<u2")
     content = preview[top:top + h, left:left + w]
-    if dtype.kind == "u" and float(scale) == 0.001 and frame.invalid_values in ((), (0,)):
-        # C16 already in millimetres. Assignment also handles big-endian input.
+    if float(scale) == 0.001 and frame.invalid_values in ((), (0,)):
+        # The device already reports millimetres with zero for invalid depth.
         content[:] = raw
     else:
         with np.errstate(over="ignore", invalid="ignore"):

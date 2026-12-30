@@ -22,6 +22,7 @@ else:
 
 FORMATS = {"rgb": "image/jpeg", "depth": "image/depth-zlib"}
 MESSAGE_FORMATS = {"rgb": "jpeg", "depth": "16UC1; compressedDepth zlib"}
+PENDING_STOP = {"STOPPING", "STOP_TIMEOUT"}
 
 
 def _camera_info(topic, channel, status):
@@ -191,18 +192,28 @@ class ExtCameraPlugin:
     def _topic(self, key, channel):
         return f"/{self._namespace}/ext_camera/{key.replace('-', '_')}/{channel}" if key else ""
 
-    def _info(self, key):
+    def _info(self, key, *, starting=False):
         device, channel = self._configs.get(key, (None, "rgb"))
         serial = device.serial_number if device else None
         topic = self._topic(key, channel)
         devices, discovery = self._catalog.snapshot()
         route = self._routes.get(key)
         error = self._errors.get(key)
+        if not key and self._retiring:
+            # A stop without an instance ID covers all cards. A confirmed
+            # failure takes priority over other handles that are still closing.
+            error = max((self._errors[k] for k in self._retiring),
+                        key=lambda e: e.code not in PENDING_STOP)
         status = {"state": "idle", "fresh": False, "frames_published": 0,
                   "last_frame_age_s": None, "width": None, "height": None, "fps": None,
                   "error": None, "error_code": None}
         if route:
             status.update(route.status())
+        elif (not starting and error and error.code in PENDING_STOP
+              and (key in self._retiring or not key)):
+            # Core keeps polling info for a pending stop. A rejected start on
+            # this or a different card must still be reported as a failure.
+            status.update(state="stopping", error_code=error.code, message=str(error))
         elif error:
             status.update(state="error", error_code=error.code, error=str(error))
         if status["error"]:
@@ -269,6 +280,8 @@ class ExtCameraPlugin:
         serial = device.serial_number
         session = self._sessions.get(serial)
         if session and any(s is session for _, s in self._retiring.values()):
+            if session.close_error:
+                raise session.close_error
             raise CameraError("STOPPING", "仍在等待上次设备会话关闭")
         publisher = self._make_publisher(self._topic(key, channel), channel,
                                          optical_frame_id(self._namespace, serial, channel))
@@ -309,7 +322,7 @@ class ExtCameraPlugin:
             if key in self._retiring:
                 if action == "config":
                     raise ValueError("相机尚未关闭，无法保存配置")
-                return self._info(key)
+                return self._info(key, starting=True)
             if key in self._routes:
                 if channel != old_channel or path and path != previous.path:
                     raise ValueError("停止智能控制后再修改相机配置")

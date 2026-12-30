@@ -196,6 +196,7 @@ def test_ambiguous_serial_never_opens_a_handle(vendor):
 
 
 def test_frame_types_not_positions_and_owned_data(vendor):
+    vendor.sequence = 1
     rgb = bytes(range(8))
     depth = b"\x34\x12\x00\x00\xff\xff\x01\x00"
     vendor.images = [(YUV422, rgb), (MONO8, b"gray"), (DEPTH, depth)]
@@ -214,6 +215,20 @@ def test_frame_types_not_positions_and_owned_data(vendor):
         vendor.sequence += 1
         vendor.images = [(DEPTH, depth), (PLANAR, bytes(12))]
         assert stream.read(40)["rgb"].pixel_format == "rgb8_planar"
+
+
+def test_zero_frame_number_does_not_suppress_new_frames(vendor):
+    vendor.sequence = 0
+    vendor.images = [(DEPTH, bytes(8)), (PLANAR, bytes(12))]
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        assert set(stream.read(50)) == {"depth", "rgb"}
+        vendor.images = [(DEPTH, b"\x01\x00" * 4), (PLANAR, b"\x80" * 12)]
+        later = stream.read(50)
+        assert later["depth"].data == b"\x01\x00" * 4
+        assert later["rgb"].data == b"\x80" * 12
+        vendor.sequence = 1
+        assert set(stream.read(50)) == {"depth", "rgb"}
+        assert stream.read(50) == {}
 
 
 def test_no_assumed_depth_scale_or_yuv_byte_order(vendor):
@@ -325,6 +340,7 @@ def test_usb_resource_failure_has_actionable_start_error(vendor):
 
 
 def test_duplicate_channel_cannot_bypass_ambiguity_check_with_old_frame_number(vendor):
+    vendor.sequence = 1
     vendor.images = [(DEPTH, bytes(8))]
     with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
         assert stream.read(50)["depth"].pixel_format == "16UC1"

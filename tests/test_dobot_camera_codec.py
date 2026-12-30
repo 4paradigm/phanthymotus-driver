@@ -19,22 +19,6 @@ def decode_depth(frame):
     return np.frombuffer(raw, dtype="<u2").reshape(480, 640), out.content_xywh
 
 
-@pytest.mark.parametrize("fmt,first,last", [
-    ("rgb8", b"\xff\0\0", b"\0\0\xff"),
-    ("bgr8", b"\0\0\xff", b"\xff\0\0"),
-])
-def test_color_order_and_row_padding(fmt, first, last):
-    data = (first * 32 + b"pad!") * 16 + (last * 32 + b"pad!") * 16
-    frame = RawFrame(data, 32, 32, fmt, stride=100)
-    out = encode_frame("rgb", frame)
-    assert (out.width, out.height) == out.source_size == (32, 32)
-    assert out.content_xywh == (0, 0, 32, 32)
-    with Image.open(BytesIO(out.data)) as image:
-        assert image.format == "JPEG" and image.size == (32, 32)
-        np.testing.assert_allclose(image.getpixel((8, 5)), (255, 0, 0), atol=5)
-        np.testing.assert_allclose(image.getpixel((8, 26)), (0, 0, 255), atol=5)
-
-
 def test_device_jpeg_is_verified_without_a_second_lossy_encoding():
     buf = BytesIO()
     Image.new("RGB", (35, 23), (0, 255, 0)).save(buf, "JPEG", quality=67)
@@ -46,12 +30,17 @@ def test_device_jpeg_is_verified_without_a_second_lossy_encoding():
             encode_frame("rgb", bad)
 
 
-def test_planar_jpeg_matches_interleaved_rgb_byte_for_byte():
+@pytest.mark.parametrize("w,h,stride", [(1536, 1280, 0), (63, 47, 63)])
+def test_planar_jpeg_matches_pillow_byte_for_byte(w, h, stride):
     # Distinct rows and channels detect a full-plane vs. row-plane mix-up.
-    rgb = np.random.default_rng(5).integers(0, 256, (47, 63, 3), dtype=np.uint8)
-    expected = encode_frame("rgb", RawFrame(rgb.tobytes(), 63, 47, "rgb8"))
+    rgb = np.random.default_rng(5).integers(0, 256, (h, w, 3), dtype=np.uint8)
+    expected = BytesIO()
+    Image.fromarray(rgb).save(expected, "JPEG", quality=90)
     planes = rgb.transpose(2, 0, 1).tobytes()
-    assert encode_frame("rgb", RawFrame(planes, 63, 47, "rgb8_planar", stride=63)) == expected
+    out = encode_frame("rgb", RawFrame(planes, w, h, "rgb8_planar", stride=stride))
+    assert (out.width, out.height) == out.source_size == (w, h)
+    assert out.content_xywh == (0, 0, w, h)
+    assert out.data == expected.getvalue()
 
 
 @pytest.mark.parametrize("fmt", ["rgb8_planar", "yuyv", "uyvy", "nv12", "nv21"])
@@ -77,6 +66,7 @@ def test_compact_color_quadrants_stride_and_length(fmt):
     out = encode_frame("rgb", frame)
     assert out == encode_frame("rgb", replace(frame, stride=0))
     with Image.open(BytesIO(out.data)) as image:
+        assert image.format == "JPEG" and image.size == (32, 32)
         pixels = np.asarray(image)[8::16, 8::16]
         np.testing.assert_allclose(pixels, [[[255, 0, 0], [0, 0, 255]],
                                             [[0, 0, 0], [255, 255, 255]]], atol=5)
@@ -104,11 +94,11 @@ def test_native_depth_roundtrips_all_uint16_values_little_endian():
     assert pixels.ravel()[0x1234:0x1235].tobytes() == b"\x34\x12"
 
 
-@pytest.mark.parametrize("fmt,dtype", [("16UC1", "<u2"), ("16UC1_BE", ">u2")])
-def test_millimetre_depth_matches_canvas_bytes_with_row_padding(fmt, dtype):
+@pytest.mark.parametrize("padding", [0, 1])
+def test_millimetre_depth_matches_canvas_bytes(padding):
     w, h = 1536, 1280
-    rows = np.arange(h * (w + 1), dtype=dtype).reshape(h, w + 1)
-    frame = RawFrame(rows.tobytes(), w, h, fmt, stride=2 * (w + 1),
+    rows = np.arange(h * (w + padding), dtype="<u2").reshape(h, w + padding)
+    frame = RawFrame(rows.tobytes(), w, h, "16UC1", stride=rows.strides[0] if padding else 0,
                      depth_scale_m=.001, invalid_values=(0,))
     expected = np.zeros((480, 640), dtype="<u2")
     x = ((np.arange(576) + .5) * w / 576).astype(int)
@@ -122,10 +112,10 @@ def test_millimetre_depth_matches_canvas_bytes_with_row_padding(fmt, dtype):
     assert encode_frame("depth", masked).data == zlib.compress(expected.tobytes(), 1)
 
 
-def test_big_endian_padded_rows_mask_device_codes_before_scaling():
-    rows = np.array([[1, 3, 5, 7], [10, 12, 0x1234, 65535], [22, 23, 24, 25]], dtype=">u2")
+def test_padded_depth_rows_mask_device_codes_before_scaling():
+    rows = np.array([[1, 3, 5, 7], [10, 12, 0x1234, 65535], [22, 23, 24, 25]], dtype="<u2")
     data = b"".join(row.tobytes() + b"pad" for row in rows)
-    frame = RawFrame(data, 4, 3, "16UC1_BE", stride=11, depth_scale_m=.0005,
+    frame = RawFrame(data, 4, 3, "16UC1", stride=11, depth_scale_m=.0005,
                      invalid_values=(23, 65535))
     pixels, rect = decode_depth(frame)
     assert rect == (0, 0, 640, 480)
@@ -134,13 +124,12 @@ def test_big_endian_padded_rows_mask_device_codes_before_scaling():
     np.testing.assert_array_equal(pixels[159::160, 159::160], expected)
 
 
-def test_floating_depth_invalid_values_and_overflow_never_wrap():
-    raw = np.zeros((480, 640), dtype="<f4")
-    raw[0, :12] = [np.nan, np.inf, -np.inf, -1, 0, .99, 1, 42.5, 65535, 65535.5, 65538, 99]
-    frame = RawFrame(raw.tobytes(), 640, 480, "32FC1", depth_scale_m=.001,
-                     invalid_values=(99,))
+def test_scaled_c16_depth_rounds_to_mm_without_wrapping_on_overflow():
+    raw = np.zeros((480, 640), dtype="<u2")
+    raw[0, :7] = [0, 1, 2, 3, 43690, 43691, 65535]
+    frame = RawFrame(raw.tobytes(), 640, 480, "16UC1", depth_scale_m=.0015)
     pixels, _ = decode_depth(frame)
-    assert pixels[0, :12].tolist() == [0, 0, 0, 0, 0, 0, 1, 43, 65535, 0, 0, 0]
+    assert pixels[0, :7].tolist() == [0, 2, 3, 5, 65535, 0, 0]
 
 
 def test_1280x1024_nearest_centres_and_invalid_side_borders():
@@ -168,9 +157,19 @@ def test_depth_requires_explicit_valid_unit(scale):
         encode_frame("depth", RawFrame(b"\0\0", 1, 1, "16UC1", depth_scale_m=scale))
 
 
+@pytest.mark.parametrize("channel,fmt,bpp", [
+    ("rgb", "rgb8", 3), ("rgb", "bgr8", 3),
+    ("depth", "16UC1_BE", 2), ("depth", "32FC1", 4),
+])
+def test_reject_formats_outside_sdk_contract(channel, fmt, bpp):
+    frame = RawFrame(bytes(4 * bpp), 2, 2, fmt, depth_scale_m=.001)
+    with pytest.raises(ValueError, match="Unsupported .* pixel format"):
+        encode_frame(channel, frame)
+
+
 @pytest.mark.parametrize("channel,frame", [
-    ("rgb", RawFrame(b"", 0, 1, "rgb8")),
-    ("rgb", RawFrame(b"\0\0", 1, 1, "rgb8")),
+    ("rgb", RawFrame(b"", 0, 1, "rgb8_planar")),
+    ("rgb", RawFrame(b"\0\0", 1, 1, "rgb8_planar")),
     ("rgb", RawFrame(b"\0\0", 1, 1, "16UC1")),
     ("infrared", RawFrame(b"\0", 1, 1, "mono8")),
     ("depth", RawFrame(b"\0\0", 1, -1, "16UC1", depth_scale_m=.001)),

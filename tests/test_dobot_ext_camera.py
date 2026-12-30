@@ -22,7 +22,7 @@ from dobot.cra.camera_codec import RawFrame
 from dobot.cra.hikrobot_camera import CameraError, Device
 
 
-RGB = RawFrame(bytes([230, 10, 20]) * 16, 4, 4, "rgb8")
+RGB = RawFrame(b"\xe6" * 16 + b"\x0a" * 16 + b"\x14" * 16, 4, 4, "rgb8_planar")
 DEPTH = RawFrame(b"\x34\x12" * 12, 4, 3, "16UC1", depth_scale_m=.001)
 
 
@@ -475,9 +475,9 @@ def test_blocked_encoder_keeps_latest_per_channel_while_camera_reads(rig, monkey
     try:
         stream.send(rgb=RGB)
         assert entered.wait(1)
-        stream.input.put({"rgb": RawFrame(bytes([2] * 48), 4, 4, "rgb8")})
+        stream.input.put({"rgb": RawFrame(bytes([2] * 48), 4, 4, "rgb8_planar")})
         stream.input.put({"depth": DEPTH})
-        stream.input.put({"rgb": RawFrame(bytes([3] * 48), 4, 4, "rgb8")})
+        stream.input.put({"rgb": RawFrame(bytes([3] * 48), 4, 4, "rgb8_planar")})
         stream.input.put({})  # When read, the previous frames have been enqueued.
         wait(stream.input.empty)
         assert encoded == [("rgb", 230)]
@@ -545,7 +545,8 @@ def test_encoder_shutdown_participates_in_stop_timeout(rig, monkeypatch):
     try:
         stream.send(rgb=RGB)
         assert entered.wait(1)
-        assert rig.call("stop")["error_code"] == "STOP_TIMEOUT"
+        pending = rig.call("stop")
+        assert pending["error_code"] == "STOP_TIMEOUT" and pending["state"] == "stopping"
         wait(lambda: stream.closed == 1)
         assert rig.call("start", "B")["error_code"] == "STOPPING"
     finally:
@@ -725,6 +726,81 @@ def test_concurrent_config_replay_and_normalization(monkeypatch, rig, keys):
     assert len(rig.plugin._configs) == 1
 
 
+@pytest.mark.parametrize("stop_key", ["cam-a", ""])
+@pytest.mark.parametrize("failed", [False, True])
+def test_stop_handshake_polls_info_until_close_finishes(rig, stop_key, failed):
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stream, = rig.sdk.streams
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_close():
+        entered.set()
+        release.wait(5)
+        stream.closed += 1
+        if failed:
+            raise RuntimeError("close failed")
+
+    stream.close = slow_close
+    rig.plugin._stop_s = .3
+    with ThreadPoolExecutor() as pool:
+        stopping = pool.submit(rig.call, "stop", stop_key)
+        try:
+            assert entered.wait(1)
+            for key in ("cam-a", ""):
+                during = rig.call("info", key)
+                assert during["state"] == during["readiness"] == "stopping"
+                assert during["error_code"] == "STOPPING" and not during["fresh"]
+            reply = stopping.result(timeout=1)
+            for view in (reply, rig.call("info", stop_key), rig.call("info", "cam-a")):
+                assert view["state"] == view["readiness"] == "stopping"
+                assert view["error_code"] == "STOP_TIMEOUT" and view["message"]
+                assert view["error"] is None and not view["active_instances"]
+            # A rejected start is a failed action, not a successful start.
+            for key in ("cam-a", "peer"):
+                assert rig.call("start", key)["state"] == "error"
+            assert rig.call()["state"] == "stopping" and rig.sdk.opens == ["A-1"]
+        finally:
+            release.set()
+    # Agent Core polls info after a pending stop, never sends a second stop.
+    wait(lambda: rig.call("info", stop_key)["state"] != "stopping")
+    for key in ("cam-a", ""):
+        final = rig.call("info", key)
+        assert final["state"] == final["readiness"] == ("error" if failed else "idle")
+        assert final["error_code"] == ("CLOSE_FAILED" if failed else None)
+        assert bool(final["error"]) == failed
+    assert stream.closed == 1 and rig.pubs[0].closed
+
+
+def test_stop_all_surfaces_confirmed_failure_while_another_camera_is_pending(rig):
+    for dev, key in zip(rig.sdk.devices, ("cam-a", "peer")):
+        rig.call("start", key, device_path=dev.path)
+    wait(lambda: len(rig.sdk.streams) == 2)
+    streams = {s.serial: s for s in rig.sdk.streams}
+    release = threading.Event()
+
+    def slow_close():
+        release.wait(3)
+        streams["A-1"].closed += 1
+
+    def failed_close():
+        streams["B 2"].closed += 1
+        raise RuntimeError("close failed")
+
+    streams["A-1"].close = slow_close
+    streams["B 2"].close = failed_close
+    rig.plugin._stop_s = .1
+    try:
+        rig.call("stop", "")
+        wait(lambda: rig.call("info", "peer")["error_code"] == "CLOSE_FAILED")
+        assert rig.call()["state"] == "stopping"
+        assert rig.call("info", "")["error_code"] == "CLOSE_FAILED"
+    finally:
+        release.set()
+    wait(lambda: rig.call()["state"] == "idle")
+    assert rig.call("info", "")["state"] == "error"
+
+
 def test_timeout_during_close_prevents_reopen_and_reconfiguration(rig):
     rig.plugin._stop_s = .05
     rig.call("start")
@@ -810,7 +886,7 @@ def test_failed_close_blocks_background_scans_and_reopen_from_another_card(rig):
     rig.plugin._catalog._expires = 0
     rig.bundle.get_all_tools()
     assert rig.call("start")["error_code"] == "CLOSE_FAILED"
-    assert rig.call("start", "peer", device_path="hikrobot://A-1")["error_code"] == "STOPPING"
+    assert rig.call("start", "peer", device_path="hikrobot://A-1")["error_code"] == "CLOSE_FAILED"
     rig.plugin._catalog.wait(1)
     assert rig.sdk.scans == scans and rig.sdk.opens == ["A-1"]
     assert stream.closed == 1 and len(rig.pubs) == 1
@@ -830,7 +906,7 @@ def test_late_open_is_closed_and_cannot_publish_after_stop(rig):
     rig.call("start")
     assert enter.wait(1)
     try:
-        assert rig.call("stop")["state"] == "error"
+        assert rig.call("stop")["state"] == "stopping"
     finally:
         release.set()
     wait(lambda: rig.call()["state"] == "idle")

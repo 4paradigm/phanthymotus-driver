@@ -225,7 +225,9 @@ class _Stream:
             if channel in result:
                 continue
             number = getattr(image, "nFrameNum", None)
-            if number is not None and number == self._sequence.get(channel):
+            # Some modes do not populate a sequence number. Zero alone is
+            # insufficient evidence that the SDK returned a duplicate frame.
+            if number and number == self._sequence.get(channel):
                 continue
             try:
                 result[channel] = self._copy(image, fmt)

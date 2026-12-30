@@ -16,7 +16,7 @@
 
 ## 接入前提
 
-- 彩色 JPEG 编码和校验需要运行环境安装 [requirements.txt](requirements.txt) 固定的 `Pillow==12.2.0`，深度转换使用 NumPy。旧版 CRA 镜像可能缺少 Pillow。挂载厂商 SDK 不会补装 Python 依赖，联调前需核对容器内的版本和 JPEG 支持。
+- 彩色 JPEG 编码和校验需要运行环境安装 [requirements.txt](requirements.txt) 固定的 `Pillow==12.2.0`，深度转换使用 NumPy。Pillow 随 CRA 镜像安装，只使用机械臂时也会占用这部分空间。旧版 CRA 镜像可能缺少 Pillow。挂载厂商 SDK 不会补装 Python 依赖，联调前需核对容器内的版本和 JPEG 支持。
 - 机械臂已有的越疆 Python SDK 与相机的海康 RGB-D SDK 各自独立。仓库不分发海康二进制包。实机需核实支持本机型、系统和 Linux aarch64 的厂商发行包、授权、动态库、Python 版本以及运行账号的最小 USB 访问范围。
 - 适配器延迟导入厂商的 `Mv3dRgbdImport.Mv3dRgbdApi` 和 `Mv3dRgbdImport.Mv3dRgbdDefine`。按厂商提供的结构调用，参考 [RGB-D SDK 说明](https://www.v-club.com/home/article/1467)、[SDK 头文件](https://gitee.com/Hikrobot/Mv3dRgbdSDK/blob/master/Include/Mv3dRgbdApi.h) 和 [Python 调用示例](https://www.iotword.com/34784.html)。每次取帧后复制数据再请求下一帧。使用现有设备模式，不改相机参数。
 - 部署配置不自动挂载全部 USB，也不放开设备权限。`DOBOT_CONTROLLER_IP` 未设置时部署模板仍使用原 LAN2 默认地址。仅使用相机时可显式传空字符串，并确认平台没有恢复旧的关节连接参数。
@@ -105,7 +105,9 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 
 按实例查询时，`info.camera_info` 中的一条[相机声明](../../common/camera_info.py)与 `topic_out` 的话题和格式一致。彩色尺寸在首帧发布后填写，深度始终声明 **640 × 480**。深度首帧发布后，`vendor.content_xywh` 给出有效区域的左上角坐标和宽高。停止或重连时清除上一轮测得的尺寸和区域。镜头未标定，`source="unknown"`，视场角、内参和畸变系数留空。预览不能直接推导机械臂坐标。
 
-深度输出为小端 uint16 毫米值，zlib 解压后 614400 字节。无效码、非有限、溢出和低于 1 mm 的读数置零。按最近邻等比适配，保留源尺寸及有效矩形。旧版实测 1536 × 1280 缩至 576 × 480，左右各补 32 列。
+彩色只接收适配器输出的平面 RGB8、JPEG、已确认顺序的 YUV422 或 NV12/NV21。深度仅接收小端 C16，输出小端 uint16 毫米值，zlib 解压后 614400 字节。无效码、换算溢出和低于 1 mm 的读数置零。仅对同一通道连续重复的非零帧号去重，避免帧号一直为零时预览卡住。
+
+深度按最近邻等比适配，保留源尺寸及有效矩形。旧版实测 1536 × 1280 缩至 576 × 480，左右各补 32 列。今后填入 `K` 或视场角时须换算到 640 × 480 输出坐标系，计入缩放与补边。若使用原始标定参数，须先通过 `vendor.content_xywh` 把有效像素映射回源图。
 
 ## 诊断和恢复
 
@@ -122,7 +124,8 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 | `MODE_CONFLICT` | 保留已开通道，核对当前模式。未知组合只按实际出帧判断，缺路可能报首帧超时 |
 | `FIRST_FRAME_TIMEOUT`、`STREAM_STALLED` | 10 秒未收到首帧或已有图像 3 秒未更新。停止把旧帧视作有效，检查模式和带宽。若设备继续输出新帧可自行恢复 |
 | `DEVICE_OFFLINE`、`READ_FAILED` | 按原序列号重开，间隔从 2 秒递增至最多 8 秒。停止最后一路取消重连 |
-| `STOP_TIMEOUT`、`CLOSE_FAILED` | 未确认释放时禁止同一设备再次打开。等待清理或检查 SDK 关闭结果 |
+| `STOPPING`、`STOP_TIMEOUT` | 正在释放或超过驱动的等待时间时，`stop` 和 `info` 返回 `state=stopping`，期间拒绝重启。继续查询 `info`，释放完成后返回 `idle` |
+| `CLOSE_FAILED` | SDK 明确报告关闭失败。返回 `state=error`，阻止重开和后台枚举，需排查设备释放情况 |
 
 ## 离线复验
 
