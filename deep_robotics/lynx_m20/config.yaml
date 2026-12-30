@@ -39,3 +39,17 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+audio:
+  backend: "hikvision"
+  hikvision:
+    # Keep disabled until acceptance/hikvision-audio.md is signed off for this image.
+    # Only an approved supervised trial may enable audio before sign-off.
+    host: null
+    # Set the approved device identity via M20_AUDIO_TLS_SERVER_NAME.
+    tls_server_name: null
+    tls_ca_file: "/run/secrets/hikvision/m20_hikvision_device_cert.pem"
+    exclusive: false
+
+microphone:
+  enabled: false

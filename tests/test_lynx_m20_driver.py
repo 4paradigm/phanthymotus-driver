@@ -508,7 +508,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_container_preserves_repository_depth_for_entrypoint(self):
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("/work/deep_robotics/lynx_m20/", dockerfile)
-        self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
+        self.assertIn("exec python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
 
     def test_no_stale_s10_identity_remains(self):
@@ -734,7 +734,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         front, rear, stop, node = Mock(), Mock(), Mock(), Mock()
         front.publish.side_effect = [RuntimeError(), None]
         node.create_publisher.side_effect = [front, rear]
-        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, SimpleNamespace(value=False))
+        lanes = [(Mock(), name, "std_msgs/msg/UInt8MultiArray", 1, None, SimpleNamespace(value=False))
                  for name in ("front", "rear")]
         stop.is_set.side_effect = [False, False, True]
         errors = []

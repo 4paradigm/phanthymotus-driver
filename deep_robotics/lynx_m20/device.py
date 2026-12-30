@@ -1126,6 +1126,42 @@ class M20ProNavigationPlugin:
         return self.nodes.run_motion(self.nodes.native.request, 1003, 1, items)
 
 
+def _register_audio(plugins, nodes, namespace, config):
+    from deep_robotics.lynx_m20.audio_common import card_enabled, device_config
+
+    microphone = card_enabled(config, "microphone")
+    if not microphone:
+        return
+    if not nodes.is_pro:
+        logging.getLogger(__name__).warning("Skipping optional audio on standard M20 (requires Pro)")
+        return
+    from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
+
+    settings = device_config(config)
+    audio = None
+    if settings is not None:
+        try:
+            from deep_robotics.lynx_m20.audio_session import AudioSession
+            from deep_robotics.lynx_m20.hikvision_audio import HikvisionTransport
+            from deep_robotics.lynx_m20.hikvision_capture import capture_profile
+
+            profiles = {"rx": capture_profile}
+            transport = HikvisionTransport(settings, profiles)
+            audio = AudioSession(transport)
+        except Exception as exc:
+            # Keep enabled cards discoverable even if their transport cannot load.
+            logging.getLogger(__name__).warning("Audio backend unavailable (%s)", type(exc).__name__)
+
+    capture = HikvisionMicrophonePlugin(nodes, namespace, audio)
+    if settings is None:
+        capture.config_error = "invalid audio.backend or audio.hikvision settings"
+    try:
+        capture.prepare_core()
+    except Exception as exc:
+        capture.config_error = f"capture publisher unavailable ({type(exc).__name__})"
+    plugins.append(capture)
+
+
 def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
@@ -1157,6 +1193,18 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        audio_cards = []
+        try:
+            _register_audio(audio_cards, nodes, namespace, config)
+        except Exception as exc:
+            # A missing card module must not prevent shared DDS startup.
+            module = exc.name if isinstance(exc, ImportError) else "audio"
+            logging.getLogger(__name__).warning(
+                "Skipping optional audio during registration (%s in %s)", type(exc).__name__, module
+            )
+        # Keep M20StatePlugin first. DriverBundle stops in reverse order:
+        # motion before audio cleanup, then state closes the DDS bridge.
+        plugins[1:1] = audio_cards
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
