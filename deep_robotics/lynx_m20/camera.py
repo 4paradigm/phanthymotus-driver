@@ -98,29 +98,30 @@ class M20CameraPlugin:
                 return
 
     def _read_pipe(self, proc):
-        # Fallback for HEVC reference loss that still yields a JPEG despite -xerror and -err_detect explode.
-        pipes, log = [proc.stderr, proc.stdout], b""
+        # Joining mid-GOP can produce decoder errors before the first keyframe.
+        pipes, startup_error = [proc.stderr, proc.stdout], self.STREAM_LOST
         startup = time.monotonic() + self.STARTUP_SECONDS
         while not self._stop.is_set():
             last = self._last_frame_at
             if time.monotonic() >= (startup if last is None else last + self.STALE_SECONDS):
-                raise TimeoutError(self.STREAM_LOST)
+                raise TimeoutError(startup_error if last is None else self.STREAM_LOST)
             ready, _, _ = select.select(pipes, [], [], 0.25)
             if proc.stderr in ready:
                 data = proc.stderr.read(65536)
                 if not data:
                     pipes.remove(proc.stderr)
-                log = (log + data)[-4096:]
-                if b"Could not find ref with POC" in log:
+                elif data.strip():
+                    # With -loglevel error, reconnect before publishing suspect frames.
+                    error = data.decode(errors="replace").strip().splitlines()[0].rsplit("] ", 1)[-1]
                     if last is not None:
-                        raise ValueError("H.265 缺少参考帧，正在重新连接相机")
-                    log = b""
+                        raise ValueError(error)
+                    startup_error = error
             if proc.stdout in ready:
                 if not (data := proc.stdout.read(65536)):
                     break
                 yield data
-        if log.strip():
-            raise ValueError(log.decode(errors="replace").strip().splitlines()[-1])
+        if self._last_frame_at is None and not self._stop.is_set():
+            raise ValueError(startup_error)
 
     def _publish_frames(self, chunks):
         stable_since = None

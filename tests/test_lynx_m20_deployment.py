@@ -136,14 +136,14 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "rclpy.qos": Mock(),
         }
         cameras = {"camera_front", "camera_rear"}
-        self.assertTrue(cameras.isdisjoint(expected))
+        self.assertTrue(cameras <= expected)
         for variant, enabled in (("standard", False), ("standard", True), ("pro", True)):
             with self.subTest(variant=variant, cameras=enabled):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
                 core.errors.return_value = {}
                 env = {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}
-                if enabled:
-                    env.update({f"M20_{name.upper()}_ENABLED": "true" for name in cameras})
+                if not enabled:
+                    env.update({f"M20_{name.upper()}_ENABLED": "false" for name in cameras})
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -154,9 +154,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
-                        if enabled:
-                            extra.update(cameras)
-                        self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        visible = expected if enabled else expected - cameras
+                        self.assertCountEqual(visible | extra, [card["name"] for card in cards])
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
                                                    device.M20ProNavigationPlugin)):

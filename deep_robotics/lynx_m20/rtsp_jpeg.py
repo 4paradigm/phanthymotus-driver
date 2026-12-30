@@ -16,7 +16,7 @@ def rtsp_jpeg_command(url: str, *, width: int, height: int, fps: int) -> list[st
         f"force_divisible_by=2:flags=fast_bilinear,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
     )
     return [
-        executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+        executable, "-nostdin", "-hide_banner", "-loglevel", "error",
         "-rtsp_transport", "tcp", "-timeout", "5000000", "-threads", "2",
         "-fflags", "+discardcorrupt", "-flags", "low_delay", "-err_detect", "explode",
         "-filter_threads", "1", "-i", url, "-map", "0:v:0", "-an", "-vf", video_filter, "-fps_mode", "vfr",

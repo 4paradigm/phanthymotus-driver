@@ -338,11 +338,13 @@ class LynxM20ContractTests(unittest.TestCase):
             with (self.subTest(camera=name), patch.dict(os.environ, {}, clear=True),
                   patch.object(m20, "M20Nodes", return_value=nodes),
                   patch.dict(sys.modules, {"sensor_msgs.msg": Mock(), "std_msgs.msg": Mock()})):
-                config = {name: {"enabled": True}, "battery": {"enabled": False}}
+                config = {disabled: {"enabled": False}, "battery": {"enabled": False}}
                 plugins = m20.build_plugins(config, "host", Mock())
                 card, = (p for p in plugins if isinstance(p, m20.M20CameraPlugin))
                 self.assertEqual(name, card.PREFIX)
                 self.assertEqual(name, card.get_tool()["name"])
+                card.start()
+                self.assertEqual("idle", card.dispatch("info", {})["stream_state"])
                 topics = [c.args[1] for c in nodes.core.create_publisher.call_args_list]
                 self.assertNotIn(f"/host/lynx_m20/{disabled}", topics)
 
@@ -364,15 +366,17 @@ class LynxM20ContractTests(unittest.TestCase):
             proc.poll.return_value = None
             proc.returncode = 1
             proc.stdout.read.side_effect = [old + latest + old[:1], old[1:]] + [latest, b""] * 3
-            proc.stderr.read.return_value = b"Could not find ref with POC"
+            proc.stderr.read.side_effect = [b"Could not find ref with POC 0", b"Error constructing the frame RPS."]
             out = ([proc.stdout], [], [])
-            ready.side_effect = [out, out, ([proc.stderr, proc.stdout], [], [])] + [out] * 6
+            both = ([proc.stderr, proc.stdout], [], [])
+            ready.side_effect = [both, out, both] + [out] * 6
             card.dispatch("start", {})
             card._thread.join(2)
+            self.assertNotIn("-xerror", spawn.call_args.args[0])
             self.assertFalse(card._thread.is_alive())
             self.assertEqual("unavailable", card.dispatch("info", {})["stream_state"])
             self.assertEqual("idle", card.dispatch("stop", {})["stream_state"])
-        for event in ("streaming", "ffmpeg exited", "worker failed", "H.265"):
+        for event in ("streaming", "ffmpeg exited", "worker failed", "Error constructing"):
             self.assertEqual(1, str(log.call_args_list).count(event), event)
         frames = [call.args[0].data.tobytes() for call in card.publisher.publish.call_args_list]
         self.assertEqual([latest, old] + [latest] * 3, frames)

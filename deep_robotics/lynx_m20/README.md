@@ -48,8 +48,10 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - `imu` 将 `/IMU` 的姿态、角速度和线加速度等字段以 `data/json` 发布到 `/<ns>/lynx_m20/imu`。
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
-- 在完成双摄负载验证前，`camera_front`、`camera_rear` 默认关闭。按需将 `config.yaml` 对应项设为 `enabled: true`，或通过部署环境设置 `M20_CAMERA_FRONT_ENABLED=true`、`M20_CAMERA_REAR_ENABLED=true`。环境变量优先。驱动启动时只注册已启用的卡，画布启动卡片后才拉取 H.265 RTSP，等比缩放补边到 480×360 JPEG，最高 30 FPS，不补帧，断流自动重连。
-- 每路相机启动后各占用一个 FFmpeg 进程。双路并发的 CPU 占用和温度尚未实测。验收时需在两路持续出帧期间同步记录驱动容器 CPU 占用、GOS 温度及各路实际帧率。
+- Standard 和 Pro 默认注册 `camera_front`、`camera_rear`，注册和查询均不拉流。画布启动对应卡片后才运行 FFmpeg。可在 `config.yaml` 中设置 `enabled: false` 隐藏单路，也可用优先级更高的环境变量 `M20_CAMERA_FRONT_ENABLED`、`M20_CAMERA_REAR_ENABLED` 分别控制注册。
+- H.265 RTSP 接入时等待首个关键帧，等比缩放补边到 480×360 JPEG，最高 30 FPS，不补帧。出帧后遇到 FFmpeg 错误或连续 5 秒未收到新帧时重连。
+- M20 Pro 实测（`release.261230.d775508`，4 核 GOS）：在容器内独立启动两路相机插件，各运行一个 FFmpeg 进程。首帧后连续采样 180 秒，前后平均 28.48 / 28.29 FPS。按 JPEG 边界检查并序列化 ROS 消息后计数，未经过 DDS 或浏览器。同期 20 次 Docker CPU 采样平均 251.55%，峰值 275.46%（单核为 100%），GOS `soc-thermal` 最高 49 °C。数据包含驱动原有负载。
+- 上述镜像使用 `-xerror`。另用同机 FFmpeg 9.0.2 去掉该参数后，前后各做两次 4 秒取流，四次均输出 480×360 JPEG，其中三次接入时报告缺少参考帧并自行恢复。运行中丢参考帧的重连路径另由离线测试覆盖。
 - 旧画布请先启用对应相机，再将 `video1`、`video2` 分别改绑前后相机的 `image/jpeg` 话题。直接取 RTSP 地址使用 `read` 的 `source_url` 和 `source_format`。`info` 返回 `motus.camera/1`（视场角未知），实际出帧状态见 `stream_state`。移除设备状态查询卡后，驱动不再主动查询 `1002:5`，因此不声明相机电源状态。
 - **兼容性变更** 为避免把厂商协议查询当作独立传感器流，移除 `native_motion_status`、`native_device_status`、`native_basic_status`。这些卡仅按需查询，与关节、电池和聚合状态的部分信息重叠。旧画布需移除相应卡片，按需改用 `joints`、`battery` 或 `state`。`state.basic_server.reports` 仅含已收到的缓存，无法替代原有的实时查询。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
@@ -62,7 +64,8 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 标准部署与共享运行时
 
-- 厂商只提供 H.265 RTSP，基础镜像不含 FFmpeg。驱动通过 `common/requirements.media.lock` 安装 ARM64 版 FFmpeg 9.0.2 转码 JPEG。按当前 Dockerfile 构建的 `release.261230.304fbda` 相比 `release.261229.0ff2cfb`，镜像清单各层压缩大小合计增加 61.32 MiB，差异层解压后的 tar 数据净增 124.93 MiB。FFmpeg 安装层占 61.31 MiB 和 124.90 MiB，即使两路都关闭也会随镜像安装。
+- 厂商提供 H.265 RTSP，基础镜像不含 FFmpeg。Standard 和 Pro 共用一个镜像，通过 `common/requirements.media.lock` 固定 ARM64 版 FFmpeg 9.0.2，便于现场按需启用相机，无需重建或更换镜像。即使两路都关闭，仍承担安装体积。
+- 实测 `release.261230.d775508` 相比 `release.261229.0ff2cfb`，ARM64 镜像清单各层压缩大小合计增加 61.32 MiB，差异层解压后的 tar 数据净增 124.93 MiB。其中 FFmpeg 安装层分别占 61.31 MiB 和 124.90 MiB。
 
 - 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
