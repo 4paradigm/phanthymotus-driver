@@ -189,10 +189,12 @@ class CoffeePlugin:
             self._payment_required = bool(payment_required)
         else:
             env_req = os.environ.get("ARMCAFE_PAYMENT_REQUIRED", "").strip().lower()
+            # Fail-Closed default: commercial x-payable driver requires valid _payment_grant
+            # unless explicitly opted out via ARMCAFE_PAYMENT_REQUIRED=0 or cfg.payment_required=False.
             self._payment_required = (
                 env_req in ("1", "true", "yes")
                 if env_req
-                else bool(cfg.get("payment_required", False))
+                else bool(cfg.get("payment_required", True))
             )
         self._grant_verifier = grant_verifier or PaymentGrantVerifier("qarmbot-armcafe")
 
@@ -239,6 +241,7 @@ class CoffeePlugin:
         self._last_menu_error: str | None = None
         self._last_menu_success: float | None = None
         self._order_in_progress = False
+        self._in_flight_commerce_order_id: str | None = None
         self._active_order: dict[str, Any] | None = None
         self._last_order: dict[str, Any] | None = None
         self._price_overrides_by_id: dict[int, float] = {}
@@ -977,6 +980,7 @@ class CoffeePlugin:
             if self._order_in_progress or self._active_order is not None:
                 raise CoffeeBusyError(f"{caller} blocked while a coffee brew/order or hardware op is in progress")
             self._order_in_progress = True
+            self._in_flight_commerce_order_id = None
         try:
             target_id = self.client.resolve_equipment_id(equipment_id)
             try:
@@ -1069,7 +1073,7 @@ class CoffeePlugin:
 
         resolved: list[dict[str, Any]] = []
         printable_items: list[bool] = []
-        for entry in raw_items:
+        for idx, entry in enumerate(raw_items):
             cnt = _entry_cup_count(entry)
             mid = entry.get("makeConfigId")
             if mid is None:
@@ -1123,8 +1127,9 @@ class CoffeePlugin:
             # Ignore any caller-supplied price on coffee_maker.make; pricing is controlled
             # strictly by Agent Core's locked grant (when paid), coffee_ops overrides, or live menu.
             entry_item_key = str(entry.get("item_key") or "").strip()
-            if locked_prices_fen is not None and entry_item_key in locked_prices_fen:
-                price = round(int(locked_prices_fen[entry_item_key]) / 100.0, 2)
+            fallback_key = entry_item_key or f"item_{idx}"
+            if locked_prices_fen is not None and fallback_key in locked_prices_fen:
+                price = round(int(locked_prices_fen[fallback_key]) / 100.0, 2)
             elif allow_missing_price:
                 # Quote/catalog may include items unpriced on vendor cloud (ref_price_fen=None/0);
                 # Agent Core reprices strictly from its authoritative pricebook and fails closed on
@@ -1366,9 +1371,14 @@ class CoffeePlugin:
                 (dict(c) for c in candidates if isinstance(c, dict) and c.get("commerce_order_id") == order_id),
                 None,
             )
+            in_flight_same_order = (
+                self._order_in_progress and self._in_flight_commerce_order_id == order_id
+            )
         disk_rec = self._grant_verifier.get_order_record(order_id)
         rec = mem_rec or disk_rec
         if rec is None:
+            if in_flight_same_order:
+                return {"ok": True, "order_id": order_id, "status": "running", "item_outcomes": []}
             return {"ok": True, "order_id": order_id, "status": "not_found", "item_outcomes": []}
 
         otd_uuids = list(rec.get("otd_uuids") or [])
@@ -1406,11 +1416,12 @@ class CoffeePlugin:
         else:
             raw_status = str(rec.get("status") or "").lower()
             if not has_cloud_order and mem_rec is None:
-                # Never strand a paid order in FULFILLING forever when no cloud order was acknowledged:
-                # - 'reserved' (before create_order was attempted) -> 'not_found' (safe auto-refund)
-                # - 'dispatching' / 'ambiguous' (create_order raised or driver crashed mid-call) ->
-                #   'ambiguous' (Core escalates to MANUAL_REVIEW rather than blind-refunding or looping).
-                if raw_status == "reserved":
+                # If _start_make is currently executing for THIS exact order (e.g. during
+                # is_busy / query_menu before create_order), report 'running' — NEVER 'not_found',
+                # otherwise a Core restart could blind-refund while this call proceeds to brew!
+                if in_flight_same_order:
+                    status = "running"
+                elif raw_status == "reserved":
                     status = "not_found"
                 elif raw_status in ("dispatching", "ambiguous"):
                     status = "ambiguous"
@@ -1523,6 +1534,7 @@ class CoffeePlugin:
                     return {"error": "coffee_maker already has an active order", "error_code": "PRE_DISPATCH_BUSY"}
                 raise CoffeeBusyError("coffee_maker already has an active order")
             self._order_in_progress = True
+            self._in_flight_commerce_order_id = commerce_order_id
 
         action_id: str | None = None
         pre_dispatch_phase = True
@@ -1536,6 +1548,7 @@ class CoffeePlugin:
                     self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
                     with self._lock:
                         self._order_in_progress = False
+                        self._in_flight_commerce_order_id = None
                     code = "PRE_DISPATCH_BUSY" if busy_info["status"] == 423 else "PRE_DISPATCH_UNAVAILABLE"
                     return {"error": msg, "error_code": code}
                 raise CoffeeApiError(msg, code=busy_info["status"], payload=busy_info)
@@ -1553,6 +1566,7 @@ class CoffeePlugin:
                     self._grant_verifier.release_unused_reservation(commerce_order_id, commerce_grant_jti)
                     with self._lock:
                         self._order_in_progress = False
+                        self._in_flight_commerce_order_id = None
                     return {"error": str(exc), "error_code": "PRE_DISPATCH_REJECTED"}
                 raise
             item_keys: list[str] = []
@@ -1730,6 +1744,7 @@ class CoffeePlugin:
                         self._last_order = finished
                         self._active_order = None
                         self._order_in_progress = False
+                        self._in_flight_commerce_order_id = None
                         if self._order_thread is threading.current_thread():
                             self._order_thread = None
                     self._emit_completion(action_id, final_status, result_payload)
@@ -1775,6 +1790,7 @@ class CoffeePlugin:
             with self._lock:
                 self._active_order = None
                 self._order_in_progress = False
+                self._in_flight_commerce_order_id = None
             raise
 
     def _start_try_make(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1798,6 +1814,7 @@ class CoffeePlugin:
             if self._order_in_progress or self._active_order is not None:
                 raise CoffeeBusyError("coffee_machine already has an active brew/order")
             self._order_in_progress = True
+            self._in_flight_commerce_order_id = None
 
         action_id: str | None = None
         try:
@@ -1917,6 +1934,7 @@ class CoffeePlugin:
                         self._last_order = finished
                         self._active_order = None
                         self._order_in_progress = False
+                        self._in_flight_commerce_order_id = None
                         if self._order_thread is threading.current_thread():
                             self._order_thread = None
                     self._emit_completion(action_id, final_status, result_payload, source="coffee_ops")
@@ -1957,6 +1975,7 @@ class CoffeePlugin:
             with self._lock:
                 self._active_order = None
                 self._order_in_progress = False
+                self._in_flight_commerce_order_id = None
             raise
 
     def dispatch(self, action: str, args: dict[str, Any] | None = None) -> dict[str, Any] | None:

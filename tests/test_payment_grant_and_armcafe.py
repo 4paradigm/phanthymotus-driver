@@ -696,3 +696,76 @@ def test_armcafe_fulfill_status_never_strands_reserved_or_failed_create_order(tm
     fs_ambig = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_failed_create'})
     assert fs_ambig['ok'] is True
     assert fs_ambig['status'] == 'ambiguous'
+
+
+def test_armcafe_defaults_payment_required_true_and_in_flight_fulfill_status_is_running(tmp_path, monkeypatch):
+    """CoffeePlugin defaults fail-closed (payment_required=True) and mid-flight _start_make never reports not_found."""
+    monkeypatch.delenv('ARMCAFE_PAYMENT_REQUIRED', raising=False)
+    entered_is_busy = threading.Event()
+    release_is_busy = threading.Event()
+    base_requester, _, created_orders = _make_fake_armcafe_requester()
+
+    def slow_busy_requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        if url.endswith('/order/place/isBusy'):
+            entered_is_busy.set()
+            assert release_is_busy.wait(timeout=5.0)
+        return base_requester(url, payload, headers, timeout)
+
+    hmac_key = 'armcafe_inflight_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12, 'order_poll_interval_s': 0.05}}
+    done = threading.Event()
+    # Note: payment_required omitted AND env unset -> MUST default True (Fail-Closed)!
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=slow_busy_requester),
+        notify=lambda *a: done.set(),
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+
+    # 1. Fail-closed default blocks direct ungranted make with zero cloud calls
+    with pytest.raises(PaymentGrantError) as no_grant:
+        bundle.dispatch('coffee_maker', {'action': 'make', 'goods_name': '拿铁'})
+    assert no_grant.value.code == 'missing_grant'
+    assert created_orders == []
+
+    # 2. Prepare valid paid make call and pause it mid-flight inside is_busy (before create_order!)
+    req = {'action': 'make_batch', 'items': [{'item_key': 'item_0', 'makeConfigId': 101, 'count': 1}]}
+    priced = [{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref='armcafe:eq:12',
+        items_priced=priced, total_fen=1800, canonical_request=req,
+    )
+    grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_inflight_1', jti='jti_inflight_1',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    make_res: dict = {}
+
+    def _run_make():
+        make_res['out'] = bundle.dispatch('coffee_maker', {
+            **req,
+            '_payment_grant': grant,
+            '_priced_items': priced,
+            '_total_fen': 1800,
+            '_currency': 'CNY',
+            '_machine_ref': 'armcafe:eq:12',
+        })
+
+    t = threading.Thread(target=_run_make, daemon=True)
+    t.start()
+    assert entered_is_busy.wait(timeout=5.0), 'driver did not reach is_busy window'
+
+    # While _start_make is mid-flight in is_busy (ledger still 'reserved', _active_order still None),
+    # fulfill_status MUST return 'running' — NEVER 'not_found'!
+    fs_mid = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_inflight_1'})
+    assert fs_mid['ok'] is True
+    assert fs_mid['status'] == 'running'
+
+    # Unblock and let brew finish cleanly
+    release_is_busy.set()
+    t.join(timeout=5.0)
+    assert make_res['out']['state'] == 'running'
+    plugin.response_sent(make_res['out']['action_id'])
+    assert done.wait(timeout=5.0)
