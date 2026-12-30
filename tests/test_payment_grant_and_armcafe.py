@@ -1064,3 +1064,103 @@ def test_release_unused_reservation_failure_never_wedges_order_in_progress(tmp_p
     plugin.response_sent(res_ok['action_id'])
     assert done.wait(timeout=5.0)
     assert plugin._order_in_progress is False
+
+
+def test_golden_quote_hash_couponed_external_oms_and_fulfill_status_survives_ledger_error(tmp_path, monkeypatch):
+    """Pin golden quote_hash matching Agent Core, couponed external-OMS orders (paid_fen < sum(subtotal_fen)),
+    fulfill_status surviving ledger OSError, and makeConfigId menu normalization."""
+    # 1. Golden cross-repo compute_quote_hash vector (byte-identical to phanthymotus Core test)
+    golden = compute_quote_hash(
+        currency='CNY',
+        machine_ref='armcafe:eq:12',
+        items_priced=[
+            {'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800},
+            {'item_key': 'item_1', 'sku_id': '102', 'qty': 1, 'unit_price_fen': 2000, 'subtotal_fen': 2000},
+        ],
+        total_fen=3800,
+        canonical_request={
+            'action': 'make_batch', 'equipment_id': 12,
+            'items': [
+                {'item_key': 'item_0', 'makeConfigId': 101, 'count': 1},
+                {'item_key': 'item_1', 'makeConfigId': 102, 'count': 1},
+            ],
+        },
+    )
+    assert golden == 'sha256:59e5790b7943d6e2e0b9d0fc6f2f6b0e1ec3f28a6a748143b647ef6390f6629c'
+
+    requester, _, created_orders = _make_fake_armcafe_requester()
+    hmac_key = 'armcafe_coupon_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12, 'order_poll_interval_s': 0.05}}
+    done = threading.Event()
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=requester),
+        notify=lambda *a: done.set(),
+        payment_required=True,
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+
+    # 2. _menu_with_prices normalizes makeConfigId from fallback id when makeConfigId is absent
+    decorated = plugin._menu_with_prices([{'id': 205, 'goodsName': '冷萃', 'price': 22.0}])
+    assert decorated[0]['makeConfigId'] == 205
+
+    # 3. Couponed external-OMS order: subtotal 1800+1200=3000, customer paid 2500 via coupon -> MUST brew!
+    quote = bundle.dispatch('coffee_maker', {
+        'action': 'quote',
+        'target_action': 'make_batch',
+        'params': {'items': [{'sku_id': '101', 'qty': 1}, {'sku_id': '102', 'qty': 1}]},
+    })
+    coupon_priced = [
+        {'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800, 'allocated_paid_fen': 1500},
+        {'item_key': 'item_1', 'sku_id': '102', 'qty': 1, 'unit_price_fen': 1200, 'subtotal_fen': 1200, 'allocated_paid_fen': 1000},
+    ]
+    qhash_coupon = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=coupon_priced, total_fen=2500, canonical_request=quote['canonical_request'],
+    )
+    # Tampered total_fen (2499 != sum(allocated_paid_fen)=2500) still rejected
+    bad_grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_coupon_bad', jti='jti_coupon_bad',
+        tool='coffee_maker', quote_hash=qhash_coupon, paid_fen=2499,
+    )
+    res_bad = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': bad_grant,
+        '_priced_items': coupon_priced,
+        '_total_fen': 2499,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_bad['error_code'] == 'PRE_DISPATCH_REJECTED'
+    assert res_bad['grant_error_code'] == 'quote_hash_mismatch'
+
+    # Valid couponed external-OMS grant passes and brews!
+    ok_grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_coupon_ok', jti='jti_coupon_ok',
+        tool='coffee_maker', quote_hash=qhash_coupon, paid_fen=2500,
+    )
+    res_ok = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': ok_grant,
+        '_priced_items': coupon_priced,
+        '_total_fen': 2500,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_ok['state'] == 'running'
+    assert len(created_orders) == 1
+
+    # 4. fulfill_status survives ledger update_order_record OSError and still returns live status!
+    def failing_update(*args, **kwargs):
+        raise OSError('grants filesystem read-only')
+
+    monkeypatch.setattr(verifier, 'update_order_record', failing_update)
+    st = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_coupon_ok'})
+    assert st['ok'] is True
+    assert st['order_id'] == 'ord_coupon_ok'
+    assert st['status'] in ('running', 'completed', 'succeeded')
+
+    plugin.response_sent(res_ok['action_id'])
+    assert done.wait(timeout=5.0)

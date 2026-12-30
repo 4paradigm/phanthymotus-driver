@@ -110,6 +110,12 @@ class PaymentGrantVerifier:
             return Path(grants_dir) / f'{self._driver_name}.json'
         default_dir = Path('/opt/phanthy-motus/data/grants')
         if default_dir.exists() or os.access('/opt/phanthy-motus/data', os.W_OK):
+            print(
+                f'[payment_grant] WARNING ({self._driver_name}): MOTUS_PAYMENT_GRANTS_DIR is not set; '
+                f'falling back to {default_dir / (self._driver_name + ".json")} — mount a persistent '
+                'volume and set MOTUS_PAYMENT_GRANTS_DIR in service.yml so anti-replay survives container recreation.',
+                flush=True,
+            )
             return default_dir / f'{self._driver_name}.json'
         return None
 

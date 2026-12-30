@@ -552,12 +552,15 @@ class CoffeePlugin:
                     continue
                 mid, name, cloud_price = self._extract_menu_item_meta(item)
                 override = self._price_override(mid, name)
-                decorated.append({
+                row_out = {
                     **item,
                     "price": cloud_price if override is None else override,
                     "cloud_price": cloud_price,
                     "price_overridden": override is not None,
-                })
+                }
+                if "makeConfigId" not in row_out and mid is not None:
+                    row_out["makeConfigId"] = mid
+                decorated.append(row_out)
             return decorated
 
     def _menu_changed(self) -> None:
@@ -1430,9 +1433,16 @@ class CoffeePlugin:
             if refreshed and disk_rec is not None:
                 outcomes = self._build_item_outcomes(item_keys, otd_uuids, otd_states)
                 cls_status = self._classify_outcomes_status(outcomes)
-                self._grant_verifier.update_order_record(
-                    order_id, otd_states=otd_states, item_outcomes=outcomes, status=cls_status,
-                )
+                try:
+                    self._grant_verifier.update_order_record(
+                        order_id, otd_states=otd_states, item_outcomes=outcomes, status=cls_status,
+                    )
+                except (PaymentGrantError, OSError) as exc:
+                    print(
+                        f"[armcafe] CRITICAL: fulfill_status failed to persist refreshed ledger state for "
+                        f"order={order_id}: {type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
 
         outcomes = self._build_item_outcomes(item_keys, otd_uuids, otd_states) if otd_uuids else list(rec.get("item_outcomes") or [])
         has_cloud_order = bool(otd_uuids or rec.get("order_code") or rec.get("order_uuid"))
@@ -1498,8 +1508,17 @@ class CoffeePlugin:
                 f"Paid total_fen ({total_fen}) does not match grant paid_fen ({payment_grant.get('paid_fen')})",
                 code="quote_hash_mismatch",
             )
-        if sum(int(it.get("subtotal_fen", int(it["unit_price_fen"]) * int(it["qty"]))) for it in priced_items) != total_fen:
-            raise PaymentGrantError("Sum of _priced_items subtotals does not equal _total_fen", code="quote_hash_mismatch")
+        sum_subtotals = sum(
+            int(it.get("subtotal_fen", int(it["unit_price_fen"]) * int(it["qty"]))) for it in priced_items
+        )
+        has_allocated = all("allocated_paid_fen" in it for it in priced_items)
+        sum_allocated = sum(int(it["allocated_paid_fen"]) for it in priced_items) if has_allocated else -1
+        if sum_subtotals != total_fen and not (has_allocated and sum_allocated == total_fen and 0 < total_fen <= sum_subtotals):
+            raise PaymentGrantError(
+                f"Sum of _priced_items (subtotal={sum_subtotals}, allocated={sum_allocated}) "
+                f"does not match _total_fen ({total_fen})",
+                code="quote_hash_mismatch",
+            )
 
         expected_hash = compute_quote_hash(
             currency=currency,
