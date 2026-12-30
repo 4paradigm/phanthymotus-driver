@@ -1,9 +1,12 @@
 """Offline tests for the installed firmware adapters and canvas-only admission."""
 import base64
+import os
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from cards import FactoryMotionPlugin, MotionGate
 from canvas_lifecycle import CanvasCard
 from factory_ros import image_frame, joint_sample
 from firmware_rpc import FirmwareError
@@ -424,3 +427,22 @@ class NativeFactoryTests(unittest.TestCase):
             skills.call('skills.status', {'action_id': 'ambiguous'})
         with self.assertRaisesRegex(RuntimeError, 'outcome_unknown'):
             skills.call('skills.start', {'action_id': 'retry', 'skill': 'Navigation', 'instruction': {}})
+
+
+class PlannerStaleTests(unittest.TestCase):
+    def test_marker_survives_driver_restart_and_blocks_arm_gesture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'planner-stale.json')
+            with patch('cards._boot_id', return_value='boot-a'):
+                gate = MotionGate(path)
+                gate.mark_factory_planner_stale()
+                card = FactoryMotionPlugin({}, Mock(), gate)
+                reply = card.dispatch('posture', {'posture_preset': 'avatar_downward',
+                                                 'confirm_motion': True})
+                self.assertEqual('error', reply['state'])
+                self.assertIn('factory_planner_stale', reply['error'])
+                self.assertFalse(MotionGate(path).factory_planner_current())
+
+            with patch('cards._boot_id', return_value='boot-b'):
+                self.assertTrue(MotionGate(path).factory_planner_current())
+                self.assertFalse(os.path.exists(path))

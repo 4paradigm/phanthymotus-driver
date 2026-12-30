@@ -6,14 +6,17 @@ RUN . /opt/ros/humble/setup.sh && colcon build --merge-install --install-base /o
 
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
-# The base image has gcc but no ssh; its apt mirror resolves only inside the
-# Tencent VPC. Use a temporary source list for the install so /etc/apt is never
-# rewritten. The long-term place for ssh and the mirror choice is the base image.
-ARG UBUNTU_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
+# The base image has gcc but no ssh. Use a temporary source list for the
+# install so /etc/apt is never rewritten. The base image's own mirror is used
+# unless UBUNTU_MIRROR is explicitly supplied. The long-term place for ssh and
+# the mirror choice is the base image.
+ARG UBUNTU_MIRROR=
 RUN set -eu; \
     if [ "$(dpkg-query -W -f='${Status}' openssh-client 2>/dev/null || true)" != "install ok installed" ]; then \
         cp /etc/apt/sources.list /tmp/ubuntu.sources.list; \
-        sed -i "s#https*://mirrors[.]tencentyun[.]com/ubuntu-ports#${UBUNTU_MIRROR}#g" /tmp/ubuntu.sources.list; \
+        if [ -n "${UBUNTU_MIRROR}" ]; then \
+            sed -i "s#https*://mirrors[.]tencentyun[.]com/ubuntu-ports#${UBUNTU_MIRROR}#g" /tmp/ubuntu.sources.list; \
+        fi; \
         mkdir -p /tmp/apt-sources-empty; \
         apt-get -o Dir::Etc::sourcelist=/tmp/ubuntu.sources.list \
                 -o Dir::Etc::sourceparts=/tmp/apt-sources-empty update; \

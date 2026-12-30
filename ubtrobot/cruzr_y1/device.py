@@ -1029,7 +1029,9 @@ def build_plugins(config: dict, namespace: str, ros2):
     worker_cfg = config.get('worker', {})
     worker = WorkerClient(os.environ.get('CRUZR_Y1_WORKER_URL', worker_cfg.get('url', 'http://127.0.0.1:18748')),
                           float(worker_cfg.get('timeout_s', 10)))
-    gate, model = MotionGate(), ModelPlugin(plugins.get('model', {}))
+    gate, model = MotionGate(os.environ.get(
+        'CRUZR_Y1_FACTORY_STALE_PATH',
+        '/opt/phanthy-motus/data/cruzr_y1/factory-planner-stale.json')), ModelPlugin(plugins.get('model', {}))
     cards = []
     if enabled('base_drive'):
         cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))

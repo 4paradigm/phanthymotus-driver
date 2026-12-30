@@ -8,9 +8,7 @@ Read from the URDF XML, and nothing is assumed in place of it: a model that is
 missing, malformed, or short of a joint is an error, and the card that asked
 for it does not move the arms.
 
-Taken as it is from the arm_control card, where it was first written, so that
-the teach card can check the arms against the robot without going through
-that card.
+The teach recording, inspection and board runners use this model directly.
 """
 from __future__ import annotations
 

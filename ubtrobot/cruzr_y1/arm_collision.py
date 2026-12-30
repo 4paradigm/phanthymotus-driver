@@ -1,4 +1,4 @@
-"""Self-collision check for the straight joint-space moves of the Y1 arm_control card.
+"""Self-collision check for straight joint-space moves of the Y1 arms.
 
 Shapes enclose the factory avatar_description/avatar_v1 STL meshes. The display is
 not in those meshes: its size follows the outline in resource/cruzr_y1.urdf and

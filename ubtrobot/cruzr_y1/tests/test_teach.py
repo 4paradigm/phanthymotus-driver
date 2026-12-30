@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 from unittest.mock import Mock, patch
-from cards import MotionGate
+from cards import FactoryMotionPlugin, MotionGate
 from canvas_lifecycle import CanvasCard
 from arm_collision import MARGIN_M
 import board_follow
@@ -472,6 +472,14 @@ class TeachCardTests(unittest.TestCase):
         self.assertIn('home_failed:arm_did_not_reach_home', latest['result']['error'])
         self.assertTrue(home.stopped)
         self.assertEqual([], self.worker.tasks_asked_for())
+
+    def test_factory_motion_refuses_after_teach_releases_the_arms(self):
+        self.home(arms=['left'], skipped={'right': 'already_home'})
+        self.assertFalse(self.gate.factory_planner_current())
+        card = FactoryMotionPlugin({}, Mock(), self.gate)
+        reply = card.dispatch('posture', {'posture_preset': 'avatar_downward', 'confirm_motion': True})
+        self.assertEqual('error', reply['state'])
+        self.assertIn('factory_planner_stale', reply['error'])
 
     def test_board_playback_runs_and_lets_go_afterwards(self):
         holder = self.fake_board_play()

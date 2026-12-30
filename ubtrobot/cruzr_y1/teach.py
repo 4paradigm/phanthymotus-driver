@@ -468,7 +468,7 @@ class TeachCard:
             changed = board_login.store_key(given)
         except board_login.BoardError as exc:
             # A code only; nothing of the key is repeated.
-            return {'state': 'error', 'error': 'board_key_rejected:' + exc.reason, 'adapter_ok': False}
+            return {'state': 'error', 'error': 'board_key_rejected:' + exc.reason}
         reply = {'state': 'completed', 'board_key_saved': True}
         if changed:
             try:
@@ -479,7 +479,7 @@ class TeachCard:
                 if exc.reason == 'driver_key_not_authorized':
                     # A key pasted by mistake must not shut out the one that worked.
                     board_login.put_back(before)
-                    return {'state': 'error', 'error': 'board_key_rejected:not_accepted_by_the_board', 'adapter_ok': False}
+                    return {'state': 'error', 'error': 'board_key_rejected:not_accepted_by_the_board'}
         return reply
 
     def dispatch(self, action, args):
@@ -747,6 +747,8 @@ class TeachCard:
         # Called under self.lock, after the worker and any cleanup are done.
         # The joint subscription outlives the action: a failed stop needs
         # feedback when it is tried again.
+        if self.owner is not None:
+            self.gate.mark_factory_planner_stale()
         self.gate.release(self.owner)
         self.owner = self.recorder = self.playing = None
 

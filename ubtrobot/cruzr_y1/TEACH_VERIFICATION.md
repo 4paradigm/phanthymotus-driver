@@ -191,7 +191,9 @@ driver; the factory lead-through code was then removed from the teach card.
   values came from tuning trials and need a measured rationale/re-verification
   before they are considered final safety limits.
 - The teach path writes the vendor command buffer directly and bypasses the
-  factory planner. The next factory workflow can see a stale planner state.
+  factory planner. The current code now writes a persistent
+  `factory-planner-stale` marker and makes `arm_gesture` refuse until a robot
+  reboot; a real vendor planner handoff is still not implemented.
 - The safety-monitor test was added for a slow `check_safety()` read: the
   recorder must end `incomplete` rather than continue. The shared arm-safety
   subscription removes the previous per-poll WebSocket/lock overlap with the
