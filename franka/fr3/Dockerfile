@@ -81,8 +81,10 @@ RUN apt-get update \
         ca-certificates python3-yaml python3-aiohttp python3-scipy iproute2 openssh-client sshpass ros-humble-rmw-fastrtps-cpp \
         libpocofoundation80 libpoconet80 libfmt8 libtinyxml2-9 libconsole-bridge1.0 \
         libboost-filesystem1.74.0 libboost-serialization1.74.0 \
-        libassimp5 liboctomap1.9 libtinyxml2.6.2v5 libusb-1.0-0 python3-pip \
-    && rm -rf /var/lib/apt/lists/*
+        libassimp5 liboctomap1.9 libtinyxml2.6.2v5 libusb-1.0-0 python3-pip ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && ffprobe -version >/dev/null \
+    && ffmpeg -hide_banner -encoders | grep -q ' libx264 '
 
 COPY --from=builder /usr/local/lib/libfranka.so.0.18.1 /usr/local/lib/
 COPY --from=builder /opt/ros/humble/lib/*/libpinocchio_default.so.* \
@@ -104,7 +106,7 @@ RUN ln -s libfranka.so.0.18.1 /usr/local/lib/libfranka.so.0.18 \
 
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py joint_monitor.py arm_ips.py arm_ip_sync.py hardware.py pnp_remote_teleop.py pnp_initialize.py pnp_install_remote.py pnp_discovery.py gripper.py gripper_hardware.py discovery.py camera.py camera_backend.py realsense.py config.yaml driver.yaml requirements.txt /work/franka/fr3/
+COPY main.py device.py joint_monitor.py arm_ips.py arm_ip_sync.py hardware.py pnp_remote_teleop.py pnp_initialize.py pnp_install_remote.py pnp_discovery.py gripper.py gripper_hardware.py discovery.py camera.py camera_backend.py realsense.py vision_capture.py capture_encoder.py config.yaml driver.yaml requirements.txt /work/franka/fr3/
 ARG PYPI_MIRROR=https://pypi.org/simple/
 RUN python3 -m pip install --no-cache-dir --only-binary=:all: -i ${PYPI_MIRROR} \
     numpy==1.23.5 opencv-python-headless==4.11.0.86 pyrealsense2==2.56.5.9235
