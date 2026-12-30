@@ -82,19 +82,17 @@ class LatchedUrdfPublisher:
         with self._lock:
             if self._published and self._published_hash == digest:
                 return True
-            try:
-                from std_msgs.msg import String
-                if self._publisher is None:
-                    self._publisher = node.create_publisher(String, self.topic, _qos_latched())
-                msg = String()
-                msg.data = xml
-                self._publisher.publish(msg)
-                self._published = True
-                self._published_hash = digest
-                self._last_error = None
-                return True
-            except Exception as exc:
-                err = f"{type(exc).__name__}: {exc}"
+            pub = self._publisher
+        try:
+            from std_msgs.msg import String
+            if pub is None:
+                pub = node.create_publisher(String, self.topic, _qos_latched())
+            msg = String()
+            msg.data = xml
+            pub.publish(msg)
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            with self._lock:
                 if err != self._last_error:
                     safe_err = err.encode("unicode_escape").decode("ascii")[:300]
                     print(
@@ -102,7 +100,14 @@ class LatchedUrdfPublisher:
                         flush=True,
                     )
                 self._last_error = err
-                return False
+            return False
+        with self._lock:
+            if self._publisher is None:
+                self._publisher = pub
+            self._published = True
+            self._published_hash = digest
+            self._last_error = None
+            return True
 
     def destroy(self, node) -> None:
         """Destroy the underlying ROS 2 publisher if created."""

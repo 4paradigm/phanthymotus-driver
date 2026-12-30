@@ -177,8 +177,11 @@ def _qos_best_effort():
         return 1
 
 
-def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
-    """Intersect vendor head soft bounds with runtime URDF <limit> for zhead_1/2."""
+def _parse_urdf_head_bounds(
+    urdf_xml: str,
+    target_bounds: tuple[tuple[float, float], ...] = HEAD_BOUNDS_RAD,
+) -> list[tuple[float, float]] | None:
+    """Intersect target_bounds with runtime URDF <limit> for zhead_1/2."""
     if not urdf_xml or not urdf_xml.strip():
         return None
     try:
@@ -186,7 +189,7 @@ def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
     except Exception:
         return None
     out: list[tuple[float, float]] = []
-    for name, (soft_lo, soft_hi) in zip(HEAD_JOINT_NAMES, HEAD_BOUNDS_RAD):
+    for name, (soft_lo, soft_hi) in zip(HEAD_JOINT_NAMES, target_bounds):
         joint = root.find(f"joint[@name='{name}']")
         if joint is None:
             return None
@@ -206,18 +209,28 @@ def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
     return out
 
 
-def _check_baseline_in_bounds(q0: list[float], desc: dict) -> str | None:
+def _check_baseline_in_bounds(
+    q0: list[float],
+    desc: dict,
+    *,
+    head_baseline_bounds: list[tuple[float, float]] | None = None,
+) -> str | None:
     """Fail closed if the measured rest pose is outside verified bounds.
 
     Command limits for head pitch stay at head_servo.DEFAULT_PITCH_* (+/-22 deg), while
-    rest-pose admission widens ONLY zhead_2_joint to HEAD_BASELINE_BOUNDS_RAD (+/-25 deg)
-    so a sagged rest pose (+24.8 deg on #026) can still start and steer inward.
+    rest-pose admission widens ONLY zhead_2_joint to the intersection of the runtime URDF
+    limit and HEAD_BASELINE_BOUNDS_RAD (+/-25 deg) so a sagged rest pose (+24.8 deg on #026)
+    can still start and steer inward without ever exceeding the URDF mechanical stop.
     """
     limits = desc.get("limits") or {}
     lower = limits.get("lower") or ()
     upper = limits.get("upper") or ()
     names = desc.get("joint_names") or WHOLE_BODY_JOINT_NAMES
-    pitch_lo, pitch_hi = HEAD_BASELINE_BOUNDS_RAD[1]
+    pitch_lo, pitch_hi = (
+        head_baseline_bounds[1]
+        if head_baseline_bounds and len(head_baseline_bounds) >= 2
+        else HEAD_BASELINE_BOUNDS_RAD[1]
+    )
     for i, val in enumerate(q0):
         if i < len(lower) and i < len(upper):
             lo, hi = lower[i], upper[i]
@@ -399,6 +412,7 @@ class WholeBodyServo:
         self._generation: int | None = None
         self._last_pub_deg: tuple[int, list[float], list[float], list[float]] | None = None
         self._bounds_cache: tuple[float, list | None, list | None, list | None] = (0.0, None, None, None)
+        self._head_baseline_bounds: list[tuple[float, float]] | None = None
 
     def _read_runtime_urdf(self) -> str:
         sensors = getattr(self.bundle, "sensors", None)
@@ -424,9 +438,12 @@ class WholeBodyServo:
         try:
             lb = sensors.joint_bounds("leg")
             ab = sensors.joint_bounds("arm")
-            hb = _parse_urdf_head_bounds(self._read_runtime_urdf())
+            urdf_xml = self._read_runtime_urdf()
+            hb = _parse_urdf_head_bounds(urdf_xml)
+            hb_base = _parse_urdf_head_bounds(urdf_xml, HEAD_BASELINE_BOUNDS_RAD)
             if lb and len(lb) == TORSO_DOF and ab and len(ab) == ARM_DOF and hb and len(hb) == HEAD_DOF:
                 self._bounds_cache = (now, list(lb), list(ab), list(hb))
+                self._head_baseline_bounds = list(hb_base) if hb_base and len(hb_base) == HEAD_DOF else None
                 return list(lb), list(ab), list(hb)
         except Exception:
             pass
@@ -852,7 +869,7 @@ class WholeBodyServo:
             dry_run=self._dry_run,
         )
         if q0 is not None and not self._dry_run:
-            oob = _check_baseline_in_bounds(q0, desc)
+            oob = _check_baseline_in_bounds(q0, desc, head_baseline_bounds=self._head_baseline_bounds)
             if oob is not None:
                 return {"state": "error", "error": oob}
         sink = ControlSink(
@@ -954,7 +971,10 @@ class WholeBodyServo:
             except InterruptedError:
                 hold_err = None
         # Pause bundle BEFORE releasing leases so device.py's tracker.current(*expected)
-        # guard recognizes this card as the active primary owner.
+        # guard recognizes this card as the active primary owner; bundle.pause() cancels
+        # all leases via tracker.cancel_all() and calls mark_paused(), so only release
+        # leases directly when bundle.pause() was not invoked.
+        paused_bundle = False
         if (always_pause_bundle or hold_err) and primary_aid is not None and hasattr(self.bundle, "pause"):
             try:
                 self.bundle.pause(
@@ -962,9 +982,10 @@ class WholeBodyServo:
                     status="error",
                     expected=(_PRIMARY_CHANNEL, primary_aid),
                 )
+                paused_bundle = True
             except Exception:
                 pass
-        if session is not None:
+        if session is not None and not paused_bundle:
             self._release_leases("error" if hold_err else lease_reason, expected_session=session)
         return hold_err
 
@@ -1078,7 +1099,7 @@ class WholeBodyServo:
             dry_run=self._dry_run,
         )
         if q0 is not None and not self._dry_run:
-            oob = _check_baseline_in_bounds(q0, desc)
+            oob = _check_baseline_in_bounds(q0, desc, head_baseline_bounds=self._head_baseline_bounds)
             if oob is not None:
                 return {"state": "error", "error": oob}
         new_sink = ControlSink(
