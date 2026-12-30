@@ -51,7 +51,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `tts` | actuator | 众擎 TTS 消息；topic 可配置 |
 | `mic` | sensor | 内置麦克风 PCM-16 16kHz 采集，缓冲 1024 字节发布（满足 perception ASR 协议） |
 | `ext_mic` | sensor | 按实例选择 T800 上的 USB 麦克风，经 PulseAudio 输出 16 kHz 单声道音频，可连接 ASR |
-| `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经官方 ALSA `aplay` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
+| `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经原生 PulseAudio `pacat` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
 | `pointcloud` | sensor | Odin2 原始/SLAM 点云转发（`sensor/pointcloud` 二进制渲染流） |
 | `camera` | sensor | Odin2 双目 JPEG 图像转发（左/右目 `image/jpeg` 流） |
 | `depth` | sensor | Odin2 官方标定深度图转 640×480 毫米 16UC1、zlib 压缩（`image/depth-zlib`） |
@@ -59,6 +59,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `native_node_control` | actuator | Native SDK 已注册 LogicNode 的动态 start/stop |
 | `virtual_gamepad` | actuator | Native SDK LCM 虚拟手柄：12 按键、6 模拟量和 7 种官方组合键 |
 | `safety` | actuator | 零速度、覆盖释放、关节阻尼及 passive/idle/stand 组合动作 |
+| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、全局重定位（`relocalize`）与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障） |
 | `native_sdk` | actuator | Native SDK status/start/stop/restart |
 
 所有动作差异通过 `x-action-params` 声明。`loco` 始终要求机器人处于
@@ -288,13 +289,16 @@ Odin2 主驱动和标定深度节点由 `deploy/engineai-odin2.service` 与
 `parec` 请求 16 kHz、单声道、S16_LE，重采样及声道混合由宿主音频服务负责。
 每条 `audio_msgs/msg/AudioChunk` 含 1024 字节（32 ms），格式为 `audio/pcm-16k`。
 
-`speaker` 按众擎飞书《ROS2 接口开发文档》第8章实现：播放走官方 ALSA
-接口 `aplay`（`-t raw -f S16_LE -r 16000 -c 1`，从 stdin 流式播放），
-系统音量走官方 `pactl` 接口（`get-sink-volume`/`set-sink-volume
-@DEFAULT_SINK@`，0-100）。画布把音频文件解码与用户 mic 采集统一转为
+`speaker` 按众擎飞书《ROS2 接口开发文档》第8章音频契约实现：系统音量走官方
+`pactl` 接口（`get-sink-volume`/`set-sink-volume @DEFAULT_SINK@`，0-100）；
+流式播放直接走原生 PulseAudio 客户端 `pacat`（`--playback --raw --format=s16le
+--rate=16000 --channels=1 --latency-msec=40 --process-time-msec=20
+--client-name=t800_speaker`，与 `mic`/`ext_mic` 的 `parec` 同属
+`pulseaudio-utils`）。画布把音频文件解码与用户 mic 采集统一转为
 `audio/pcm-16k` 块流发布到 `topic_in`（与 G1 speaker 契约一致，含
-utterance 结束的 8 字节 EOF magic），driver 只负责流式播放。镜像已含
-`alsa-utils`；容器经 `-v /dev:/dev` 挂载声卡节点。
+utterance 结束的 8 字节 EOF magic），driver 负责 2 字节帧对齐、带超时保护
+的非阻塞写入与异常自愈重启。镜像仍保留 `alsa-utils` 与 `libasound2-plugins`
+及 `/etc/asound.conf` 以兼容宿主机/调试侧 ALSA 命令。
 
 开机音与 `unitree/g1` 使用同一份 256,000 字节、16kHz 单声道 PCM 资源，
 音频时长严格为 8 秒（SHA256
@@ -307,17 +311,190 @@ utterance 结束的 8 字节 EOF magic），driver 只负责流式播放。镜�
 Docker 构建仍按固定 SHA256 校验内容完整性。
 `alsa-utils` 提供 `aplay`，`libasound2-plugins` 提供 `/etc/asound.conf`
 所需的 PulseAudio PCM backend；构建日志确认二者不在固定的 ros-base 中，
-因此对应包体增长是该官方播放路径的必要运行时成本。ARM64 APT 构建事务报告
+因此对应包体增长是该兼容路径的必要运行时成本。ARM64 APT 构建事务报告
 两个直接包的 `Installed-Size` 分别为 2,420 KiB 与 282 KiB（合计 2,702 KiB，
 镜像层还会包含固定基础镜像缺失的共享库依赖）；安装已用
 `--no-install-recommends` 且清理 `/var/lib/apt/lists`，没有额外推荐包或缓存可删。
 
-实时性：镜像内置 `/etc/asound.conf` 把 ALSA 默认设备路由到宿主
-PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前提
-（dmix 直通硬件时 pactl 音量不作用于播放输出，且 dmix 默认 ~341ms
-缓冲会造成明显延迟）。`aplay` 带 `--buffer-time=100000 --period-time=20000`
-压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
-tsched 延迟上限（见 `deploy/service.yml`）。
+实时性与稳定性：真机实测 Ubuntu 22.04 上的 `libasound2-plugins 1.2.6` 在
+`aplay → type pulse` 桥接层（`pulse_poll_revents ↔ snd_pcm_write_areas`）
+会在播报打断后陷入 100% CPU 死循环并阻塞管道写入；切换为直连宿主
+PulseAudio 的原生 `pacat` 后彻底绕过该桥接层，同时保持 ~40 ms 低延迟与
+`pactl` 音量原生生效（部署侧 `PULSE_LATENCY_MSEC=40` 见 `deploy/service.yml`）。
+
+### 导航不使用 Nav2
+
+T800 driver 的导航是自身的里程计闭环航点跟踪，没有启动或接入 Nav2 planner、
+global costmap 和 `NavigateToPose`，因此**没有全局规划，也没有避障**。需要这两项时，
+Nav2 的部署、坐标变换和唯一速度控制器要作为单独的集成来做并单独验收。
+
+### controlled_spatial 建图、全局重定位与导航
+
+驱动镜像在编译 ROS 接口前安装重定位依赖。若在镜像外运行重定位或相关测试，
+请在 `engineai/t800` 目录执行 `python3 -m pip install -r requirements.txt`。
+其中 `scipy==1.14.1` 用于全局匹配的 FFT、水平面距离变换和 cKDTree。
+纯 NumPy 近邻搜索会在展厅地图的百万级点云上退化为点数乘积复杂度，因此不作为运行时回退。
+固定基础镜像未提供可导入的 SciPy。读取 PCD 和地图预览只用 NumPy，
+配准时才导入 SciPy。CPython 3.10 的 ARM64 wheel 约 34 MiB，解压文件约 110 MiB。
+本地在同一 linux/arm64 基础镜像（摘要前缀 `82d45949e7c3`）上分别复制
+`f96f5700` 和本分支的 requirements.txt 并执行相同的 `pip3 install --no-cache-dir`。
+Docker 报告的镜像大小从 1,199,932,992 增至 1,377,587,380 字节，依赖层对照增量约
+169.4 MiB。该测量不含后续 ROS 编译和源码复制，未测整镜像传输体积。
+
+用 `start_mapping` 开始人工遥控建图，`tag_place` 记录地点，`stop_mapping` 保存
+XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odometry`。
+点云的 `header.frame_id` 与里程计父坐标系一致时直接使用，与子坐标系一致时按
+机体位姿转换一次。未知坐标系不参与匹配。旧版建图若对已在 odom 系的点云重复
+应用了位姿，保存的墙面可能重影或变形。重定位只读原文件，不能修复这类几何失真。
+
+#### 配合 loco 建图与打点
+
+1. 用新地图名调用 `start_mapping`。检查 `mapping_status` 的 `current_pose` 有效并且
+   `frame_count` 增加，停稳后用 `tag_place(name="A")` 打点。开始采集需要两帧连续有效的
+   里程计，其中至少一帧在开始建图后到达。点云时间戳须递增，且与里程计相差不超过 150 ms。
+   同时启用 `controlled_spatial_map` 时，预览会从本次已接收并变换好的点云中抽样显示。
+2. `loco.move_displacement` 按速度和时间开环执行。等待动作完成、确认机器人停稳，
+   并等到归零后收到新的里程计，再用 `tag_place(name="B")` 打点。归零指令本身不能证明
+   机身已停稳。用 `list_tags` 核对 A、B 坐标与现场距离，指令目标距离不会写入地图。
+3. `buffer_full=true` 表示点数已到上限，后续点云不会写入。确认采集范围后调用
+   `stop_mapping` 保存本次地图与标记。覆盖同名地图时旧标记也会被替换。
+   `cancel_mapping` 丢弃本次点云和标记，保留先前保存的地图与标记。
+
+保存或取消期间，新建图、地图切换、标记操作、重定位及导航等冲突请求会立即返回
+忙错误，待前一次操作完成后再发起。停止请求和运动状态检查无需等待 PCD 写盘。
+
+建图时若检测到异常速度、位姿突跳、里程计时间倒退、断流后恢复或坐标系改变，
+`mapping_status` 返回 `state="mapping_error"` 和具体的 `mapping_error`。此时会冻结采集，
+拒绝打点和保存。排查 Odin2 数据源并确认里程计恢复稳定后，调用 `cancel_mapping` 再重新建图。
+建图状态不会自动控制或停止 `loco`。已有错误标记不会自动修正。
+
+离线回归可在仓库根目录运行 `python -m pytest engineai/t800/tests/test_mapping_loco.py`。
+测试使用模拟 ROS 发布器、合成里程计和点云，验证实际的 `loco` 速度流、归零和打点时序。
+
+#### 重新使用已保存的地图
+
+1. 调用 `load_map(map_name="hall")` 切换到已保存的地图。返回 `localized: false`。
+   仅在 `controlled_spatial_map` 选择预览地图不会切换导航地图。
+2. 保持机器人静止，调用 `relocalize`，无需初始位姿。受理后立即返回
+   `{"status":"relocalizing","action_id":"t800_reloc_…","map":"hall"}`。
+   无可用地图、里程计过期或底盘忙等准入失败直接返回 `error`，无需等待回调。
+   定位不发送速度，不自动启动导航。可用 `stop_nav` 取消。
+3. 下游按同一 `action_id` 等待 ACP 完成。仅当回调 `status="completed"` 且
+   `result.status="relocalized"` 时使用 `result` 中的 `map`、`frame="map"`、`pose`、
+   `score` 和 `overlap`。平面位置 x、y 单位为米，yaw 为弧度。z、俯仰和横滚沿用
+   里程计，不定位楼层。`get_pose`、`tag_place`、`list_tags`、地图预览和两种导航
+   持续使用同一个平面变换。无活动地图时 `get_pose` 的 `frame` 为 `odom`。
+4. 用 `mapping_status` 检查当前地图和 `localized`。先核对位姿与已知标记的方位，
+   再单独调用 `navigate_to_tag(tag_name="dock")` 或 `navigate_to_pose(x, y, yaw)`。
+   机器人被搬动、地图切换、驱动重启或里程计原点改变后需要重新定位。
+
+匹配使用两帧不同时间戳的实时点云。地图和两帧扫描都具备足够的竖直结构时，
+在 0.08 m 的平面网格中选取覆盖至少 18 个不同高度层（每层 0.10 m）的列，
+每层仅计一次，减少地面、顶面和密集重复回波带来的误匹配。任一输入不足
+50 列或几何分布过于接近直线时，三者统一使用原有的水平面过滤和二维特征。
+在搜索前确定特征类型，匹配有歧义时直接拒绝。无需提供入口坐标或标记。
+
+在 0.20 m 栅格以 5° 步长全图搜索 360°，
+再以二维 ICP 精化候选，用第二帧复核。两帧中较低的 0.15 m 内点比例为 `overlap`，
+较低的平均 `max(0, 1 - 最近邻距离 / 0.20 m)` 为 `score`，两者均为 0–1 的几何指标。
+初始阈值为 0.70 和 0.55。若另一候选相差超过 0.30 m 或 0.15 rad 且分差小于
+0.06，则拒绝歧义结果。这些值需真机标定。当前支持 T800 保存的 ASCII / binary
+XYZ PCD，最多 500 万点，单轴平面跨度不超过 150 m。
+
+采集等待上限 3 s，点云和里程计时间戳差不超过 150 ms，整次定位按 20 s 预算
+检查超时。移动超过 5 cm 或转动超过 0.05 rad、数据中断、地图损坏或匹配不可靠时
+通过 ACP 返回 `error`，主动取消返回 `cancelled`。两者均不沿用旧变换。
+定位未完成时禁止按地图导航及写入标记。定位成功后靠
+里程计跟踪，不持续做点云校正。里程计断流、坐标系变化或检测到突跳会使变换失效，
+正在执行的导航会退出并请求归零。无特征或重复的走廊可换到结构更独特的位置重试。
+
+#### 任务调度与权限
+
+`controlled_spatial` 和 `loco` 都占用 `base`，`speaker` 和 `tts` 都声明 `mouth`，
+让 Core 在底盘动作执行期间仍能独立调度播报。两张卡必须一起声明：只声明一张时，
+未声明的那张按「与一切冲突」处理，仍会被长导航阻塞。重定位和两种导航共用
+`x-completion` 超时（两个预算中较长者加 15 s，默认 195 s）。
+`get_pose`、`list_tags`、`mapping_status`、`list_maps` 保留 actuator 权限，
+在 Core 等待底盘动作完成时这些查询也可能排队。请使用 ACP 结果驱动下游，
+避免依赖执行中的轮询。没有新增 viewer 权限。
+
+建图与定位临时订阅销毁由对应 ROS 域的执行线程调度，避免与 `spin_once` 争用句柄。
+状态、视觉、空间和扬声器订阅使用独立回调组，降低单路阻塞对其他数据流的影响。
+导航不调用 `gait.select`。进入导航前应确认固件处于允许行走的模式。
+
+#### 里程计闭环导航
+
+ActuCore 的 `navi` 输出 `motus.control/1`，其卡死检测依赖可选输入 `motus.odom/1`。
+当前 T800 缺少相应的
+里程计发布端与基于 `ControlSink` 的底盘接收端。此版本在驱动内使用本次会话的
+地图变换，复用唯一的 `loco` 速度出口、步态检查和看门狗。后续接通这两个接口、
+验证坐标系和中断行为后，才能把航点跟踪迁移到 ActuCore，避免双路控制。
+
+导航（`navigate_to_tag` / `navigate_to_pose`）复用 unitree/g1 的工具契约
+与 ACP 到达回调模式：动作立即返回 `action_id` 并异步执行，到达后经 ACP
+completion 回调 `completed`；`stop_nav` 取消（也是 `on_interrupt_motion`
+hook，`loco.stop_move` 等运动中断会同时取消导航）。T800 厂商栈没有
+Nav2（panther/unixai 走 vendor `NavigateToPose` action），因此后端为
+Odin2 里程计闭环航点跟踪：导航线程按位姿误差（先原地转向对准目标，
+再 P 控制前进）经 `loco` 速度流下发身体系速度指令，复用 loco 的 walk
+状态校验、watchdog 和零速释放；`loco` 卡未启用时导航动作明确报错。
+
+**无避障**：里程计闭环只跟踪位姿，不会绕开障碍物，路径必须空旷；
+失速（`nav_stall_timeout_s`，默认 5.0s 内位移与朝向进度均 ≤ 0.05m/0.05rad）或总超时
+（`navigation_timeout_s`，默认 180s）以 `error` 结束并归零速度流。
+到达判定：类默认平面距离 ≤ `nav_arrival_radius_m`（`config.yaml` 经 T800 `rl_basic` 7 站实机标定设为 `0.40m`，类默认 `0.30m`）
+且航向误差 ≤ `nav_yaw_tolerance_rad`（默认 `0.15rad`），连续两次不同 ROS 里程计时间戳观测满足且
+最终零速释放未报错才判定完成。导航与手动 `loco` 指令严格互斥（导航期间调用手动 `loco` 会提示先调用 `stop_nav`），卡片声明 `x-resource: "base"`。
+速度流采用连续原地更新（`RepeatingCommand.retarget`）：闭环以 `nav_loop_interval_s`（默认 0.05s / 20Hz）刷新速度矢量并续期看门狗租约，不叠加手动行走的准备时长，且步间不会插入零速度停顿；单次租约取 `nav_step_duration_s`（默认 0.5s，须大于 `nav_loop_interval_s`）、观测剩余有效期与任务剩余时间中的最小值，若控制线程挂起或失联则由看门狗到期自动归零。
+`stop_nav` 直接请求归零，释放失败通过错误回执报告，软件回执不能证明物理停车。
+里程计必须有递增的有效时间戳（Odin2 重启导致时间戳回退时需重启驱动以重置单调水位）；单次里程计断流超过 `nav_pose_fresh_s`（默认 1.0s）会直接以 `error` 终止本次导航并归零速度流（fail-closed，不保留目标自动续跑）。重新启动驱动后须重新执行 `relocalize`。
+平移与转向速度运行时始终按 `loco.speed_limits()`（即 `control.max_vx` / `control.max_vyaw`）夹紧。
+`speed` 是调用方设置的速度上限，最小可选上限为 0.2 m/s。
+`navigate_to_pose` 的前进速度下限由 `nav_min_speed_m_s` 控制，默认 0.15 m/s。
+仅 `navigate_to_tag` 在默认配置下将前进请求降到 0.30 m/s 后保持，
+直至进入到达半径。此时停止平移，按打标保存的 yaw 原地对准，转速请求下限为 0.35 rad/s。
+前进请求下限取 `nav_min_speed_m_s`、0.20 m/s 和
+`min(0.30, 0.5 * nav_arrival_radius_m / nav_step_duration_s)` 中的最大值。
+调用方与底盘限速优先。若 `speed=0.20`，前进请求仍不超过 0.20 m/s。
+失速时不会额外加速或跳过位置检查。这些初值尚待真机行走标定。
+
+任务结束后，Driver 按动作 ID 输出最近至多 24 条末段记录。进入两倍到达半径后，
+控制阶段切换时记录一次，其余时间每 0.5 秒记录一次。可通过 `phase` 区分朝向路径
+（`face_path`）、接近点位（`approach`）、对准打标朝向（`align_tag`）和保持零速
+（`hold`）。`vx` 和 `vyaw` 是请求速度，实际进展需比较里程计距离与角度误差。
+
+标签导航进入 1.5 倍到达半径后，若沿当前方向前进能穿过内半径
+（到达半径的 50%）且满足前进转角限制，则保持直行，减少临近目标时的转向修正。
+一旦进入 `min(nav_arrival_radius_m, 0.30m)`（由前行 `approach` 推进至此且尚未停稳时，先进入 `brake_for_turn` 阶段下发零速并等待里程计速度降至 `<= 0.06 m/s` 或最多 `0.8s`）再记录 `turn_origin` 并开始对准标签朝向，避免刹车余滑直接吃满转向漂移预算。转向期间只允许原地转向或保持零速。
+转身时即使距标签超过 0.40 m，仍按打标朝向转动，避免反复掉头追点。
+后续持续监测相对 `turn_origin` 的平面净位移（日志 `turn_shift_m`）。任意方向净位移超过 `nav_tag_turn_max_shift_m`（默认 `0.45m`）时终止并请求归零。
+这是尚待真机标定的原地转身偏移保护，不检测障碍物。朝向达标而距离仍越界时先保持零速。
+
+**标签转身后的有限平移**：插件默认关闭，随附 T800 配置启用 `nav_tag_recenter: true`。
+仅在转身起点处于内圈、当前朝向达标、越界不超过 0.18 m，且新鲜里程计显示平移速度
+不超过 0.06 m/s 持续 0.5 s 时，允许一次 `recenter_tag`。沿地图目标方向换算为机身
+`vx` 和 `vy`，不再转头。**可能侧移或后退，须确认四周净空，未经真机标定**。
+合速度上限为 0.22 m/s，并受请求和底盘限速约束。最长 0.8 s，测得净移动达到 0.18 m、
+距离明显变大、朝向越界或进入到达半径即停止修正。实际制动余滑可能超过指令范围。
+不重置转向原点或进展超时，不自动二次修正。修正后需两帧停稳且位置、朝向达标。
+设置为 false 时仅保持零速等待。普通坐标导航不使用该逻辑。
+
+对准期间若朝向误差在失速时限内未进一步减小超过
+`nav_stall_yaw_epsilon_rad`（默认 5 秒、0.05 rad），且仍未达标，报错退出。
+停车确认期间单帧越界先保持零速。越界帧会重置到达计数，仍须连续两帧同时满足
+原距离和朝向要求（默认 0.30 m、0.15 rad），且最终归零成功。
+
+默认控制增益与安全阈值依据（**以下均为初始值，尚未在 T800 真机标定**）：
+- 沿用 `unitree/g1` 契约初值：`navigation_timeout_s=180`、`nav_arrival_radius_m=0.30`、`nav_yaw_tolerance_rad=0.15`。
+- 沿用本驱动 `ros.source_timeout_sec` 基准：`nav_pose_fresh_s=1.0`（假设真机 Odin2 里程计发布频率显著高于 1Hz，须在真机实测确认）。
+- 保守估计初值（待真机标定）：`speed` 范围 `0.2–0.8 m/s`（默认 `0.5`，低于默认 `max_vx=2.0` 的 40%）、`nav_min_speed_m_s=0.15`、`nav_max_turn_rad_s=0.6`、P 增益 `_NAV_K_LINEAR=0.5` / `_NAV_K_YAW=1.0`、原地转向阈值 `0.5 rad`、失速超时 `nav_stall_timeout_s=5.0` 与进度阈值 `0.05 m/rad`（无避障场景下避免长时间顶撞）、刷新周期 `0.05s` 与看门狗租约 `0.5s`（上限 `3.0s`）。
+- 设计约束：连续 `2` 帧不同里程计时间戳观测达标（防单帧抖动/重放误报到达）。
+
+**合并前真机记录（待测）**。记录机器、镜像、地图、时间、动作 ID、日志及视频。
+核对 Odin2 频率、静止漂移、重定位与已知点偏差。仅在受控空场、现场安全员可接管时
+验证坐标与标记两种到达误差、连续步态、途中 `stop_nav` 和 `loco.stop_move` 的
+取消回调及实际停车。记录非 walk 拒绝、断流、失速与看门狗保护结果。
+离线测试、零速度指令和 ACP 回执均不能替代物理停车证据。
 
 ## PICO 双臂遥操
 

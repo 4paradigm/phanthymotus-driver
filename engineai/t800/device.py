@@ -14,6 +14,7 @@ import numbers
 import os
 import queue
 import re
+import select
 import sqlite3
 import struct
 import subprocess
@@ -66,6 +67,7 @@ from control import (
     validate_recording_frames,
 )
 from native_sdk import NativeSdkManager
+from relocalization import map_pose, read_pcd, register_isolated as register_clouds
 
 
 _BEST_EFFORT = QoSProfile(
@@ -250,11 +252,8 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def _max_reasonable_odometry_speed(config: dict) -> float:
+def _max_reasonable_odometry_speed(max_vx: float, max_vy: float) -> float:
     """Return a shared upper bound for T800 planar odometry validation."""
-    control = config.get("control", {})
-    max_vx = abs(float(control.get("max_vx", 3.0)))
-    max_vy = abs(float(control.get("max_vy", 1.0)))
     return max(1.0, math.hypot(max_vx, max_vy) * 1.5)
 
 
@@ -600,48 +599,33 @@ class StatePlugin:
             MotorDebug,
             PowerInfo,
         )
-        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
         # Like G1's independent feedback readers, serialize each stream only
-        # with itself. The high-rate joint stream must not starve mode or motor updates.
+        # with itself (see _create_isolated_subscription).
         self._running = True
-        self._sub_node.create_subscription(
-            JointState, self._topics["joint_state"], self._on_joints, _BEST_EFFORT,
-            callback_group=MutuallyExclusiveCallbackGroup(),
-        )
-        self._sub_node.create_subscription(
-            ImuInfo, self._topics["imu"], self._on_imu, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            GamepadKeys, self._topics["gamepad"], self._on_gamepad, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            MotorDebug, self._topics["motor_debug"], self._on_motor_debug, _BEST_EFFORT,
-            callback_group=MutuallyExclusiveCallbackGroup(),
-        )
-        self._sub_node.create_subscription(
-            JointState, self._topics["motor_state"], self._on_motor_state, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            JointCommand, self._topics["motor_command"], self._on_motor_command, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            JointCommand, self._topics["joint_command_feedback"], self._on_joint_command_feedback, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            PowerInfo, self._topics["power"], self._on_power, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            MotionState, self._topics["motion_state"], self._on_motion, _BEST_EFFORT,
-            callback_group=MutuallyExclusiveCallbackGroup(),
-        )
+        for msg_type, topic_key, callback in (
+            (JointState, "joint_state", self._on_joints),
+            (ImuInfo, "imu", self._on_imu),
+            (GamepadKeys, "gamepad", self._on_gamepad),
+            (MotorDebug, "motor_debug", self._on_motor_debug),
+            (JointState, "motor_state", self._on_motor_state),
+            (JointCommand, "motor_command", self._on_motor_command),
+            (JointCommand, "joint_command_feedback", self._on_joint_command_feedback),
+            (PowerInfo, "power", self._on_power),
+            (MotionState, "motion_state", self._on_motion),
+        ):
+            _create_isolated_subscription(
+                self._sub_node, msg_type, self._topics[topic_key], callback, _BEST_EFFORT
+            )
         self._timer = self._pub_node.create_timer(0.05, self._publish_tick)
 
     def stop(self) -> None:
         self._running = False
 
-    def current_motion(self) -> tuple[str, list[str]]:
+    def current_motion(self, *, require_fresh: bool = False) -> tuple[str, list[str]]:
         with self._lock:
+            if require_fresh and self._snapshot("motion_state")["stale"]:
+                return "", []
             return self._current_motion, list(self._available_motions)
 
     def motion_snapshot(self) -> tuple[str, list[str], int]:
@@ -784,7 +768,7 @@ class StatePlugin:
                     "motion_events", "mainboard",
                 ],
                 "limitations": [
-                    "odometry is display/statistics only; displacement/turn/arc control remains open-loop",
+                    "controlled_spatial uses odometry without obstacle avoidance; loco displacement/turn/arc remains open-loop",
                     "no public dexterous-hand interface in the referenced T800 protocol",
                 ],
                 "timestamp_ms": _now_ms(),
@@ -1609,7 +1593,10 @@ class OdometerPlugin:
         self._visual_extent = max(
             2.0, min(float(plugin_config.get("trajectory_view_extent_m", 5.0)), 50.0)
         )
-        self._max_speed = _max_reasonable_odometry_speed(config)
+        control = config.get("control", {})
+        self._max_speed = _max_reasonable_odometry_speed(
+            float(control.get("max_vx", 3.0)), float(control.get("max_vy", 1.0))
+        )
 
         self._node = Node("t800_odometer", context=ros2.ctx_robot)
         self._pub_node = Node("t800_odometer_pub", context=ros2.ctx_core)
@@ -2683,6 +2670,8 @@ class LocomotionPlugin:
         self._release_failed = False
         self._release_error: str | None = None
         self._acp_notify = _t800_acp_notify
+        self._navigation_owner = None
+        self._last_zero_ts = 0.
         self._interrupt_group: MotionInterruptGroup | None = None
 
     def get_tool(self) -> dict:
@@ -2782,6 +2771,7 @@ class LocomotionPlugin:
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_move"},
         }
+        schema["x-resource"] = "base"
         return {
             "name": "loco",
             "type": "actuator",
@@ -2821,7 +2811,40 @@ class LocomotionPlugin:
     def halt(self) -> dict:
         """Stop physical output without tearing down the plugin."""
         with self._lifecycle_lock:
+            if self._navigation_owner is not None:
+                self._navigation_owner.set()
             return self._halt_locked()
+
+    def speed_limits(self) -> tuple[float, float, float]:
+        """Return configured (max_vx, max_vy, max_vyaw) velocity limits."""
+        return self._limits
+
+    def can_tag_pose(self, received_at: float) -> bool:
+        """A sample received before the last zero command can still be in motion."""
+        with self._lifecycle_lock:
+            return not self.motion_active() and received_at > self._last_zero_ts
+
+    def _ownership_error_locked(self, owner) -> dict | None:
+        if owner is self._navigation_owner:
+            return None
+        if owner is None and self._navigation_owner is not None:
+            return {"error": "navigation is in control — call stop_nav first"}
+        return {"error": "locomotion ownership changed"}
+
+    def claim_navigation(self, cancel):
+        with self._lifecycle_lock:
+            if self._navigation_owner is not None or self.motion_active():
+                return False
+            self._navigation_owner = cancel
+            return True
+
+    def release_navigation(self, cancel):
+        with self._lifecycle_lock:
+            if self._navigation_owner is cancel:
+                self._navigation_owner = None
+
+    def navigation_step(self, args, cancel, expires):
+        return self._dispatch("move", args, owner=cancel, expires=expires)
 
     def _halt_locked(self) -> dict:
         snapshot = self._stream.snapshot()
@@ -2877,7 +2900,7 @@ class LocomotionPlugin:
             self.halt()
             raise
 
-    def _dispatch(self, action: str, args: dict) -> dict:
+    def _dispatch(self, action: str, args: dict, *, owner=None, expires=None) -> dict:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
@@ -2900,13 +2923,23 @@ class LocomotionPlugin:
                 return result
             return self.halt()
         if action not in ("move", "move_displacement", "turn_angle", "arc"):
-            return self._reject_and_halt(f"unknown locomotion action: {action}")
+            return self._reject_and_halt(
+                f"unknown locomotion action: {action}", owner=owner
+            )
+
+        with self._lifecycle_lock:
+            ownership_error = self._ownership_error_locked(owner)
+            if ownership_error is not None:
+                return ownership_error
+            if owner is not None and owner.is_set():
+                return {"state": "cancelled"}
 
         motion, _ = self._state.current_motion()
         if motion not in WALK_MOTION_STATES:
             return self._reject_and_halt(
                 f"move requires motion state in {WALK_MOTION_STATES} "
-                f"(current: {motion or 'unknown'})"
+                f"(current: {motion or 'unknown'})",
+                owner=owner,
             )
         try:
             command = validate_locomotion_request(
@@ -2917,7 +2950,7 @@ class LocomotionPlugin:
             )
         except ControlValidationError as exc:
             return self._reject_and_halt(
-                str(exc), code=exc.code
+                str(exc), code=exc.code, owner=owner
             )
         vx = command["vx"]
         vy = command["vy"]
@@ -2925,6 +2958,43 @@ class LocomotionPlugin:
         duration = command["duration"]
         open_loop = command["open_loop"]
         with self._lifecycle_lock:
+            ownership_error = self._ownership_error_locked(owner)
+            if ownership_error is not None:
+                return ownership_error
+            if owner is not None:
+                if owner.is_set():
+                    return {"state": "cancelled"}
+                existing = self._stream.snapshot()
+                if existing.error:
+                    if existing.error.startswith("stop publish failed:"):
+                        self._release_failed = True
+                        self._release_error = existing.error
+                    return {"error": existing.error, "code": "COMMAND_FAILED"}
+                if self._release_failed:
+                    return {
+                        "error": self._release_error or "zero velocity release failed",
+                        "code": "RELEASE_FAILED",
+                    }
+                # 原地更新活跃速度流并续期租约，避免步间插入零速度停顿，
+                # 同时保持有界看门狗超时且不注册嵌套 ACP。
+                duration = min(duration, expires - time.monotonic())
+                if duration <= 0:
+                    return {"error": "expired navigation step"}
+                self._command_generation += 1
+                snapshot = self._stream.retarget(
+                    {"vx": vx, "vy": vy, "vyaw": vyaw}, duration
+                )
+                return {
+                    "state": "running",
+                    "vx": vx,
+                    "vy": vy,
+                    "vyaw": vyaw,
+                    "duration": duration,
+                    "preparation_duration": 0.0,
+                    "command_duration": duration,
+                    "open_loop": open_loop,
+                    "stream": asdict(snapshot),
+                }
             if self.motion_active():
                 halt_result = self._halt_locked()
                 if "error" in halt_result:
@@ -2941,7 +3011,8 @@ class LocomotionPlugin:
             command_generation = self._command_generation
             action_id = None
             if (
-                duration not in (-1, 0)
+                owner is None
+                and duration not in (-1, 0)
                 and command_duration > self._ACP_MIN_DURATION_SEC
             ):
                 action_id = f"t800_loco_{uuid4().hex[:12]}"
@@ -2978,8 +3049,18 @@ class LocomotionPlugin:
             return self._wait_synchronous_action(result, command_generation)
         return result
 
-    def _reject_and_halt(self, error: str, *, code: str = "INVALID_ARGUMENT") -> dict:
-        self.halt()
+    def _reject_and_halt(
+        self, error: str, *, code: str = "INVALID_ARGUMENT", owner=None
+    ) -> dict:
+        with self._lifecycle_lock:
+            ownership_error = self._ownership_error_locked(owner)
+            if ownership_error is not None:
+                return ownership_error
+            # A manual request conflicting with navigation returned above.
+            # Only a rejected step from the current owner cancels navigation.
+            if owner is not None:
+                owner.set()
+            self._halt_locked()
         return {"error": error, "code": code}
 
     def _halt_stream(self) -> bool:
@@ -3094,6 +3175,7 @@ class LocomotionPlugin:
     def _publish_zero(self) -> None:
         if self._publisher is not None:
             self._publish_payload({"vx": 0.0, "vy": 0.0, "vyaw": 0.0})
+            self._last_zero_ts = time.monotonic()
 
 
 _MOTION_MODE_TRANSITION_TARGETS = (
@@ -3291,17 +3373,31 @@ class SafeMotionModePlugin:
         self._last_confirmed_mode = mode
         return self._completed(mode, origin, path, final.get("current", current), changed=True)
 
-    def request_target(self, target: str, args: dict, *, expected_actions=None) -> dict:
-        """Internal raw-state request used by the separate dance facade."""
+    def request_target(
+        self, target: str, args: dict, *, expected_actions=None,
+        exact_from: str | None = None, reassert: bool = False,
+    ) -> dict:
+        """Request a firmware state internally for dance, gait, or motion_recorder."""
         args = dict(args or {})
         force = bool(args.get("force", False))
         wait = bool(args.get("wait", True))
         timeout = float(args.get("timeout_sec", self._config["control"]["mode_transition_timeout_sec"]))
-        current, available = self._state.current_motion()
         target = str(target or "")
+        if exact_from is not None:
+            # Gait and recorder transitions must match exact firmware names;
+            # posture aliases group walk, rl_basic and lower_body_balance.
+            current, available = self._state.current_motion(require_fresh=True)
+            if not current:
+                return {"state": "rejected", "error": "motion state is stale", "current": current}
+            allowed = (current == exact_from and target in available) or (
+                reassert and current == target
+            )
+        else:
+            current, available = self._state.current_motion()
+            allowed = force or _motion_mode_matches_any(target, available)
         if not target:
             return {"state": "rejected", "error": "target motion is required", "current": current}
-        if (not available or not _motion_mode_matches_any(target, available)) and not force:
+        if not allowed:
             return {
                 "state": "rejected",
                 "error": f"no available transition for {target} from {current}",
@@ -3316,8 +3412,15 @@ class SafeMotionModePlugin:
         deadline = time.monotonic() + timeout
         result = {"state": "timeout", "target": target, "current": current}
         while time.monotonic() < deadline:
-            current, _ = self._state.current_motion()
-            if _motion_mode_action(current) in expected:
+            current, _ = self._state.current_motion(
+                require_fresh=(exact_from is not None)
+            )
+            matched = (
+                current == target
+                if exact_from is not None
+                else _motion_mode_action(current) in expected
+            )
+            if matched:
                 result = {"state": "completed", "target": target, "current": current}
                 break
             time.sleep(0.05)
@@ -5470,7 +5573,10 @@ class TtsPlugin:
                 "text": {"type": "string"}, "language": {"type": "string"},
                 "speaker": {"type": "string"}, "rate": {"type": "integer", "minimum": 50, "maximum": 300}},
                 "required": ["text"],
-                "x-hooks": {"on_notify": {}}},
+                "x-hooks": {"on_notify": {}},
+                # Same output as speaker. Declaring only one of the two leaves
+                # tts "undeclared", which conflicts with every resource.
+                "x-resource": "mouth"},
         }
 
     def start(self) -> None:
@@ -5946,21 +6052,42 @@ class MicPlugin:
         return {"error": f"unknown mic action: {action}"}
 
 
+def _create_isolated_subscription(node, msg_type, topic, callback, qos):
+    """Subscribe in a callback group of its own.
+
+    The executors are MultiThreadedExecutor; subscriptions sharing the node's
+    default group are serialized against each other, so a high-rate stream
+    starves the low-rate ones.
+    """
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+
+    return node.create_subscription(
+        msg_type, topic, callback, qos,
+        callback_group=MutuallyExclusiveCallbackGroup(),
+    )
+
+
 class SpeakerPlugin:
     """Canvas PCM sink that plays through the T800 built-in speaker.
 
-    按众擎飞书《ROS2 接口开发文档》第8章实现：回放走官方 ALSA 接口
-    ``aplay``（8.2.2，``-t raw`` 从 stdin 流式播放 PCM-16 16 kHz 单声道），
-    系统音量走官方 ``pactl`` 接口（8.2.3 / 8.3.1，0-100）。画布 / Agent
-    Core 把音频文件与用户 mic 统一转成 ``audio/pcm-16k`` 块流（与 G1
-    speaker 契约一致）发布到 topic_in，本卡写入 aplay stdin 经内置喇叭
-    播放。
+    按众擎飞书《ROS2 接口开发文档》第8章音频契约实现：系统音量走官方
+    ``pactl`` 接口（8.2.3 / 8.3.1，0-100）；流式回放使用容器已预装的原生
+    PulseAudio 客户端 ``pacat``（与 ``MicPlugin`` / ``ExtMicPlugin`` 的
+    ``parec`` 同属 ``pulseaudio-utils``），绕过 Ubuntu 22.04 上
+    ``libasound2-plugins 1.2.6`` 在 ALSA-Pulse 桥接层（``pulse_poll_revents``
+    ↔ ``snd_pcm_write_areas``）的 100% CPU 死循环。画布 / Agent Core 把
+    音频文件与用户 mic 统一转成 ``audio/pcm-16k`` 块流（与 G1 speaker 契约
+    一致）发布到 topic_in，本卡经带超时保护的非阻塞管道写入 ``pacat`` stdin。
     """
 
     PREFIX = "speaker"
     _EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"  # G1 契约：utterance 结束标记
+    _WRITE_TIMEOUT_SEC = 2.0
+    _MAX_PLAYER_RECOVERIES = 3
+    _RECOVERY_BACKOFF_SEC = 0.1
 
     def __init__(self, config: dict, namespace: str, ros2):
+        self._ros2 = ros2
         self._node = Node("t800_speaker", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._node)
         self._subscription = None
@@ -5982,6 +6109,7 @@ class SpeakerPlugin:
         self._interrupt_group: MotionInterruptGroup | None = None
         self._running = False
         self._session = 0
+        self._sub_token = 0
         self._lifecycle_lock = threading.RLock()
         self._chunks_played = 0
         self._dropped = 0
@@ -5993,7 +6121,7 @@ class SpeakerPlugin:
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["start", "stop", "info", "get_volume", "set_volume"],
+                    "enum": ["start", "stop", "interrupt", "info", "get_volume", "set_volume"],
                 },
                 "input_topic": {
                     "type": "string",
@@ -6013,6 +6141,10 @@ class SpeakerPlugin:
                     "description": "完整播放 G1 开机音后订阅画布音频 topic",
                 },
                 "stop": {"params": [], "description": "停止播放并释放订阅"},
+                "interrupt": {
+                    "params": [],
+                    "description": "打断当前语音并清空缓冲，保持画布音频订阅在线",
+                },
                 "info": {"params": [], "description": "查询播放状态、缓冲与计数"},
                 "get_volume": {
                     "params": [],
@@ -6030,15 +6162,17 @@ class SpeakerPlugin:
                 "timeout": 30,
             },
             "x-hooks": {
-                "on_interrupt_speak": {"action": "stop"},
+                "on_interrupt_speak": {"action": "interrupt"},
+                "on_interrupt_speaker": {"action": "stop"},
             },
         }
+        schema["x-resource"] = "mouth"
         return {
             "name": "speaker",
             "type": "actuator",
             "multiInstance": False,
-            "description": "T800 speaker — 订阅画布连接的 PCM-16k 音频流，经官方 ALSA aplay "
-                           "接口流式播放到机器人喇叭；音量经官方 pactl 接口控制",
+            "description": "T800 speaker — 订阅画布连接的 PCM-16k 音频流，经原生 PulseAudio pacat "
+                           "流式播放到机器人喇叭；音量经官方 pactl 接口控制",
             "inputSchema": schema,
             "topic_in": [{"format": "audio/pcm-16k"}],
         }
@@ -6061,13 +6195,140 @@ class SpeakerPlugin:
         with self._lifecycle_lock:
             return self._startup_action_id is not None
 
+    def _close_player(
+        self,
+        process,
+        *,
+        wait_sec: float = 0.15,
+        force_kill: bool = False,
+    ) -> None:
+        if process is None:
+            return
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except Exception:
+            pass  # 已退出的 pacat 可能已关闭/回收 stdin
+        try:
+            if process.poll() is None:
+                if force_kill:
+                    process.kill()
+                else:
+                    process.terminate()
+                if wait_sec > 0:
+                    try:
+                        process.wait(timeout=wait_sec)
+                    except subprocess.TimeoutExpired:
+                        if process.poll() is None:
+                            process.kill()
+        except Exception:
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except Exception:
+                pass  # stop 必须对已消失或已回收的进程幂等
+        try:
+            still_alive = process.poll() is None
+        except Exception:
+            still_alive = False
+        if still_alive:
+            threading.Thread(
+                target=self._reap_process,
+                args=(process,),
+                daemon=True,
+                name="t800-speaker-reap",
+            ).start()
+
+    def interrupt_playback(self) -> dict:
+        """Flush active playback and restart pacat without dropping the topic subscription."""
+        with self._lifecycle_lock:
+            if self._state == "idle" or not self._input_topic:
+                return {"state": self._state, "interrupted": False}
+            topic = self._input_topic
+            was_starting = self._state == "starting"
+            need_subscribe = was_starting or self._subscription is None
+            if need_subscribe:
+                from audio_msgs.msg import AudioChunk
+            if was_starting:
+                self._startup_cancel.set()
+                self._startup_action_id = None
+                self._startup_thread = None
+                self._sub_token += 1
+                old_sub, self._subscription = self._subscription, None
+                if old_sub is not None:
+                    self._ros2.run_on_executor(
+                        "core", lambda: self._node.destroy_subscription(old_sub)
+                    )
+            self._running = False
+            self._session += 1
+            session = self._session
+            process, self._process = self._process, None
+            self._close_player(process)
+            self._thread = None
+            self._queue = queue.Queue(maxsize=50)
+            live_queue = self._queue
+            try:
+                new_process = self._spawn_player()
+            except Exception as exc:
+                self._last_error = str(exc)
+                self._state = "error"
+                return {
+                    "state": "error",
+                    "interrupted": False,
+                    "message": f"speaker playback failed: {exc}",
+                }
+            if new_process is None or new_process.poll() is not None:
+                code = new_process.returncode if new_process is not None else "unknown"
+                self._last_error = f"pacat exited with code {code}"
+                self._state = "error"
+                return {
+                    "state": "error",
+                    "interrupted": False,
+                    "message": self._last_error,
+                }
+            self._process = new_process
+            if need_subscribe:
+                sub_token = self._sub_token
+                try:
+                    self._subscription = _create_isolated_subscription(
+                        self._node,
+                        AudioChunk,
+                        topic,
+                        lambda msg: self._on_chunk(msg, sub_token=sub_token),
+                        _AUDIO_QOS,
+                    )
+                except Exception as exc:
+                    self._close_player(new_process)
+                    self._process = None
+                    self._last_error = str(exc)
+                    self._state = "error"
+                    return {
+                        "state": "error",
+                        "interrupted": False,
+                        "message": f"speaker subscribe failed: {exc}",
+                    }
+            self._last_error = ""
+            self._running = True
+            self._state = "ready"
+            self._thread = threading.Thread(
+                target=self._play_loop,
+                args=(session, new_process, live_queue),
+                daemon=True,
+                name="t800-speaker",
+            )
+            self._thread.start()
+            return {"state": "ready", "interrupted": True, "topic": topic}
+
     def _stop_locked(self) -> None:
         self._running = False
         self._startup_cancel.set()
         self._session += 1  # 使旧播放线程失效，防止其状态更新覆盖新会话
-        if self._subscription is not None:
-            self._node.destroy_subscription(self._subscription)
-            self._subscription = None
+        self._sub_token += 1  # 使旧订阅回调失效
+        sub, self._subscription = self._subscription, None
+        if sub is not None:
+            self._ros2.run_on_executor(
+                "core", lambda: self._node.destroy_subscription(sub)
+            )
         while not self._queue.empty():
             try:
                 self._queue.get_nowait()
@@ -6075,28 +6336,7 @@ class SpeakerPlugin:
                 break
         process = self._process
         self._process = None
-        if process is not None:
-            try:
-                if process.stdin is not None:
-                    process.stdin.close()
-            except Exception:
-                pass  # 已退出的 aplay 可能已关闭/回收 stdin
-            try:
-                if process.poll() is None:
-                    process.terminate()
-            except Exception:
-                try:
-                    if process.poll() is None:
-                        process.kill()
-                except Exception:
-                    pass  # stop 必须对已消失或已回收的进程幂等
-            threading.Thread(
-                target=self._reap_process,
-                args=(process,),
-                daemon=True,
-                name="t800-speaker-reap",
-            ).start()
-        thread = self._thread
+        self._close_player(process)
         # Session ownership makes stale player/startup workers harmless; an
         # interrupt hook must not join them before returning to Agent Core.
         self._thread = None
@@ -6121,17 +6361,121 @@ class SpeakerPlugin:
                 pass
 
     def _spawn_player(self):
-        # 官方 8.2.2：aplay 回放；-t raw 表示从 stdin 流式读原始 PCM。
-        # 默认设备已路由到 PulseAudio（/etc/asound.conf），--buffer-time/
-        # --period-time 压低 aplay 读前缓冲（默认 500ms 会让 remote_mic
-        # 等实时音频源产生明显延迟），PulseAudio 侧延迟由 PULSE_LATENCY_MSEC 控制。
+        # 切换为原生 PulseAudio pacat（与 MicPlugin / ExtMicPlugin 的 parec 同属
+        # pulseaudio-utils）：规避 Ubuntu 22.04 libasound2-plugins 1.2.6 在
+        # ALSA-Pulse 桥接层（pulse_poll_revents <-> snd_pcm_write_areas）的
+        # 100% CPU 死循环；保持 ~40ms 低延迟与 pactl 音量控制原生生效。
         return subprocess.Popen(
-            ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1",
-             "--buffer-time=100000", "--period-time=20000", "-"],
+            [
+                "pacat",
+                "--playback",
+                "--raw",
+                "--format=s16le",
+                "--rate=16000",
+                "--channels=1",
+                "--latency-msec=40",
+                "--process-time-msec=20",
+                "--client-name=t800_speaker",
+            ],
             stdin=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
+
+    def _write_pcm(
+        self,
+        process,
+        data: bytes,
+        *,
+        timeout_sec: float | None = None,
+        cancel_event: threading.Event | None = None,
+        session: int | None = None,
+    ) -> None:
+        if not data:
+            return
+        if process is None or process.poll() is not None or process.stdin is None:
+            raise RuntimeError("pacat is not running")
+        fd = None
+        if os.name != "nt" and hasattr(process.stdin, "fileno"):
+            try:
+                fd = process.stdin.fileno()
+            except Exception:
+                fd = None
+        if fd is None:
+            process.stdin.write(data)
+            process.stdin.flush()
+            return
+        os.set_blocking(fd, False)
+        view = memoryview(data)
+        offset = 0
+        limit = self._WRITE_TIMEOUT_SEC if timeout_sec is None else timeout_sec
+        last_progress = self._clock()
+        while offset < len(view):
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                session is not None and self._session != session
+            ):
+                raise RuntimeError("speaker write cancelled")
+            if process.poll() is not None:
+                raise RuntimeError(f"pacat exited with code {process.returncode}")
+            remaining = limit - (self._clock() - last_progress)
+            if remaining <= 0:
+                raise TimeoutError(f"pacat stdin write timed out after {limit:.1f}s")
+            try:
+                _, writable, _ = select.select([], [fd], [], min(0.05, remaining))
+            except InterruptedError:
+                continue
+            if not writable:
+                continue
+            try:
+                written = os.write(fd, view[offset:])
+            except (BlockingIOError, InterruptedError):
+                continue
+            if written > 0:
+                offset += written
+                last_progress = self._clock()
+
+    def _recover_player(
+        self,
+        session: int,
+        failed_process,
+        exc: Exception,
+        attempts: int,
+    ):
+        with self._lifecycle_lock:
+            if (
+                self._session != session
+                or not self._running
+                or self._process is not failed_process
+            ):
+                return None
+            self._process = None
+            self._close_player(failed_process, force_kill=True)
+            self._last_error = str(exc)
+            if attempts >= self._MAX_PLAYER_RECOVERIES:
+                self._state = "error"
+                self._running = False
+                return None
+            if self._RECOVERY_BACKOFF_SEC > 0:
+                time.sleep(self._RECOVERY_BACKOFF_SEC)
+            if self._session != session or not self._running:
+                return None
+            try:
+                replacement = self._spawn_player()
+            except Exception as spawn_exc:
+                self._last_error = f"{exc}; respawn failed: {spawn_exc}"
+                self._state = "error"
+                self._running = False
+                return None
+            if replacement is None or replacement.poll() is not None:
+                code = replacement.returncode if replacement is not None else "unknown"
+                if replacement is not None:
+                    self._close_player(replacement, force_kill=True)
+                self._last_error = f"{exc}; pacat exited with code {code}"
+                self._state = "error"
+                self._running = False
+                return None
+            self._process = replacement
+            return replacement
 
     def _check_pulse(self) -> None:
         subprocess.run(["pactl", "info"], capture_output=True, text=True, timeout=3, check=True)
@@ -6175,7 +6519,7 @@ class SpeakerPlugin:
             return {"state": "error", "message": f"speaker playback failed: {exc}"}
         if self._process is None or self._process.poll() is not None:
             code = self._process.returncode if self._process is not None else "unknown"
-            self._last_error = f"aplay exited with code {code}"
+            self._last_error = f"pacat exited with code {code}"
             self._stop_locked()
             return {"state": "error", "message": self._last_error}
         process = self._process  # 捕获当前进程供播放线程独占持有
@@ -6196,10 +6540,12 @@ class SpeakerPlugin:
                     if startup_cancel.is_set() or self._session != session:
                         completion = "cancelled"
                         return
-                    self._subscription = self._node.create_subscription(
+                    sub_token = self._sub_token
+                    self._subscription = _create_isolated_subscription(
+                        self._node,
                         AudioChunk,
                         topic,
-                        lambda msg: self._on_chunk(msg, session, live_queue),
+                        lambda msg: self._on_chunk(msg, sub_token=sub_token),
                         _AUDIO_QOS,
                     )
                     self._running = True
@@ -6257,15 +6603,19 @@ class SpeakerPlugin:
                 f"unexpected startup sound size: {len(pcm)} bytes"
             )
         if process is None or process.poll() is not None or process.stdin is None:
-            raise RuntimeError("aplay is not running")
+            raise RuntimeError("pacat is not running")
         block_size = 9600
         for offset in range(0, len(pcm), block_size):
             if cancel_event.is_set() or self._session != session:
                 raise RuntimeError("speaker startup cancelled")
             block = pcm[offset:offset + block_size]
             write_started = self._clock()
-            process.stdin.write(block)
-            process.stdin.flush()
+            self._write_pcm(
+                process,
+                block,
+                cancel_event=cancel_event,
+                session=session,
+            )
             write_elapsed = max(0.0, self._clock() - write_started)
             remaining = max(0.0, len(block) / 32000.0 - write_elapsed)
             if remaining > 0 and self._startup_wait(cancel_event, remaining):
@@ -6276,9 +6626,12 @@ class SpeakerPlugin:
         msg,
         session: int | None = None,
         live_queue: queue.Queue | None = None,
+        *,
+        sub_token: int | None = None,
     ) -> None:
-        # 丢弃不属于当前会话的回调:stop() 后残留的 ROS 回调若在新会话
-        # 播放器已就绪后执行,会把旧 topic 的 PCM 入队泄漏到新连接。
+        # 丢弃不属于当前订阅或当前会话的残留回调。
+        if sub_token is not None and sub_token != self._sub_token:
+            return
         if session is not None and session != self._session:
             return
         if not self._running:
@@ -6315,10 +6668,12 @@ class SpeakerPlugin:
         process: subprocess.Popen | None,
         live_queue: queue.Queue,
     ) -> None:
-        # 会话隔离：stop() 会递增 _session 并关闭 aplay stdin，旧线程随后
+        # 会话隔离：stop() 会递增 _session 并关闭 pacat stdin，旧线程随后
         # 在写失败/队列超时处退出，其状态更新不得覆盖新会话。
         # 每个线程独占持有自己的 process 引用，防止旧线程在 stop/start
-        # 之后写入新会话的 aplay stdin。
+        # 之后写入新会话的 pacat stdin。
+        pending_byte = b""
+        recovery_attempts = 0
         while self._running and self._session == session:
             try:
                 pcm = live_queue.get(timeout=0.1)
@@ -6329,23 +6684,38 @@ class SpeakerPlugin:
                     self._state = "ready"
                 continue
             # 队列 get() 与写入之间必须重新检查 session：
-            # stop() 仅 join 旧线程 1 秒，阻塞在 get() 上的旧线程醒来后
-            # 若不重检 session，会把旧队列残留 PCM 写到新会话的 aplay stdin。
+            # stop() 仅有限等待旧线程，阻塞在 get() 上的旧线程醒来后
+            # 若不重检 session，会把旧队列残留 PCM 写到新会话的 pacat stdin。
             if self._session != session:
                 return
+            if pending_byte:
+                pcm = pending_byte + pcm
+                pending_byte = b""
+            # S16_LE 每帧 2 字节，跨块缓存尾字节防止半采样错位。
+            if len(pcm) & 1:
+                pending_byte = pcm[-1:]
+                pcm = pcm[:-1]
+            if not pcm:
+                continue
             try:
-                if process is None or process.poll() is not None or process.stdin is None:
-                    raise RuntimeError("aplay is not running")
-                process.stdin.write(pcm)
-                process.stdin.flush()
+                self._write_pcm(process, pcm, session=session)
                 self._chunks_played += 1
                 self._state = "playing"
+                if recovery_attempts > 0 and self._session == session:
+                    recovery_attempts = 0
+                    self._last_error = ""
             except Exception as exc:
-                if self._session == session:
-                    self._last_error = str(exc)
-                    self._state = "error"
-                    self._running = False
-                break
+                if self._session != session or not self._running:
+                    break
+                new_process = self._recover_player(
+                    session, process, exc, recovery_attempts
+                )
+                if new_process is None:
+                    break
+                process = new_process
+                pending_byte = b""
+                recovery_attempts += 1
+                continue
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "play"):
@@ -6353,14 +6723,9 @@ class SpeakerPlugin:
             if not topic:
                 return {"state": "error", "message": "Missing input_topic", "error": "Missing input_topic"}
             return self._start_play(topic)
+        if action == "interrupt":
+            return self.interrupt_playback()
         if action == "stop":
-            if self._interrupt_group is not None:
-                group_result = self._interrupt_group.interrupt()
-                result = dict(group_result["outputs"].get("speaker") or {
-                    "state": group_result["state"],
-                })
-                result["interrupted_outputs"] = group_result["outputs"]
-                return result
             return self.halt()
         if action == "get_volume":
             try:
@@ -6493,20 +6858,20 @@ class VisionPlugin:
         self._cam_left_pub = self._pub_node.create_publisher(CompressedImage, self._cam_left_topic, _BEST_EFFORT)
         self._cam_right_pub = self._pub_node.create_publisher(CompressedImage, self._cam_right_topic, _BEST_EFFORT)
         self._depth_pub = self._pub_node.create_publisher(self._image_type, self._depth_topic, _BEST_EFFORT)
-        self._sub_node.create_subscription(
-            PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT
+        _create_isolated_subscription(
+            self._sub_node, PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT
+        _create_isolated_subscription(
+            self._sub_node, PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT
+        _create_isolated_subscription(
+            self._sub_node, CompressedImage, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT
+        _create_isolated_subscription(
+            self._sub_node, CompressedImage, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            Image, self._topics["vision_depth"], self._on_depth, _RELIABLE
+        _create_isolated_subscription(
+            self._sub_node, Image, self._topics["vision_depth"], self._on_depth, _RELIABLE
         )
         self._initialized = True
         self._enabled_tools.update(self._TOOL_NAMES)
@@ -6783,6 +7148,12 @@ class _MappingDB:
         self._conn.row_factory = sqlite3.Row
         self._migrate()
 
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except sqlite3.Error:
+            pass
+
     def _migrate(self) -> None:
         self._conn.executescript(
             """
@@ -6818,12 +7189,19 @@ class _MappingDB:
             pass  # column already exists
         self._conn.commit()
 
-    def add_map(self, name: str, pcd_path: str, point_count: int) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO maps (name, pcd_path, point_count) VALUES (?, ?, ?)",
-            (name, pcd_path, point_count),
-        )
-        self._conn.commit()
+    def add_map(self, name: str, pcd_path: str, point_count: int, pois=None) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO maps (name, pcd_path, point_count) VALUES (?, ?, ?)",
+                (name, pcd_path, point_count),
+            )
+            if pois is not None:
+                # An overwritten map has a new coordinate frame. Commit only its own tags.
+                self._conn.execute("DELETE FROM poi WHERE map_name = ?", (name,))
+                self._conn.executemany(
+                    "INSERT INTO poi (name, description, x, y, z, yaw, map_name) "
+                    "VALUES (:name, :description, :x, :y, :z, :yaw, :map_name)", pois,
+                )
 
     def get_map(self, name: str) -> dict | None:
         row = self._conn.execute("SELECT * FROM maps WHERE name = ?", (name,)).fetchone()
@@ -6923,15 +7301,51 @@ class ControlledSpatialPlugin:
 
     通过 Odin2 里程计位姿累积激光点云生成 .pcd 地图，支持开始/停止/取消建图、
     状态查询、地图管理、语义标记（tag）管理和已保存地图加载。
-    暂不包含 navigation（navigate_to_tag / navigate_to_pose）。
+    导航（navigate_to_tag / navigate_to_pose / stop_nav / get_pose）复用
+    unitree/g1 的工具契约与 ACP 到达回调模式。T800 厂商栈没有 Nav2
+    （panther/unixai 走 vendor NavigateToPose action），因此后端为
+    Odin2 里程计闭环航点跟踪：导航线程按位姿误差经 loco 速度流下发
+    身体系速度指令，到达判定与 stall/超时检测与 g1 一致。
     """
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    # 以下控制增益与阈值均为保守初估值（未在 T800 真机标定）；
+    # 平移与转向速度运行时始终受 loco.speed_limits() 二次夹紧。
+    _RELOCALIZE_TIMEOUT_S = 20
+    _NAV_SPEED_MIN_M_S = 0.2              # 保守初估：用户可调速度下限（高于起步死区）
+    _NAV_SPEED_MAX_M_S = 0.8              # 保守初估：用户可调速度上限（<= 默认 max_vx=2.0 的 40%）
+    _NAV_K_LINEAR = 0.5                   # 保守初估 P 增益 (s^-1)：1m 误差给 0.5 m/s，待真机调优
+    _NAV_K_YAW = 1.0                      # 保守初估 P 增益 (s^-1)：待真机原地转向阻尼标定
+    # Provisional tag-only stride and turn requests, subject to both speed caps.
+    _TAG_APPROACH_MIN_M_S = 0.20
+    _TAG_STRIDE_M_S = 0.30
+    _TAG_ALIGN_MIN_RAD_S = 0.35
+    _TAG_TURN_MAX_SHIFT_M = 0.45  # Measured after braking to stop, from the start of rotation.
+    _TAG_BRAKE_SETTLE_SPEED_M_S = 0.06
+    _TAG_BRAKE_MAX_WAIT_S = 0.8
+    _TAG_TURN_ENTRY_MAX_RADIUS_M = 0.30
+    _TAG_RECENTER_SETTLE_S = 0.5
+    _TAG_RECENTER_SPEED_M_S = 0.22
+    _TAG_RECENTER_DURATION_S = 0.8
+    _TAG_RECENTER_MAX_M = 0.18
+    _NAV_TURN_THRESHOLD_RAD = 0.5         # 保守初估 (~28.6°)：偏航过大时先原地转向对准
+    _NAV_ARRIVAL_HYSTERESIS_STEPS = 2     # 设计约束：至少 2 帧递增时间戳观测均达标，防单帧抖动误判
+    _NAV_STALL_DISTANCE_EPSILON_M = 0.05 # 保守初估：5cm 平移进度阈值，待真机标定
+    _NAV_STALL_YAW_EPSILON_RAD = 0.05    # 保守初估：约2.9°转向进度阈值，待真机标定
+    _NAV_STEP_LEASE_MAX_S = 3.0           # 保守初估：单步看门狗租约上限，失联最迟 3s 内自动归零
+    _VOXEL_PACK_LIMIT = 1 << 20           # 3×21-bit 打包进非负 int64，0.05m 下覆盖约 ±52 km
+    _VOXEL_KEY_MERGE_BATCH = 20_000       # 增量体素 set 攒满后归并到排序 int64 主数组
+
+    def __init__(self, plugin_config: dict, namespace: str, ros2, locomotion=None):
         self._config = plugin_config
         self._ns = namespace
         self._ros2 = ros2
+        # 导航复用 loco 的速度流与安全护栏（walk 状态校验、watchdog、零速释放）；
+        # 未启用 loco 卡时导航动作明确报错而不是静默失效。
+        self._locomotion = locomotion
 
         self._map_save_dir = plugin_config.get("map_save_dir", "/opt/phanthy-motus/data/maps")
+        vx, vy, _ = locomotion.speed_limits() if locomotion is not None else (3., 1., 2.)
+        self._max_odom_speed = _max_reasonable_odometry_speed(vx, vy)
         db_path = plugin_config.get("db_path", "/opt/phanthy-motus/data/mapping.db")
         self._voxel_size = float(plugin_config.get("voxel_size", 0.05))
         self._max_points = int(plugin_config.get("max_points", 5_000_000))
@@ -6942,22 +7356,94 @@ class ControlledSpatialPlugin:
             "pointcloud_topic", "/manifold/ODIN2/device0/cloud/slam"
         )
 
+        # 导航配置与状态：除明确标注沿用 g1 契约或本驱动 ros.source_timeout_sec 外，
+        # 其余默认值均为待 T800 真机标定的保守初估值。
+        # 先校验配置再打开 DB/创建 ROS 节点，避免非法配置泄漏 SQLite 句柄。
+        self._nav_timeout_s = float(plugin_config.get("navigation_timeout_s", 180))  # 沿用 g1 契约初值
+        self._nav_arrival_radius_m = float(plugin_config.get("nav_arrival_radius_m", 0.30))  # 沿用 g1 契约初值
+        self._nav_yaw_tolerance_rad = float(plugin_config.get("nav_yaw_tolerance_rad", 0.15))  # 沿用 g1 契约初值
+        self._nav_max_turn_rad_s = float(plugin_config.get("nav_max_turn_rad_s", 0.6))  # 保守初估（< max_vyaw=2.0）
+        self._nav_step_duration_s = float(plugin_config.get("nav_step_duration_s", 0.5))  # 保守初估：单步看门狗租约
+        self._nav_loop_interval_s = float(plugin_config.get("nav_loop_interval_s", 0.05))  # 保守初估：20Hz 闭环刷新
+        self._nav_stall_timeout_s = float(plugin_config.get("nav_stall_timeout_s", 5.0))  # 保守初估：无避障防顶撞停机
+        self._nav_stall_distance_epsilon_m = float(
+            plugin_config.get("nav_stall_distance_epsilon_m", self._NAV_STALL_DISTANCE_EPSILON_M)
+        )
+        self._nav_stall_yaw_epsilon_rad = float(
+            plugin_config.get("nav_stall_yaw_epsilon_rad", self._NAV_STALL_YAW_EPSILON_RAD)
+        )
+        self._nav_min_speed_m_s = float(plugin_config.get("nav_min_speed_m_s", 0.15))  # 保守初估：克服起步死区
+        # Stock turn-only behaviour unless the site explicitly enables XY correction.
+        self._nav_tag_recenter = plugin_config.get("nav_tag_recenter", False) is True
+        self._nav_tag_turn_max_shift_m = float(
+            plugin_config.get("nav_tag_turn_max_shift_m", self._TAG_TURN_MAX_SHIFT_M)
+        )
+        self._pose_fresh_s = float(plugin_config.get("nav_pose_fresh_s", 1.0))  # 沿用 ros.source_timeout_sec=1.0
+        for name, value, bound in (
+            ("navigation_timeout_s", self._nav_timeout_s, 3600),
+            ("nav_arrival_radius_m", self._nav_arrival_radius_m, 5.0),
+            ("nav_yaw_tolerance_rad", self._nav_yaw_tolerance_rad, math.pi),
+            ("nav_max_turn_rad_s", self._nav_max_turn_rad_s, 2.0),
+            ("nav_step_duration_s", self._nav_step_duration_s, self._NAV_STEP_LEASE_MAX_S),
+            ("nav_loop_interval_s", self._nav_loop_interval_s, 1.0),
+            ("nav_stall_timeout_s", self._nav_stall_timeout_s, 3600),
+            ("nav_stall_distance_epsilon_m", self._nav_stall_distance_epsilon_m, 5.0),
+            ("nav_stall_yaw_epsilon_rad", self._nav_stall_yaw_epsilon_rad, math.pi),
+            ("nav_min_speed_m_s", self._nav_min_speed_m_s, 2.0),
+            ("nav_tag_turn_max_shift_m", self._nav_tag_turn_max_shift_m, 2.0),
+            ("nav_pose_fresh_s", self._pose_fresh_s, 10.0),
+        ):
+            if not math.isfinite(value) or value <= 0 or value > bound:
+                raise ValueError(f"{name} must be finite within (0, {bound}]")
+        if self._nav_step_duration_s <= self._nav_loop_interval_s:
+            raise ValueError(
+                "nav_step_duration_s must exceed nav_loop_interval_s to keep the velocity stream continuous"
+            )
+
         self._db = _MappingDB(db_path)
 
         self._is_mapping = False
+        self._mapping_error = None
+        self._mapping_anchor = None
+        self._last_cloud_stamp = None
+        self._cloud_parse_errors = 0
+        self._pending_tags = {}
         self._current_map: str | None = None
         self._active_map: str | None = None  # 当前活动地图（建图中或已加载）
-        self._loaded_points: np.ndarray | None = None  # load_map 加载的点云（可选）
+        # None means an existing map has no verified link to this odometry session.
+        self._map_from_odom = (0., 0., 0.)
+        self._odom_frames = None
+        self._reloc_cancel = None
+        self._reloc_origin = None
+        self._reloc_fault = None
         self._current_pose: dict | None = None
-        self._global_points: np.ndarray | None = None
+        self._point_chunks: list[np.ndarray] = []
+        self._point_count = 0
+        self._voxel_keys_arr = np.empty(0, dtype=np.int64)
+        self._recent_voxel_arr = np.empty(0, dtype=np.int64)
+        self._overflow_voxel_keys: set[tuple[int, int, int]] = set()
         self._start_time: float | None = None
         self._frame_count = 0
         self._lock = threading.Lock()
-
+        self._nav_lock = threading.RLock()
+        self._map_action_lock = threading.Lock()
+        self._odom_stamp = None
+        self._nav_stop_error = None
+        self._nav_braked = False
+        self._nav_cancel = threading.Event()
+        self._nav_thread: threading.Thread | None = None
+        self._nav_action_id: str | None = None
+        self._nav_target: dict | None = None
+        self._nav_label: str | None = None
+        self._last_navigation: dict | None = None
+        self._pose_ts = 0.0  # monotonic stamp，导航用位姿新鲜度判定
         # 启动时从 DB 恢复上次的 active_map（持久化）
+        if self._db.get_state("map_status") == "mapping":
+            self._db.set_state("map_status", "idle")  # No capture survives a driver restart.
         saved_active = self._db.get_state("active_map")
         if saved_active and self._db.get_map(saved_active):
             self._active_map = saved_active
+            self._map_from_odom = None
             print(f"[controlled_spatial] restored active_map='{saved_active}' from DB", flush=True)
 
         self._node = Node("t800_mapping", context=ros2.ctx_robot)
@@ -6974,56 +7460,129 @@ class ControlledSpatialPlugin:
         )
 
     def get_tool(self) -> dict:
+        actions = {
+                "start_mapping": (["map_name", "overwrite"], "开始建图，用遥控器或 loco 控制机器人行走。若同名地图已存在需 overwrite=true 才允许覆盖"),
+                "stop_mapping": ([], "停止建图，体素下采样后保存 .pcd 地图和本次标记"),
+                "cancel_mapping": ([], "取消建图，丢弃本次点云和标记"),
+                "mapping_status": ([], "查询建图状态、有效位姿、点数、缓存是否已满及里程计异常原因"),
+                "list_maps": ([], "列出所有已保存地图"),
+                "delete_map": (["map_name"], "删除指定地图及 .pcd 文件"),
+                "tag_place": (["name", "description"], "停稳后按最新里程计位姿打点，建图中的标记随地图一起保存"),
+                "untag_place": (["name"], "删除指定名称的位置标记"),
+                "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
+                "load_map": (["map_name"], "加载已有地图，导航前须执行 relocalize"),
+                "relocalize": ([], "保持静止，用 Odin2 实时点云在活动地图中全局重定位，无需初始位姿，立即返回 action_id，完成后通过 ACP 返回地图位姿和匹配质量"),
+                "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成"),
+                "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到活动地图坐标，异步执行，到达后经 ACP 回调完成"),
+                "stop_nav": ([], "取消当前导航或重定位"),
+                "get_pose": ([], "查询活动地图位姿，无活动地图时返回里程计位姿"),
+        }
+        schema = action_schema(
+            actions,
+            {
+                "map_name": {"type": "string", "description": "地图名称"},
+                "overwrite": {"type": "boolean", "description": "地图已存在时是否覆盖（默认 false，防止误操作覆盖已有地图）", "default": False},
+                "name": {"type": "string", "description": "标记名称"},
+                "description": {"type": "string", "description": "标记描述（可选）"},
+                "tag_name": {"type": "string", "description": "导航目标标记名称（需与 tag_place 名称完全一致）"},
+                "x": {"type": "number", "description": "目标 X 坐标，米（活动地图坐标系）"},
+                "y": {"type": "number", "description": "目标 Y 坐标，米（活动地图坐标系）"},
+                "yaw": {"type": "number", "description": "目标朝向，rad"},
+                "speed": {
+                    "type": "number",
+                    "minimum": self._NAV_SPEED_MIN_M_S,
+                    "maximum": self._NAV_SPEED_MAX_M_S,
+                    "default": 0.5,
+                    "description": "导航平移速度上限 m/s（默认 0.5）",
+                },
+            },
+            "建图与导航动作",
+            completion=(
+                ["navigate_to_tag", "navigate_to_pose", "relocalize"],
+                max(math.ceil(self._nav_timeout_s), self._RELOCALIZE_TIMEOUT_S) + 15,
+            ),
+        )
+        schema["x-resource"] = "base"
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_nav"}}
         return {
             "name": "controlled_spatial",
             "type": "actuator",
             "multiInstance": False,
             "description": (
-                "T800 人工控制建图与语义标记卡片（与 unitree/g1 controlled_spatial 对齐）。"
+                "T800 人工控制建图、语义标记与里程计导航卡片（与 unitree/g1 controlled_spatial 对齐）。"
                 "人工遥控行走时按 Odin2 里程计位姿累积点云，生成并保存 .pcd 地图。"
-                "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理和已保存地图加载。"
+                "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理、已保存地图加载和全局重定位，"
+                "以及基于里程计闭环的 navigate_to_tag / navigate_to_pose 导航（无避障，需空旷场地）。"
             ),
-            "inputSchema": action_schema(
-                {
-                    "start_mapping": (["map_name", "overwrite"], "开始建图，用遥控器或 loco 控制机器人行走。若同名地图已存在需 overwrite=true 才允许覆盖"),
-                    "stop_mapping": ([], "停止建图，体素下采样后保存 .pcd 地图"),
-                    "cancel_mapping": ([], "取消建图，丢弃已累积点云，不保存"),
-                    "mapping_status": ([], "查询当前建图状态、实时位姿和已累积点数"),
-                    "list_maps": ([], "列出所有已保存地图"),
-                    "delete_map": (["map_name"], "删除指定地图及 .pcd 文件"),
-                    "tag_place": (["name", "description"], "在当前位置打语义标记，关联到活动地图"),
-                    "untag_place": (["name"], "删除指定名称的位置标记"),
-                    "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
-                    "load_map": (["map_name"], "加载已保存地图为活动地图（不做重定位，需手动将机器人放置在地图原点附近）"),
-                },
-                {
-                    "map_name": {"type": "string", "description": "地图名称"},
-                    "overwrite": {"type": "boolean", "description": "地图已存在时是否覆盖（默认 false，防止误操作覆盖已有地图）", "default": False},
-                    "name": {"type": "string", "description": "标记名称"},
-                    "description": {"type": "string", "description": "标记描述（可选）"},
-                },
-                "建图动作",
-            ),
+            "inputSchema": schema,
         }
 
     def start(self) -> None:
         pass
 
     def stop(self) -> None:
+        self.stop_nav()
+        with self._nav_lock:
+            thread = self._nav_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
         if self._is_mapping:
             self._destroy_cloud_subscription()
             print("[controlled_spatial] driver shutdown, mapping stopped without saving", flush=True)
         self._destroy_odom_subscription()
         try:
-            self._ros2.executor_robot.remove_node(self._node)
-            self._node.destroy_node()
+            def _remove_and_destroy_node() -> None:
+                self._ros2.executor_robot.remove_node(self._node)
+                self._node.destroy_node()
+
+            self._ros2.run_on_executor("robot", _remove_and_destroy_node)
         except Exception:
             pass
+        # Shutdown may wait for persistence, motion interrupts above must not.
+        with self._map_action_lock:
+            self._db.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action in ("start", "info"):
+        if action not in ("start_mapping", "stop_mapping", "cancel_mapping", "load_map",
+                          "delete_map", "relocalize", "navigate_to_tag", "navigate_to_pose",
+                          "tag_place", "list_tags", "untag_place"):
+            return self._dispatch_spatial(action, args)
+
+        # Do not queue a motion request behind PCD I/O while the bundle holds
+        # its motion gate. stop_nav and nav_active never take this lock.
+        if not self._map_action_lock.acquire(blocking=False):
+            return {"error": "mapping operation in progress; retry after it finishes"}
+        try:
+            if action == "relocalize":
+                return self._relocalize()
+            with self._nav_lock:
+                if self._reloc_cancel is not None:
+                    return {"error": "relocalization in progress; call stop_nav to cancel"}
+                if action in ("start_mapping", "load_map", "delete_map") and self.nav_active():
+                    return {"error": "stop navigation before changing the active map"}
+                if action in ("navigate_to_tag", "navigate_to_pose"):
+                    return self._dispatch_spatial(action, args)
+            return self._dispatch_spatial(action, args)
+        finally:
+            self._map_action_lock.release()
+
+    def _dispatch_spatial(self, action, args):
+        if action in ("start",):
             return {"state": "ready"}
+        if action == "info":
+            with self._nav_lock:
+                nav = {
+                    "state": ("relocalizing" if self._reloc_cancel is not None else
+                              "navigating" if self.nav_active() else "idle"),
+                    "target": self._nav_target,
+                    "label": self._nav_label,
+                    "last_navigation": self._last_navigation,
+                }
+            return {"state": "ready", "navigation": nav}
         if action == "stop":
+            stopped = self.stop_nav()
+            if stopped.get("state") == "error":
+                return stopped
             return {"state": "idle"}
         if action == "start_mapping":
             return self._start_mapping(args.get("map_name", ""), args.get("overwrite", False))
@@ -7045,6 +7604,14 @@ class ControlledSpatialPlugin:
             return self._list_tags()
         if action == "load_map":
             return self._load_map(args.get("map_name", ""))
+        if action == "navigate_to_tag":
+            return self._navigate_to_tag(args)
+        if action == "navigate_to_pose":
+            return self._navigate_to_pose(args)
+        if action == "stop_nav":
+            return self.stop_nav()
+        if action == "get_pose":
+            return self._get_pose_action()
         return {"error": f"unknown controlled_spatial action: {action}"}
 
     # ── Action handlers ──────────────────────────────────────────────
@@ -7079,8 +7646,16 @@ class ControlledSpatialPlugin:
             self._is_mapping = True
             self._current_map = map_name
             self._active_map = map_name
-            self._current_pose = None
-            self._global_points = None
+            # Require a consistent pair, with at least one sample after start_mapping.
+            self._map_from_odom = None
+            if not self._pose_fresh_locked():
+                self._current_pose = self._odom_stamp = None
+            self._mapping_anchor = None
+            self._mapping_error = None
+            self._last_cloud_stamp = None
+            self._cloud_parse_errors = 0
+            self._pending_tags.clear()
+            self._reset_mapping_cloud_locked()
             self._start_time = time.monotonic()
             self._frame_count = 0
 
@@ -7101,22 +7676,28 @@ class ControlledSpatialPlugin:
         with self._lock:
             if not self._is_mapping:
                 return {"error": "no active mapping session"}
+            if self._mapping_error:
+                return self._mapping_failure_locked()
+            # Seal the snapshot before releasing the lock for potentially slow PCD I/O.
+            self._is_mapping = False
             map_name = self._current_map
             start_time = self._start_time
-            points = self._global_points
+            chunks = list(self._point_chunks)
+            tags = list(self._pending_tags.values())
 
         self._destroy_cloud_subscription()
+        points = np.concatenate(chunks, axis=0) if chunks else None
         elapsed = time.monotonic() - start_time if start_time else 0.0
-        result = self._save_map(map_name, points)
+        result = self._save_map(map_name, points, tags)
 
         with self._lock:
-            self._is_mapping = False
             self._current_map = None
-            self._global_points = None
-            self._current_pose = None
+            self._pending_tags.clear()
+            self._reset_mapping_cloud_locked()
             self._start_time = None
             self._frame_count = 0
-            # _active_map 保留为 map_name：地图仍处于活动状态，可继续 tag_place
+            if "error" in result:
+                self._map_from_odom = None
 
         try:
             self._db.set_state("map_status", "idle")
@@ -7139,6 +7720,7 @@ class ControlledSpatialPlugin:
         with self._lock:
             if not self._is_mapping:
                 return {"error": "no active mapping session"}
+            self._is_mapping = False
             map_name = self._current_map
 
         self._destroy_cloud_subscription()
@@ -7146,11 +7728,15 @@ class ControlledSpatialPlugin:
         with self._lock:
             self._is_mapping = False
             self._current_map = None
-            self._global_points = None
+            self._reset_mapping_cloud_locked()
             self._current_pose = None
             self._start_time = None
             self._frame_count = 0
             self._active_map = None
+            self._odom_stamp = None
+            self._map_from_odom = (0., 0., 0.)
+            self._mapping_error = None
+            self._pending_tags.clear()
 
         try:
             self._db.set_state("map_status", "idle")
@@ -7165,13 +7751,20 @@ class ControlledSpatialPlugin:
         with self._lock:
             active_map = self._active_map
             if not self._is_mapping:
-                return {"state": "idle", "is_mapping": False, "active_map": active_map}
-            pose = dict(self._current_pose) if self._current_pose else None
-            point_count = int(len(self._global_points)) if self._global_points is not None else 0
+                return {
+                    "state": "relocalizing" if self._reloc_cancel is not None else "idle",
+                    "is_mapping": False,
+                    "active_map": active_map,
+                    "localized": bool(active_map and self._map_from_odom is not None and self._pose_fresh_locked()),
+                }
+            pose = self._map_pose_locked() if self._pose_fresh_locked() else None
+            point_count = int(self._point_count)
             elapsed = time.monotonic() - self._start_time if self._start_time else 0.0
             return {
-                "state": "mapping",
+                "state": "mapping_error" if self._mapping_error else "mapping",
                 "is_mapping": True,
+                "mapping_error": self._mapping_error,
+                "buffer_full": point_count >= self._max_points,
                 "current_map": self._current_map,
                 "active_map": active_map,
                 "current_pose": pose,
@@ -7195,9 +7788,11 @@ class ControlledSpatialPlugin:
                 return {"error": f"cannot delete active map '{map_name}'. Stop or cancel mapping first."}
         try:
             if self._db.delete_map(map_name):
-                with self._lock:
-                    if self._active_map == map_name:
+                if self._active_map == map_name:
+                    with self._lock:
                         self._active_map = None
+                        self._map_from_odom = (0., 0., 0.)
+                    self._db.set_state("active_map", None)
                 return {"state": "deleted", "map_name": map_name}
             return {"error": f"map '{map_name}' not found"}
         except Exception as exc:
@@ -7205,25 +7800,74 @@ class ControlledSpatialPlugin:
 
     # ── Tag / map-load handlers ──────────────────────────────────────
 
+    def _reset_mapping_cloud_locked(self) -> None:
+        self._point_chunks = []
+        self._point_count = 0
+        self._voxel_keys_arr = np.empty(0, dtype=np.int64)
+        self._recent_voxel_arr = np.empty(0, dtype=np.int64)
+        self._overflow_voxel_keys = set()
+
+    def mapping_preview(self, name: str, max_points: int):
+        """The viewer must never display clouds rejected by the current capture."""
+        with self._lock:
+            if not name or name != self._current_map:
+                return None
+            # Shallow-copy chunk list so concurrent appends remain safe outside the lock.
+            chunks = list(self._point_chunks)
+            count = self._point_count
+            tags = self._pending_tags_locked()
+            error = self._mapping_error
+        if count == 0 or not chunks:
+            sampled = np.empty((0, 3), np.float32)
+        else:
+            step = max(1, math.ceil(count / max_points))
+            out = []
+            offset = 0
+            for chunk in chunks:
+                chunk_len = len(chunk)
+                if offset < chunk_len:
+                    out.append(chunk[offset::step])
+                offset = (offset - chunk_len) % step
+            sampled = (
+                np.concatenate(out, axis=0).astype(np.float32)
+                if out
+                else np.empty((0, 3), np.float32)
+            )
+        return {
+            "points": sampled,
+            "tags": tags, "mapping_error": error, "buffer_full": count >= self._max_points,
+        }
+
+    def _pending_tags_locked(self):
+        return [dict(self._pending_tags[k]) for k in sorted(self._pending_tags)]
+
     def _tag_place(self, name: str, description: str = "") -> dict:
         name = str(name).strip()
         if not name:
             return {"error": "name is required"}
-        pose = self._get_pose()
-        if pose is None:
-            return {"error": "no odometry pose available yet"}
         active_map = self._active_map
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
-        self._db.add_poi(
-            name=name,
-            x=pose["x"],
-            y=pose["y"],
-            z=pose.get("z", 0.0),
-            yaw=pose.get("yaw", 0.0),
-            map_name=active_map,
-            description=description,
-        )
+        with self._lock:
+            if self._mapping_error:
+                return self._mapping_failure_locked()
+            pose = self._map_pose_locked() if self._pose_fresh_locked() else None
+            received_at = self._pose_ts
+        if pose is None:
+            if self._is_mapping:
+                return {"error": "waiting for two fresh, consistent odometry samples"}
+            return {"error": "no fresh map pose; check odometry and relocalize"}
+        if self._locomotion is not None and not self._locomotion.can_tag_pose(received_at):
+            return {"error": "wait for loco to stop and a new odometry sample before tagging"}
+        poi = dict(name=name, x=pose["x"], y=pose["y"], z=pose["z"], yaw=pose["yaw"],
+                   map_name=active_map, description=description)
+        if self._is_mapping:
+            with self._lock:
+                if self._mapping_error:
+                    return self._mapping_failure_locked()
+                self._pending_tags[name] = poi
+        else:
+            self._db.add_poi(**poi)
         print(f"[controlled_spatial] tagged place '{name}' on map '{active_map}'", flush=True)
         return {"status": "tagged", "name": name, "pose": pose, "map": active_map}
 
@@ -7234,7 +7878,12 @@ class ControlledSpatialPlugin:
         active_map = self._active_map
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
-        if self._db.delete_poi(name, active_map):
+        if self._is_mapping:
+            with self._lock:
+                deleted = self._pending_tags.pop(name, None) is not None
+        else:
+            deleted = self._db.delete_poi(name, active_map)
+        if deleted:
             print(f"[controlled_spatial] untagged place '{name}' from map '{active_map}'", flush=True)
             return {"status": "deleted", "name": name}
         return {"error": f"tag '{name}' not found in map '{active_map}'"}
@@ -7243,8 +7892,12 @@ class ControlledSpatialPlugin:
         active_map = self._active_map
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
-        pois = self._db.list_pois(active_map)
-        pose = self._get_pose()
+        if self._is_mapping:
+            with self._lock:
+                pois = self._pending_tags_locked()
+        else:
+            pois = self._db.list_pois(active_map)
+        pose = self._fresh_pose()
         tags = []
         for poi in pois:
             entry = {
@@ -7278,23 +7931,657 @@ class ControlledSpatialPlugin:
         map_info = self._db.get_map(map_name)
         if not map_info:
             return {"error": f"map '{map_name}' not found"}
-        self._active_map = map_name
-        self._loaded_points = None  # 第一期不加载点云到内存，仅设置活动地图
         self._db.set_state("active_map", map_name)
+        with self._lock:
+            self._active_map = map_name
+            self._map_from_odom = None
         print(f"[controlled_spatial] loaded map '{map_name}' as active", flush=True)
         return {
             "status": "loaded",
             "map_name": map_name,
             "pcd_path": map_info["pcd_path"],
-            "note": "T800 无 SLAM 重定位服务，请手动将机器人放置在地图原点附近",
+            "localized": False,
+            "note": "保持静止并调用 relocalize，成功后可按地图坐标导航",
         }
 
-    # ── Helpers ──────────────────────────────────────────────────────
+    def _mapping_failure_locked(self):
+        return {"error": f"mapping interrupted ({self._mapping_error}); "
+                         "call cancel_mapping and restart with stable odometry"}
 
-    def _get_pose(self) -> dict | None:
-        """Thread-safe deep copy of the current odometry pose."""
+    def _invalidate_alignment_locked(self, reason):
+        if self._is_mapping:
+            # Never join two odometry coordinate systems in a single point cloud.
+            self._mapping_error = self._mapping_error or reason
+            self._current_pose = None
+            self._pose_ts = 0.
+        if self._active_map:
+            self._map_from_odom = None
+            if self._reloc_cancel is not None:
+                self._reloc_fault = reason
+                self._reloc_cancel.set()
+
+    def _relocalize(self):
+        """One bounded, read-only scan pair. Never hold the motion lock during matching."""
+        with self._nav_lock:
+            if self._is_mapping or self.nav_active() or self._reloc_cancel is not None:
+                return {"error": "stop mapping, navigation or relocalization first"}
+            name = self._active_map
+            record = self._db.get_map(name) if name else None
+            if not record:
+                return {"error": "load a saved map before relocalization"}
+            cancel = threading.Event()
+            if self._locomotion is not None and not self._locomotion.claim_navigation(cancel):
+                return {"error": "locomotion is busy or needs a successful stop"}
+            with self._lock:
+                self._map_from_odom = None
+                first_stamp = self._odom_stamp if self._pose_fresh_locked() else None
+                if first_stamp is not None:
+                    self._reloc_cancel = cancel
+                    self._reloc_origin = self._current_pose
+                    self._reloc_fault = None
+            if first_stamp is None:
+                if self._locomotion is not None:
+                    self._locomotion.release_navigation(cancel)
+                return {"error": "no fresh odometry pose"}
+
+            action_id = f"t800_reloc_{uuid4().hex[:12]}"
+            deadline = time.monotonic() + self._RELOCALIZE_TIMEOUT_S
+            self._nav_action_id = action_id
+            try:
+                self._nav_thread = threading.Thread(
+                    target=self._relocalize_worker,
+                    args=(action_id, name, record, cancel, first_stamp, deadline),
+                    daemon=True, name="t800-relocalize",
+                )
+                self._nav_thread.start()
+            except RuntimeError as exc:
+                self._nav_thread = None
+                self._release_relocalization(cancel)
+                return {"error": f"cannot start relocalization: {exc}"}
+            return {"status": "relocalizing", "action_id": action_id, "map": name}
+
+    def _release_relocalization(self, cancel):
+        # Caller owns _nav_lock, including on thread start failure.
         with self._lock:
-            return dict(self._current_pose) if self._current_pose else None
+            self._reloc_origin = self._reloc_cancel = self._reloc_fault = None
+        self._nav_action_id = None
+        if self._locomotion is not None:
+            self._locomotion.release_navigation(cancel)
+
+    def _relocalize_worker(self, action_id, name, record, cancel, first_stamp, deadline):
+        error = None
+        try:
+            points = read_pcd(record["pcd_path"], cancelled=cancel, deadline=deadline)
+            pair = self._capture_scans(cancel, first_stamp, deadline)
+            transform, score, overlap = register_clouds(points, *pair, cancel, deadline)
+        except Exception as exc:
+            error = f"relocalization failed: {exc}"
+
+        # Serialize the final commit with stop_nav and odometry invalidation.
+        # No ROS subscription, file I/O or ACP transport runs under these locks.
+        status = "error"
+        result = {"map": name}
+        with self._nav_lock:
+            try:
+                with self._lock:
+                    if self._reloc_fault:
+                        result["error"] = self._reloc_fault
+                    elif cancel.is_set():
+                        status = "cancelled"
+                        result["reason"] = "relocalization cancelled"
+                    elif time.monotonic() >= deadline:
+                        result["error"] = "relocalization timed out"
+                    elif error:
+                        result["error"] = error
+                    elif not self._pose_fresh_locked() or self._odom_stamp <= first_stamp:
+                        result["error"] = "relocalization interrupted or odometry stale"
+                    else:
+                        pose = map_pose(self._current_pose, transform)
+                        self._map_from_odom = transform
+                        status = "completed"
+                        result.update(status="relocalized", frame="map", pose=pose,
+                                      score=score, overlap=overlap)
+            except Exception as exc:
+                status, result = "error", {"map": name, "error": str(exc)}
+            finally:
+                self._release_relocalization(cancel)
+        _notify_acp_completion(
+            "controlled_spatial", action_id, status, result, self._RELOCALIZE_TIMEOUT_S + 15,
+        )
+
+    def _capture_scans(self, cancel, first_stamp, deadline):
+        from sensor_msgs.msg import PointCloud2
+
+        frames = queue.Queue(maxsize=2)
+        last_stamp = first_stamp
+
+        def receive(msg):
+            nonlocal last_stamp
+            stamp = _ros_stamp_seconds(msg.header)
+            with self._lock:
+                if (not stamp or stamp <= last_stamp or not self._pose_fresh_locked() or
+                        not msg.header.frame_id or msg.header.frame_id not in self._odom_frames or
+                        abs(stamp - self._odom_stamp) > .15):
+                    return
+                if not frames.full():
+                    frames.put_nowait((msg, self._odom_frames, self._current_pose))
+                    last_stamp = stamp
+
+        sub = _create_isolated_subscription(
+            self._node, PointCloud2, self._pointcloud_topic, receive, _BEST_EFFORT
+        )
+        try:
+            scans = []
+            until = min(deadline, time.monotonic() + 3.)
+            while len(scans) < 2:
+                if cancel.is_set():
+                    raise ValueError("cancelled or robot moved during relocalization")
+                if time.monotonic() >= until:
+                    raise ValueError("missing two fresh clouds in the odometry or body frame")
+                try:
+                    msg, odom_frames, pose = frames.get(timeout=.05)
+                except queue.Empty:
+                    continue
+                points = self._cloud_in_odom(msg, odom_frames, pose)
+                if points is None:
+                    raise ValueError("invalid XYZ point cloud")
+                scans.append(points)
+            return scans
+        finally:
+            self._ros2.run_on_executor(
+                "robot", lambda: self._node.destroy_subscription(sub)
+            )
+
+    # ── Navigation（里程计闭环，g1 契约）─────────────────────────────
+
+    def _navigate_to_tag(self, args: dict) -> dict:
+        raw_tag = args.get("tag_name")
+        tag_name = raw_tag.strip() if isinstance(raw_tag, str) else ""
+        if not tag_name:
+            return {"error": "tag_name is required"}
+        active_map = self._active_map
+        if not active_map:
+            return {"error": "no active map; call start_mapping or load_map first"}
+        pois = self._db.list_pois(active_map)
+        poi = next((p for p in pois if p["name"] == tag_name), None)
+        if poi is None:
+            return {
+                "error": f"tag '{tag_name}' not found in map '{active_map}'",
+                "available": [p["name"] for p in pois],
+            }
+        target = {
+            "x": float(poi["x"]),
+            "y": float(poi["y"]),
+            "yaw": float(poi.get("yaw", 0.0)),
+        }
+        return self._start_navigation(target, tag_name, args, is_tag=True)
+
+    def _navigate_to_pose(self, args: dict) -> dict:
+        active_map = self._active_map
+        if not active_map:
+            return {"error": "no active map; call start_mapping or load_map first"}
+        try:
+            if any(type(args.get(k)) not in (int, float) for k in ("x", "y", "yaw")):
+                raise ValueError
+            target = {key: float(args[key]) for key in ("x", "y", "yaw")}
+        except (TypeError, ValueError, OverflowError):
+            return {"error": "x, y and yaw must be numbers"}
+        if not all(math.isfinite(value) for value in target.values()):
+            return {"error": "x, y and yaw must be finite"}
+        return self._start_navigation(
+            target, f"pose({target['x']:g},{target['y']:g})", args
+        )
+
+    def _start_navigation(self, target: dict, label: str, args: dict, *, is_tag=False) -> dict:
+        if self._locomotion is None:
+            return {
+                "error": "locomotion card is disabled; "
+                "navigation requires the loco velocity stream",
+            }
+        if self._is_mapping:
+            return {"error": "cannot navigate while mapping; call stop_mapping first"}
+        with self._lock:
+            if self._map_from_odom is None:
+                return {"error": "map not localized; call relocalize first"}
+        speed = args.get("speed", 0.5)
+        if type(speed) not in (float, int) or not self._NAV_SPEED_MIN_M_S <= speed <= self._NAV_SPEED_MAX_M_S:
+            return {
+                "error": (
+                    "speed must be a number within "
+                    f"[{self._NAV_SPEED_MIN_M_S:g}, {self._NAV_SPEED_MAX_M_S:g}] m/s"
+                )
+            }
+        max_vx, _, max_vyaw = self._locomotion.speed_limits()
+        effective_speed = min(float(speed), float(max_vx))
+        effective_turn = min(self._nav_max_turn_rad_s, float(max_vyaw))
+        if (
+            not math.isfinite(effective_speed)
+            or not math.isfinite(effective_turn)
+            or effective_speed <= 0
+            or effective_turn <= 0
+        ):
+            return {"error": "locomotion speed limits do not permit navigation"}
+        if not all(math.isfinite(v) for v in target.values()):
+            return {"error": "invalid navigation target"}
+        with self._nav_lock:
+            if self.nav_active():
+                return {
+                    "error": "navigation already active; call stop_nav first",
+                    "action_id": self._nav_action_id,
+                }
+            self._nav_cancel = threading.Event()
+            self._nav_stop_error = None
+            self._nav_braked = False
+            if not self._locomotion.claim_navigation(self._nav_cancel):
+                return {"error": "locomotion is busy or needs a successful stop"}
+            action_id = f"t800_nav_{uuid4().hex[:12]}"
+            self._nav_action_id = action_id
+            self._nav_target = dict(target)
+            self._nav_label = label
+            thread = threading.Thread(
+                target=self._nav_loop,
+                args=({
+                    "action_id": action_id,
+                    "target": dict(target),
+                    "speed": effective_speed,
+                    "max_turn": effective_turn,
+                    "label": label,
+                    "is_tag": is_tag,
+                },),
+                daemon=True,
+                name="t800-controlled-spatial-nav",
+            )
+            self._nav_thread = thread
+            try:
+                thread.start()
+            except RuntimeError:
+                self._locomotion.release_navigation(self._nav_cancel)
+                self._nav_thread = self._nav_action_id = self._nav_target = self._nav_label = None
+                raise
+        print(
+            f"[controlled_spatial] navigation started '{label}' -> "
+            f"{target} (speed cap {effective_speed:g} m/s)",
+            flush=True,
+        )
+        return {
+            "status": "navigating",
+            "action_id": action_id,
+            "label": label,
+            "target": dict(target),
+            "speed_cap_m_s": effective_speed,
+            "note": "里程计闭环导航无避障，请确保路径空旷；stop_nav 可随时取消",
+        }
+
+    def _nav_loop(self, nav: dict) -> None:
+        status = "error"
+        result: dict = {}
+        try:
+            result = self._navigate_steps(nav)
+            status = result.pop("status")
+        except Exception as exc:
+            status, result = "error", {"error": str(exc)}
+        with self._nav_lock:
+            if self._nav_cancel.is_set() and status == "completed":
+                status, result = "cancelled", {"reason": "stop_nav"}
+            self._brake_navigation()
+            self._locomotion.release_navigation(self._nav_cancel)
+            if self._nav_stop_error:
+                status = "error"
+                result = {"error": f"zero-velocity release failed: {self._nav_stop_error}"}
+            payload = {"target": nav["target"], **result}
+            self._nav_action_id = self._nav_target = self._nav_label = None
+            self._last_navigation = {"action_id": nav["action_id"], "status": status, **payload}
+        _notify_acp_completion(
+            "controlled_spatial", nav["action_id"], status, payload,
+            self._nav_timeout_s + 15,
+        )
+        # Keep diagnostic I/O outside the velocity loop and after release.
+        for sample in nav.get("terminal_trace", ()):
+            print(f"[controlled_spatial] {nav['action_id']} {sample}", flush=True)
+        print(
+            f"[controlled_spatial] navigation '{nav.get('label', '')}' "
+            f"finished: {status} {result}",
+            flush=True,
+        )
+
+    def _navigate_steps(self, nav: dict) -> dict:
+        target = nav["target"]
+        is_tag = nav["is_tag"]
+        radius = self._nav_arrival_radius_m
+        yaw_tolerance = self._nav_yaw_tolerance_rad
+        min_forward = self._nav_min_speed_m_s
+        if is_tag:
+            # Keep the approach stride through the position gate instead of
+            # tapering to 0.20 m/s just outside it. Bound the extra request
+            # to half a radius per watchdog lease. Never boost on a stall.
+            stride = min(self._TAG_STRIDE_M_S, .5 * radius / self._nav_step_duration_s)
+            min_forward = max(min_forward, self._TAG_APPROACH_MIN_M_S, stride)
+            nav["terminal_trace"] = deque(maxlen=24)
+        last_logged_phase = None
+        next_log = 0.
+        deadline = time.monotonic() + self._nav_timeout_s
+        last_stamp = None
+        turn_origin = None
+        turn_shift = 0.
+        approached_linear = False
+        braking_for_turn = False
+        brake_deadline = 0.0
+        prev_odom_pose = None
+        prev_odom_stamp = None
+        odom_speed_m_s = 0.0
+        align_error = None
+        align_deadline = deadline
+        hold = False
+        stall_pose: dict | None = None
+        stall_since = time.monotonic()
+        arrival_steps = 0
+        settle_since = None
+        correction_origin = None
+        correction_until = 0.0
+        turn_enter_radius = min(radius, self._TAG_TURN_ENTRY_MAX_RADIUS_M)
+        while True:
+            if self._nav_cancel.is_set():
+                return {"status": "cancelled", "reason": "stop_nav"}
+            now = time.monotonic()
+            if now > deadline:
+                return {
+                    "status": "error",
+                    "error": f"navigation timed out after {self._nav_timeout_s:g}s",
+                }
+            with self._lock:
+                pose = self._map_pose_locked()
+                stamp = self._pose_ts
+                odom_stamp = self._odom_stamp
+            if (
+                pose is None
+                or not stamp
+                or odom_stamp is None
+                or time.monotonic() - stamp >= self._pose_fresh_s
+            ):
+                return {"status": "error", "error": "odometry pose is missing or stale"}
+            dist = math.hypot(target["x"] - pose["x"], target["y"] - pose["y"])
+            yaw_error = self._wrap_angle(target["yaw"] - pose["yaw"])
+
+            max_turn = nav.get("max_turn", self._nav_max_turn_rad_s)
+            in_position = dist <= radius
+            in_turn_entry = dist <= turn_enter_radius
+            arrived = in_position and abs(yaw_error) <= yaw_tolerance
+            odom_updated = False
+            if odom_stamp != last_stamp:
+                odom_updated = True
+                if prev_odom_pose is not None and odom_stamp > prev_odom_stamp:
+                    odom_speed_m_s = math.hypot(
+                        pose["x"] - prev_odom_pose["x"],
+                        pose["y"] - prev_odom_pose["y"],
+                    ) / (odom_stamp - prev_odom_stamp)
+                prev_odom_pose = pose
+                prev_odom_stamp = odom_stamp
+                # Don't restart motion on a single outlier after braking.
+                hold = is_tag and arrival_steps > 0 and not arrived
+                last_stamp = odom_stamp
+                arrival_steps = arrival_steps + 1 if arrived else 0
+            if arrived:
+                braking_for_turn = False
+            # Brake to a stop after linear approach before anchoring turn_origin,
+            # so braking coasting does not consume the pivot drift budget.
+            if is_tag and turn_origin is None and not arrived and not hold:
+                if braking_for_turn:
+                    if (
+                        (odom_updated and odom_speed_m_s <= self._TAG_BRAKE_SETTLE_SPEED_M_S)
+                        or now >= brake_deadline
+                    ):
+                        braking_for_turn = False
+                        turn_origin = (pose["x"], pose["y"])
+                elif in_turn_entry:
+                    if approached_linear:
+                        braking_for_turn = True
+                        brake_deadline = now + self._TAG_BRAKE_MAX_WAIT_S
+                    else:
+                        turn_origin = (pose["x"], pose["y"])
+            if turn_origin is not None:
+                turn_shift = math.hypot(pose["x"] - turn_origin[0], pose["y"] - turn_origin[1])
+                if turn_shift > self._nav_tag_turn_max_shift_m:
+                    return {
+                        "status": "error", "pose": pose,
+                        "error": f"tag alignment drifted {turn_shift:.3f} m from turn start",
+                    }
+            if correction_origin is not None and odom_speed_m_s > self._TAG_BRAKE_SETTLE_SPEED_M_S:
+                # Brake on entry, but require settled samples for the completion callback.
+                arrival_steps = 0
+            if arrival_steps >= self._NAV_ARRIVAL_HYSTERESIS_STEPS:
+                return {
+                    "status": "completed",
+                    "pose": pose,
+                    "distance": round(dist, 3),
+                }
+            # Once we start turning to the tag, never steer back towards
+            # its XY bearing. Gait sway can straddle the radius for many
+            # frames and that bearing can oppose the saved heading.
+            if turn_origin is not None:
+                # Sway and oscillations must not renew the progress timer.
+                if align_error is None or align_error - abs(yaw_error) > self._nav_stall_yaw_epsilon_rad:
+                    align_error = abs(yaw_error)
+                    align_deadline = now + self._nav_stall_timeout_s
+                elif now > align_deadline and not arrived:
+                    return {
+                        "status": "error", "pose": pose,
+                        "error": f"tag alignment stalled: distance={dist:.3f} m, "
+                                 f"yaw error={yaw_error:.3f} rad",
+                    }
+                if abs(yaw_error) <= yaw_tolerance:
+                    hold = True
+            # After turning, correct only persistent XY drift. Never face the
+            # path again, reset the pivot anchor, or renew the stall budget.
+            if self._nav_tag_recenter and turn_origin is not None:
+                aligned = abs(yaw_error) <= yaw_tolerance
+                if correction_origin is None:
+                    if (not aligned or arrived or odom_speed_m_s > self._TAG_BRAKE_SETTLE_SPEED_M_S
+                            or dist - radius > self._TAG_RECENTER_MAX_M
+                            or math.hypot(target["x"] - turn_origin[0],
+                                          target["y"] - turn_origin[1]) > turn_enter_radius
+                            or now - stamp >= self._nav_step_duration_s):
+                        settle_since = None
+                    elif odom_updated:
+                        if settle_since is None:
+                            settle_since = now
+                        elif now - settle_since >= self._TAG_RECENTER_SETTLE_S:
+                            correction_origin = (pose["x"], pose["y"], dist)
+                            correction_until = min(now + self._TAG_RECENTER_DURATION_S, align_deadline)
+                if correction_origin is not None:
+                    travel = math.hypot(pose["x"] - correction_origin[0],
+                                        pose["y"] - correction_origin[1])
+                    if (arrived or not aligned or travel >= self._TAG_RECENTER_MAX_M
+                            or dist > correction_origin[2] + self._nav_stall_distance_epsilon_m
+                            or now + self._nav_loop_interval_s >= correction_until):
+                        correction_until = 0.0  # consumed, including a transient re-entry
+                    hold = True
+
+            if correction_until > now:
+                phase = "recenter_tag"
+                # Rotate map displacement into body axes and scale both
+                # together. Do not change the saved yaw or ask for another turn.
+                dx, dy = target["x"] - pose["x"], target["y"] - pose["y"]
+                c, s = math.cos(pose["yaw"]), math.sin(pose["yaw"])
+                ux, uy = (c * dx + s * dy) / dist, (c * dy - s * dx) / dist
+                max_x, max_y, _ = self._locomotion.speed_limits()
+                speed = min(nav["speed"], self._TAG_RECENTER_SPEED_M_S,
+                            max_x / max(abs(ux), 1e-9), max_y / max(abs(uy), 1e-9))
+                if not math.isfinite(speed) or speed <= 0:
+                    return {"status": "error", "error": "no translation available for tag correction"}
+                vx, vy, vyaw = speed * ux, speed * uy, 0.0
+            elif arrived or hold:
+                phase = "hold"
+                vx = vy = vyaw = 0.0
+            elif braking_for_turn:
+                phase = "brake_for_turn"
+                vx = vy = vyaw = 0.0
+            elif turn_origin is not None or (not is_tag and in_position):
+                phase = "align_tag"
+                turn = self._NAV_K_YAW * abs(yaw_error)
+                if is_tag:
+                    turn = max(turn, self._TAG_ALIGN_MIN_RAD_S)
+                vyaw = math.copysign(min(turn, max_turn), yaw_error)
+                vx = vy = 0.0
+            else:
+                heading_error = self._wrap_angle(
+                    math.atan2(target["y"] - pose["y"], target["x"] - pose["x"]) - pose["yaw"]
+                )
+                if abs(heading_error) > self._NAV_TURN_THRESHOLD_RAD:
+                    phase = "face_path"
+                    # 先原地转向，避免走弧线绕远
+                    vyaw = clamp(self._NAV_K_YAW * heading_error, -max_turn, max_turn)
+                    vx = vy = 0.0
+                else:
+                    phase = "approach"
+                    vx = min(max(self._NAV_K_LINEAR * dist, min_forward), nav["speed"])
+                    if vx > 0.0:
+                        approached_linear = True
+                    vyaw = clamp(self._NAV_K_YAW * heading_error, -max_turn, max_turn)
+                    # Close enough to cross the inner half of the arrival
+                    # circle on this heading: avoid steering on noisy bearings.
+                    if (is_tag and dist <= 1.5 * radius
+                            and dist * abs(math.sin(heading_error)) <= .5 * radius):
+                        vyaw = 0.0
+                    vy = 0.0
+
+            # 失速检测：有速度指令但位姿（平移或朝向）长时间不动视为受阻
+            moving = (vx != 0.0 or vy != 0.0 or vyaw != 0.0) and arrival_steps == 0
+            if moving:
+                if stall_pose is None:
+                    stall_pose = pose
+                    stall_since = now
+                else:
+                    distance_m = math.hypot(
+                        pose["x"] - stall_pose["x"], pose["y"] - stall_pose["y"]
+                    )
+                    yaw_delta_rad = abs(self._wrap_angle(pose["yaw"] - stall_pose["yaw"]))
+                    if (distance_m > self._nav_stall_distance_epsilon_m or
+                            yaw_delta_rad > self._nav_stall_yaw_epsilon_rad):
+                        stall_pose = pose
+                        stall_since = now
+                    elif now - stall_since > self._nav_stall_timeout_s:
+                        if is_tag:
+                            nav["terminal_trace"].append(
+                                f"stalled phase={phase} "
+                                f"distance_m={dist:.3f} yaw_error_rad={yaw_error:.3f} "
+                                f"displacement_m={distance_m:.3f} yaw_change_rad={yaw_delta_rad:.3f}"
+                            )
+                        return {
+                            "status": "error",
+                            "error": (
+                                f"navigation stalled: no movement for "
+                                f"{self._nav_stall_timeout_s:g}s (blocked by obstacle?)"
+                            ),
+                            "pose": pose,
+                        }
+
+            expiry = min(deadline, stamp + self._pose_fresh_s)
+            if phase == "recenter_tag":
+                # A duplicated odometry sample cannot extend the lease.
+                expiry = min(expiry, correction_until, stamp + self._nav_step_duration_s)
+            remaining = expiry - time.monotonic()
+            if remaining < self._nav_loop_interval_s:
+                if deadline - time.monotonic() <= self._nav_loop_interval_s:
+                    return {
+                        "status": "error",
+                        "error": f"navigation timed out after {self._nav_timeout_s:g}s",
+                    }
+                return {
+                    "status": "error",
+                    "error": "odometry pose is too close to stale for another navigation step",
+                }
+            result = self._locomotion.navigation_step({
+                "vx": vx, "vy": vy, "vyaw": vyaw,
+                "duration": self._nav_step_duration_s,
+            }, self._nav_cancel, expiry)
+            if result.get("error"):
+                raise RuntimeError(f"loco rejected navigation step: {result['error']}")
+            if result.get("state") == "cancelled":
+                return {"status": "cancelled", "reason": "locomotion interrupted"}
+            if result.get("state") != "running":
+                raise RuntimeError("unexpected locomotion step status")
+            if is_tag and dist <= 2 * radius and (now >= next_log or phase != last_logged_phase):
+                nav["terminal_trace"].append(
+                    f"phase={phase} "
+                    f"distance_m={dist:.3f} yaw_error_rad={yaw_error:.3f} "
+                    f"vx={vx:.3f} vy={vy:.3f} vyaw={vyaw:.3f} turn_shift_m={turn_shift:.3f}"
+                )
+                last_logged_phase = phase
+                next_log = now + .5
+            self._nav_cancel.wait(self._nav_loop_interval_s)
+
+    def _map_pose_locked(self):
+        if self._current_pose is None or self._map_from_odom is None:
+            return None
+        return map_pose(self._current_pose, self._map_from_odom)
+
+    def _pose_fresh_locked(self):
+        return (self._current_pose is not None and self._pose_ts > 0
+                and time.monotonic() - self._pose_ts < self._pose_fresh_s)
+
+    def _fresh_pose(self) -> dict | None:
+        with self._lock:
+            return self._map_pose_locked() if self._pose_fresh_locked() else None
+
+    def pose_for_map(self, name):
+        with self._lock:
+            if name != self._active_map or not self._pose_fresh_locked():
+                return None
+            return self._map_pose_locked()
+
+    def _get_pose_action(self) -> dict:
+        with self._lock:
+            if self._mapping_error:
+                return {**self._mapping_failure_locked(), "pose": None}
+            if self._is_mapping and self._map_from_odom is None:
+                return {"error": "waiting for two fresh, consistent odometry samples", "pose": None}
+            if self._map_from_odom is None:
+                return {"error": "map not localized; call relocalize first", "pose": None}
+            if not self._pose_fresh_locked():
+                return {"error": "no fresh odometry pose", "pose": None}
+            return {"pose": self._map_pose_locked(), "map": self._active_map,
+                    "frame": "map" if self._active_map else "odom"}
+
+    def nav_active(self) -> bool:
+        with self._nav_lock:
+            return self._nav_action_id is not None or self._reloc_cancel is not None
+
+    def _brake_navigation(self):
+        if self._nav_braked:
+            return
+        try:
+            stopped = self._locomotion.halt()
+            if stopped.get("error") or stopped.get("state") != "stopped":
+                self._nav_stop_error = stopped.get("error") or "stop not acknowledged"
+            else:
+                self._nav_braked = True
+                self._nav_stop_error = None
+        except Exception as exc:
+            self._nav_stop_error = str(exc) or type(exc).__name__
+
+    def halt(self) -> dict:
+        """Stop active navigation during phase-1 bundle shutdown."""
+        return self.stop_nav()
+
+    def stop_nav(self) -> dict:
+        with self._nav_lock:
+            if self._reloc_cancel is not None:
+                self._reloc_cancel.set()
+                return {"state": "canceling", "action_id": self._nav_action_id}
+            if not self.nav_active():
+                return {"state": "idle"}
+            self._nav_cancel.set()
+            self._brake_navigation()
+            if self._nav_stop_error:
+                return {"state": "error", "error": self._nav_stop_error,
+                        "action_id": self._nav_action_id}
+            return {"state": "canceling", "action_id": self._nav_action_id}
+
+    @staticmethod
+    def _wrap_angle(angle: float) -> float:
+        return math.atan2(math.sin(angle), math.cos(angle))
+
+    # ── Helpers ──────────────────────────────────────────────────────
 
     @staticmethod
     def _bearing_label(dx: float, dy: float) -> str:
@@ -7323,40 +8610,111 @@ class ControlledSpatialPlugin:
     def _create_odom_subscription(self) -> None:
         from nav_msgs.msg import Odometry
 
-        self._odom_sub = self._node.create_subscription(
-            Odometry, self._odometry_topic, self._on_odometry, _BEST_EFFORT
+        self._odom_sub = _create_isolated_subscription(
+            self._node, Odometry, self._odometry_topic, self._on_odometry, _BEST_EFFORT
         )
 
     def _create_cloud_subscription(self) -> None:
         from sensor_msgs.msg import PointCloud2
 
-        self._cloud_sub = self._node.create_subscription(
-            PointCloud2, self._pointcloud_topic, self._on_pointcloud, _BEST_EFFORT
+        self._cloud_sub = _create_isolated_subscription(
+            self._node, PointCloud2, self._pointcloud_topic, self._on_pointcloud, _BEST_EFFORT
         )
 
     def _destroy_cloud_subscription(self) -> None:
-        if self._cloud_sub is not None:
+        sub, self._cloud_sub = self._cloud_sub, None
+        if sub is not None:
             try:
-                self._node.destroy_subscription(self._cloud_sub)
+                self._ros2.run_on_executor(
+                    "robot", lambda: self._node.destroy_subscription(sub)
+                )
             except Exception:
                 pass
-            self._cloud_sub = None
 
     def _destroy_odom_subscription(self) -> None:
-        if self._odom_sub is not None:
+        sub, self._odom_sub = self._odom_sub, None
+        if sub is not None:
             try:
-                self._node.destroy_subscription(self._odom_sub)
+                self._ros2.run_on_executor(
+                    "robot", lambda: self._node.destroy_subscription(sub)
+                )
             except Exception:
                 pass
-            self._odom_sub = None
 
     # ── Callbacks ────────────────────────────────────────────────────
 
+    def _odometry_discontinuity_locked(self, position, yaw, stamp, frames, now):
+        prev = self._current_pose
+        if prev is None or not self._active_map:
+            return None
+        if frames != self._odom_frames:
+            return "frame_changed"
+        dt = stamp - self._odom_stamp
+        if dt > self._pose_fresh_s or now - self._pose_ts >= self._pose_fresh_s:
+            return "odometry_gap"
+        if abs(self._wrap_angle(yaw - prev["yaw"])) > .2 + 3 * dt:
+            return "heading_jump"
+        if not self._is_mapping:
+            if math.hypot(position.x - prev["x"], position.y - prev["y"]) > .25 + 4 * dt:
+                return "odometry_jump"
+            return None
+        # Check both adjacent samples and a longer baseline. A stream of small
+        # jumps must not get a fresh 25 cm jitter allowance on every callback.
+        if self._mapping_anchor is None or self._odom_stamp - self._mapping_anchor[0] >= .5:
+            self._mapping_anchor = (self._odom_stamp, prev)
+        for ts, pose in ((self._odom_stamp, prev), self._mapping_anchor):
+            moved = math.hypot(position.x - pose["x"], position.y - pose["y"], position.z - pose["z"])
+            if moved > .25 + self._max_odom_speed * (stamp - ts):
+                return "odometry_jump"
+        return None
+
     def _on_odometry(self, msg) -> None:
-        position = msg.pose.pose.position
-        orientation = msg.pose.pose.orientation
-        yaw = self._quaternion_to_yaw(orientation.x, orientation.y, orientation.z, orientation.w)
+        now = time.monotonic()
+        try:
+            position = msg.pose.pose.position
+            orientation = msg.pose.pose.orientation
+            stamp = _ros_stamp_seconds(msg.header)
+            frames = (msg.header.frame_id, msg.child_frame_id)
+            linear = msg.twist.twist.linear
+            angular = msg.twist.twist.angular
+            yaw = _quaternion_yaw(orientation.x, orientation.y, orientation.z, orientation.w)
+            values = (position.x, position.y, position.z, linear.x, linear.y, linear.z,
+                      angular.x, angular.y, angular.z)
+            if not all(math.isfinite(v) for v in values):
+                raise ValueError("non_finite_value")
+            if math.hypot(linear.x, linear.y) > self._max_odom_speed:
+                raise ValueError("implausible_linear_speed")
+            if stamp is None:
+                raise ValueError("invalid_timestamp")
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            with self._lock:
+                self._current_pose = None
+                self._pose_ts = 0.0
+                self._invalidate_alignment_locked(str(exc) if isinstance(exc, ValueError) else "malformed_odometry")
+            return
         with self._lock:
+            if self._mapping_error:
+                return
+            if self._odom_stamp is not None and stamp <= self._odom_stamp:
+                if self._is_mapping and stamp < self._odom_stamp:
+                    self._invalidate_alignment_locked("timestamp_regressed")
+                return
+            reason = self._odometry_discontinuity_locked(position, yaw, stamp, frames, now)
+            if reason:
+                self._invalidate_alignment_locked(reason)
+                if self._is_mapping:
+                    return
+            elif self._is_mapping and self._current_pose is not None:
+                self._map_from_odom = (0., 0., 0.)
+            origin = self._reloc_origin
+            if origin is not None and (
+                math.hypot(position.x - origin["x"], position.y - origin["y"]) > .05
+                or abs(self._wrap_angle(yaw - origin["yaw"])) > .05
+            ):
+                self._reloc_fault = "robot moved during relocalization"
+                self._reloc_cancel.set()
+            self._odom_frames = frames
+            self._odom_stamp = stamp
             self._current_pose = {
                 "x": float(position.x),
                 "y": float(position.y),
@@ -7367,36 +8725,144 @@ class ControlledSpatialPlugin:
                 "qw": float(orientation.w),
                 "yaw": round(yaw, 4),
             }
+            self._pose_ts = now
 
     def _on_pointcloud(self, msg) -> None:
+        stamp = _ros_stamp_seconds(msg.header)
         with self._lock:
-            if not self._is_mapping:
+            if (not self._is_mapping or self._map_from_odom is None or not self._pose_fresh_locked()
+                    or stamp is None or abs(stamp - self._odom_stamp) > .15
+                    or (self._last_cloud_stamp is not None and stamp <= self._last_cloud_stamp)):
                 return
-            if self._current_pose is None:
-                return
-            if self._global_points is not None and len(self._global_points) >= self._max_points:
+            if self._point_count >= self._max_points:
                 return
             pose = dict(self._current_pose)
+            frames = self._odom_frames
+            session = self._start_time
+            voxel_size = self._voxel_size
 
         try:
-            points = self._parse_pointcloud2(msg)
+            transformed = self._cloud_in_odom(msg, frames, pose)
         except Exception as exc:
-            print(f"[controlled_spatial] pointcloud parse error: {exc}", flush=True)
+            with self._lock:
+                if not self._is_mapping or self._start_time != session:
+                    return
+                self._cloud_parse_errors += 1
+                count = self._cloud_parse_errors
+            if count == 1 or count % 100 == 0:
+                print(f"[controlled_spatial] pointcloud parse error #{count}: {exc}", flush=True)
             return
 
-        if points is None or len(points) == 0:
+        if transformed is None or len(transformed) == 0:
             return
 
-        transformed = self._transform_points(points, pose)
+        packed_keys = None
+        overflow_keys = None
+        if voxel_size > 0:
+            transformed, packed_keys, overflow_keys = self._dedupe_frame_voxels(
+                transformed, voxel_size
+            )
+            if len(transformed) == 0:
+                return
 
         with self._lock:
-            if self._global_points is None:
-                self._global_points = transformed
+            if (not self._is_mapping or self._start_time != session or self._mapping_error
+                    or (self._last_cloud_stamp is not None and stamp <= self._last_cloud_stamp)):
+                return
+            used = self._point_count
+            if used >= self._max_points:
+                return
+            remaining = self._max_points - used
+
+            if voxel_size > 0 and packed_keys is not None:
+                if len(self._voxel_keys_arr):
+                    keep = self._unseen_sorted_mask(self._voxel_keys_arr, packed_keys)
+                    if not keep.any():
+                        self._last_cloud_stamp = stamp
+                        self._frame_count += 1
+                        return
+                    packed_keys = packed_keys[keep]
+                    transformed = transformed[keep]
+                if len(self._recent_voxel_arr):
+                    keep = self._unseen_sorted_mask(self._recent_voxel_arr, packed_keys)
+                    if not keep.any():
+                        self._last_cloud_stamp = stamp
+                        self._frame_count += 1
+                        return
+                    packed_keys = packed_keys[keep]
+                    transformed = transformed[keep]
+                if len(transformed) > remaining:
+                    transformed = transformed[:remaining]
+                    packed_keys = packed_keys[:remaining]
+                if len(self._recent_voxel_arr):
+                    self._recent_voxel_arr = np.union1d(self._recent_voxel_arr, packed_keys)
+                else:
+                    self._recent_voxel_arr = packed_keys
+                if len(self._recent_voxel_arr) >= self._VOXEL_KEY_MERGE_BATCH:
+                    if len(self._voxel_keys_arr):
+                        self._voxel_keys_arr = np.union1d(
+                            self._voxel_keys_arr, self._recent_voxel_arr
+                        )
+                    else:
+                        self._voxel_keys_arr = self._recent_voxel_arr
+                    self._recent_voxel_arr = np.empty(0, dtype=np.int64)
+            elif voxel_size > 0 and overflow_keys is not None:
+                overflow = self._overflow_voxel_keys
+                keep_idx = [i for i, key in enumerate(overflow_keys) if key not in overflow]
+                if not keep_idx:
+                    self._last_cloud_stamp = stamp
+                    self._frame_count += 1
+                    return
+                keep_idx = keep_idx[:remaining]
+                transformed = transformed[keep_idx]
+                self._overflow_voxel_keys.update(overflow_keys[i] for i in keep_idx)
             else:
-                self._global_points = np.vstack([self._global_points, transformed])
+                transformed = transformed[:remaining]
+
+            if len(transformed) > 0:
+                self._point_chunks.append(np.ascontiguousarray(transformed))
+                self._point_count += len(transformed)
+            self._last_cloud_stamp = stamp
             self._frame_count += 1
 
+    @staticmethod
+    def _unseen_sorted_mask(
+        sorted_existing: np.ndarray, sorted_incoming: np.ndarray
+    ) -> np.ndarray:
+        pos = np.searchsorted(sorted_existing, sorted_incoming)
+        in_bounds = pos < len(sorted_existing)
+        found = np.zeros(len(sorted_incoming), dtype=bool)
+        found[in_bounds] = sorted_existing[pos[in_bounds]] == sorted_incoming[in_bounds]
+        return ~found
+
+    @classmethod
+    def _dedupe_frame_voxels(cls, points: np.ndarray, voxel_size: float):
+        if voxel_size <= 0 or len(points) == 0:
+            return points, None, None
+        voxel_idx = np.floor(points / voxel_size).astype(np.int64)
+        off = cls._VOXEL_PACK_LIMIT
+        if int(voxel_idx.min()) >= -off and int(voxel_idx.max()) < off:
+            keys = (
+                ((voxel_idx[:, 0] + off) << 42)
+                | ((voxel_idx[:, 1] + off) << 21)
+                | (voxel_idx[:, 2] + off)
+            )
+            unique_keys, unique_idx = np.unique(keys, return_index=True)
+            return points[unique_idx], unique_keys, None
+        unique_voxels, unique_idx = np.unique(voxel_idx, axis=0, return_index=True)
+        return points[unique_idx], None, [tuple(row) for row in unique_voxels.tolist()]
+
     # ── Point cloud helpers ──────────────────────────────────────────
+
+    def _cloud_in_odom(self, msg, frames, pose):
+        # Odin2 cloud/slam is already in odom. Only transform an explicit body frame.
+        frame = msg.header.frame_id
+        if not frame or frame not in frames:
+            return None
+        points = self._parse_pointcloud2(msg)
+        if points is None or frame == frames[0]:
+            return points
+        return self._transform_points(points, pose)
 
     @staticmethod
     def _parse_pointcloud2(msg) -> np.ndarray | None:
@@ -7404,23 +8870,19 @@ class ControlledSpatialPlugin:
         if not all(name in fields for name in ("x", "y", "z")):
             return None
 
-        x_off = fields["x"].offset
-        y_off = fields["y"].offset
-        z_off = fields["z"].offset
-        point_step = msg.point_step
-        num_points = msg.width * msg.height
-
-        if num_points == 0 or point_step == 0:
+        step = msg.point_step
+        row = msg.row_step
+        offsets = [fields[k].offset for k in "xyz"]
+        if (not msg.width or not msg.height or row < msg.width * step or
+                len(msg.data) < row * msg.height or
+                any(offset < 0 or offset + 4 > step for offset in offsets) or
+                any(fields[k].datatype != 7 or fields[k].count != 1 for k in "xyz")):
             return None
-
-        raw = np.frombuffer(msg.data, dtype=np.uint8)
-        raw = raw[: num_points * point_step].reshape(num_points, point_step)
-
-        x = np.frombuffer(raw[:, x_off : x_off + 4].tobytes(), dtype=np.float32)
-        y = np.frombuffer(raw[:, y_off : y_off + 4].tobytes(), dtype=np.float32)
-        z = np.frombuffer(raw[:, z_off : z_off + 4].tobytes(), dtype=np.float32)
-
-        points = np.column_stack([x, y, z]).astype(np.float64)
+        # sensor_msgs/PointField.FLOAT32; respect row padding and byte order.
+        dtype = ">f4" if msg.is_bigendian else "<f4"
+        columns = [np.ndarray((msg.height, msg.width), dtype=dtype, buffer=msg.data,
+                              offset=offset, strides=(row, step)) for offset in offsets]
+        points = np.stack(columns, axis=-1).reshape(-1, 3).astype(np.float64)
         valid = np.isfinite(points).all(axis=1)
         return points[valid]
 
@@ -7444,20 +8906,12 @@ class ControlledSpatialPlugin:
         rotated[:, 2] += pose["z"]
         return rotated
 
-    @staticmethod
-    def _quaternion_to_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
-        return math.atan2(
-            2 * (qw * qz + qx * qy),
-            1 - 2 * (qy * qy + qz * qz),
-        )
-
     # ── Save map ─────────────────────────────────────────────────────
 
-    def _save_map(self, map_name: str, points: np.ndarray | None) -> dict:
+    def _save_map(self, map_name: str, points: np.ndarray | None, tags=None) -> dict:
         if points is None or len(points) == 0:
             return {"error": "no point cloud data to save"}
 
-        os.makedirs(self._map_save_dir, exist_ok=True)
         pcd_path = os.path.join(self._map_save_dir, f"{map_name}.pcd")
 
         try:
@@ -7468,17 +8922,19 @@ class ControlledSpatialPlugin:
         point_count = int(len(points))
 
         try:
+            os.makedirs(self._map_save_dir, exist_ok=True)
             if _HAS_OPEN3D:
                 pcd = o3d.geometry.PointCloud()
                 pcd.points = o3d.utility.Vector3dVector(points)
-                o3d.io.write_point_cloud(pcd_path, pcd)
+                if not o3d.io.write_point_cloud(pcd_path, pcd):
+                    return {"error": "failed to write PCD"}
             else:
                 self._write_pcd_ascii(pcd_path, points)
         except Exception as exc:
             return {"error": f"failed to write PCD: {exc}"}
 
         try:
-            self._db.add_map(map_name, pcd_path, point_count)
+            self._db.add_map(map_name, pcd_path, point_count, tags)
         except Exception as exc:
             return {"error": f"failed to update database: {exc}", "pcd_path": pcd_path, "point_count": point_count}
 
@@ -7549,7 +9005,7 @@ class GaitPlugin:
     PREFIX = "gait"
     _RESTORE_TIMEOUT_SEC = 2.0
 
-    def __init__(self, config: dict, motion_mode: "MotionModePlugin", state: StatePlugin):
+    def __init__(self, config: dict, motion_mode: SafeMotionModePlugin, state: StatePlugin):
         self._motion_mode = motion_mode
         self._state = state
         plugin_config = config.get("plugins", {}).get("gait", {})
@@ -7681,7 +9137,7 @@ class GaitPlugin:
 
     def _status(self) -> dict:
         settling = self._refresh_selection_settling()
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
         profile = self._profile_for_motion(current)
         with self._selection_lock:
             selecting = self._selection_action_id is not None
@@ -7706,7 +9162,7 @@ class GaitPlugin:
         }
 
     def _list_profiles(self) -> dict:
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
         profiles = []
         for name, definition in self._profiles.items():
             resolved = self._resolve(name, current, available)
@@ -7726,6 +9182,31 @@ class GaitPlugin:
             "profiles": profiles,
         }
 
+    def _request_transition(self, *, restore: bool = False) -> dict:
+        # Called under _selection_lock. Reasserting the origin supersedes a
+        # pending request even when feedback still shows the original state.
+        origin, target = self._selection_origin, self._selection_target
+        return self._motion_mode.request_target(
+            origin if restore else target,
+            {"force": False, "wait": False},
+            exact_from=target if restore else origin,
+            reassert=restore,
+        )
+
+    def _restore_origin_locked(self) -> dict:
+        _, _, generation = self._motion_feedback_snapshot()
+        if not self._selection_origin:
+            self._selection_restore_requested = False
+            self._selection_restore_generation = generation
+            return {"state": "not_requested"}
+        try:
+            result = self._request_transition(restore=True)
+        except Exception as exc:
+            result = {"error": str(exc)}
+        self._selection_restore_requested = result.get("state") == "requested"
+        self._selection_restore_generation = generation
+        return result
+
     def _select(self, args: dict) -> dict:
         requested_profile = str(args.get("gait", ""))
         profile = GAIT_PROFILE_ALIASES.get(
@@ -7733,7 +9214,9 @@ class GaitPlugin:
         )
         if profile not in self._profiles:
             return {"error": f"unknown gait: {profile}", "gaits": list(self._profiles)}
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
+        if not current:
+            return {"state": "rejected", "error": "motion state is missing or stale"}
         target = self._resolve(profile, current, available)
         if target is None:
             return {
@@ -7759,11 +9242,7 @@ class GaitPlugin:
                     if cancel_event.is_set():
                         result = {"state": "cancelled"}
                     else:
-                        result = self._motion_mode.dispatch("switch", {
-                            "target": target,
-                            "force": False,
-                            "wait": False,
-                        })
+                        result = self._request_transition()
                 if "error" in result:
                     completion = "error"
                 else:
@@ -7778,7 +9257,7 @@ class GaitPlugin:
                             result = {"state": "cancelled"}
                             break
                         current_motion, available_motion = (
-                            self._state.current_motion()
+                            self._state.current_motion(require_fresh=True)
                         )
                         if current_motion == target:
                             result = {
@@ -7791,7 +9270,7 @@ class GaitPlugin:
                     else:
                         if result.get("state") != "cancelled":
                             current_motion, available_motion = (
-                                self._state.current_motion()
+                                self._state.current_motion(require_fresh=True)
                             )
                             result = {
                                 "state": "timeout",
@@ -7803,28 +9282,7 @@ class GaitPlugin:
                         with self._selection_lock:
                             if self._selection_action_id == action_id:
                                 cancel_event.set()
-                                _, _, restore_generation = (
-                                    self._motion_feedback_snapshot()
-                                )
-                                try:
-                                    restore_result = (
-                                        self._motion_mode.dispatch("switch", {
-                                            "target": self._selection_origin,
-                                            "force": True,
-                                            "wait": False,
-                                        })
-                                        if self._selection_origin
-                                        else {"state": "not_requested"}
-                                    )
-                                except Exception as exc:
-                                    restore_result = {"error": str(exc)}
-                                self._selection_restore_requested = (
-                                    bool(self._selection_origin)
-                                    and "error" not in restore_result
-                                )
-                                self._selection_restore_generation = (
-                                    restore_generation
-                                )
+                                self._restore_origin_locked()
                     if result.get("state") == "cancelled":
                         completion = "cancelled"
                     elif result.get("state") in (
@@ -7956,19 +9414,6 @@ class GaitPlugin:
                 if not self._selection_settling:
                     return {"state": "idle"}
                 origin = self._selection_settle_origin
-                _, _, restore_generation = self._motion_feedback_snapshot()
-                try:
-                    restore_result = self._motion_mode.dispatch("switch", {
-                        "target": origin,
-                        "force": True,
-                        "wait": False,
-                    })
-                except Exception as exc:
-                    restore_result = {"error": str(exc)}
-                self._selection_restore_requested = (
-                    "error" not in restore_result
-                )
-                self._selection_restore_generation = restore_generation
                 retrying_settle = True
             else:
                 retrying_settle = False
@@ -7976,23 +9421,7 @@ class GaitPlugin:
                 origin = self._selection_origin
                 target = self._selection_target
                 cancel_event.set()
-                _, _, restore_generation = self._motion_feedback_snapshot()
-                try:
-                    restore_result = (
-                        self._motion_mode.dispatch("switch", {
-                            "target": origin,
-                            "force": True,
-                            "wait": False,
-                        })
-                        if origin
-                        else {"state": "not_requested"}
-                    )
-                except Exception as exc:
-                    restore_result = {"error": str(exc)}
-                self._selection_restore_requested = (
-                    bool(origin) and "error" not in restore_result
-                )
-                self._selection_restore_generation = restore_generation
+            restore_result = self._restore_origin_locked()
         if retrying_settle:
             settling = self._refresh_selection_settling()
             return {
@@ -8524,13 +9953,18 @@ class MotionRecorderPlugin:
                     "lower_body_balance is not available from "
                     f"{current or 'unknown'}"
                 )
-            mode_result = self._motion_mode.dispatch("switch", {
-                "target": "lower_body_balance",
-                "force": False,
-                "wait": True,
-            })
-            if "error" in mode_result:
-                raise RuntimeError(str(mode_result["error"]))
+            mode_result = self._motion_mode.request_target(
+                "lower_body_balance",
+                {"force": False, "wait": True},
+                exact_from=current,
+            )
+            if "error" in mode_result or mode_result.get("state") != "completed":
+                raise RuntimeError(
+                    str(
+                        mode_result.get("error")
+                        or f"failed to enter lower_body_balance: {mode_result.get('state')}"
+                    )
+                )
             current, _ = self._state.current_motion()
             if current != "lower_body_balance":
                 raise RuntimeError(

@@ -21,6 +21,7 @@ import socket
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -110,26 +111,145 @@ class DualDomainROS2:
         rclpy.init(context=self.ctx_core, domain_id=core_domain_id)
         self.executor_core = rclpy.executors.MultiThreadedExecutor(context=self.ctx_core)
         self._threads: list[threading.Thread] = []
+        self._task_lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._pending: dict[str, deque] = {"robot": deque(), "core": deque()}
+        self._threads_by_label: dict[str, threading.Thread] = {}
+        self._executors_by_label = {"robot": self.executor_robot, "core": self.executor_core}
+        self._contexts_by_label = {"robot": self.ctx_robot, "core": self.ctx_core}
+        self._recoveries: dict[str, int] = {"robot": 0, "core": 0}
+
+    @staticmethod
+    def _is_invalid_handle(exc: BaseException) -> bool:
+        from rclpy._rclpy_pybind11 import InvalidHandle
+
+        return isinstance(exc, InvalidHandle)
+
+    def _drain_tasks(self, label: str) -> None:
+        while True:
+            with self._task_lock:
+                queue = self._pending[label]
+                task = None
+                while queue:
+                    candidate = queue.popleft()
+                    if not candidate["claimed"]:
+                        candidate["claimed"] = True
+                        task = candidate
+                        break
+            if task is None:
+                return
+            try:
+                task["result"] = task["fn"]()
+            except Exception as exc:
+                task["error"] = exc
+            finally:
+                task["done"].set()
+
+    def run_on_executor(self, label: str, fn, timeout: float = 2.0):
+        if label not in self._pending:
+            raise ValueError(f"unknown executor label: {label}")
+        with self._task_lock:
+            thread = self._threads_by_label.get(label)
+            context = self._contexts_by_label.get(label)
+            run_inline = (
+                self._stopping.is_set()
+                or thread is None
+                or not thread.is_alive()
+                or thread is threading.current_thread()
+                or (context is not None and not context.ok())
+            )
+            if not run_inline:
+                task = {
+                    "fn": fn,
+                    "done": threading.Event(),
+                    "claimed": False,
+                    "result": None,
+                    "error": None,
+                }
+                self._pending[label].append(task)
+                executor = self._executors_by_label.get(label)
+        if run_inline:
+            return fn()
+        wake = getattr(executor, "wake", None)
+        if callable(wake):
+            try:
+                wake()
+            except Exception:
+                pass
+        if not task["done"].wait(timeout=timeout):
+            # Never fall back to running fn here: destroying an entity off the
+            # spin thread is exactly the race this hand-off exists to prevent.
+            # The task stays queued; the spin loop (or its exit path) runs it.
+            with self._task_lock:
+                claimed = task["claimed"]
+            state = "still running" if claimed else "left queued"
+            print(
+                f"[ros2] {label} executor task {state} after {timeout}s",
+                flush=True,
+            )
+            return None
+        if task["error"] is not None:
+            raise task["error"]
+        return task["result"]
 
     def start_spin(self) -> None:
         def spin(executor, context, label):
             try:
-                while context.ok():
-                    executor.spin_once(timeout_sec=0.1)
-            except Exception as exc:
-                print(f"[ros2] {label} executor stopped: {exc}", flush=True)
+                while not self._stopping.is_set() and context.ok():
+                    self._drain_tasks(label)
+                    try:
+                        executor.spin_once(timeout_sec=0.05)
+                    except Exception as exc:
+                        if self._stopping.is_set() or not context.ok():
+                            break
+                        if self._is_invalid_handle(exc):
+                            with self._task_lock:
+                                self._recoveries[label] += 1
+                                count = self._recoveries[label]
+                            if count <= 5 or count % 100 == 0:
+                                print(
+                                    f"[ros2] {label} executor recovered from destroyed handle "
+                                    f"(count={count}): {exc}",
+                                    flush=True,
+                                )
+                            time.sleep(0.01)
+                            continue
+                        if type(exc).__name__ == "ExternalShutdownException":
+                            break
+                        print(f"[ros2] {label} executor stopped: {exc}", flush=True)
+                        break
+                    self._drain_tasks(label)
+            finally:
+                self._drain_tasks(label)
 
         for executor, context, label in (
             (self.executor_robot, self.ctx_robot, "robot"),
             (self.executor_core, self.ctx_core, "core"),
         ):
-            thread = threading.Thread(target=spin, args=(executor, context, label), daemon=True)
+            thread = threading.Thread(
+                target=spin,
+                args=(executor, context, label),
+                daemon=True,
+                name=f"ros2-{label}-spin",
+            )
+            with self._task_lock:
+                self._threads.append(thread)
+                self._threads_by_label[label] = thread
             thread.start()
-            self._threads.append(thread)
 
     def shutdown(self) -> None:
         import rclpy
 
+        self._stopping.set()
+        for executor in (self.executor_robot, self.executor_core):
+            wake = getattr(executor, "wake", None)
+            if callable(wake):
+                try:
+                    wake()
+                except Exception:
+                    pass
+        for thread in self._threads:
+            thread.join(timeout=2.0)
         self.executor_robot.shutdown()
         self.executor_core.shutdown()
         if rclpy.ok(context=self.ctx_robot):
@@ -145,11 +265,14 @@ class T800DeviceBundle:
         "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
     })
     _STOP_ACTIONS = frozenset({
-        "stop", "stop_move",
+        "stop", "stop_move", "stop_nav",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
     })
-    _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {"start", "info", "status", "list", "pause"}
+    _SAFE_WHILE_MOTION_SETTLING = _STOP_ACTIONS | {
+        "start", "info", "status", "list", "pause",
+        "interrupt", "get_volume", "set_volume",
+    }
 
     def __init__(self, config: dict, namespace: str, ros2: DualDomainROS2):
         from device import (
@@ -259,7 +382,7 @@ class T800DeviceBundle:
         if speaker is not None:
             speaker.set_interrupt_group(motion_interrupt_group)
             motion_interrupt_group.register(
-                "speaker", speaker.halt, speaker.motion_active
+                "speaker", speaker.interrupt_playback, speaker.motion_active
             )
 
         if plugins.get("dance", {}).get("enabled", True) and "safe_motion_mode" in instances:
@@ -356,9 +479,18 @@ class T800DeviceBundle:
         controlled_spatial_config = plugins.get("controlled_spatial", {})
         if controlled_spatial_config.get("enabled", False):
             try:
-                instance = ControlledSpatialPlugin(controlled_spatial_config, namespace, ros2)
+                instance = ControlledSpatialPlugin(
+                    controlled_spatial_config,
+                    namespace,
+                    ros2,
+                    locomotion=instances.get("locomotion"),
+                )
                 instances["controlled_spatial"] = instance
                 self._plugins.append(instance)
+                # 导航占用 loco 速度流：loco 的 stop_move / 运动中断会取消导航
+                motion_interrupt_group.register(
+                    "controlled_spatial", instance.stop_nav, instance.nav_active
+                )
             except Exception as exc:
                 print(f"[bundle] ControlledSpatialPlugin init failed, controlled_spatial disabled: {exc}", flush=True)
 
@@ -366,7 +498,7 @@ class T800DeviceBundle:
             try:
                 from controlled_spatial_map import make_plugin as make_map_plugin
                 map_cfg = dict(plugins["controlled_spatial_map"])
-                self._plugins.append(make_map_plugin(map_cfg, namespace, ros2))
+                self._plugins.append(make_map_plugin(map_cfg, namespace, ros2, client=instances.get("controlled_spatial")))
                 print("[bundle] ControlledSpatialMapPlugin loaded")
             except Exception as e:
                 print(f"[bundle] ControlledSpatialMapPlugin load skipped: {e}", flush=True)
@@ -376,6 +508,7 @@ class T800DeviceBundle:
                 [
                     instances[key]
                     for key in (
+                        "controlled_spatial",
                         "locomotion", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
                         "head_servo", "speaker", "teleop_control",
@@ -498,7 +631,10 @@ class T800DeviceBundle:
                 if (
                     interrupt_group is not None
                     and definition["type"] == "actuator"
-                    and tool_name in self._MOTION_OUTPUT_TOOLS
+                    and (tool_name in self._MOTION_OUTPUT_TOOLS or (
+                        action in self._STOP_ACTIONS
+                        or action in definition["inputSchema"].get("x-completion", {}).get("actions", ())
+                    ))
                 ):
                     interrupt_actions = {
                         binding.get("action")

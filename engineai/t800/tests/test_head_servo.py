@@ -1395,4 +1395,5 @@ def test_head_servo_arbitration_blocks_dance_in_both_directions(monkeypatch):
 def test_driver_metadata_config_and_dockerfile_include_head_servo():
     assert "name: head_servo" in (DRIVER / "driver.yaml").read_text(encoding="utf-8")
     assert "head_servo:" in (DRIVER / "config.yaml").read_text(encoding="utf-8")
-    assert "head_servo.py" in (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+    assert (DRIVER / "head_servo.py").is_file()
+    assert "COPY *.py " in (DRIVER / "Dockerfile").read_text(encoding="utf-8")

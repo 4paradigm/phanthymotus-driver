@@ -202,6 +202,7 @@ class FakeMotionState:
         self._current = current
         self._generation = 0
         self.available = list(available or [])
+        self.stale = False
 
     @property
     def current(self):
@@ -212,7 +213,9 @@ class FakeMotionState:
         self._current = value
         self._generation += 1
 
-    def current_motion(self):
+    def current_motion(self, *, require_fresh: bool = False):
+        if require_fresh and self.stale:
+            return "", []
         return self.current, list(self.available)
 
     def motion_snapshot(self):
@@ -224,15 +227,28 @@ class FakeMotionMode:
         self.state = state
         self.calls = []
 
-    def dispatch(self, action, args):
-        self.calls.append((action, dict(args)))
-        target = args["target"]
-        if self.state.available and target not in self.state.available and not args.get("force", False):
+    def request_target(self, target, args, *, expected_actions=None, exact_from=None, reassert=False):
+        del expected_actions
+        self.calls.append((target, dict(args), exact_from, reassert))
+        if exact_from is not None:
+            current, available = self.state.current_motion(require_fresh=True)
+            if not current:
+                return {"state": "rejected", "error": "motion state is stale", "current": current}
+            allowed = (current == exact_from and target in available) or (
+                reassert and current == target
+            )
+            if not allowed:
+                return {
+                    "state": "rejected",
+                    "error": f"no available transition for {target} from {current}",
+                    "current": current,
+                }
+        elif self.state.available and target not in self.state.available and not args.get("force", False):
             return {"error": f"{target} is not available", "available": self.state.available}
         previous = self.state.current
         self.state.current = target
         if args.get("wait", True):
-            return {"state": "completed", "current": target, "available": self.state.available}
+            return {"state": "completed", "target": target, "current": target, "available": self.state.available}
         return {"state": "requested", "target": target, "previous": previous}
 
 
@@ -297,7 +313,7 @@ class GaitPluginContractTests(unittest.TestCase):
         self.assertTrue(result["action_id"].startswith("t800_gait_"))
         self.plugin._selection_thread.join(timeout=1.0)
         self.assertEqual(
-            ("switch", {"target": "rl_basic", "force": False, "wait": False}),
+            ("rl_basic", {"force": False, "wait": False}, "pd_stand", False),
             self.motion_mode.calls[-1],
         )
         self.assertEqual(result["action_id"], completions[0][0])
@@ -309,7 +325,7 @@ class GaitPluginContractTests(unittest.TestCase):
         result = self.plugin.dispatch("select", {"gait": "basic"})
         self.assertEqual("switching", result["state"])
         self.plugin._selection_thread.join(timeout=1.0)
-        self.assertEqual("walk", self.motion_mode.calls[-1][1]["target"])
+        self.assertEqual("walk", self.motion_mode.calls[-1][0])
 
     def test_concurrent_select_claim_is_atomic_before_thread_assignment(self):
         class BlockingMotionMode(FakeMotionMode):
@@ -317,14 +333,15 @@ class GaitPluginContractTests(unittest.TestCase):
                 super().__init__(state)
                 self.release = threading.Event()
 
-            def dispatch(self, action, args):
-                self.calls.append((action, dict(args)))
+            def request_target(self, target, args, *, expected_actions=None, exact_from=None, reassert=False):
+                del expected_actions
+                self.calls.append((target, dict(args), exact_from, reassert))
                 self.release.wait(timeout=1.0)
-                self.state.current = args["target"]
+                self.state.current = target
                 return {
-                    "state": "completed",
-                    "current": args["target"],
-                    "available": self.state.available,
+                    "state": "requested",
+                    "target": target,
+                    "current": target,
                 }
 
         motion_mode = BlockingMotionMode(self.state)
@@ -455,15 +472,16 @@ class GaitPluginContractTests(unittest.TestCase):
                 self.calls = []
                 self.requested = threading.Event()
 
-            def dispatch(self, action, args):
-                self.calls.append((action, dict(args)))
-                if args["target"] == "rl_basic":
+            def request_target(self, target, args, *, expected_actions=None, exact_from=None, reassert=False):
+                del expected_actions
+                self.calls.append((target, dict(args), exact_from, reassert))
+                if target == "rl_basic":
                     self.requested.set()
                 else:
-                    self.state.current = args["target"]
+                    self.state.current = target
                 return {
                     "state": "requested",
-                    "target": args["target"],
+                    "target": target,
                 }
 
         self.state.current = "pd_stand"
@@ -500,13 +518,11 @@ class GaitPluginContractTests(unittest.TestCase):
         self.assertEqual(selected["action_id"], completions[0][0])
         self.assertEqual("cancelled", completions[0][1])
         self.assertTrue(any(
-            action == "switch"
-            and args == {
-                "target": "pd_stand",
-                "force": True,
-                "wait": False,
-            }
-            for action, args in motion_mode.calls
+            target == "pd_stand"
+            and args == {"force": False, "wait": False}
+            and exact_from == "rl_basic"
+            and reassert is True
+            for target, args, exact_from, reassert in motion_mode.calls
         ))
         self.assertEqual([], group.blocking_outputs())
 
@@ -516,14 +532,15 @@ class GaitPluginContractTests(unittest.TestCase):
                 self.state = state
                 self.requested = threading.Event()
 
-            def dispatch(self, _action, args):
-                if args["target"] == "rl_basic":
+            def request_target(self, target, _args, *, expected_actions=None, exact_from=None, reassert=False):
+                del expected_actions, exact_from, reassert
+                if target == "rl_basic":
                     self.requested.set()
                 else:
                     # Simulate the original request taking effect after the
                     # restore request was already published.
                     self.state.current = "rl_basic"
-                return {"state": "requested", "target": args["target"]}
+                return {"state": "requested", "target": target}
 
         self.state.current = "pd_stand"
         motion_mode = LateTargetMotionMode(self.state)
@@ -566,11 +583,12 @@ class GaitPluginContractTests(unittest.TestCase):
                 self.state = state
                 self.calls = []
 
-            def dispatch(self, _action, args):
-                self.calls.append(dict(args))
-                if args["target"] == "pd_stand":
+            def request_target(self, target, args, *, expected_actions=None, exact_from=None, reassert=False):
+                del expected_actions
+                self.calls.append((target, dict(args), exact_from, reassert))
+                if target == "pd_stand":
                     self.state.current = "pd_stand"
-                return {"state": "requested", "target": args["target"]}
+                return {"state": "requested", "target": target}
 
         self.state.current = "pd_stand"
         motion_mode = TimeoutMotionMode(self.state)
@@ -593,7 +611,7 @@ class GaitPluginContractTests(unittest.TestCase):
         plugin._selection_thread.join(timeout=1.0)
 
         self.assertTrue(any(
-            call == {"target": "pd_stand", "force": True, "wait": False}
+            call == ("pd_stand", {"force": False, "wait": False}, "rl_basic", True)
             for call in motion_mode.calls
         ))
         self.assertEqual(selected["action_id"], completions[0][0])
@@ -616,6 +634,62 @@ class GaitPluginContractTests(unittest.TestCase):
     def test_unknown_action_returns_error(self):
         result = self.plugin.dispatch("foobar", {})
         self.assertIn("error", result)
+
+    def test_real_state_safe_mode_and_gait_switch_bidirectional_rl_basic_and_balance(self):
+        ros = FakeRos()
+        cfg = {
+            "ros": {"source_timeout_sec": 1.0},
+            "topics": {
+                "joint_state": "/hardware/joint_state",
+                "imu": "/hardware/imu_info",
+                "gamepad": "/hardware/gamepad_keys",
+                "motor_debug": "/hardware/motor_debug",
+                "motor_state": "/hardware/motor_state",
+                "motor_command": "/hardware/motor_command",
+                "joint_command_feedback": "/hardware/joint_command_feedback",
+                "power": "/hardware/power_info",
+                "motion_state": "/motion/motion_state",
+                "motion_request": "/motion/set_motion_state",
+            },
+            "control": {"mode_transition_timeout_sec": 1.0},
+            "plugins": {"gait": {"basic_motion_states": ["walk", "rl_basic"]}},
+        }
+        state = self.dev.StatePlugin(cfg, "t800", ros)
+        safe_mode = self.dev.SafeMotionModePlugin(cfg, "t800", ros, state)
+        safe_mode.start()
+        gait = self.dev.GaitPlugin(cfg, safe_mode, state)
+        completions = []
+        gait._acp_notify = lambda *args: completions.append(args)
+
+        def feed_motion(current, available):
+            state._on_motion(
+                types.SimpleNamespace(
+                    current_motion_task=current,
+                    available_transition_motions=list(available),
+                )
+            )
+
+        feed_motion("rl_basic", ["lower_body_balance"])
+        res_bal = gait.dispatch("select", {"gait": "balanced"})
+        self.assertEqual("switching", res_bal["state"])
+        time.sleep(0.05)
+        self.assertEqual("lower_body_balance", safe_mode._publisher.messages[-1].target_motion_name)
+        feed_motion("lower_body_balance", ["rl_basic"])
+        gait._selection_thread.join(timeout=1.0)
+        self.assertEqual("completed", completions[-1][1])
+        self.assertEqual("lower_body_balance", completions[-1][2]["motion_state"])
+
+        res_basic = gait.dispatch("select", {"gait": "basic"})
+        self.assertEqual("switching", res_basic["state"])
+        time.sleep(0.05)
+        self.assertEqual("rl_basic", safe_mode._publisher.messages[-1].target_motion_name)
+        feed_motion("rl_basic", ["lower_body_balance"])
+        gait._selection_thread.join(timeout=1.0)
+        self.assertEqual("completed", completions[-1][1])
+        self.assertEqual("rl_basic", completions[-1][2]["motion_state"])
+
+        # Public safe_motion_mode dispatch still rejects internal switch.
+        self.assertEqual("rejected", safe_mode.dispatch("switch", {})["state"])
 
 
 class SpeakerAcpContractTests(unittest.TestCase):
@@ -848,14 +922,57 @@ class MotionRecorderPluginContractTests(unittest.TestCase):
 
         self.assertEqual("preparing", result["state"])
         self.assertEqual(
-            ("switch", {
-                "target": "lower_body_balance",
-                "force": False,
-                "wait": True,
-            }),
+            ("lower_body_balance", {"force": False, "wait": True}, "pd_stand", False),
             motion_mode.calls[0],
         )
         self.assertEqual("lower_body_balance", state.current)
+        self.assertEqual("recording", self.plugin.dispatch("status", {})["state"])
+
+    def test_real_safe_mode_recorder_auto_enters_lower_body_balance_from_rl_basic(self):
+        ros = FakeRos()
+        cfg = {
+            "ros": {"source_timeout_sec": 1.0},
+            "topics": {
+                "joint_state": "/hardware/joint_state",
+                "imu": "/hardware/imu_info",
+                "gamepad": "/hardware/gamepad_keys",
+                "motor_debug": "/hardware/motor_debug",
+                "motor_state": "/hardware/motor_state",
+                "motor_command": "/hardware/motor_command",
+                "joint_command_feedback": "/hardware/joint_command_feedback",
+                "power": "/hardware/power_info",
+                "motion_state": "/motion/motion_state",
+                "motion_request": "/motion/set_motion_state",
+            },
+            "control": {"mode_transition_timeout_sec": 1.0},
+        }
+        state = self.dev.StatePlugin(cfg, "t800", ros)
+        safe_mode = self.dev.SafeMotionModePlugin(cfg, "t800", ros, state)
+        safe_mode.start()
+        self.plugin.set_reset_controls(state, safe_mode)
+
+        def feed_motion(current, available):
+            state._on_motion(
+                types.SimpleNamespace(
+                    current_motion_task=current,
+                    available_transition_motions=list(available),
+                )
+            )
+
+        feed_motion("rl_basic", ["lower_body_balance"])
+        started = self.plugin.dispatch("record_start", {"label": "from_rl_basic"})
+        self.assertEqual("preparing", started["state"])
+        deadline = time.monotonic() + 1.0
+        while not safe_mode._publisher.messages and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(
+            "lower_body_balance", safe_mode._publisher.messages[-1].target_motion_name
+        )
+        # While firmware is still in rl_basic (same coarse "walk" alias), prepare must wait.
+        time.sleep(0.08)
+        self.assertNotEqual("recording", self.plugin.dispatch("status", {})["state"])
+        feed_motion("lower_body_balance", ["rl_basic"])
+        self.plugin._prepare_thread.join(timeout=1.0)
         self.assertEqual("recording", self.plugin.dispatch("status", {})["state"])
 
     def test_concurrent_prepare_claim_allows_only_one_reset(self):
