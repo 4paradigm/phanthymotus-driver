@@ -10,7 +10,7 @@ DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics" / "lynx_m20"
 sys.path.insert(0, str(DRIVER))
 try:
     from heading_hold import HeadingHold
-    from device import M20ChargePlugin, M20MotionPlugin, M20Nodes
+    from device import M20ChargePlugin, M20HibernatePlugin, M20MotionPlugin, M20Nodes
     from heading_hold_plugin import HeadingHoldPlugin
     from common.vendor_runtime import DriverBundle
     import device
@@ -99,6 +99,9 @@ def driver(monkeypatch):
     nodes._motion_command = None
     nodes._active_motion = None
     nodes._chassis_requests = 0
+    nodes.chassis_command_lock = threading.Lock()
+    nodes.sleep_state_known = True
+    nodes.sleep_interlock = False
     nodes.heading_hold_topic = "/lynx_m20/heading_hold/state"
     nodes.heading_hold = HeadingHold(config())
     endpoints = [NS(node_name="driver", node_namespace="/")]
@@ -173,6 +176,42 @@ def test_charging_lifecycle_is_inert_and_actual_charge_is_arbitrated(driver):
     bundle.dispatch("heading_hold_disable", {})
     bundle.dispatch("charging", {"action": "start_charging"})
     assert requests == [(2, 24, {"Charge": 1})]
+
+
+def test_heading_hold_obeys_upstream_sleep_lock(driver):
+    nodes, bundle, _, _, frames, _, requests = driver
+    with nodes.chassis_command_lock:
+        result = enable(bundle)
+        assert result["reason"] == "chassis_busy"
+    nodes.sleep_interlock = True
+    nodes.refresh_sleep_interlock = lambda: False
+    result = enable(bundle)
+    assert result["reason"] == "sleep_not_cleared"
+    assert not nodes.heading_hold.active and frames == requests == []
+    nodes.sleep_interlock = False
+    nodes.sleep_state_known = False
+    with pytest.raises(ValueError, match="confirmed awake state"):
+        enable(bundle)
+    assert not nodes.heading_hold.active and frames == requests == []
+
+
+def test_heading_hold_is_active_motion_for_hibernation(driver):
+    nodes, bundle, _, _, frames, _, requests = driver
+    nodes.native.enabled = True
+    nodes.native.read_report = lambda *a, **kw: {"PatrolDevice": {"Items": {"ControlUsageMode": 0}}}
+    nodes.motion_summary = lambda: {"state": 4, "age_s": 0.1, "vel_x": 0.0,
+                                    "vel_y": 0.0, "vel_yaw": 0.0}
+    nodes.is_pro = False
+    bundle.plugins.append(M20HibernatePlugin(nodes))
+    assert enable(bundle)["active"]
+    assert nodes.motion_active()
+    result = bundle.dispatch("hibernation", {"action": "hibernate"})
+    assert result["state"] == "precondition_failed" and result["reason"] == "chassis_motion_active"
+    result = bundle.dispatch("hibernation", {"action": "wake"})
+    assert result["state"] == "precondition_failed" and result["reason"] == "chassis_busy"
+    assert nodes.heading_hold.active and frames == requests == []
+    bundle.dispatch("heading_hold_disable", {})
+    assert not nodes.motion_active()
 
 
 def test_mcp_rejects_other_nav_publisher(driver):
