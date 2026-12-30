@@ -993,5 +993,8 @@ def test_leg_traj_streaming_cadence_throttled_but_hold_flushes_immediately():
         # Unknown action returns structured error dict instead of None
         bad = servo.dispatch("typo_action")
         assert isinstance(bad, dict) and bad["state"] == "error" and "unknown action" in bad["error"]
+        # Calling resume on an already-live (unpaused) card with active own leases is idempotent
+        _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
+        assert servo.dispatch("resume")["state"] == "running"
     finally:
         servo.close()

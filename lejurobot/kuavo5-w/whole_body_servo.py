@@ -601,7 +601,6 @@ class WholeBodyServo:
                     or "is busy" in msg_low
                     or "warming up" in msg_low
                     or "transition is busy" in msg_low
-                    or "needs an idle robot" in msg_low
                 ):
                     raise _TransientLeaseError(str(exc)) from exc
             raise
@@ -1022,6 +1021,11 @@ class WholeBodyServo:
         return {"state": "paused"}
 
     def _resume(self) -> dict:
+        with self._lock:
+            if not self._running or self._sink is None:
+                return {"state": "error", "error": "whole_body_servo is not running"}
+            if not self._paused:
+                return {"state": "running"}
         if not self._dry_run:
             state = getattr(self.bundle, "state", None)
             if state is not None:
