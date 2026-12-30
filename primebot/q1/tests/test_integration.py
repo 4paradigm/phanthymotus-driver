@@ -15,7 +15,7 @@ class IntegratedEntryContract(unittest.TestCase):
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
                  "PresetPosturesCard", "TeleopVendorLink", "LocoCard", "WaistCard", "LocoStateCard",
-                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard", "ScreenMediaCard",
+                 "CameraRgbCard", "LookCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard", "ScreenMediaCard",
                  "Q1TeleopLinkClient", "Q1TeleopControlCard", "make_joints_reader", "make_motion_reader")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
@@ -53,10 +53,12 @@ class IntegratedEntryContract(unittest.TestCase):
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "ActionRecordingCard", "SpeakerCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard",
                           "JointsCard", "Q1TeleopControlCard", "ExpressionCard", "ScreenMediaCard",
-                          "CameraRgbCard", "VisionCaptureCard"])
+                          "CameraRgbCard", "LookCard", "VisionCaptureCard"])
         link = constructors["TeleopVendorLink"].return_value
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
         constructors["WaistCard"].assert_called_once_with(link)
+        constructors["make_motion_reader"].assert_called_with(constructors["LocoStateCard"].return_value)
+        self.assertEqual(constructors["LookCard"].call_args.args[2:], ({}, "make_motion_reader"))
         self.assertIs(constructors["Q1TeleopLinkClient"].call_args.args[0], link)
         output = constructors["SpeakerCard"].return_value
         constructors["NativeTtsCard"].assert_called_once_with(link, speaker=output, volume=output.volume)
