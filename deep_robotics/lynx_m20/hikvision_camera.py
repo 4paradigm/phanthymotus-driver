@@ -1,6 +1,7 @@
 """Continuous preview for the visible-light camera."""
 
 import logging
+import struct
 import threading
 import time
 from array import array
@@ -23,34 +24,25 @@ SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0
 
 
 def jpeg_dimensions(raw: bytes) -> tuple[int, int]:
-    if (
-        not 4 <= len(raw) <= MAX_FRAME
-        or not raw.startswith(b"\xff\xd8")
-        or not raw.endswith(b"\xff\xd9")
-    ):
+    if len(raw) > MAX_FRAME or not raw.startswith(b"\xff\xd8") or not raw.endswith(b"\xff\xd9"):
         raise ValueError("invalid JPEG framing")
     i = 2
-    while i + 4 <= len(raw):
-        if raw[i] != 255:
-            break
-        while i < len(raw) and raw[i] == 255:
+    end = len(raw) - 2
+    while i + 4 <= end and raw[i] == 0xFF:
+        marker = raw[i + 1]
+        if marker == 0xFF:  # Fill byte
             i += 1
-        if i >= len(raw):
-            break
-        marker = raw[i]
-        i += 1
+            continue
+        i += 2
         if marker in (0xD9, 0xDA):
             break
         if marker == 1 or 0xD0 <= marker <= 0xD7:
             continue
-        if i + 2 > len(raw):
-            break
-        size = int.from_bytes(raw[i : i + 2], "big")
-        if size < 2 or i + size > len(raw) - 2:
+        (size,) = struct.unpack_from("!H", raw, i)
+        if not 2 <= size <= end - i:
             break
         if marker in SOF and size >= 8:
-            h = int.from_bytes(raw[i + 3 : i + 5], "big")
-            w = int.from_bytes(raw[i + 5 : i + 7], "big")
+            h, w = struct.unpack_from("!HH", raw, i + 3)
             if 0 < w <= 8192 and 0 < h <= 8192 and w * h <= 32_000_000:
                 return w, h
             break
@@ -81,15 +73,14 @@ class Camera:
         self.cancel = threading.Event()
         self.opening = None
         self.worker = self.pub = None
-        self.count = 0
-        self.last = self.dimensions = self.error = None
-        self.retries = 0
-        self.video = None
-        self.source = None
-        self.started_at = None
-        self.first_frame_s = None
+        self.last = self.dimensions = self.error = self.video = None
+        self._reset_metrics()
+
+    def _reset_metrics(self):
+        self.count = self.retries = 0
+        self.started_at = time.monotonic()
+        self.first_frame_s = self.metrics_start = None
         self.output_bytes = self.decoded = self.dropped = 0
-        self.metrics_start = None
         self.metrics_base = 0
         self.max_queue_age = 0.0
 
@@ -162,7 +153,7 @@ class Camera:
                 "error": self.error,
                 "retries": self.retries,
                 "preview_dimensions": self.dimensions,
-                "source": self.source,
+                "source": "rtsp" if self.dimensions else None,
                 "rtsp_channel_id": channel if type(channel) is int else None,
                 "first_frame_s": self.first_frame_s,
                 "output_bytes": self.output_bytes,
@@ -196,7 +187,6 @@ class Camera:
                 self.metrics_base = self.count
             self.last = now
             self.dimensions = list(dimensions)
-            self.source = "rtsp"
             self.error = None
             self.output_bytes += len(frame)
             self.max_queue_age = max(self.max_queue_age, queue_age)
@@ -227,25 +217,15 @@ class Camera:
         while not self.cancel.is_set():
             video = None
             reason = None
-            close_failed = False
             try:
-                with self.lock:
-                    if self.cancel.is_set():
-                        break
-                    cfg = dict(self.cfg)
-                # Credential file I/O and child-process creation must not hold
-                # the state lock. stop() can therefore cancel a slow open.
+                # Config changes join this worker before replacing self.cfg.
                 if credentials is None:
                     credentials = self._credentials()
                 if self.cancel.is_set():
                     break
-                try:
-                    video = Video(cfg, credentials, decoder)
-                finally:
-                    credentials = None
+                video = Video(self.cfg, credentials, decoder)
+                credentials = None
                 with self.lock:
-                    # Retain ownership even if stop raced with a slow open.
-                    # The finally block closes it or preserves it for a retry.
                     self.video = video
                 while not self.cancel.is_set():
                     sample = video.next_frame()
@@ -253,37 +233,36 @@ class Camera:
                         self._publish(*sample)
                         failures = 0
             except (DecoderCleanupError, DecoderUnavailable) as exc:
-                # A missing runtime or an unreaped child requires intervention.
                 reason = str(exc)
                 with self.lock:
                     if isinstance(exc, DecoderCleanupError):
                         self.video = exc.video
-                    self.last = None
-                    self.error = reason
+                    self.last, self.error = None, reason
                 LOG.warning("inspection_camera: %s", reason)
                 break
             except Exception as exc:
                 # Only VideoError contains a fixed, operator-safe diagnostic.
                 reason = str(exc) if isinstance(exc, VideoError) else None
-                if not self.cancel.is_set():
-                    failures += 1
-                    diagnostic = reason or "RTSP source unavailable or invalid"
-                    with self.lock:
-                        self.retries += 1
-                        self.last = None
-                        self.error = f"{diagnostic}; reconnecting"
-                    if failures == 1 or failures % 100 == 0:
-                        LOG.warning("inspection_camera: %s (retry %d)", diagnostic, failures)
+                if self.cancel.is_set():
+                    break
+                failures += 1
+                diagnostic = reason or "RTSP source unavailable or invalid"
+                with self.lock:
+                    self.retries += 1
+                    self.last, self.error = None, f"{diagnostic}; reconnecting"
+                if failures == 1 or failures % 100 == 0:
+                    LOG.warning("inspection_camera: %s (retry %d)", diagnostic, failures)
             finally:
+                credentials = None
                 if video is not None and not self._close_video(video):
-                    close_failed = True
                     with self.lock:
                         self.error = "RTSP decoder did not stop"
                         if reason:
                             self.error = f"{reason}; {self.error}"
-            if close_failed or self.cancel.is_set():
+            # A failed close leaves the decoder owned by stop().
+            if self.video is not None or self.cancel.is_set():
                 break
-            if self.cancel.wait(min(2 ** min(failures - 1, 3), 8)):
+            if self.cancel.wait(2 ** min(failures - 1, 3)):
                 break
 
     def _start_error(self, reason: str) -> ValueError:
@@ -315,11 +294,7 @@ class Camera:
             previous = self.cfg
             self.cfg = cfg
             self.cancel.clear()
-            self.count = self.retries = 0
-            self.started_at = time.monotonic()
-            self.first_frame_s = self.metrics_start = None
-            self.max_queue_age = 0.0
-            self.output_bytes = self.decoded = self.dropped = 0
+            self._reset_metrics()
             try:
                 self.worker = threading.Thread(
                     target=self._loop, args=(credentials, decoder), daemon=True, name=self.name + "-video"
@@ -351,10 +326,7 @@ class Camera:
             with self.lock:
                 if self.video is not None:
                     return self._stop_error(self.error or "RTSP decoder did not stop")
-                self.worker = None
-                self.last = None
-                self.error = None
-                self.source = self.dimensions = None
+                self.worker = self.last = self.error = self.dimensions = None
             return self.info()
 
     def _stop_error(self, message: str) -> dict:
@@ -367,21 +339,16 @@ class Camera:
         with self.lifecycle_lock:
             if self.opening is not None:
                 raise ValueError("preview start in progress")
-            running = self.info()["state"] == "running"
+            status = self.info()
+            running = status["state"] == "running"
             candidate = dict(self.cfg)
             if args is not None:
                 candidate.update({key: args[key] for key in PREVIEW_SCHEMA if key in args})
                 try:
-                    video_settings(candidate, require_transport=False)
+                    settings, *_ = video_settings(candidate, require_transport=False)
                 except (ValueError, KeyError, TypeError) as exc:
                     raise ValueError("invalid preview configuration") from exc
-                configured = {
-                    "state": "configured",
-                    "config": {
-                        key: candidate.get(key, rule["default"])
-                        for key, rule in PREVIEW_SCHEMA.items()
-                    },
-                }
+                configured = {"state": "configured", "config": settings}
                 if candidate == self.cfg:
                     return configured
                 if not running:
@@ -391,7 +358,7 @@ class Camera:
                         self.cfg = candidate
                     return configured
             elif running:
-                return self.info()
+                return status
             self._validate_start(candidate)
             ticket = self.opening = object()
 

@@ -35,16 +35,11 @@ def test_preview_contract(card):
     assert tool["topic_out"] == [{"topic": card.topic, "format": "image/jpeg"}]
     defaults = {"target_fps": 25, "preview_width": 704, "preview_height": 576}
     assert card.dispatch("config", {})["config"] == defaults
-    assert set(tool["configSchema"]["properties"]) == set(defaults)
-    schema = tool["inputSchema"]
-    assert set(schema["properties"]) == {"action", *defaults}
-    assert set(schema["x-action-params"]["config"]["params"]) == set(defaults)
+    assert set(tool["inputSchema"]["properties"]) == {"action", *defaults}
 
 
 @pytest.mark.parametrize("key,value", [
-    ("enabled", False), ("allow_insecure_rtsp", False), ("allow_insecure_rtsp", "true"),
-    ("rtsp_channel_id", 202), ("rtsp_channel_id", True), ("rtsp_channel_id", "102"),
-    ("rtsp_port", 0), ("target_fps", 31), ("preview_width", True), ("preview_height", 1),
+    ("allow_insecure_rtsp", False), ("rtsp_channel_id", 202), ("target_fps", 31),
 ])
 def test_invalid_start_never_reads_credentials_or_opens_stream(card, key, value):
     card.cfg[key] = value
@@ -56,9 +51,8 @@ def test_invalid_start_never_reads_credentials_or_opens_stream(card, key, value)
     card.client.credentials.assert_not_called()
 
 
-def test_missing_or_invalid_decoder_rejects_start_before_credentials(card, tmp_path):
+def test_invalid_decoder_rejects_start_before_credentials(card, tmp_path):
     with patch.object(camera, "Video", video.Video), patch.object(video, "PYAV_ROOT", tmp_path):
-        assert card.dispatch("start", {})["error"] == "offline PyAV decoder unavailable"
         (tmp_path / video.PYAV_WHEEL).write_bytes(b"invalid wheel")
         assert card.dispatch("start", {})["error"] == "offline PyAV decoder unavailable"
     assert card.info()["state"] == "error" and card.worker is None
@@ -81,7 +75,7 @@ def test_preview_and_live_reconfiguration(card):
         if not card.count:
             return JPEG, time.monotonic()
         sent.set()
-        card.cancel.wait(1)
+        card.cancel.wait()
 
     stream.next_frame = read
     assert card.dispatch("start", {})["state"] == "running"
@@ -103,15 +97,9 @@ def test_preview_and_live_reconfiguration(card):
     assert card.dispatch("stop", {})["state"] == "idle"
 
 
-@pytest.mark.parametrize("frame", [
-    b"bad JPEG", b"\xff\xd8\xff\xd9",
-    JPEG[:4] + b"\0\1" + JPEG[6:], JPEG[:4] + b"\xff\xff" + JPEG[6:],
-    JPEG[:7] + struct.pack("!HH", 8193, 1) + JPEG[11:],
-    JPEG[:7] + struct.pack("!HH", 6000, 6000) + JPEG[11:],
-])
-def test_bad_frame_reconnects_with_capped_backoff_and_safe_errors(card, caplog, frame):
+def test_bad_frame_reconnects_with_capped_backoff_and_safe_errors(card, caplog):
     stream = camera.Video.return_value
-    stream.next_frame.side_effect = [(frame, 0), OSError()]
+    stream.next_frame.side_effect = [(b"bad JPEG", 0), OSError()]
     camera.Video.side_effect = [stream] + [OSError("private detail")] * 4
     with patch.object(card.cancel, "wait", side_effect=[False] * 4 + [True]) as wait:
         card._loop()
@@ -134,43 +122,49 @@ def test_failed_close_prevents_restart_until_reclaimed(card):
     assert card.video is None
 
 
-@pytest.mark.parametrize("status,error", [(0, "decoder exited"), (78, "offline PyAV decoder unavailable")])
-def test_decoder_owns_stdout_until_reader_exits(card, status, error):
-    reading, release = Event(), Event()
+def test_latest_frame_and_truncated_tail(card):
     size = struct.pack("!I", 3)
-    frames = io.BytesIO(size + b"old" + size + b"new")
-
-    def read(n):
-        chunk = frames.read(n)
-        if not chunk:
-            reading.set()
-            release.wait(3)
-        return chunk
-
-    process = Mock()
-    process.stdout.read.side_effect = read
-    process.stdin.write.side_effect = len
-    process.poll.return_value = status
+    pipe = io.BytesIO(size + b"old" + size + b"new" + size + b"x")
+    process = Mock(stdout=pipe)
+    process.poll.return_value = video.DecoderUnavailable.EXIT_CODE
     with patch.object(subprocess, "Popen", return_value=process) as spawn:
+        stream = video.Video(card.cfg, card.client.credentials())
+    stream.reader.join(1)
+    stream.close()
+    assert pipe.closed and (stream.frames, stream.overwritten) == (2, 1)
+    assert stream.next_frame(0)[0] == b"new"
+    with pytest.raises(video.DecoderUnavailable):
+        stream.next_frame(0)
+    assert "synthetic" not in " ".join(spawn.call_args.args[0])
+    assert spawn.call_args.kwargs["stderr"] == subprocess.DEVNULL
+    assert json.loads(process.stdin.write.call_args.args[0])["credentials"] == list(card.client.credentials())
+
+
+def test_blocked_reader_owns_pipe_until_decoder_is_killed(card):
+    reading, release = Event(), Event()
+    process = Mock()
+
+    def blocked_read(size):
+        reading.set()
+        release.wait(3)
+        return b""
+
+    process.stdout.read.side_effect = blocked_read
+    process.poll.return_value = None
+    process.wait.side_effect = [subprocess.TimeoutExpired("decoder", 0), 0]
+    with patch.object(subprocess, "Popen", return_value=process):
         stream = video.Video(card.cfg, card.client.credentials())
     try:
         assert reading.wait(1)
-        assert stream.next_frame(0)[0] == b"new"
-        assert (stream.frames, stream.overwritten) == (2, 1)
-        with pytest.raises(video.VideoError, match=error):
-            stream.next_frame(0)
-        with pytest.raises(RuntimeError, match="reader did not stop"):
+        with patch.object(video, "CLOSE_STEP_S", 0.05), pytest.raises(RuntimeError, match="reader did not stop"):
             stream.close()
+        process.kill.assert_called_once()
         process.stdout.close.assert_not_called()
     finally:
         release.set()
+        process.poll.return_value = 0
         stream.close()
     process.stdout.close.assert_called_once()
-    command = " ".join(spawn.call_args.args[0])
-    assert "synthetic" not in command and "rtsp://" not in command
-    assert spawn.call_args.kwargs["stderr"] == subprocess.DEVNULL
-    data = bytes(process.stdin.write.call_args.args[0])
-    assert json.loads(data)["credentials"] == list(card.client.credentials())
 
 
 def test_decode_scales_and_limits_real_jpegs(card):

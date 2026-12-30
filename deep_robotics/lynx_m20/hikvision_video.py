@@ -4,7 +4,6 @@ import hashlib
 import io
 import ipaddress
 import json
-import queue
 import struct
 import subprocess
 import sys
@@ -12,6 +11,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from contextlib import suppress
 from functools import lru_cache
 from importlib import util
 from importlib.machinery import EXTENSION_SUFFIXES
@@ -120,36 +120,25 @@ class Video:
         # error can expose authentication. The child has no inherited stderr.
         # The image sets PYTHONPATH=/work for this module and the driver entry point.
         command = [sys.executable, "-m", "deep_robotics.lynx_m20.hikvision_video"]
-        manifest = json.dumps(
-            {
-                "settings": settings,
-                "host": host,
-                "port": port,
-                "channel": channel,
-                "decoder_dir": decoder.name if decoder is not None else None,
-                "credentials": credentials,
-            }
+        manifest = dict(
+            settings=settings, host=host, port=port, channel=channel,
+            decoder_dir=decoder.name if decoder is not None else None, credentials=credentials,
         )
-        self.pending = queue.Queue(maxsize=1)
+        self.available = threading.Condition()
+        self.pending = None
         self.closed = threading.Event()
         self.close_lock = threading.Lock()
         self.frames = self.overwritten = 0
-        self.started = time.monotonic()
-        self.last = None
+        self.last = time.monotonic()
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            bufsize=0,
         )
         try:
-            remaining = memoryview(manifest.encode("utf-8"))
-            while remaining:
-                sent = self.process.stdin.write(remaining)
-                if not sent:
-                    raise OSError("decoder input closed")
-                remaining = remaining[sent:]
+            # Buffered blocking pipes handle short OS reads and writes.
+            self.process.stdin.write(json.dumps(manifest).encode())
             self.process.stdin.close()
             self.reader = threading.Thread(
                 target=self._read, daemon=True, name=f"hikvision-video-{channel}"
@@ -164,58 +153,47 @@ class Video:
                 raise DecoderCleanupError(self) from startup
             raise
 
-    def _read_exact(self, size: int) -> bytes:
-        data = bytearray()
-        while len(data) < size:
-            if self.closed.is_set():
-                raise EOFError
-            chunk = self.process.stdout.read(min(size - len(data), 65536))
-            if not chunk:
-                raise EOFError
-            data.extend(chunk)
-        return bytes(data)
-
     def _read(self) -> None:
+        # Only this thread closes stdout, including after a stop timeout.
+        pipe = self.process.stdout
         try:
             while not self.closed.is_set():
-                (size,) = struct.unpack("!I", self._read_exact(4))
+                header = pipe.read(4)
+                if len(header) != 4:
+                    return
+                (size,) = struct.unpack("!I", header)
                 if not 0 < size <= MAX_FRAME:
                     return
-                frame = self._read_exact(size)
-                captured = time.monotonic()
-                self.frames += 1
-                self.last = captured
-                try:
-                    self.pending.put_nowait((frame, captured))
-                except queue.Full:
-                    try:
-                        self.pending.get_nowait()
+                frame = pipe.read(size)
+                if len(frame) != size:
+                    return
+                with self.available:
+                    if self.pending is not None:
                         self.overwritten += 1
-                    except queue.Empty:
-                        pass
-                    # The reader is the only producer.
-                    self.pending.put_nowait((frame, captured))
-        except (EOFError, OSError, ValueError):
+                    self.frames += 1
+                    self.last = time.monotonic()
+                    self.pending = (frame, self.last)
+                    self.available.notify()
+        except (OSError, ValueError):
             return
         finally:
-            # Only the reader may close its pipe, even if stop() timed out.
-            self.process.stdout.close()
+            pipe.close()
 
     def next_frame(self, timeout=0.2):
-        try:
-            return self.pending.get(timeout=timeout)
-        except queue.Empty:
-            status = self.process.poll()
-            if status == DecoderUnavailable.EXIT_CODE:
-                raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
-            if status is not None:
-                raise VideoError("RTSP decoder exited")
-            if not self.reader.is_alive():
-                raise VideoError("RTSP reader exited")
-            since = self.started if self.last is None else self.last
-            if time.monotonic() - since >= FRAME_TIMEOUT_S:
-                raise VideoError("RTSP frame timeout")
-            return None
+        with self.available:
+            if self.available.wait_for(lambda: self.pending is not None, timeout):
+                sample, self.pending = self.pending, None
+                return sample
+        status = self.process.poll()
+        if status == DecoderUnavailable.EXIT_CODE:
+            raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
+        if status is not None:
+            raise VideoError("RTSP decoder exited")
+        if not self.reader.is_alive():
+            raise VideoError("RTSP reader exited")
+        if time.monotonic() - self.last >= FRAME_TIMEOUT_S:
+            raise VideoError("RTSP frame timeout")
+        return None
 
     def close(self):
         with self.close_lock:
@@ -225,22 +203,16 @@ class Video:
         self.closed.set()
         reader = getattr(self, "reader", None)
         try:
-            if self.process.poll() is None:
-                try:
-                    self.process.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
+            for signal in (self.process.terminate, self.process.kill):
+                if self.process.poll() is not None:
+                    break
+                with suppress(ProcessLookupError):
+                    signal()
+                with suppress(subprocess.TimeoutExpired):
                     self.process.wait(timeout=CLOSE_STEP_S)
-                except subprocess.TimeoutExpired:
-                    try:
-                        self.process.kill()
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        self.process.wait(timeout=CLOSE_STEP_S)
-                    except subprocess.TimeoutExpired:
-                        raise RuntimeError("RTSP decoder did not stop") from None
+                    break
+            else:
+                raise RuntimeError("RTSP decoder did not stop")
             if reader is not None and reader.ident is not None:
                 reader.join(timeout=CLOSE_STEP_S)
                 if reader.is_alive():
@@ -250,7 +222,8 @@ class Video:
             if reader is None or reader.ident is None:
                 self.process.stdout.close()
             if not self.process.stdin.closed:
-                self.process.stdin.close()
+                with suppress(BrokenPipeError):
+                    self.process.stdin.close()
 
 
 def _load_av(decoder_dir):
