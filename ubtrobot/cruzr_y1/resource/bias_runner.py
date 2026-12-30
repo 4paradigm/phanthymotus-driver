@@ -24,7 +24,7 @@ from arm_home import HOME_DEGREES
 from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 
 ARMS = {'left': LEFT_ARM_JOINTS, 'right': RIGHT_ARM_JOINTS}
-OFFSETS = (0.0, 15.0, 30.0, 45.0, 60.0)
+OFFSETS = (0.0, 7.5, 15.0, 22.5, 30.0, 37.5, 45.0, 52.5, 60.0)
 SAMPLE_S = 0.6
 
 
