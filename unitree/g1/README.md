@@ -106,7 +106,7 @@
 
 1. 智能控制停止时，在左侧工具栏打开 `arm_servo` 齿轮，将「真机运动使能」选为 **Yes** 并保存。No 只允许空跑。运行中平台会锁定齿轮。
 2. 开启智能控制。G1_23 在画布卡片选择 `get_pose` 并执行，确认 `enable_motion=true`、`dry_run=true`、`owns_arms=false`。此时可 `preview=true` 预览轨迹。待确认时会拒绝实际画图请求，不排队、不重放。
-3. 现场再次确认安全后，在画布卡片的 **ACTION** 下拉框选 **确认接管双臂（真机）**（`confirm_takeover`），单击 **执行**。此操作会立即渐入接管。确认返回 `state=running`、`owns_arms=true`、`dry_run=false` 后再通过 `remote_message` 发新动作。切回 `get_pose` 可复核状态。已有暂停、正在执行、近 250 ms 仍有外部流输入或反馈不合格时拒绝接管。
+3. 现场再次确认安全后，在画布卡片的 **ACTION** 下拉框选 **Confirm Takeover of Both Arms (Real Robot)**（`confirm_takeover`），单击 **执行**。此操作会立即渐入接管。确认返回 `state=running`、`owns_arms=true`、`dry_run=false` 后再通过 `remote_message` 发新动作。切回 `get_pose` 可复核状态。已有暂停、正在执行、近 250 ms 仍有外部流输入或反馈不合格时拒绝接管。
 4. 结束时在可安全交权的条件下停止智能控制，确认 `owns_arms=false`。已保存的 Yes 可以保留，下次启动仍需手动确认。要改回 No，请在停止状态下保存。配置重放不会触发接管，重复确认也不会重开 SDK。
 
 **SSH 命令行可替代第 3 步**。仅限已在现场完成上述确认的操作员。在 G1 本机终端运行，默认驱动地址为 `http://127.0.0.1:15701/mcp`。先执行只读查询确认本次会话确实已启动且允许真机。若未授权，请停止智能控制后按第 1 步操作。

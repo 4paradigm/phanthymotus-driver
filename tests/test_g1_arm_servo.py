@@ -560,7 +560,9 @@ def test_only_manual_confirmation_can_take_over(monkeypatch, legacy_dry):
     action = schema["properties"]["action"]
     assert action["enum"][-1] == "confirm_takeover"
     assert [item["const"] for item in action["oneOf"]] == action["enum"]
-    assert "接管" in action["oneOf"][-1]["title"]
+    title = action["oneOf"][-1]["title"]
+    assert title == "Confirm Takeover of Both Arms (Real Robot)"
+    assert title in fields["enable_motion"]["description"]
     sdk = Mock(weight=0.)
     def write(q, weight):
         sdk.weight = weight

@@ -152,6 +152,7 @@ class G1ArmServo:
             return self.channel is not None or self.sdk_busy.is_set()
 
     def get_tool(self):
+        takeover_title = "Confirm Takeover of Both Arms (Real Robot)"
         tool = {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "title": "G1 Arm Servo",
@@ -160,7 +161,7 @@ class G1ArmServo:
             "configSchema": {"type": "object", "properties": {
                 "enable_motion": {"type": "boolean", "default": False,
                                   "title": "真机运动使能",
-                                  "description": "默认 No 空跑。启动前保存 Yes，启动后在卡片选择「确认接管双臂」并执行。每次启动都要重新确认。"},
+                                  "description": f"默认 No 空跑。启动前保存 Yes，启动后在卡片选择「{takeover_title}」并执行。每次启动都要重新确认。"},
             }},
             "description": f"G1 {self.model} 双臂关节位置，先左后右，弧度。以实时查询的 dry_run 和 owns_arms 为准",
             "topic_in": [{"format": "control/joint", "desc": f"外部关节流 {len(self.ids)} joints, rad"}],
@@ -185,7 +186,7 @@ class G1ArmServo:
         actions = tool["inputSchema"]["properties"]["action"]
         actions["enum"].append("confirm_takeover")
         actions["oneOf"] = [
-            {"const": name, "title": "确认接管双臂（真机）" if name == "confirm_takeover" else name}
+            {"const": name, "title": takeover_title if name == "confirm_takeover" else name}
             for name in actions["enum"]
         ]
         for name, field in tool["configSchema"]["properties"].items():
