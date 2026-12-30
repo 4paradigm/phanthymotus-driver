@@ -229,6 +229,11 @@ class FakeNodes:
     def close_speaker_subscription(self):
         pass
 
+    def speaker_is_active(self, now=None):
+        import device
+
+        return device.U1Nodes.speaker_is_active(self, now)
+
 
 class U1CardContractTests(unittest.TestCase):
     def test_audio_device_domain_matches_vendor_adapter_runtime(self):

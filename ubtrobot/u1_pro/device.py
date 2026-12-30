@@ -1481,12 +1481,13 @@ class AudioPlugin:
         self.running = False
         # `_rpc_lock` serializes mutations and service calls on the vendor's
         # single global action controller (`play_action`, `play_text`, `interrupt`).
-        # Holding it across `string_call`/`trigger_call` can block sibling cards and
-        # `x-hooks` for up to 2 * SERVICE_TIMEOUT (~20 s worst case in `U1Nodes.call`:
-        # `wait_for_service` + future poll), which is the necessary trade-off because
-        # U1 Pro exposes only a single global `interrupt` RPC. Leaf `_lock` protects
-        # in-memory `_active` state without ever waiting on ROS RPCs so subscription
-        # callbacks return immediately.
+        # Holding it across `string_call`/`trigger_call` can block sibling cards for
+        # up to `SERVICE_TIMEOUT` (10 s, shared across `wait_for_service` + future
+        # poll in `U1Nodes.call`; `x-hooks` lock waits are bounded to
+        # `HOOK_RPC_LOCK_TIMEOUT_S` and RPCs to `HOOK_RPC_TIMEOUT_S`), which is the
+        # necessary trade-off because U1 Pro exposes only a single global `interrupt`
+        # RPC. Leaf `_lock` protects in-memory `_active` state without ever waiting
+        # on ROS RPCs so subscription callbacks return immediately.
         self._rpc_lock = threading.Lock()
         self._lock = threading.Lock()
         self._active: dict | None = None
@@ -1535,7 +1536,8 @@ class AudioPlugin:
         with self._lock:
             if self._active and self._active.get("kind") == "play_text":
                 return True
-        return bool(U1Nodes.speaker_is_active(self.nodes, current))
+        checker = getattr(self.nodes, "speaker_is_active", None)
+        return bool(checker(current)) if callable(checker) else False
 
     def active_auto(self, now: float | None = None) -> dict | None:
         current = self._clock() if now is None else now
@@ -2587,7 +2589,7 @@ class FacePlayPlugin:
                 "speaking_keepalive": {
                     "type": "boolean",
                     "title": "长句播报中段自动续播",
-                    "description": "语音播报时间较长时，在首段表情结束后自动衔接点头/微笑等节律动作，避免后半段僵住。",
+                    "description": "语音播报时间较长时，在首段微笑结束后自动衔接一次大笑（laugh）并持续微笑（smile，单轮最多 20 拍），避免后半段僵住。",
                     "default": defaults["speaking_keepalive"],
                     "scope": "shared",
                 },

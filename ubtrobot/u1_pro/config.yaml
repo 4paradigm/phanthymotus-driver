@@ -14,7 +14,7 @@ plugins:
     # Fail closed by default: dragging the card onto a canvas does not move the
     # 25-DOF face/head servos until the user opts in via Canvas card settings.
     auto_enabled: false
-    # Continue with subtle rhythmic face/head beats (`nod`, `smile`, `got_it`)
+    # Continue with `laugh` then repeated `smile` beats (up to 20 beats/utterance)
     # during long spoken replies so the robot stays visibly alive until speech ends.
     speaking_keepalive: true
     speaking_beat_pause_sec: 0.3
