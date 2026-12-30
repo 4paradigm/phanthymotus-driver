@@ -193,7 +193,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                          card["topic_out"])
                                     if name == "imu":
                                         self.assertEqual([{"topic": f"{base}/imu", "format": "data/json"}], card["topic_out"])
-                                    start = "running" if card.get("topic_out") else "ready"
+                                    # Patrol publishes progress but only moves with an explicit route.
+                                    start = "running" if card.get("topic_out") and name != "patrol_task" else "ready"
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])

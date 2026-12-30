@@ -425,3 +425,98 @@ def test_marked_run_after_previous_soft_stop(card):
     card.interrupt.set()
     result = card.dispatch("run_marked", dict(route_mode="one_way", same_map="confirmed"))
     assert result["state"] == "running"
+
+
+def test_patrol_contract(card):
+    schema = card.get_tool()["inputSchema"]
+    assert schema["x-resource"] == ["base", "map"]
+    assert set(schema["x-completion"]["actions"]) == {"start", "run_marked", "run_patrol", "resume"}
+    assert schema["x-completion"]["timeout"] > 26 * 600
+    hooks = schema["x-hooks"]
+    assert {"pause", "cancel"} <= {v["action"] for v in hooks.values()}
+    assert card.dispatch("start", {})["state"] == "ready"
+    assert card.dispatch("stop", {}) == {"state": "idle"}
+
+
+@pytest.fixture
+def events(monkeypatch):
+    import queue
+    events = queue.Queue()
+    monkeypatch.setattr("patrol_task.acp_notify", lambda *args, **kw: events.put(args))
+    return events
+
+
+def test_pause_resume_separate_notifications(card, events):
+    from common.vendor_runtime import marked_strings
+    first = card.dispatch("start", ARGS)
+    aid, = marked_strings(first)
+    assert aid == first["action_id"]
+    assert not marked_strings(card.dispatch("status", {}))
+    card.dispatch("pause", {})
+    assert events.empty()
+    second = card.dispatch("resume", {})["action_id"]
+    assert aid != second
+    card.response_sent(aid)
+    card.response_sent(aid)
+    assert events.get(timeout=1)[:2] == (aid, "cancelled")
+    card.response_sent(second)
+    assert card.dispatch("stop", {}) == {"state": "idle"}
+    assert events.get(timeout=1)[:2] == (second, "cancelled")
+    card.dispatch("cancel", {})
+    assert events.empty()
+
+
+@pytest.mark.parametrize("outcome", ["completed", "error"])
+def test_acp_terminal(card, events, outcome):
+    aid = card.dispatch("run_patrol", {"waypoints_json": '[{"x":1,"y":2,"yaw":0}]'})["action_id"]
+    card.response_sent(aid)
+    if outcome == "completed":
+        card.nodes.native.feedback = dict(Status=3, ErrorCode=0)
+        card.tick()
+        card.nodes.native.feedback = dict(Status=0, ErrorCode=0x2300)
+        card.tick()
+    else:
+        card.nodes.native.request.side_effect = TimeoutError()
+        assert card.dispatch("stop", {})["stop_unconfirmed"]
+        assert card.active
+    assert events.get(timeout=1)[:2] == (aid, outcome)
+
+
+def test_mark_motion_data_and_threshold(card):
+    card.nodes.values["motion_info"]["data"].update(vel_x=0.07, vel_yaw=0.09)
+    card.dispatch("mark_here", {})
+    card.nodes.values.clear()
+    with pytest.raises(ValueError, match="missing_motion"):
+        card.dispatch("mark_here", {})
+
+
+def test_http_acp_marked_cancel(card, monkeypatch):
+    import json
+    import queue
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from common.vendor_runtime import DriverBundle, marked_strings
+
+    calls = queue.Queue()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.end_headers()
+            calls.put((self.path, payload))
+
+    with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+        monkeypatch.setenv("AGENT_CORE_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        server.timeout = 3
+        mark_pair(card)
+        bundle = DriverBundle([card])
+        reply = bundle.dispatch("patrol_task", dict(action="run_marked", route_mode="one_way", same_map="confirmed"))
+        aid, = marked_strings(reply)
+        bundle.action_response_sent(aid)
+        bundle.dispatch("patrol_task", {"action": "cancel"})
+        server.handle_request()
+        path, body = calls.get_nowait()
+        assert path == "/api/acp/complete"
+        assert body["action_id"] == aid and body["status"] == "cancelled"
+        assert body["result"]["state"] == "cancelled"

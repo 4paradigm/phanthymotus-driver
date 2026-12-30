@@ -180,7 +180,13 @@ PM 画布默认选中 status。选 run_patrol，在 waypoints_json 粘贴航点�
 
 x/y 单位米，yaw 弧度。默认任务点 1、平地 agile_flat、正常速度 0、前进 0、避障开启 0、自主导航 1、每次下发默认超时 120 秒，允许范围为 (0, 600] 秒。JSON 和 MCP 数组最多输入 26 点，标点往返可展开至 51 点。可选 agile_stairs、低速 1 / 高速 2、倒退 1、关闭避障 1、直线导航 0。当前版本仅接受过渡点 0 和任务点 1，拒绝充电点 3。
 
-status 和 /<namespace>/lynx_m20/patrol_task/state 返回零基 index、state、原始 status/error_code、results、reason。无航点 start 仅连接状态流。pause 取消并核实停止，resume 从当前点重新计时下发，cancel 终止。巡检活动期间，导航卡取消也会终止巡检并返回巡检状态。取消应答缺少 ErrorCode 时保留互锁。stop_unconfirmed=true 时禁止重启，需现场确认安全并重试 cancel。
+status 和 /<namespace>/lynx_m20/patrol_task/state 返回零基 index、state、原始 status/error_code、results、reason。无航点 start 返回 ready，stop 在确认停止后返回 idle，停止未确认时仍返回失败详情。pause 取消并核实停止，resume 从当前点重新计时下发，cancel 终止。巡检正在控制底盘时，导航卡取消也会终止巡检并返回巡检状态。暂停后导航卡取消只针对独立导航，保留巡检进度。要放弃暂停任务，请在巡检卡终止。
+
+标点及按标点启动沿用平移合速度 0.08 m/s、偏航角速度 0.1 rad/s 的工程容差，未经硬件标定。休眠使用独立阈值。
+
+巡检声明 base、map 资源。run_marked、run_patrol、带航点的 start 及 resume 成功下发后返回独立 action_id。通过 ACP 回报 completed、cancelled（含暂停）或 error。暂停保留路线，继续时创建新 ID。调度超时 15900 秒覆盖 26 × 600 秒及通信余量，单点超时仍独立生效。实时进度可读上述状态话题。中断绑定 on_interrupt_patrol_pause、on_interrupt_patrol_cancel、on_interrupt_all（终止）、on_interrupt_m20_navigation（导航取消）和 on_interrupt_m20_estop（软急停）。
+
+取消应答缺少 ErrorCode 时保留互锁。stop_unconfirmed=true 时禁止重启，需现场确认安全并重试 cancel。
 
 读取 1002/6、1002/7 推送，独立调用 1003/1、1007/1、1004/1，不调用其他卡。先观察执行态再接受完成，短距离可能错过执行态而超时。250 ms 为轮询间隔，网络阻塞会延长响应。异常时尝试取消，不能替代硬急停。进程内互斥不覆盖外部控制端。实机待核验 BasicStatus、定位、任务应答时序、暂停重发与制动。
 

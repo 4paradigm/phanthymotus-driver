@@ -317,6 +317,16 @@ class HibernateCardTests(unittest.TestCase):
             "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
         )
 
+    def test_paused_patrol_does_not_capture_independent_navigation_cancel(self):
+        patrol = self.nodes.patrol = Mock(active=False, lock=threading.RLock(), report={"state": "paused"})
+        nav = device.M20ProNavigationPlugin(self.nodes)
+        self.assertEqual("cancel", nav.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_m20_navigation"]["action"])
+        motion = device.M20MotionPlugin(self.nodes)
+        self.assertEqual("soft_estop", motion.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_m20_estop"]["action"])
+        nav.dispatch("cancel", {})
+        self.native.request.assert_called_once_with(1004, 1)
+        patrol.dispatch.assert_not_called()
+
     def test_navigation_cancel_delegates_to_active_patrol(self):
         patrol = self.nodes.patrol = Mock(active=True, lock=threading.RLock())
         result = device.M20ProNavigationPlugin(self.nodes).dispatch("cancel", {})

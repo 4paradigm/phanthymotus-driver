@@ -591,7 +591,10 @@ class M20Nodes:
         with self.lock:
             if time.monotonic() - self._received_at.get("motion_info", -math.inf) > 1:
                 raise ValueError("stale_motion")
-            state = self.values["motion_info"]["data"]["motion_state"]["state"]
+            try:
+                state = self.values["motion_info"]["data"]["motion_state"]["state"]
+            except (KeyError, TypeError) as exc:
+                raise ValueError("missing_motion") from exc
             if type(state) is not int or state not in (1, 17):
                 raise ValueError("motion_inhibited")
             hes = self.values.get("hard_estop", {}).get("value", 0)
@@ -722,6 +725,7 @@ class M20MotionPlugin:
             "duration": {"type": "number", "minimum": 0, "maximum": 60, "default": 1, "description": "持续秒数；留空默认 1 秒，1-60 秒后自动停止，明确输入 0 表示持续到显式 stopmotion"},
         })
         schema["x-resource"] = "base"
+        schema["x-hooks"] = {"on_interrupt_m20_estop": {"action": "soft_estop"}}
         return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", schema)
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
@@ -1157,6 +1161,7 @@ class M20ProNavigationPlugin:
             {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
         )
         schema["x-resource"] = ["base", "map"]
+        schema["x-hooks"] = {"on_interrupt_m20_navigation": {"action": "cancel"}}
         return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", schema)
     def start(self): pass
     def stop(self): pass

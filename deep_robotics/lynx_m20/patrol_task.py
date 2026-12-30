@@ -4,12 +4,18 @@ import json
 import math
 import threading
 import time
+from uuid import uuid4
+
+from common.snapshot_archive import acp_notify
 
 from common.vendor_runtime import action_schema, tool
 
 GAIT = {"agile_flat": 0x3002, "agile_stairs": 0x3003}
 OPTIONS = {"point_type": [1, 0], "gait": list(GAIT), "speed": [0, 1, 2],
            "manner": [0, 1], "obs_mode": [0, 1], "nav_mode": [1, 0]}
+# Recording tolerances in m/s and rad/s, not calibrated hardware limits.
+MARK_SPEED_LIMIT = 0.08
+MARK_YAW_LIMIT = 0.1
 MAX_POINTS = 26
 MAX_TIMEOUT = 600
 IDLE_CODES = (0, 0x2300, 0x2302)
@@ -46,6 +52,23 @@ def code(value):
     raise ValueError("invalid native feedback")
 
 
+class PatrolAction(str):
+    """The runtime returns this same object after writing the MCP reply."""
+    response_mark = True
+
+    def __init__(self, value):
+        self.sent = False
+        self.terminal = None
+
+    def notify_if_ready(self):
+        # Both callers hold the patrol lock. Never wait for HTTP under it.
+        if self.sent and self.terminal is not None:
+            status, result = self.terminal
+            self.terminal = None
+            threading.Thread(target=acp_notify, args=(str(self), status, result, "patrol_task"),
+                             kwargs={"retries": 2}, daemon=True, name="patrol-acp").start()
+
+
 class PatrolTask:
     def __init__(self, nodes, namespace):
         self.nodes = nodes
@@ -56,6 +79,7 @@ class PatrolTask:
         self.publisher = None
         self.interrupt = threading.Event()
         self.active = False
+        self.action_id = None
         self.marks = []
         self.report = dict(state="idle", index=None, results=[], reason=None)
 
@@ -83,6 +107,17 @@ class PatrolTask:
                           "items": {"type": "object", "required": ["x", "y", "yaw"],
                                     "additionalProperties": False, "properties": FIELDS}},
         })
+        schema["x-resource"] = ["base", "map"]
+        schema["x-completion"] = {
+            "actions": ["run_marked", "run_patrol", "start", "resume"],
+            # JSON routes can take 26 x 600s, marked round trips 51 x 120s.
+            "timeout": MAX_POINTS * MAX_TIMEOUT + 300,
+        }
+        schema["x-hooks"] = {
+            "on_interrupt_patrol_pause": {"action": "pause"},
+            "on_interrupt_patrol_cancel": {"action": "cancel"},
+            "on_interrupt_all": {"action": "cancel"},
+        }
         labels = {
             "status": "查看状态与标点", "mark_here": "记录当前位置", "undo_mark": "撤销最后一点",
             "clear_marks": "清空标点", "run_marked": "按标点巡检", "run_patrol": "JSON 巡检",
@@ -95,6 +130,24 @@ class PatrolTask:
             prop["oneOf"] = [{"const": v, "title": labels[v]} for v in prop["enum"]]
         return tool("patrol_task", "actuator", "M20 Pro 多点顺序巡检，坐标 m，偏航 rad，超时 s",
                     schema, topic_out=[{"topic": self.topic, "format": "data/json"}])
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, PatrolAction):
+            with self.lock:
+                action_id.sent = True
+                action_id.notify_if_ready()
+
+    def complete_action(self):
+        action = self.action_id
+        if action is None:
+            return
+        self.action_id = None
+        state = self.report["state"]
+        status = {"completed": "completed", "failed": "error",
+                  "paused": "cancelled", "cancelled": "cancelled"}[state]
+        result = {k: self.report.get(k) for k in ("state", "index", "reason", "stop_unconfirmed")}
+        action.terminal = status, result
+        action.notify_if_ready()
 
     def prepare(self):
         from std_msgs.msg import String
@@ -165,11 +218,13 @@ class PatrolTask:
         if code(nav["Status"]) not in (0, 4) or code(nav["ErrorCode"]) not in IDLE_CODES:
             raise ValueError("navigation_unavailable")
         with self.nodes.lock:
-            motion = self.nodes.values["motion_info"]["data"]
+            motion = self.nodes.values.get("motion_info", {}).get("data")
+            if not isinstance(motion, dict):
+                raise ValueError("missing_motion")
             velocities = [motion.get(k) for k in ("vel_x", "vel_y", "vel_yaw")]
         if any(type(v) not in (float, int) or not math.isfinite(v) for v in velocities):
             raise ValueError("missing_velocity")
-        if math.hypot(*velocities[:2]) > 0.08 or abs(velocities[2]) > 0.1:
+        if math.hypot(*velocities[:2]) > MARK_SPEED_LIMIT or abs(velocities[2]) > MARK_YAW_LIMIT:
             raise ValueError("stop_before_marking_or_running")
         return dict(x=pose["PosX"], y=pose["PosY"], yaw=pose["Yaw"])
 
@@ -284,6 +339,7 @@ class PatrolTask:
                 reason = f"{reason or state}: cancel_unconfirmed ({exc})"
         self.current.update(state=state, reason=reason)
         self.report.update(state=state, reason=reason, stop_unconfirmed=self.active)
+        self.complete_action()
         self.publish()
 
     def tick(self):
@@ -309,6 +365,7 @@ class PatrolTask:
                     self.current["state"] = "completed"
                     if self.report["index"] + 1 == len(self.route):
                         self.report["state"] = "completed"
+                        self.complete_action()
                     else:
                         self.report["index"] += 1
                         self.send()
@@ -322,7 +379,7 @@ class PatrolTask:
         with self.lock:
             state = self.report["state"]
             if action == "info" or (action == "start" and "waypoints" not in args):
-                return {"state": "ready" if action == "info" else "running",
+                return {"state": "ready",
                         "topic_out": self.get_tool()["topic_out"]}
             if action == "status":
                 return copy.deepcopy(self.report)
@@ -339,6 +396,8 @@ class PatrolTask:
             if action in ("cancel", "stop"):
                 if self.active or state == "paused":
                     self.finish("cancelled")
+                if action == "stop" and not self.active:
+                    return {"state": "idle"}
             elif action == "pause" and state == "running":
                 self.finish("paused")
             elif (action in ("run_patrol", "start", "run_marked") and not self.active and state != "paused") or (
@@ -370,7 +429,9 @@ class PatrolTask:
                         self.report["route_names"] = [m["name"] for m in route]
                 try:
                     self.send()
+                    self.action_id = PatrolAction("patrol_" + uuid4().hex)
                     self.publish()
+                    return dict(copy.deepcopy(self.report), action_id=self.action_id)
                 except Exception as exc:
                     self.finish("failed", str(exc) or type(exc).__name__)
             else:
