@@ -411,6 +411,7 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
         worst = arm_gesture.arm_gesture_worst_case_duration_s(arm_cfg, bundled)
         timeout = arm_gesture.arm_gesture_completion_timeout_s(arm_cfg, bundled)
         self.assertLess(worst, timeout)
+        self.assertLessEqual(timeout, 120)
 
         slower_cfg = {**arm_cfg, "max_speed_deg_s": 15.0}
         slower_timeout = arm_gesture.arm_gesture_completion_timeout_s(slower_cfg, bundled)
@@ -419,20 +420,12 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
     def test_validation_rejects_invalid_arguments_and_forces_reset_low_speed(self):
         arm_cfg = _real_config()["plugins"]["arm_control"]
 
-        _, reset_meta = arm_gesture.plan_arm_gesture("reset", {"speed": "low"}, arm_cfg)
+        _, reset_meta = arm_gesture.plan_arm_gesture("reset", {"speed": "high"}, arm_cfg)
         self.assertEqual(reset_meta["speed"], "low")
         self.assertEqual(reset_meta["side"], "both")
 
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("handshake", {"side": "both"}, arm_cfg)
-        with self.assertRaises(ValueError):
-            arm_gesture.plan_arm_gesture("wave", {"side": "both"}, arm_cfg)
-        with self.assertRaises(ValueError):
-            arm_gesture.plan_arm_gesture("raise", {"side": "both"}, arm_cfg)
-        with self.assertRaises(ValueError):
-            arm_gesture.plan_arm_gesture("wave", {"speed": "medium"}, arm_cfg)
-        with self.assertRaises(ValueError):
-            arm_gesture.plan_arm_gesture("wave", {"speed": "high"}, arm_cfg)
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("wave", {"cycles": 0}, arm_cfg)
         with self.assertRaises(ValueError):
@@ -442,7 +435,7 @@ class PantherArmGestureSchemaAndPlanningTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("welcome", {"hold_s": 0.1}, arm_cfg)
         with self.assertRaises(ValueError):
-            arm_gesture.plan_arm_gesture("raise", {"hold_s": 2.0}, arm_cfg)
+            arm_gesture.plan_arm_gesture("raise", {"hold_s": 5.5}, arm_cfg)
         with self.assertRaises(ValueError):
             arm_gesture.plan_arm_gesture("raise", {"hold_s": float("nan")}, arm_cfg)
         with self.assertRaises(ValueError):
@@ -484,7 +477,7 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             patch.dict(sys.modules, _fake_ros_trajectory_modules()),
             patch.object(device_module, "_notify_completion", side_effect=_capture),
         ):
-            reply = device.arm_gesture({"action": "wave", "side": "right", "cycles": 2, "speed": "low"})
+            reply = device.arm_gesture({"action": "wave", "side": "right", "cycles": 2, "speed": "high"})
             self.assertEqual(reply["state"], "queued")
             self.assertIsInstance(reply["action_id"], AdmittedAction)
             self.assertEqual(reply["side"], "right")
@@ -611,7 +604,7 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             patch.dict(sys.modules, _fake_ros_trajectory_modules()),
             patch.object(device_module, "_notify_completion", side_effect=_capture),
         ):
-            reply = device.arm_gesture({"action": "welcome", "side": "both", "hold_s": 0.5, "speed": "low"})
+            reply = device.arm_gesture({"action": "welcome", "side": "both", "hold_s": 0.5, "speed": "medium"})
             device.arm_gesture_response_sent(reply["action_id"])
             self.assertTrue(done.wait(timeout=3.0))
 
@@ -720,7 +713,8 @@ class PantherArmGestureExecutionTest(unittest.TestCase):
             # arm_gesture.stop_move must leave arm_control's active goal untouched.
             res = device.arm_gesture({"action": "stop_move"})
             self.assertFalse(res["stopped"])
-            self.assertEqual(res["state"], "idle")
+            self.assertEqual(res["state"], "moving")
+            self.assertEqual(res["active_card"], "arm_control")
             self.assertFalse(handles[0].cancelled)
             self.assertIsNotNone(device._arm_active)
 

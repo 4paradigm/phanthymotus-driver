@@ -17,24 +17,26 @@ from contracts import (
 
 ARM_GESTURE_ACTIONS = ("wave", "welcome", "raise", "handshake", "reset")
 
-# Speed tier anchored to arm_control.max_speed_deg_s (30.0 deg/s in shipped
-# config.yaml): low=0.4x (12 deg/s), hardware-verified across all five presets
-# on Beijing 3F Panther Pro (VALIDATION.md, 2026-12-28). Faster tiers are
-# omitted until every preset is verified at those speeds.
+# Speed tiers anchored to arm_control.max_speed_deg_s (30.0 deg/s in shipped
+# config.yaml): low=0.4x (12 deg/s), medium=0.7x (21 deg/s, default),
+# high=1.0x (30 deg/s). Every tier stays at or below arm_control's ceiling;
+# reset is always enforced at low.
 ARM_GESTURE_SPEED_RATIOS: dict[str, float] = {
     "low": 0.4,
+    "medium": 0.7,
+    "high": 1.0,
 }
-ARM_GESTURE_SPEED_DEFAULT = "low"
+ARM_GESTURE_SPEED_DEFAULT = "medium"
 
-# Bounded repetitions and hold durations matching completed hardware-verified
-# runs (VALIDATION.md, 2026-12-28): cycles [1, 3], hold_s [0.5, 1.5] s.
+# Bounded repetitions and peak hold durations keep gestures short and
+# interruptible: cycles [1, 3], hold_s [0.5, 5.0] s (default 2.0 s).
 ARM_GESTURE_CYCLES_MIN = 1
 ARM_GESTURE_CYCLES_MAX = 3
 ARM_GESTURE_CYCLES_DEFAULT = 2
 
 ARM_GESTURE_HOLD_MIN_S = 0.5
-ARM_GESTURE_HOLD_MAX_S = 1.5
-ARM_GESTURE_HOLD_DEFAULT_S = 1.5
+ARM_GESTURE_HOLD_MAX_S = 5.0
+ARM_GESTURE_HOLD_DEFAULT_S = 2.0
 
 # Minimum trajectory duration for a non-zero gesture segment so short wrist
 # sweeps stay smooth without jerky acceleration. Conservative engineering value.
@@ -45,9 +47,8 @@ ARM_GESTURE_MIN_SEGMENT_S = 0.6
 # Panther head_gesture's pattern; over-estimate, not a measured bound.
 ARM_GESTURE_COMPLETION_BUFFER_S = 20
 
-# Default side and allowed sides per semantic gesture. Single-arm gestures
-# (wave, raise, handshake) accept left or right; welcome and reset also accept
-# mirrored both arms (matching the dual-arm paths hardware-verified on Panther).
+# Default side and allowed sides per semantic gesture. Handshake is single-arm
+# only (left or right); all other gestures support left, right, or mirrored both.
 ARM_GESTURE_DEFAULT_SIDE: dict[str, str] = {
     "wave": "right",
     "welcome": "both",
@@ -56,9 +57,9 @@ ARM_GESTURE_DEFAULT_SIDE: dict[str, str] = {
     "reset": "both",
 }
 ARM_GESTURE_ALLOWED_SIDES: dict[str, tuple[str, ...]] = {
-    "wave": ("left", "right"),
+    "wave": ("left", "right", "both"),
     "welcome": ("left", "right", "both"),
-    "raise": ("left", "right"),
+    "raise": ("left", "right", "both"),
     "handshake": ("left", "right"),
     "reset": ("left", "right", "both"),
 }
@@ -275,9 +276,9 @@ def arm_gesture_worst_case_duration_s(
         return start
 
     cases = (
-        ("wave", {"side": "right", "cycles": ARM_GESTURE_CYCLES_MAX, "speed": "low"}),
+        ("wave", {"side": "both", "cycles": ARM_GESTURE_CYCLES_MAX, "speed": "low"}),
         ("welcome", {"side": "both", "hold_s": ARM_GESTURE_HOLD_MAX_S, "speed": "low"}),
-        ("raise", {"side": "right", "hold_s": ARM_GESTURE_HOLD_MAX_S, "speed": "low"}),
+        ("raise", {"side": "both", "hold_s": ARM_GESTURE_HOLD_MAX_S, "speed": "low"}),
         ("handshake", {"side": "right", "hold_s": ARM_GESTURE_HOLD_MAX_S, "speed": "low"}),
         ("reset", {"side": "both"}),
     )

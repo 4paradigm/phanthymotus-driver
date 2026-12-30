@@ -1436,6 +1436,8 @@ class PantherDevice:
         if action in ("start", "info"):
             return self._arm_info("arm_control")
         if action in ("stop", "cancel"):
+            # arm_control.stop intentionally acts as the shared arm emergency
+            # stop (cancelling any active arm_control or arm_gesture motion).
             return self._stop_arm("cancelled_by_request", wait_s=10.0)
         if action not in ("move", "move_separate", "home"):
             raise ValueError(f"unsupported arm_control action: {action}")
@@ -1898,7 +1900,7 @@ class PantherDevice:
                 return {"state": "idle", "stopped": False}
             card_label = active.get("card", "arm_control")
             if only_card is not None and card_label != only_card:
-                return {"state": "idle", "stopped": False}
+                return {"state": "moving", "stopped": False, "active_card": card_label}
             active["stop"].set()
             handles = list(active["handles"].values())
             thread = active.get("thread")
