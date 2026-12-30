@@ -21,6 +21,16 @@ class ApplyRejected(RuntimeError):
     """A G1 arm callback refused the step before confirming a write."""
 
 
+def submit_step(sink, command):
+    try:
+        return sink.submit(command)
+    except ApplyRejected:
+        # ControlSink commits only after apply returns. Count the refused
+        # callback without advancing the baseline or refreshing the watchdog.
+        sink.counters["rejected"] = sink.counters.get("rejected", 0) + 1
+        raise
+
+
 CHECK_TTL_S = .100
 # Agent Core adds 10 s to expected_duration_s. Leave room for arrival,
 # notification and scheduling after the final write.
@@ -364,7 +374,7 @@ class LocalMotion:
                         job.peak_tracking_rad = max(job.peak_tracking_rad or 0., float(np.max(abs(sample - actual))))
                     job.target = tuple(map(float, sample))
                     job.valid_until = min(limit, began + CHECK_TTL_S)
-                    outcome = sink.submit(dict(schema="motus.control/1", mode=card.desc.mode,
+                    outcome = submit_step(sink, dict(schema="motus.control/1", mode=card.desc.mode,
                         dof=card.desc.dof, source=job.ident, seq=i, values=job.target,
                         stamp_ms=wall_ms - int((now - began) * 1000),
                         obs_stamp_ms=wall_ms - age_ms, ttl_ms=int(CHECK_TTL_S * 1000)))

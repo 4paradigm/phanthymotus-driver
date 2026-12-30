@@ -95,7 +95,7 @@ def test_reject_invalid_frame(changes):
 
 @pytest.mark.parametrize("model", ["g1_23", "g1_29"])
 @pytest.mark.parametrize("side", ["lower", "upper"])
-def test_raw_arm_limits_after_arbitration_before_slew(model, side):
+def test_raw_arm_limits_after_arbitration_before_write(model, side):
     card, _ = setup_card(model)
     assert start(card)["state"] == "running"
     baseline = card.last
@@ -114,6 +114,25 @@ def test_raw_arm_limits_after_arbitration_before_slew(model, side):
     assert card.frames == 0 and card.last == baseline and not card.paused
     send(seq=2)
     assert card.frames == 1 and card.last == baseline
+
+
+def test_clamped_illegal_destination_never_reaches_sdk(monkeypatch):
+    card, _ = setup_card()
+    sdk = Mock(weight=0.)
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    assert start_and_confirm(card)["owns_arms"]
+    sdk.publish_servo_position.reset_mock()
+    target = list(card.last)
+    target[0], target[-1] = .03, card.desc.upper[-1] + .01
+    card.receive(command(card, values=target), card.generation)
+    sdk.publish_servo_position.assert_not_called()
+    assert not card.sink.stats()["active"] and not card.paused
+    target[-1] = 0.
+    card.receive(command(card, values=target, seq=2), card.generation)
+    sdk.publish_servo_position.assert_called_once()
+    assert sdk.publish_servo_position.call_args.args[0][0] == pytest.approx(servo.STEP)
+    assert card.sink.counters == {"rejected": 1, "clamped": 1}
 
 
 def test_live_writer_and_watchdog(monkeypatch):
@@ -207,11 +226,22 @@ def test_expired_takeover_sample_cannot_increase_weight(monkeypatch):
 
 @pytest.mark.parametrize("conflict", ["arm", "servo", "servo_eef", "teleop_control"])
 def test_peer_registration_is_allowed(conflict):
-    plugins = dict(state=dict(enabled=True), loco=dict(enabled=True), arm_servo=dict(dry_run=False))
+    plugins = dict(state=dict(enabled=True), loco=dict(enabled=True), arm_servo=dict(enabled=True))
     cfg = dict(plugins=plugins)
     servo.validate_config(cfg)
     (cfg if conflict == "teleop_control" else plugins)[conflict] = dict(enabled=True)
     servo.validate_config(cfg)
+
+
+def test_legacy_live_config_without_loco_allows_only_dry_run():
+    servo.validate_config(dict(plugins=dict(state=dict(enabled=True), arm_servo=dict(dry_run=False))))
+    card, _ = setup_card(dry_run=False)
+    card.get_fsm = None
+    with patch.object(servo, "ArmSdkChannel") as sdk:
+        result = start_and_confirm(card)
+        assert result["state"] == "error" and "FSM" in result["message"]
+        assert card.active and card.dry and not card.occupies_arms()
+        sdk.assert_not_called()
 
 
 @pytest.mark.parametrize("model", ["g1_23", "g1_29"])
@@ -441,14 +471,21 @@ def test_live_ownership_both_directions(peer_name, monkeypatch):
     peer.occupies_arms.return_value = True
     guard.dispatch(card, "config", {"enable_motion": True})
     assert guard.dispatch(card, "start", args)["dry_run"]
-    assert "error" in guard.dispatch(card, "confirm_takeover", {})
+    with guard.claim:
+        denied = guard.dispatch(card, "confirm_takeover", {})
+        assert denied["state"] == "error" and denied["message"] == denied["error"]
+    denied = guard.dispatch(card, "confirm_takeover", {})
+    assert denied["state"] == "error" and denied["message"] == denied["error"]
+    assert peer_name in denied["message"]
     assert not guard.busy()
     peer.occupies_arms.side_effect = lambda: not guard.busy()
     assert guard.dispatch(card, "confirm_takeover", {})["owns_arms"]
     guard.dispatch(card, "pause", {})
     assert guard.busy()
     action = "execute" if peer_name == "arm" else "start"
-    assert "error" in guard.dispatch(peer, action, {})
+    denied = guard.dispatch(peer, action, {})
+    assert denied["state"] == "error" and denied["message"] == denied["error"]
+    assert "arm_servo" in denied["message"]
     peer.dispatch.assert_not_called()
     guard.dispatch(card, "stop", {})
     assert not guard.busy()

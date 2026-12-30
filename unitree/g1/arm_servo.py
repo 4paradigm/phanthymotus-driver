@@ -6,12 +6,12 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-from common.control import ControlSink, Outcome, Verdict, parse_descriptor
+from common.control import ControlSink, parse_descriptor
 from common.motion.protocol import vector
 from arm_sdk import ArmSdkChannel, JointStream, RAMP_HZ, ramp_weights
 from arm_stream import (GravityCompensation, LOCKED_MOTOR_IDS, LOCKED_NAMES,
                         MOTOR_IDS, load_arm_profile)
-from arm_playback import ApplyRejected, CHECK_TTL_S, LocalMotion, add_tools
+from arm_playback import ApplyRejected, CHECK_TTL_S, LocalMotion, add_tools, submit_step
 from g1_joints import NAMES
 
 log = logging.getLogger(__name__)
@@ -28,9 +28,6 @@ def validate_config(cfg):
     plugins = cfg["plugins"]
     if not plugins.get("state", {}).get("enabled"):
         raise ValueError("arm_servo requires state for joints feedback")
-    if plugins["arm_servo"].get("dry_run", True) is False:
-        if not plugins.get("loco", {}).get("enabled"):
-            raise ValueError("live arm_servo requires loco FSM feedback")
 
 
 class ArmOwnership:
@@ -46,6 +43,10 @@ class ArmOwnership:
         # Never take the card lock under the teleop stream lock.
         return self.reserved.is_set() or self.card.sdk_busy.is_set()
 
+    @staticmethod
+    def _reject(message):
+        return {"state": "error", "message": message, "error": message}
+
     def dispatch(self, plugin, action, args):
         if plugin is self.card:
             claiming = action in ("start", "resume", "confirm_takeover")
@@ -56,7 +57,7 @@ class ArmOwnership:
         if not claiming:
             return plugin.dispatch(action, args)
         if not self.claim.acquire(blocking=False):
-            return {"error": "arm takeover in progress"}
+            return self._reject("arm takeover in progress")
         try:
             if plugin is self.card:
                 # Reserve before inspecting the stream under its own lock. Its
@@ -66,9 +67,9 @@ class ArmOwnership:
                     return plugin.dispatch(action, args)
                 for peer in self.peers:
                     if peer.occupies_arms():
-                        return {"error": f"{peer.PREFIX} owns arms, release it first"}
+                        return self._reject(f"{peer.PREFIX} owns arms, release it first")
             elif self.busy():
-                return {"error": "arm_servo owns arms, stop it first"}
+                return self._reject("arm_servo owns arms, stop it first")
             return plugin.dispatch(action, args)
         finally:
             if plugin is self.card:
@@ -108,34 +109,13 @@ def model_descriptor(model, topic):
     return ids, xml, descriptor
 
 
-def _in_bounds(values, desc):
-    return all(lo <= v <= hi for v, lo, hi in zip(values, desc.lower, desc.upper))
-
-
-class _ArmSink(ControlSink):
-    """G1 joint targets must be legal even before slew limiting."""
-
-    def _clamp_step(self, values):
-        if not _in_bounds(values, self.descriptor):
-            # Preserve the illegal target for ControlSink's hard-limit rejection.
-            return values, []
-        return super()._clamp_step(values)
-
-    def submit(self, message):
-        try:
-            return super().submit(message)
-        except ApplyRejected as exc:
-            # The failed callback left the applied baseline and watchdog intact.
-            return self._count(Outcome(Verdict.REJECTED, str(exc)))
-
-
 class G1ArmServo:
     PREFIX = "arm_servo"
 
     def __init__(self, cfg, namespace, executor, low_state, get_fsm):
         self.model = cfg.get("model", "g1_23")
-        if self.model not in MODELS or type(cfg.get("dry_run", True)) is not bool:
-            raise ValueError("Expected g1_23 or g1_29 and boolean dry_run")
+        if self.model not in MODELS:
+            raise ValueError("Expected g1_23 or g1_29")
         # Even a legacy live profile must not claim arms on project restart.
         self.dry = True
         self.enable_motion = False
@@ -242,6 +222,11 @@ class G1ArmServo:
     def _feedback(self):
         return self._checked_feedback(self.low_state.snapshot())
 
+    def _check_angles(self, angles, source):
+        for name, q, lo, hi in zip(self.desc.joint_names, angles, self.desc.lower, self.desc.upper):
+            if not lo <= q <= hi:
+                raise ApplyRejected(f"{source} {name} at {q} outside [{lo}, {hi}]")
+
     def _checked_feedback(self, sample):
         if sample is None or not 0 <= time.monotonic_ns() - sample.sampled_ns <= 200_000_000:
             raise RuntimeError("stale arm feedback")
@@ -249,8 +234,7 @@ class G1ArmServo:
         if any(bool(motors[i].mode) != (i in self.ids) for i in range(15, 29)):
             raise RuntimeError("arm motor modes do not match selected model")
         q = tuple(float(motors[i].q) for i in self.ids)
-        if not _in_bounds(q, self.desc):
-            raise RuntimeError("invalid measured angles")
+        self._check_angles(q, "measured")
         if not self.dry:
             fsm = self.get_fsm()
             if fsm.get("fsm_id") != 500 or not 0 <= time.time() - fsm.get("ts", 0) <= .5:
@@ -323,12 +307,15 @@ class G1ArmServo:
             time.sleep(1 / RAMP_HZ)
 
     def _apply(self, values, gripper):
-        # Only called synchronously by the external sink after it has validated
-        # the frame. A slow LowState read must not outlive either timestamp.
+        # ControlSink already checked the step. Only a clamped step can
+        # hide an illegal destination in the original external frame.
+        frame = self._external_frame
+        if frame is None:
+            raise RuntimeError("missing external arm frame")
+        if values != tuple(frame["values"]):
+            self._check_angles(frame["values"], "requested")
         try:
-            frame = self._external_frame
-            if frame is None:
-                raise RuntimeError("missing external arm frame")
+            # A slow LowState read must not outlive either timestamp.
             now = time.monotonic()
             wall_ms = time.time_ns() / 1_000_000
             remaining_ms = min(frame["ttl_ms"],
@@ -385,7 +372,7 @@ class G1ArmServo:
         self.topic, self.paused, self.error = topic, False, ""
 
     def new_sink(self, apply, baseline):
-        sink = _ArmSink(
+        sink = ControlSink(
             self.desc, apply, on_watchdog=self._hold, on_abort=self._stand_down,
             require_observation=True, require_live_lease=True, max_ttl_ms=WATCHDOG_MS,
             clock=lambda: time.monotonic_ns() // 1_000_000,
@@ -607,10 +594,12 @@ class G1ArmServo:
                             return
                     self._external_frame = command
                     try:
-                        outcome = self.sink.submit(command)
+                        outcome = submit_step(self.sink, command)
                     finally:
                         self._external_frame = None
                     self.error = outcome.reason
+            except ApplyRejected as exc:
+                self.error = str(exc)
             except Exception as exc:
                 self.paused, self.error = True, str(exc)
                 log.error("arm_servo fault pause: %s", exc)

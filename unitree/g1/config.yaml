@@ -48,7 +48,6 @@ plugins:
   arm_servo:
     enabled: true
     model: g1_23  # g1_23 (5+5) standalone IK or joint stream. g1_29 (7+7) stream only.
-    dry_run: true  # Save Yes before start, then confirm_takeover on the running card.
   arm:
     enabled: true
   # 转腰控制（与 servo 不同）：servo 收模型的连续关节流，start 之后每一帧都能动关节，

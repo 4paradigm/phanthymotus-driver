@@ -718,20 +718,18 @@ def test_canvas_gear_replay_manual_confirm_draw_stop_and_restart(live):
         writes.clear()
 
 
-def test_bad_live_config_disables_only_arm_servo(monkeypatch, capsys):
+def test_missing_state_disables_only_arm_servo(monkeypatch, capsys):
     import sys
     tree = ast.parse((G1 / "main.py").read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if getattr(n, "name", "") == "G1DeviceBundle")
     env = {}
     exec(compile(ast.Module([cls], type_ignores=[]), "main.py", "exec"), env)
-    monkeypatch.setitem(sys.modules, "low_state", Mock())
     device = Mock()
-    device.StatePlugin = type("StatePlugin", (), {"__init__": lambda *a, **k: None})
     monkeypatch.setitem(sys.modules, "device", device)
-    cfg = dict(plugins=dict(state=dict(enabled=True), mic=dict(enabled=True),
-                            arm_servo=dict(enabled=True, dry_run=False), smart_motion=dict(enabled=False)))
+    cfg = dict(plugins=dict(mic=dict(enabled=True), arm_servo=dict(enabled=True),
+                            smart_motion=dict(enabled=False)))
     bundle = env["G1DeviceBundle"](cfg, "g1", Mock(), None, None, None, None)
-    assert "arm_servo disabled: live arm_servo requires loco" in capsys.readouterr().out
+    assert "arm_servo disabled: arm_servo requires state" in capsys.readouterr().out
     assert not hasattr(bundle, "_arm_servo") and bundle._arm_ownership is None
     assert device.MicPlugin.return_value in bundle._plugins
 
