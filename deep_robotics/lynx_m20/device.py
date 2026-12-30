@@ -1157,6 +1157,12 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if nodes.is_pro and config.get('scan_deskew', {}).get('enabled') is True:
+            from deep_robotics.lynx_m20.scan_deskew_plugin import ScanDeskew
+
+            deskew = ScanDeskew(nodes, config, namespace)
+            deskew.prepare_publisher()
+            plugins.append(deskew)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

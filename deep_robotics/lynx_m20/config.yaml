@@ -39,3 +39,13 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+# Optional Pro-only card. See SCAN_DESKEW.md before enabling.
+scan_deskew:
+  enabled: false
+  raw_confirmed: false
+  world_frame: null
+  body_frame: null
+  imu_frame: null
+  front: null
+  rear: null
