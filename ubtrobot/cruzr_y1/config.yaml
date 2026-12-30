@@ -25,6 +25,9 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
+  arm_control:
+    enabled: true
+    home_preset: avatar_downward
   joints:
     enabled: true
     hz: 30
