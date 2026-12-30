@@ -1041,24 +1041,71 @@ function sampleDepth(t,sn){
  for(let p=0;p<raw.length;p++)raw[p]=rgba[p*4];
  return projectDepth(raw,1280,1024,4)
 }
-// 与本地画布 camera.js 的 0–1 m 颜色区间一致。0 是无效，黑底透出。
-const lut=(()=>{
- const stops=[[0,94,20,16],[.30,168,33,15],[.60,220,90,20],[.80,232,116,30],[1.1,240,156,46]];
- const table=[];
- for(let d=0;d<=1020;d++){
-  const m=Math.floor(d*(.72*255/2000))/255/.72*2;
-  const j=stops.findIndex(row=>row[0]>=m)||1,lo=stops[j-1],hi=stops[j],f=(m-lo[0])/(hi[0]-lo[0]);
-  table.push([1,2,3].map(q=>Math.floor(lo[q]+(hi[q]-lo[q])*f)))
- }
- return table
+// 与画布 camera.js 共用完整色带。5 m 以上仅显示饱和，原始毫米值不变。
+const paintPreview=(()=>{
+  const DEPTH_STOPS = [
+    [0.00, 0x5E, 0x14, 0x10],
+    [0.30, 0xA8, 0x21, 0x0F],
+    [0.60, 0xDC, 0x5A, 0x14],
+    [0.80, 0xE8, 0x74, 0x1E],
+    [1.10, 0xF0, 0x9C, 0x2E],
+    [1.45, 0xF3, 0xC4, 0x52],
+    [1.80, 0xC9, 0xCC, 0x8E],
+    [2.10, 0xB4, 0xD2, 0xCC],
+    [3.20, 0xC6, 0xD6, 0xD6],
+    [5.00, 0xE6, 0xE4, 0xDD],
+  ];
+  const DEPTH_MAX_MM = 5000;
+  const DEPTH_NEAR_M = 2.0;
+  const DEPTH_NEAR_SHARE = 0.72;
+  function depthMetresAt(i) {
+    const f = i / 255;
+    return f <= DEPTH_NEAR_SHARE
+      ? (f / DEPTH_NEAR_SHARE) * DEPTH_NEAR_M
+      : DEPTH_NEAR_M + ((f - DEPTH_NEAR_SHARE) / (1 - DEPTH_NEAR_SHARE))
+                       * (DEPTH_MAX_MM / 1000 - DEPTH_NEAR_M);
+  }
+  const DEPTH_LUT = (() => {
+    const lut = new Uint8Array(256 * 3);
+    for (let i = 0; i < 256; i++) {
+      const metres = depthMetresAt(i);
+      let k = 0;
+      while (k < DEPTH_STOPS.length - 2 && metres > DEPTH_STOPS[k + 1][0]) k++;
+      const [d0, r0, g0, b0] = DEPTH_STOPS[k];
+      const [d1, r1, g1, b1] = DEPTH_STOPS[k + 1];
+      const t = Math.max(0, Math.min(1, (metres - d0) / (d1 - d0)));
+      lut[i * 3]     = r0 + (r1 - r0) * t;
+      lut[i * 3 + 1] = g0 + (g1 - g0) * t;
+      lut[i * 3 + 2] = b0 + (b1 - b0) * t;
+    }
+    return lut;
+  })();
+  const DEPTH_NEAR_MM = DEPTH_NEAR_M * 1000;
+  const DEPTH_NEAR_SCALE = DEPTH_NEAR_SHARE * 255 / DEPTH_NEAR_MM;
+  const DEPTH_FAR_SCALE = (1 - DEPTH_NEAR_SHARE) * 255 / (DEPTH_MAX_MM - DEPTH_NEAR_MM);
+  const DEPTH_FAR_BASE = DEPTH_NEAR_SHARE * 255;
+  function paintDepth(u16, rgba, count) {
+    for (let i = 0; i < count; i++) {
+      const d = u16[i];
+      const idx = i * 4;
+      if (d === 0) { rgba[idx + 3] = 0; continue; }
+      const mm = d < DEPTH_MAX_MM ? d : DEPTH_MAX_MM;
+      const s = (mm <= DEPTH_NEAR_MM
+        ? mm * DEPTH_NEAR_SCALE
+        : DEPTH_FAR_BASE + (mm - DEPTH_NEAR_MM) * DEPTH_FAR_SCALE) | 0;
+      rgba[idx]     = DEPTH_LUT[s * 3];
+      rgba[idx + 1] = DEPTH_LUT[s * 3 + 1];
+      rgba[idx + 2] = DEPTH_LUT[s * 3 + 2];
+      rgba[idx + 3] = 255;
+    }
+  }
+  return paintDepth
 })();
 function drawDepth(buf){
  if(buf.byteLength!==614400)throw Error('深度长度错误');
- const image=output.createImageData(640,480),d=image.data,src=new DataView(buf);
- for(let p=0;p<640*480;p++){
-  const mm=src.getUint16(p*2,true);if(!mm)continue;
-  const color=lut[mm];d[4*p]=color[0];d[4*p+1]=color[1];d[4*p+2]=color[2];d[4*p+3]=255
- }
+ const image=output.createImageData(640,480),src=new DataView(buf),mm=new Uint16Array(640*480);
+ for(let p=0;p<mm.length;p++)mm[p]=src.getUint16(p*2,true);
+ paintPreview(mm,image.data,mm.length);
  output.putImageData(image,0,0)
 }
 
@@ -1074,7 +1121,7 @@ const problems={
  wait:['等待首帧','启动已受理，尚未收到有效图像。此示例停在首帧到达前。','模拟首帧到达'],
  timeout:['首帧超时','本次启动未收到有效帧。核对通道、SDK 模式和 USB 链路。','模拟修复并重试'],
  stall:['数据中断','本通道已停止更新，旧帧已清除。检查取帧状态与 USB 带宽。','模拟恢复并重试'],
- unplug:['设备离线','已保留绑定，只重连原序列号。','模拟接回原设备'],
+ unplug:['设备离线','已保留绑定，有订阅时只重连原序列号。','模拟接回原设备'],
  conflict:['模式冲突','当前模拟模式不支持双路并发。正在采集的通道不受影响。停止已有通道可单独重试，也可以模拟切换到兼容模式。','模拟兼容模式并重试'],
  encode:['帧解码失败','请使用支持 CompressionStream 和 createImageBitmap 的新版浏览器。','重试']
 };
@@ -1129,8 +1176,8 @@ function sync(){
   const failure=faultAt(c);
   if(!c.sn||!c.want||failure){
    release(c);
-   if(failure&&failure!=='stall'&&c.status!==failure)clearCounts(c);
-   c.status=failure&&(c.want||isOffline(c.sn))?failure:!c.sn?'empty':'idle';
+   if(c.want&&failure&&failure!=='stall'&&c.status!==failure)clearCounts(c);
+   c.status=c.want&&failure?failure:!c.sn?'empty':'idle';
   }else connect(c)
  }
  render()
@@ -1149,30 +1196,41 @@ function loadDemo(type){
  if(type==='dual')cards.push(newCard('B','wrist-depth',DEVICES[0],'depth'));
  visible=type!=='new';selection=type==='dual'?'B':'A';run(type!=='new')
 }
+function needsReconnect(){
+ return running&&fault?.type==='unplug'&&cards.some(c=>c.want&&c.sn===fault.sn)
+}
 function simulate(type){
  if(!cards.length)return;
  if(type===''){fault=null;sync();return}
- if(type==='conflict'){
-  if(cards.length!==2||!running||cards[0].sn!==cards[1].sn||cards[0].ch!=='rgb'||cards[1].ch!=='depth'||!cards.every(c=>c.want))loadDemo('dual');
-  selection='B'
+ if(type==='missing'||type==='sdk'){
+  fault={type};visible=true;sync();return
  }
- if(!chosen()?.sn){
-  if(type==='missing'||type==='sdk'){fault={type};visible=true;sync();return}
-  pop('请先选择设备，再模拟此异常。');render();return
+ if(type==='conflict'){
+  const [a,b]=cards;
+  if(!running||!b||!a.sn||a.sn!==b.sn||a.ch===b.ch||!(a.want||b.want)){
+   pop('请先在同一台设备配置彩色、深度两个实例，并启动至少一路。');render();return
+  }
+  // 两路都开时以 B 代表新增请求。仅一路开时保留其会话，等用户手动启动另一路。
+  const candidate=a.want?b:a;
+  selection=candidate.key;
+  if(!candidate.want)pop('已模拟不兼容模式。启动 '+candidate.key+' 可验证已有流保持。')
+ }else if(!running||!chosen()?.want||!chosen()?.sn){
+  pop('请先启动要演练的实例，再模拟此异常。');render();return
  }
  const c=chosen();visible=true;
- fault={type,sn:c.sn,ch:c.ch,blocked:'B',next:Date.now()+2000,probes:0};
- if(!running)run(true);else{c.want=true;sync()}
+ fault={type,sn:c.sn,ch:c.ch,blocked:c.key,next:Date.now()+2000,probes:0};
+ sync()
 }
 function retry(){
- const was=fault?.type;fault=null;sync();pop(was==='unplug'?'已模拟接回原序列号，等待新帧。':'已清除模拟异常。')
+ const reconnect=needsReconnect();fault=null;sync();
+ pop(reconnect?'已模拟接回原序列号，等待新帧。':'已清除模拟异常。')
 }
 function toggleOne(c){
  if(!running||!c.sn)return;
  c.want=!c.want;
- if(fault?.type==='conflict'){
-  if(c.want)fault.blocked=c.key;
-  else if(c.key!==fault.blocked)pop('已停止 '+c.key+'，保留另一路。')
+ if(fault?.type==='conflict'&&c.sn===fault.sn){
+  if(c.want&&cards.some(x=>x!==c&&x.want&&x.sn===c.sn&&x.ch!==c.ch))fault.blocked=c.key;
+  else if(!c.want&&c.key!==fault.blocked)pop('已停止 '+c.key+'，保留另一路。')
  }
  sync()
 }
@@ -1537,7 +1595,7 @@ function add(drop){
  sync()
 }
 function guide(){
- showBox('设计与验收','<div class="guide"><h3>按 RM75 的操作方式配置</h3><p>选“从零配置”进入已放置一张卡的停止状态。点卡头齿轮，选海康设备，channel 选 rgb 或 depth，点“保存”。首次未指定设备时，沿用 RM75 选择第一台可用相机的规则。已绑定的设备离线后只重连原序列号。</p><h3>查看一路图像</h3><p>点“开启智能控制”，再点卡片“查看数据流”。右侧显示该路话题和图像。点 ⓘ 查看描述、驱动、输出话题和输入定义。运行期间请先停止智能控制再改配置。</p><h3>同一相机，两张实例</h3><p>停止后再拖入一张 ext_camera，齿轮里选相同设备和另一路通道。也可直接载入“双实例”。分别点击两张卡的“查看数据流”切换右侧预览。</p><h3>仅用于验收</h3><p>下方可模拟断线、恢复和单路启停。停止 A 时观察 B 的帧数。预设会重置当前模拟配置，模式冲突会载入双实例。演示最多两张卡。</p><div class="hint">所有按钮只改变本页模拟状态。没有网络请求、机械臂操作或真实采集。ARM64 SDK 和实机取流待确认。</div></div>','<button class="solid" data-do="dismiss">知道了</button>')
+ showBox('设计与验收','<div class="guide"><h3>按 RM75 的操作方式配置</h3><p>选“从零配置”进入已放置一张卡的停止状态。点卡头齿轮，选海康设备，channel 选 rgb 或 depth，点“保存”。首次未指定设备时，沿用 RM75 选择第一台可用相机的规则。已绑定的设备离线后只重连原序列号。</p><h3>查看一路图像</h3><p>点“开启智能控制”，再点卡片“查看数据流”。右侧显示该路话题和图像。点 ⓘ 查看描述、驱动、输出话题和输入定义。运行期间请先停止智能控制再改配置。</p><h3>同一相机，两张实例</h3><p>停止后再拖入一张 ext_camera，齿轮里选相同设备和另一路通道。也可直接载入“双实例”。分别点击两张卡的“查看数据流”切换右侧预览。</p><h3>仅用于验收</h3><p>下方可模拟断线、恢复和单路启停。停止 A 时观察 B 的帧数。预设会重置当前模拟配置。模式冲突需要同机彩色和深度两张卡，保留先开的一路。两路都已开时以 B 模拟新增请求。演示最多两张卡。</p><div class="hint">所有按钮只改变本页模拟状态。没有网络请求、机械臂操作或真实采集。ARM64 SDK 和实机取流待确认。</div></div>','<button class="solid" data-do="dismiss">知道了</button>')
 }
 function placeCards(){
 
@@ -1624,7 +1682,7 @@ function refreshNumbers(){
   el.querySelector('[data-num=last]').textContent=timeOf(c.last)
  }
  if(visible&&chosen())$('#fps').textContent=fps(chosen())+' fps';
- if($('#probe')&&fault?.type==='unplug')$('#probe').textContent=fault.sn+' · 每 2 秒检查 · 已尝试 '+fault.probes+' 次'
+ if($('#probe')&&fault?.type==='unplug')$('#probe').textContent=fault.sn+(needsReconnect()?' · 每 2 秒检查':' · 无订阅，已暂停检查')+' · 已尝试 '+fault.probes+' 次'
 }
 $('#detail-body').innerHTML='<span class="stamp">模拟画面</span><span id="fps"></span><span class="cover"></span>';
 frame.id='frame';frame.setAttribute('aria-label','模拟彩色或深度图像');$('#detail-body').appendChild(frame);
@@ -1666,7 +1724,7 @@ async function makePacket(ch,t,sn){
 }
 function showFrame(packet,ch){if(ch==='depth')drawDepth(packet.raw);else output.drawImage(packet.image,0,0)}
 async function publish(source,now){
- if(source.busy||![...source.readers].some(c=>now>=c.after))return;
+ if(!source.live||source.busy||![...source.readers].some(c=>now>=c.after))return;
  source.busy=true;
  try{
   const packet=await makePacket(source.ch,now/1000,source.sn);
@@ -1686,7 +1744,7 @@ async function publish(source,now){
 }
 function tick(){
  const now=performance.now();
- if(fault?.type==='unplug'&&running&&Date.now()>=fault.next){fault.probes++;fault.next=Date.now()+2000;refreshNumbers()}
+ if(needsReconnect()&&Date.now()>=fault.next){fault.probes++;fault.next=Date.now()+2000;refreshNumbers()}
  for(const group of sessions.values())for(const src of group.values())publish(src,now)
 }
 window.addEventListener('pagehide',()=>{for(const c of cards)release(c)});
