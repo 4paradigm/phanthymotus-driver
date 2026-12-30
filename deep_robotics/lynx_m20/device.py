@@ -112,6 +112,7 @@ class M20Nodes:
         self.is_pro = self.variant == "pro"
         self._closed = False
         self.native = BasicServerClient(config)
+        self.mapping = None
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
         # Core domain 42 is published from a spawned process (see main.py):
         # one FastDDS profile per process, and this one is robot-facing.
@@ -1115,6 +1116,14 @@ class M20ProNavigationPlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
+        mapping = getattr(self.nodes, "mapping", None)
+        if mapping is not None and action in ("goal", "localize"):
+            with mapping.lock:
+                mapping.require_navigation_idle()
+                return self._dispatch(action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
         if action == "cancel": return self.nodes.native.request(1004, 1)
@@ -1137,6 +1146,10 @@ def build_plugins(config, namespace, ros2):
     if nodes.is_pro:
         plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if nodes.is_pro and config.get("map_building", {}).get("enabled") is True:
+            from mapping import M20MappingPlugin
+            nodes.mapping = M20MappingPlugin(nodes, config["map_building"])
+            plugins.append(nodes.mapping)
         if nodes.is_pro:
             try:
                 from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, gas_config

@@ -2,6 +2,53 @@
 
 本 Driver 依据供应商《山猫 M20 开发指南》（适用系统版本 V1.1.8）实现。
 
+### M20 Pro 独立建图 Card（map_building）
+
+与 navigation / patrol_task / charging 独立：仅管理 NOS 的建图会话，不发送底盘运动、
+导航目标、充电或自动漫游指令。操作员负责遥控采集与现场安全。
+
+- 默认关闭；仅在 model_variant=pro 且 map_building.enabled=true 时注册。
+- 配置 NOS 地址、专用身份密钥和已独立核验的 known_hosts，只读挂载；SSH 强制
+  BatchMode、IdentitiesOnly、StrictHostKeyChecking。需管理员在 NOS 为专用身份设置
+  最小权限、非交互 sudo（建图仅需经审计的 drmap mapping / stop_mapping，切图授权见下文）。不保存密码，
+  不修改远端账户或 sudoers，不接受来自 Card 参数的任意命令。
+- begin(name, activate, operator_confirmed=true)：要求现场独占、机器人静止站立、
+  常规模式、无急停/休眠/充电、导航空闲、真实新鲜状态；名字必须唯一。
+  activate=false 使用当前 M20 Pro 传统 drmap 的 -b 选项；true 明确许可完成后激活新图。
+  不支持 M20s 新版命令语法，实际固件选项应由操作员核验。
+- 现场人员遥控走完闭环，静止后 save(operator_confirmed=true)。
+  status 核验 mapping/localization 状态与新目录内非空 full_cloud.pcd、
+  occ_grid.pgm、occ_grid.yaml；激活状态也必须符合请求。未证实即 unconfirmed，
+  不自动重试、不删除地图、不停止外部建图、不在生命周期 stop 时擅自保存。
+- 仅当前 Driver 进程发起的可确认会话可保存；重启后外部会话必须由现场人员使用
+  官方方法收尾。启用前需确认不存在其他控制方，建图期间禁止其他 Card 导航或移动，
+  人工遥控除外；现有 navigation 的 goal/localize 也会检查建图状态；本卡没有跨进程独占能力。
+
+#### 查询和切换已保存的地图（仅传统 M20 Pro）
+
+1. 将 decision_core 连接到 map_building，执行 `{"action":"list_maps"}`。只读返回
+   `active_map` 和 `maps`。值为 true 表示三份文件非空，不代表定位质量。复制完整目录名，包含时间戳。
+2. 由管理员事先核对固件及专用账号的最小权限。在 NOS 地图目录下仅允许审批过的
+   `sudo -n drmap apply <完整目录名>` 和 `sudo -n systemctl restart localization.service`。
+   不要授予任意 shell、任意 systemctl 或任意 drmap 权限。原建图授权不会自动包含切图权限。
+3. 确认现场独占、静止站立、导航空闲、建图已结束、定位服务运行，再执行一次
+   `{"action":"switch_map","map_name":"test001-20261228-115407","operator_confirmed":true}`。
+   示例名称需替换为本机已核实的完整地图目录名。仅允许 1–64 位 ASCII 字母、数字、下划线或短横线，
+   首位为字母或数字。切图会中断定位。当前图返回 `already_active`，不会重启服务。
+4. `switched` 表示命令成功且服务和目标地图回读一致。再查 status，确认 active_map、
+   mapping=inactive、localization=active。成功后旧建图会话结束，status 返回 idle。
+   导航前仍需单独核实实际位姿与目标点所属地图，旧图坐标不可直接沿用。
+
+命令错误、超时或回读不符时，切换可能已部分执行。查 status 的 requested_map 和 active_map。
+本进程将保持 unconfirmed，阻止再次切图、建图和本驱动的 goal/localize，不自动重试或回滚。
+由现场管理员检查实际地图、服务日志、定位与权限，确认恢复并排除其他控制方后再重启驱动清除进程内状态。
+此保护不跨进程或重启。切图不删除或覆盖历史地图。
+
+官方接口：https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/mapping/
+本卡使用的底层 M20 Pro CLI 已在独立的现场手动流程验证：21 个关键帧，保存后
+mapping.service inactive / localization.service active，点云和栅格产物存在；
+这是底层流程证据，不代表本 Card 或最终镜像完成真机验收。
+
 ## 固定版本构建依赖
 
 镜像构建不会在容器内访问 GitHub，也不会执行 `git clone`。仓库已包含固定版本的官方 `deep-robotics-msg` ZIP，无需手动下载：
