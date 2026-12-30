@@ -1,0 +1,5 @@
+# Test environment only. Numerical and ROS dependencies come from the G1 image.
+pytest>=8
+PyYAML>=6
+jsonschema>=4.18
+aiohttp>=3.9

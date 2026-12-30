@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 
 from test_g1_arm_servo import G1, servo, setup_card, skeleton, start_and_confirm
-from arm_ik import control
-from arm_ik.paths import MARGIN, READY, Plan, request
+import arm_playback as control
+from motion.arm_paths import MARGIN, READY, Plan, request
 from common import lifecycle
 
 
@@ -130,7 +130,7 @@ def test_playback_checks_the_same_margin_as_the_full_collision_model():
     p = card.motion.planner
     poses = np.linspace(HOME, READY, 51)
     full = np.array([p.clearance(q, {}) for q in poses])
-    bounded = np.array([p.clearance(q, {}, margin_only=True) for q in poses])
+    bounded = np.array([p.model._gaps(p.model._state(q, {})[1], near=True)[0] for q in poses])
     assert min(full) < MARGIN < max(full)
     np.testing.assert_array_equal(full < MARGIN, bounded < MARGIN)
     np.testing.assert_allclose(full[full < MARGIN], bounded[full < MARGIN])
@@ -406,7 +406,8 @@ def live(monkeypatch):
     sdk = Mock(weight=0.)
     writes = []
 
-    def write(q, weight):
+    def write(q, tau, weight):
+        assert tau is None if card.releasing else (len(tau) == 10 and max(map(abs, tau)) <= 5.)
         assert all(type(x) is float for x in q)
         sdk.weight = weight
         writes.append(q)
@@ -414,7 +415,7 @@ def live(monkeypatch):
             motors[i].q = x
         return True
 
-    sdk.publish_servo_position.side_effect = write
+    sdk.publish_stream.side_effect = write
     monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
     monkeypatch.setattr(servo.time, "sleep", lambda _: None)
     assert start_and_confirm(card, topic="")["owns_arms"]
@@ -486,6 +487,16 @@ def test_native_freshness_and_live_disagreement_still_pause(live, fault):
     card.low_state.snapshot.side_effect = original
 
 
+@pytest.mark.parametrize("gaps", [[.015, .014], [.015, .021, .0199], [.03, float("nan")]])
+def test_approach_measured_clearance_cannot_regress(live, gaps):
+    card, writes, _, _ = live
+    card.motion.planner.clearance = Mock(side_effect=gaps)
+    plan = Plan(np.tile(READY, (8, 1)), 6, 1, .03)
+    with pytest.raises(RuntimeError, match="measured self_collision"):
+        card.motion._play(control.Job(), plan, False)
+    assert len(writes) == len(gaps) - 1
+
+
 def test_pause_while_evaluating_collision_blocks_next_write(live):
     card, writes, notify, done = live
     entered, release = threading.Event(), threading.Event()
@@ -543,8 +554,7 @@ def test_frame_587_timing_and_validation(live, monkeypatch, delay_at):
                 original().message.motor_state[15].q += .2
     monkeypatch.setattr(control, "sleep", wait)
     checks = []
-    def check(q, obs, *, margin_only):
-        assert margin_only
+    def check(q, obs):
         checks.append(len(writes))
         if delay_at == "clearance" and len(writes) in delays:
             delays.remove(len(writes))
@@ -552,15 +562,15 @@ def test_frame_587_timing_and_validation(live, monkeypatch, delay_at):
         return .012 if delay_at == "collision" and len(writes) == 587 else .035
     card.motion.planner.clearance = check
     timestamps = []
-    sdk = card.channel.publish_servo_position
+    sdk = card.channel.publish_stream
     original_write = sdk.side_effect
-    def record(q, weight):
+    def record(q, tau, weight):
         timestamps.append(now[0])
         if delay_at == "steady_sdk":
             now[0] += .005
         if delay_at == "write" and len(writes) == 587:
             now[0] += .26
-        return original_write(q, weight)
+        return original_write(q, tau, weight)
     sdk.side_effect = record
     count = 1898 if delay_at == "steady_sdk" else 807
     samples = np.tile(READY, (count, 1))
@@ -640,7 +650,7 @@ def test_fault_latches_pause_and_never_reports_success(live, fault):
         card.motion.planner.clearance = Mock(return_value=0.)
     else:
         plan.samples[:, 0] += np.arange(1, 7) * .009
-        card.channel.publish_servo_position.side_effect = lambda *a, **k: True
+        card.channel.publish_stream.side_effect = lambda *a, **k: True
     card.motion.response_sent(response["action_id"])
     assert done.wait(3)
     assert card.paused and notify.call_args.args[1] == "error" and not writes
@@ -652,7 +662,7 @@ def test_fault_latches_pause_and_never_reports_success(live, fault):
         result = notify.call_args.args[2]
         assert result["endpoint"]["joint"] == card.desc.joint_names[0]
         assert result["final_error_rad"] == pytest.approx(.054)
-        card.channel.publish_servo_position.side_effect = lambda q, weight: setattr(card.channel, "weight", weight) or True
+        card.channel.publish_stream.side_effect = lambda q, tau, weight: setattr(card.channel, "weight", weight) or True
 
 
 def test_canvas_gear_replay_manual_confirm_draw_stop_and_restart(live):
@@ -767,3 +777,45 @@ def test_bundle_http_gates_and_dry_run(monkeypatch):
         card.motion = None
         bundle.dispatch = Mock(return_value={"action_id": "external"})
         assert post({"action": "info"})["action_id"] == "external"
+
+
+def test_gravity_envelope_is_checked_before_acceptance_and_on_each_write(live):
+    card, writes, notify, done = live
+    model = card.gravity
+    assert callable(model)
+    plan = Plan(np.tile(READY, (4, 1)), 0, 1, .03)
+    card.motion.planner.plan = Mock(return_value=plan)
+    card.gravity = Mock(side_effect=[model(READY)] * 3 + [ValueError("gravity_torque_limit")])
+    refused = card.dispatch("follow_path", dict(points_cm=PATH))
+    assert not refused["ok"] and "gravity_torque_limit" in refused["error"]
+    assert not writes and card.motion.job is None and not card.paused
+    card.gravity = model
+    accepted = card.dispatch("follow_path", dict(points_cm=PATH))
+    assert accepted["status"] == "accepted"
+    card.gravity = Mock(side_effect=ValueError("gravity_torque_limit"))
+    card.motion.response_sent(accepted["action_id"])
+    assert done.wait(3) and not writes
+    assert card.paused and notify.call_args.args[1] == "error"
+    assert "gravity_torque_limit" in card.error
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert card.channel is None and card.gravity is None
+
+
+def test_gravity_uses_same_motor_order_and_protected_handback(live):
+    card, _, _, _ = live
+    sdk = card.channel
+    sdk.publish_servo_position.assert_not_called()
+    calls = sdk.publish_stream.call_args_list
+    assert calls and calls[-1].kwargs["weight"] == 1.
+    for call in calls:
+        q, tau = call.args
+        assert len(tau) == 10 and max(map(abs, tau)) <= 5.
+        np.testing.assert_allclose(tau, card.gravity(q))
+    sdk.publish_stream.reset_mock()
+    sdk.publish_stream.side_effect = RuntimeError("handover failure")
+    assert card.dispatch("stop", {})["state"] == "error"
+    assert card.gravity is not None and card.occupies_arms()
+    sdk.publish_stream.side_effect = lambda q, tau, weight: setattr(sdk, "weight", weight) or True
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert all(c.args[1] is None for c in sdk.publish_stream.call_args_list)
+    assert not card.occupies_arms() and card.gravity is None

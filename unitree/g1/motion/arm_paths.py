@@ -5,12 +5,12 @@ import json
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
-from .collision import CollisionChecker
-from .kinematics import KinematicTree
-from .qp_solver import TaskTarget, WholeBodyQPSolver
+from .arm_position import ArmPositionIK
+from .ik import ARM_JOINT_NAMES
 
 
 PARTS = ("arm_l", "arm_r")
@@ -31,7 +31,7 @@ def _with_hand_frames(xml):
 
     Only the local solver gets these fixed children. The external descriptor,
     wrist frames and motor order stay unchanged. This also gives the mesh-only
-    hands a wrist-to-centre segment for the #558 collision model.
+    hands a wrist-to-centre segment for the collision model.
     """
     root = ET.fromstring(xml)
     for wrist in WRISTS:
@@ -246,37 +246,30 @@ def _sample(knots, phase):
 
 class Planner:
     def __init__(self, xml, descriptor):
-        self.tree = KinematicTree(_with_hand_frames(xml), descriptor)
-        if (list(self.tree.act_joint_names) != descriptor["joint_names"]
-                or self.tree.dof != 10 or set(self.tree.parts) != set(PARTS)):
-            raise ValueError("standalone IK requires the G1-23 dual-arm descriptor")
+        self.xml = xml
+        self.names = tuple(descriptor["joint_names"])
         self.hz = descriptor["rate"]["expected_hz"]
-        self.step = np.array(descriptor["limits"]["max_delta_per_step"])
-        self.checker = CollisionChecker(self.tree, margin_m=MARGIN, enabled=True)
-        if self.hz != 30 or not self.checker.check_pairs:
-            raise ValueError("expected G1 30 Hz and active self-collision model")
-        self.solver = WholeBodyQPSolver(self.tree, self.checker, posture_weight=0.)
+        if self.hz != 30 or self.names != ARM_JOINT_NAMES:
+            raise ValueError("expected G1_23 dual arms at 30 Hz")
+        limits = descriptor["limits"]
+        self.step = np.array(limits["max_delta_per_step"])
+        self.limits = tuple(np.array(limits[key]) for key in ("lower", "upper", "max_velocity"))
+
+    @cached_property
+    def model(self):
+        # An external joint stream has no need for the numerical runtime.
+        tips = tuple(w + "_center" for w in WRISTS)
+        return ArmPositionIK(_with_hand_frames(self.xml), self.names, tips, WRISTS)
 
     def pose(self, q, obs, *, wrists=False):
-        fk = self.tree.forward_kinematics(q, obs)
-        torso = fk["torso_link"]
-        tips = np.array([fk[k][:3, 3] for k in WRISTS] if wrists else
-                        [self.tree.part_pose(k, fk)[0] for k in PARTS])
-        return (tips - torso[:3, 3]) @ torso[:3, :3]
+        return self.model.pose(q, obs, wrists=wrists)
 
-    def clearance(self, q, obs, *, margin_only=False):
-        fk = self.tree.forward_kinematics(q, obs)
-        # Playback needs the same hard margin but not the additional nearby
-        # pairs and normals used to steer the QP. Outside the search window
-        # evaluate() may return its threshold as a lower bound on clearance.
-        gap = self.checker.evaluate(fk, activation_dist_m=0. if margin_only else .08)[1]
-        if not math.isfinite(gap):
-            raise ValueError("invalid collision model clearance")
-        return gap
+    def clearance(self, q, obs):
+        # Always evaluate the same hard margin, including during playback.
+        return self.model.clearance(q, obs)
 
     def _solve(self, start, obs, offsets, cyclic, cancelled):
-        fk = self.tree.forward_kinematics(start, obs)
-        origins = np.array([self.tree.part_pose(k, fk)[0] for k in PARTS])
+        origins = self.pose(start, obs)
         # A custom contour need not touch the corner of its bounding box.
         # Solve its actual first point and close the loop on that solution.
         knots = []
@@ -289,16 +282,12 @@ class Planner:
                 continue
             if cyclic and i:
                 q = q + (knots[0] - q) / (len(offsets) - i + 1)
-            goals = origins + offset @ fk["torso_link"][:3, :3].T
-            tasks = [TaskTarget(part=k, mode="pose", position=goal) for k, goal in zip(PARTS, goals)]
+            goals = origins + offset
             for _ in range(24):
-                step = self.solver.step(q, tasks, dt=.12, q_obs=obs)
-                if not step.feasible or not np.isfinite(step.q_next).all():
-                    raise ValueError(f"dual-arm IK infeasible at point {i}")
-                q = step.q_next
-                actual = self.tree.forward_kinematics(q, obs)
-                err = [np.linalg.norm(self.tree.part_pose(k, actual)[0] - goal)
-                       for k, goal in zip(PARTS, goals)]
+                if cancelled.is_set():
+                    raise ValueError("planning cancelled")
+                q = self.model.step(q, obs, goals, self.limits, MARGIN)
+                err = np.linalg.norm(self.pose(q, obs) - goals, axis=1)
                 if max(err) <= .0003:
                     break
             else:
@@ -308,7 +297,7 @@ class Planner:
 
     def _timed(self, knots, cyclic, laps, ticks):
         # Increase duration rather than clipping one arm or dropping a waypoint.
-        v = np.minimum(.44 * self.tree.act_max_vel, self.step * self.hz)
+        v = np.minimum(.44 * self.limits[2], self.step * self.hz)
         for _ in range(8):
             if ticks * laps > MAX_SECONDS * self.hz:
                 break
@@ -316,7 +305,7 @@ class Planner:
             velocity = np.diff(q, axis=0) * self.hz
             acceleration = np.diff(velocity, axis=0) * self.hz
             jerk = np.diff(acceleration, axis=0) * self.hz
-            # Keep the #558 speed and acceleration caps. Also allow at
+            # Keep the speed and acceleration caps. Also allow at
             # least 0.25 s to change acceleration by its full magnitude.
             factor = max(np.max(abs(velocity) / v),
                          np.sqrt(np.max(abs(acceleration) / (2*v))),
@@ -353,7 +342,7 @@ class Planner:
         body, ticks, scale, limited = self._playback(knots, spec)
         # Minimum-jerk move from the held command to the actual rounded start.
         delta = body[0] - baseline
-        speed = np.minimum(.30 * self.tree.act_max_vel, self.step * self.hz)
+        speed = np.minimum(.30 * self.limits[2], self.step * self.hz)
         seconds = max(np.max(1.875 * abs(delta) / speed),
                       np.sqrt(np.max(5.774 * abs(delta) / (2 * speed))),
                       np.cbrt(np.max(60 * abs(delta) / (8 * speed))))
@@ -363,25 +352,20 @@ class Planner:
         path = np.vstack((approach, body))
         if len(path) > MAX_SECONDS * self.hz:
             raise ValueError(f"trajectory including approach exceeds {MAX_SECONDS} s, reduce size or laps")
-        if (not np.isfinite(path).all() or np.any(path < self.tree.act_lower) or np.any(path > self.tree.act_upper)
+        if (not np.isfinite(path).all() or np.any(path < self.limits[0]) or np.any(path > self.limits[1])
                 or np.any(abs(np.diff(path, axis=0)) > self.step)):
             raise ValueError("trajectory exceeds joint limits")
-        # As in #558, a parked shoulder inside the model margin may only
+        # A parked shoulder inside the model margin may only
         # recover monotonically. The entire gesture requires full clearance.
         floor = min(MARGIN, self.clearance(np.asarray(measured), obs))
         clearance = math.inf
-        previous = None
-        stride = max(.005, min(.05, .5*MARGIN/max(.25, self.tree.max_reach_m)))
         for i, sample in enumerate(path):
             if cancelled.is_set():
                 raise ValueError("planning cancelled")
-            if (i not in (0, n, len(path)-1) and np.max(abs(sample-previous)) < stride):
-                continue
             gap = self.clearance(sample, obs)
             if i >= n:
                 clearance = min(clearance, gap)
             if not math.isfinite(gap) or gap < (MARGIN if i >= n else floor - .0001):
                 raise ValueError(f"self_collision at frame {i}, clearance {gap*1000:.1f} mm")
             floor = min(MARGIN, max(floor, gap))
-            previous = sample
         return Plan(path, n, spec.laps, clearance, ticks if spec.cyclic else 0, scale, limited)

@@ -6,10 +6,12 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-from common.control import parse_descriptor
-from common.control.sink import ApplyRejected
+from common.control import ApplyRejected, parse_descriptor
+from common.motion.protocol import vector
 from arm_sdk import ArmSdkChannel, JointStream, RAMP_HZ, ramp_weights
-from arm_ik.control import LocalMotion, add_tools
+from arm_stream import (GravityCompensation, LOCKED_MOTOR_IDS, LOCKED_NAMES,
+                        MOTOR_IDS, load_arm_profile)
+from arm_playback import CHECK_TTL_S, LocalMotion, add_tools
 from g1_joints import NAMES
 
 log = logging.getLogger(__name__)
@@ -19,6 +21,7 @@ HZ = 30
 NOMINAL_SPEED = 0.3
 STEP = NOMINAL_SPEED / HZ
 WATCHDOG_MS = 250
+ARM_PROFILE = Path(__file__).parent / "motion" / "body23_fixed_hand.json"
 
 
 def validate_config(cfg):
@@ -134,6 +137,7 @@ class G1ArmServo:
         self.last = None
         self.joints_topic = f"/{namespace}/state/joints"
         self.local = False
+        self.gravity = None
         self.motion = LocalMotion(self) if self.model == "g1_23" else None
 
     @property
@@ -231,8 +235,55 @@ class G1ArmServo:
                 raise RuntimeError("missing or incompatible G1 FSM")
         return q
 
-    def _write(self, q, weight):
-        if not self.channel.publish_servo_position(q, weight=weight):
+    def _new_gravity(self):
+        profile, _, model_path, limits, torque = load_arm_profile(ARM_PROFILE)
+        if (self.ids != MOTOR_IDS or profile["arm_joint_names"] != list(self.desc.joint_names)
+                or limits != list(zip(self.desc.lower, self.desc.upper))
+                or profile.get("runtime_baseline") != "fresh_low_state"
+                or profile.get("locked_joint_names") != list(LOCKED_NAMES)
+                or tuple(NAMES[i] for i in LOCKED_MOTOR_IDS) != LOCKED_NAMES):
+            raise ValueError("incompatible G1_23 arm calibration")
+        if any(not 0 < limit <= 5. for limit in torque):
+            raise ValueError("invalid G1_23 feedforward limit")
+        # Freeze the same 12 leg joints and waist yaw (motor 12) as arm_stream.
+        sample = self.low_state.snapshot()
+        self._checked_feedback(sample)
+        motors = sample.message.motor_state
+        locked = vector([float(motors[i].q) for i in LOCKED_MOTOR_IDS], len(LOCKED_NAMES), "body_q")
+        profile["locked_joints"] = dict(zip(LOCKED_NAMES, locked))
+        model = GravityCompensation(profile, model_path)
+
+        def gravity(q):
+            tau = vector(model(q), len(torque), "gravity_tau")
+            if any(abs(t) > limit for t, limit in zip(tau, torque)):
+                raise ValueError("gravity_torque_limit")
+            return tau
+
+        return gravity
+
+    def _write(self, q, weight, *, valid_until=None):
+        tau = None
+        if not self.releasing:
+            if self.gravity is not None:
+                try:
+                    tau = self.gravity(q)
+                except Exception as exc:
+                    raise RuntimeError(f"arm gravity failed: {exc}") from exc
+            # Check a fresh observation and cancellation after the calculation.
+            measured = self._feedback()
+            if any(abs(a-b) > .1 for a, b in zip(q, measured)):
+                raise RuntimeError("arm tracking error")
+            if self.interrupt.is_set():
+                raise RuntimeError("arm stream interrupted")
+            if valid_until is not None and time.monotonic() >= valid_until:
+                raise RuntimeError("arm playback deadline missed before SDK write")
+        if self.gravity is None:
+            written = self.channel.publish_servo_position(q, weight=weight)
+        else:
+            # During handback keep the last feedforward and ramp the shared
+            # weight down. A failed model must never prevent stop or its retry.
+            written = self.channel.publish_stream(q, tau, weight=weight)
+        if not written:
             raise RuntimeError("rt/arm_sdk write failed")
 
     def _ramp(self, start, end, duration):
@@ -241,8 +292,12 @@ class G1ArmServo:
             if up:
                 if self.interrupt.is_set():
                     raise RuntimeError("arm takeover interrupted")
-                self.last = self._feedback()
-            self._write(self.last, weight)
+                deadline = time.monotonic() + CHECK_TTL_S
+                target = self._feedback()
+                self._write(target, weight, valid_until=deadline)
+                self.last = target
+            else:
+                self._write(self.last, weight)
             time.sleep(1 / RAMP_HZ)
 
     def _apply(self, values, gripper):
@@ -256,15 +311,10 @@ class G1ArmServo:
     def _apply_step(self, values, *, valid_until=None):
         if self.interrupt.is_set():
             raise RuntimeError("arm stream interrupted")
-        measured = self._feedback()
-        if not self.dry:
-            if any(abs(a-b) > .1 for a, b in zip(values, measured)):
-                raise RuntimeError("arm tracking error")
-            if self.interrupt.is_set():
-                raise RuntimeError("arm stream interrupted")
-            if valid_until is not None and time.monotonic() >= valid_until:
-                raise RuntimeError("arm playback deadline missed before SDK write")
-            self._write(values, 1.)
+        if self.dry:
+            self._feedback()
+        else:
+            self._write(values, 1., valid_until=valid_until)
         self.last = values
         self.frames += 1
         if self.watchdog_state:
@@ -326,6 +376,7 @@ class G1ArmServo:
         if self.channel is not None:
             JointStream.handback(self.channel, self._ramp, retryable=True, active=self.active)
             self.channel = None
+        self.gravity = None
         self.sdk_busy.clear()
         self.topic, self.paused, self.last = "", False, None
         self.local = False
@@ -373,6 +424,13 @@ class G1ArmServo:
         try:
             self.last = self._feedback()
             if live:
+                if local:
+                    self.gravity = self._new_gravity()
+                    # Validate before opening the SDK, including cold RNEA.
+                    self.gravity(self.last)
+                    self.last = self._feedback()
+                    if self.interrupt.is_set():
+                        raise RuntimeError("arm takeover interrupted")
                 self._takeover()
                 self.live_floor = time.time_ns() // 1_000_000
             if self.interrupt.is_set():

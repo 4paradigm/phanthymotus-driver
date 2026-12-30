@@ -2011,11 +2011,17 @@ Check the source target and rejection counter before resuming. Legal large
 steps still use the existing slew limit. Advisory limits are unchanged.
 
 Freshness and priority checks precede raw bounds so expired and outranked
-commands remain dropped. Winning arbitration records the holder and sequence
-even if a later limit rejects the request. Step 3a prevents a slew limit from
-masking an illegal destination. Step 5 checks the intermediate output again
-because a rebased position can start outside the limits. An actuator raising
-`ApplyRejected` records a rejection without advancing the applied baseline.
+commands remain dropped. The arbitration rules are unchanged. A winning frame
+records its source and sequence even if a later check rejects it. A corrected
+frame needs a newer sequence. Lower priorities remain blocked until more than
+`watchdog_ms` has elapsed since the holder last won arbitration. Repeated
+winning but invalid frames can therefore retain priority without refreshing
+the motion watchdog, which runs from the last successful write.
+
+Step 3a prevents a slew limit from masking an illegal destination. Step 5
+checks the intermediate output again because a rebased position can start
+outside the limits. An actuator can raise `common.control.ApplyRejected` to
+record a rejection without advancing the applied baseline.
 
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody

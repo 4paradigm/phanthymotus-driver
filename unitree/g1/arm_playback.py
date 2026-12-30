@@ -10,10 +10,10 @@ from time import sleep
 
 import numpy as np
 
-from common.control.sink import ApplyRejected
+from common.control import ApplyRejected
 from common.snapshot_archive import acp_notify
 from g1_joints import NAMES
-from .paths import MARGIN, PARTS, SHAPES, SIZE_CM, SPEED_SCALE, Planner, request
+from motion.arm_paths import MARGIN, PARTS, SHAPES, SIZE_CM, SPEED_SCALE, Planner, request
 
 log = logging.getLogger(__name__)
 
@@ -201,9 +201,17 @@ class LocalMotion:
                 baseline = q if card.dry else np.asarray(card.last)
                 if np.max(abs(baseline - q)) > .1:
                     raise ValueError("held target and measured arms disagree")
+                gravity = card.gravity
                 self.job = job
             # Planning is cancellable. Never block pause/stop behind IK.
             plan = self.planner.plan(q, baseline, obs, spec, job.cancel)
+            if gravity is not None:
+                # Preflight all feedforward torques before accepting a live job.
+                # The writer independently rechecks the command and its lease.
+                for sample in plan.samples:
+                    if job.cancel.is_set():
+                        raise ValueError("planning cancelled")
+                    gravity(sample)
             with card.lock:
                 self._ready()
                 actual, _, _ = self._read()
@@ -282,11 +290,11 @@ class LocalMotion:
         watchdog = card.raw["rate"]["watchdog_ms"] / 1000
         start = last = due = time.monotonic()
         previous_late = False
+        recovery_floor = None
         for i, sample in enumerate(plan.samples):
-            check_margin = i >= plan.approach and not dry
             # Use part of the inter-frame interval for FK instead of adding
             # its variable runtime to the intended write time.
-            wake = due - (interval / 3 if check_margin else 0.)
+            wake = due - (interval / 3 if not dry and i else 0.)
             delay = wake - time.monotonic()
             if delay > 0:
                 sleep(delay)
@@ -304,11 +312,18 @@ class LocalMotion:
                     actual, obs, local_only = self._read(feedback, playback=True)
                 checked = time.monotonic()
                 job.record("feedback", checked - began)
-                if check_margin:
-                    gap = self.planner.clearance(actual, obs, margin_only=True)
+                if not dry:
+                    gap = self.planner.clearance(actual, obs)
                     job.record("clearance", time.monotonic() - checked)
-                    if gap < MARGIN:
+                    # A parked arm can start inside the model margin. Monitor
+                    # the measured approach too and never re-enter after clearing.
+                    if recovery_floor is None:
+                        recovery_floor = min(MARGIN, gap)
+                    required = (recovery_floor - .0001 if i < plan.approach and
+                                recovery_floor < MARGIN else MARGIN)
+                    if not math.isfinite(gap) or gap < required:
                         raise RuntimeError("measured self_collision margin")
+                    recovery_floor = min(MARGIN, max(gap, recovery_floor))
                 # A pause/stop during FK must be able to acquire the lock.
                 delay = due - time.monotonic()
                 if delay > 0:
@@ -387,6 +402,9 @@ class LocalMotion:
                     status = "completed"
                 else:
                     written_ns = time.monotonic_ns()
+                    last_sample_ns = written_ns
+                    samples = 0
+                    initial_error = None
                     while not job.cancel.wait(1 / self.planner.hz):
                         with card.lock:
                             if job.cancel.is_set() or card.interrupt.is_set():
@@ -396,17 +414,24 @@ class LocalMotion:
                             if feedback is None:
                                 raise RuntimeError("stale arm feedback")
                             actual, obs, _ = self._read(feedback, playback=True)
-                            if self.planner.clearance(actual, obs, margin_only=True) < MARGIN:
+                            if self.planner.clearance(actual, obs) < MARGIN:
                                 raise RuntimeError("measured self_collision margin")
                             now_ns = time.monotonic_ns()
                             if now_ns - written_ns > 750_000_000:
                                 raise RuntimeError("arm endpoint not confirmed")
-                            if feedback.sampled_ns <= written_ns:
+                            if feedback.sampled_ns <= last_sample_ns:
                                 continue
+                            last_sample_ns = feedback.sampled_ns
+                            samples += 1
                             errors = plan.samples[-1] - actual
                             worst = int(np.argmax(abs(errors)))
                             final_error = abs(float(errors[worst]))
+                            if initial_error is None:
+                                initial_error = errors.copy()
                             endpoint = dict(joint=card.desc.joint_names[worst],
+                                            initial_error_rad=abs(float(initial_error[worst])),
+                                            final_error_rad=final_error, samples=samples,
+                                            feedforward=card.gravity is not None,
                                             target_rad=float(plan.samples[-1, worst]),
                                             measured_rad=float(actual[worst]),
                                             settle_ms=round((now_ns - written_ns) / 1e6, 1),

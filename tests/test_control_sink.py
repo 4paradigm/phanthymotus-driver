@@ -33,7 +33,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from common.control import ControlSink, Verdict, parse_descriptor  # noqa: E402
+from common.control import ApplyRejected, ControlSink, Verdict, parse_descriptor  # noqa: E402
 from common.control.descriptor import DescriptorError  # noqa: E402
 
 
@@ -661,6 +661,21 @@ def test_step_clamp_cannot_hide_illegal_target(target):
     assert applied == [(.1, .02)]
 
 
+def test_actuator_rejection_preserves_the_last_applied_position():
+    clock = FakeClock()
+
+    def apply(values, gripper):
+        if values[0] > 0:
+            raise ApplyRejected("actuator refused the step")
+
+    sink = make_sink(clock, apply)
+    assert sink.submit(message(clock, [0, 0])).applied
+    rejected = sink.submit(message(clock, [.1, 0], seq=2))
+    assert rejected.verdict is Verdict.REJECTED
+    assert rejected.reason == "actuator refused the step"
+    assert sink.submit(message(clock, [-.1, 0], seq=3)).verdict is Verdict.APPLIED
+
+
 def test_out_of_bounds_command_is_rejected_whole_not_clamped_to_the_bound():
     """Clamping to a joint limit invents a trajectory nobody validated."""
     clock, apply = FakeClock(), Recorder()
@@ -931,6 +946,27 @@ def test_low_priority_source_cannot_move_anything_while_a_high_one_is_live():
     assert "outranked" in outcome.reason
     assert len(apply.calls) == 1
     assert apply.last == (0.05, 0.05)
+
+
+def test_rejected_winner_keeps_priority_and_seq_without_refreshing_motion():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply)
+    assert sink.submit(message(clock, [0, 0])).applied
+    clock.advance(100)
+    high = dict(source="teleop", priority=90, seq=7)
+    assert sink.submit(message(clock, [1.01, 0], **high)).verdict is Verdict.REJECTED
+    assert sink.stats()["holder"] == "teleop"
+
+    clock.advance(100)  # 200 ms since the last successful write.
+    assert "watchdog" in sink.tick().reason
+    replay = sink.submit(message(clock, [.05, 0], **high))
+    assert replay.verdict is Verdict.DROPPED and "seq" in replay.reason
+    clock.advance(100)  # Exactly 200 ms since teleop won arbitration.
+    low = sink.submit(message(clock, [.05, 0], seq=2))
+    assert low.verdict is Verdict.DROPPED and "outranked" in low.reason
+    assert len(apply.calls) == 1
+    clock.advance(1)
+    assert sink.submit(message(clock, [.05, 0], seq=2)).verdict is Verdict.APPLIED
 
 
 def test_the_channel_is_released_once_the_holder_goes_quiet():

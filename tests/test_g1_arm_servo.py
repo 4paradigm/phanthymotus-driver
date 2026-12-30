@@ -100,7 +100,12 @@ def test_live_writer_and_watchdog(monkeypatch):
     sdk.publish_servo_position.return_value = True
     factory = Mock(return_value=sdk)
     monkeypatch.setattr(servo, "ArmSdkChannel", factory)
-    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    # The ramp runs on a synthetic clock. Only the sink clock should
+    # advance when this test triggers its watchdog.
+    clock = Mock(wraps=time)
+    clock.sleep = lambda _: None
+    clock.monotonic.return_value = 0.
+    monkeypatch.setattr(servo, "time", clock)
     assert start_and_confirm(card)["owns_arms"]
     assert card.occupies_arms()
     assert factory.call_args.kwargs["grippers"] is False
@@ -122,6 +127,21 @@ def test_live_writer_and_watchdog(monkeypatch):
     assert card.dispatch("stop", {})["state"] == "idle"
     assert not card.occupies_arms()
     assert sdk.publish_servo_position.call_args.kwargs["weight"] == 0.
+    sdk.close.assert_called_once()
+
+
+def test_expired_takeover_sample_cannot_increase_weight(monkeypatch):
+    card, _ = setup_card()
+    sdk = Mock(weight=0.)
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    clock = Mock(wraps=time)
+    clock.sleep = lambda _: None
+    clock.monotonic.side_effect = [0., servo.CHECK_TTL_S]
+    monkeypatch.setattr(servo, "time", clock)
+    result = start_and_confirm(card)
+    assert result["state"] == "error" and "deadline missed" in result["message"]
+    assert card.dry and not card.occupies_arms()
+    assert all(c.kwargs["weight"] == 0. for c in sdk.publish_servo_position.call_args_list)
     sdk.close.assert_called_once()
 
 

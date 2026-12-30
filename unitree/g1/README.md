@@ -46,7 +46,7 @@
 
 独立回放提前计算当前实测姿态的自碰撞间隙。两臂共用一份时钟，偶发迟到时按原顺序顺延，不跳过轨迹点或突发补帧。迟到达到 100 ms 时，必须取得原定时刻之后的底层反馈并通过检查。单次检查超过 100 ms 会丢弃结果，最多重新检查一次。连续两帧严重迟到、写入间隔达到 250 ms、累计落后达到 5 秒或无法确认反馈时暂停。不会自动重启动作。
 
-`get_pose.last_result` 和 ACP 终态中的 `resyncs` 统计重新对齐时钟的严重迟到帧。`max_ms` 记录各阶段的最大毫秒数，包括唤醒延迟 `wake`、读反馈 `feedback`、碰撞检查 `clearance`、写入前迟到 `late`、相邻写入起始间隔 `gap` 和复核及下发 `apply`。每帧 SDK 写入耗时计入 30 Hz 周期预算。写入超过周期的三分之一时，下一次写入至少再等一个周期。`playback_hz` 是首末两帧提交间的平均频率，`sink_counters` 统计这次动作的公共检查结果。`max_ms.observation_age` 记录提交时用于碰撞复核的最大反馈年龄，`peak_tracking_rad` 记录目标与复核反馈之间的最大关节偏差。SDK 写入前还会重读并检查最新反馈。真机末帧后的 `endpoint` 给出误差最大的关节、目标角、实测角、检查时间和反馈年龄。未取得新反馈时留空。
+`get_pose.last_result` 和 ACP 终态中的 `resyncs` 统计重新对齐时钟的严重迟到帧。`max_ms` 记录各阶段的最大毫秒数，包括唤醒延迟 `wake`、读反馈 `feedback`、碰撞检查 `clearance`、写入前迟到 `late`、相邻写入起始间隔 `gap` 和复核及下发 `apply`。每帧 SDK 写入耗时计入 30 Hz 周期预算。写入超过周期的三分之一时，下一次写入至少再等一个周期。`playback_hz` 是首末两帧提交间的平均频率，`sink_counters` 统计这次动作的公共检查结果。`max_ms.observation_age` 记录提交时用于碰撞复核的最大反馈年龄，`peak_tracking_rad` 记录目标与复核反馈之间的最大关节偏差。SDK 写入前还会重读并检查最新反馈。真机末帧后的 `endpoint` 给出误差最大的关节、目标角、实测角、检查时间和反馈年龄。`initial_error_rad` 与 `final_error_rad` 是该关节在首个及最后一个新样本的绝对误差。`samples` 只统计不同时间戳的新样本，`feedforward` 标明是否启用重力前馈。顶层 `final_error_rad` 保留原含义，未取得新反馈时为 null。
 
 1. 启动后在卡片选 `get_pose`。独立模式默认应看到 `standalone=true`、`dry_run=true`、`owns_arms=false`、`paused=false`。返回的 `position_m` 为固定假手的 URDF 质心，`wrist_position_m` 为原有手腕坐标，均使用躯干坐标系和米。图形依据假手质心规划，不控制手指和朝向。
 2. 在 `remote_message` 发送「左手画直径 20 厘米的圆，右手画边长 20 厘米的正方形，以 0.8 倍速同时连续画 2 圈，只预览」。智能体应只调用一次 `draw`。可选 `circle`、`square`、`triangle`、`heart`、`figure8`，默认左圆右方。上述指令对应下列参数。
@@ -80,7 +80,7 @@
 
 每行按左 x、y、z 和右 x、y、z 排列。单位为厘米，相对各自起点，前、左、上为正。首行六个零，2–25 行，单手偏移半径至多 15 cm，分段细分后最多 60 段。画布文本框可直接粘贴二维 JSON 数组。默认从当前姿态开始。仅在允许先抬起双臂时指定 `origin=ready`，自然垂臂可能不满足起始间隙。回到零偏移的路径可指定 `laps`，开放路径只允许一次。样条会圆滑经过拐角，不能用于要求精确经过每个控制点的任务。
 
-独立规划复用 [ActuCore #558](https://github.com/4paradigm/phanthymotus/pull/558) 的运动学、碰撞检查和双臂 QP 求解器，来源与许可见 [arm_ik](arm_ik/__init__.py)。整组求解通过后使用同一个 30 Hz 时钟。五次 B 样条在圈间连续，首尾平滑加减速。调速时重新采样整条轨迹，保持下发频率。1 倍速以每圈 3.3 秒起算，按较大图形超过 10 cm 的部分每厘米增加 1 秒预算，再按双臂关节速度、加速度和加加速度约束延长。加速同样受这些约束，已经接近上限的图形可能无法进一步提速。
+独立规划使用 G1 现有 [motion](motion/) 中的 Pinocchio 数值模型。整组求解通过后使用同一个 30 Hz 时钟。五次 B 样条在圈间连续，首尾平滑加减速。调速时重新采样整条轨迹，保持下发频率。1 倍速以每圈 3.3 秒起算，按较大图形超过 10 cm 的部分每厘米增加 1 秒预算，再按双臂关节速度、加速度和加加速度约束延长。加速同样受这些约束，已经接近上限的图形可能无法进一步提速。
 
 含准备动作在内总时长上限为 100 秒。超时或任一侧不可达时拒绝整组，可减少圈数或尺寸后重新预览。轨迹为圆滑近似，实际运动范围会偏离标称尺寸。大图形需给双臂外展和转弯留足空间。模型间隙检查不包含外部障碍物，网格几何用近似碰撞体表示。
 
@@ -125,9 +125,15 @@ curl -fsS http://127.0.0.1:15701/mcp -H 'Content-Type: application/json' \
 
 接管动作不进入 `decision_core` 的工具列表。驱动拒绝带智能体追踪参数、来自非回环地址或带浏览器 Origin 的直接接管请求。画布经本机 Agent Core 转发。回环地址不能验证操作者身份，需要限制平台和 G1 本机访问权限。
 
-- 仅允许新鲜的 FSM 500，拒绝所有 801 子状态。手势、遥操、示教、其他手臂伺服及转腰卡可以保留注册，运行时互斥。手势后先用 `arm release`。
+- 仅允许新鲜的 FSM 500，拒绝所有 801 子状态。手势、遥操、示教、其他手臂伺服及转腰卡可以保留注册，运行时互斥。手势后先用 `arm release`。默认启用遥操时，手势占用由共享流的 `ownership_held` 报告，覆盖 `_legacy_pending`。没有共享流时才由 `_gesture_owned` 记录手势占用。
 - 两种接线均经 `common.control.ControlSink` 校验。独立动作每次使用新实例，按真实反馈年龄、100 ms 指令有效期逐帧提交，若公共检查要限幅则拒绝整步并暂停，避免偏离预检路径。外部流启动和恢复从最后保持角限幅，超出单步范围的有效指令计入 `sink.counters.clamped`。仅随新帧前进，轨迹结束时可能尚未到位。跟踪误差超限、反馈失效、机型异常或写入失败会拒绝启动或暂停。`pause` 保留控制权，`resume` 重建订阅，`stop` 渐出交权。交权失败时检查机器人并重试 `stop`，不要切换控制源。
 - 独立动作完成后销毁该次检查实例，允许动作之间空闲。外部流收到过有效指令后，连续 250 ms 无有效帧进入 `holding`，停止发送新目标，下一条合法指令会自动恢复。连续 5 个超时周期进入 `stood_down`，保留控制权和序号历史，仅接受携带升级后新观测的合法指令恢复，避免空闲时突然交权。用 `info.state` 和容器日志查看保持、升级及恢复。结束使用请显式 `stop`。
+
+### G1_23 独立动作的重力前馈
+
+仅手动接管且未连接外部关节流时启用。接管前校验 [固定手配置](motion/body23_fixed_hand.json) 和模型摘要，用新鲜 LowState 固定腿部及腰偏航的姿态。复用 `arm_stream.GravityCompensation` 计算目标角的静态重力矩。接管期间随 SDK 权重渐入，位置增益保持原值。动作受理前检查整段轨迹的前馈，实际下发前逐帧重新验证力矩、反馈、取消状态和时限。使用同一 `rt/arm_sdk` 写入者，交权时保留最后有效力矩并渐出权重。外部流与 G1_29 仍走原位置输出。
+
+这一模型仅适用于匹配的 G1_23 固定假手、无外加负载的稳定站姿。模型或反馈不合格时拒绝接管。末帧后不追加偏置或补发关节目标。若收到 `arm endpoint not confirmed`，核对关节、模型、负载及首末误差，保留错误和暂停状态，先排查原因。
 
 ### 参数依据与验证范围
 
@@ -137,6 +143,7 @@ curl -fsS http://127.0.0.1:15701/mcp -H 'Content-Type: application/json' \
 |---|---|
 | 单步 0.01 rad | 目标速度 0.3 rad/s 除以 30 Hz，首帧和恢复同样适用 |
 | 速度上限 0.6 rad/s | 取目标速度两倍，为调度抖动留出半周期余量。正时间差小于约 16.7 ms 的满步仍可能被拒绝 |
+| 逐轴重力前馈 | 采用固定手配置，每轴不超过 5 N·m，且不得超过该关节 URDF effort。非有限值或超限会拒绝，禁止截断后继续 |
 | 跟踪误差 0.1 rad | 取 10 个最大步长，限制指令领先反馈的幅度。负载可能触发暂停 |
 | 反馈 200 ms、FSM 500 ms | 反馈沿用 LowState 发布检查，约两个 10 Hz 周期。FSM 采用较宽的半秒状态更新窗口 |
 | 独立动作复核 100 ms、累计顺延 5 s | 单次结果最多保留 3 个周期，整体顺延占用 ACP 额外 10 s 预算的一半，余量用于到位与回执 |
@@ -145,15 +152,17 @@ curl -fsS http://127.0.0.1:15701/mcp -H 'Content-Type: application/json' \
 
 2026-12-29 上海 009 号 G1_23 使用 `release.261229.e11f1b8` 和 #544 真机联调。现场确认机械臂运动，左臂 3 次、右臂 6 次 `move_by` 和右臂 7 点往返 `execute_sequence` 均收到完成回执。Agent 会话发布和接收各 2,878 帧，其中 8 帧限幅。另有 21 次规划未收敛（含整圆）和 6 次参数错误。未测量跟踪精度。该记录仅覆盖上述版本，新版互斥、断流升级及异常交权仍需实机复测。
 
-### 运动学源码维护
+### 规划与执行分工
 
-自然语言理解、选择图形和生成自定义控制点归 Agent Core。独立卡只处理显式参数，用同一份 G1 关节模型进行确定性插值、求解和轨迹预检。外部 IK 可独立升级，连接外部流时卡片拒绝本地规划。运动学、碰撞和 QP 三个文件来自 [ActuCore 的固定提交](https://github.com/4paradigm/phanthymotus/tree/2bab1af72eb6bbf8612c7ad0ee45d3860d203888/actucore/plugins/motion_core)，不跟踪浮动分支。保留 Apache-2.0 许可。
+Agent Core 理解指令并选择图形或提供自定义路径点。G1 的 [arm_paths.py](motion/arm_paths.py) 在下发前完成双臂样条插值和统一定时。[arm_position.py](motion/arm_position.py) 在现有 Pinocchio 环境中使用模型的关节顺序、正运动学、雅可比和质量矩阵，双手只约束位置。保留实际腰腿观测参与碰撞检查。原遥操依旧使用带姿态目标和历史滤波的求解器，连续画图不跨请求复用滤波状态。[arm_playback.py](arm_playback.py) 只负责动作接口、预检调度、回放与回执。
 
-本 PR 的提交者负责同步。驱动仓库根目录运行 `python tests/test_g1_motion_core.py ../phanthymotus` 逐字节核对本地上游检出。升级时加 `--rev <已审查的完整提交号> --stage <新目录>`，工具只导出三个文件到新目录。检查上游差异、依赖、许可和模型兼容性后整组更新，并同步 `arm_ik/__init__.py`、本文链接和测试中的提交号、SHA-256。禁止只改本地副本。离线哈希测试不需要网络。每次升级均需重跑下列回归和现场验证。
+固定手 [间隙模型](motion/arm_clearance.py) 改编自 [Core 的碰撞几何](https://github.com/4paradigm/phanthymotus/blob/2bab1af72eb6bbf8612c7ad0ee45d3860d203888/actucore/plugins/motion_core/collision.py)，保留 [Apache-2.0 许可](motion/LICENSE)。使用 51 个胶囊和 1076 对检查，排除同一刚体与直接相邻刚体。预检、回放和末帧检查使用同一几何模型。模型升级需复核固定手质心、碰撞对和关节顺序。外部 IK 通过关节流独立接入。
 
 ### 离线复测
 
-在装有 NumPy、PyYAML、pytest 的 Python 环境中运行 `python -m pytest -q tests/test_g1_motion_core.py tests/test_g1_arm_ik.py tests/test_g1_arm_servo.py tests/test_control_sink.py`，使用真实 URDF 与求解器、模拟 SDK 和反馈，覆盖两种独立接线、画布参数、双臂同时运动、跨圈速度、不可达拒绝、暂停取消、末帧反馈及 MCP 回执。离线结果无法验证真机跟随、智能体选工具或现场避障。
+使用镜像已有的 Pinocchio 4.1.0、NumPy 2.2.6 和 SciPy。在测试环境安装 `python -m pip install -r unitree/g1/tests/requirements.txt` 后，从驱动仓库根目录运行 `python -m pytest -q tests/test_g1_motion_core.py tests/test_g1_arm_ik.py tests/test_g1_arm_servo.py tests/test_control_sink.py`，使用真实 URDF 与求解器、模拟 SDK 和反馈，覆盖两种独立接线、画布参数、双臂同时运动、跨圈速度、不可达拒绝、暂停取消、末帧反馈及 MCP 回执。LED 和 Pico DDS 测试在有依赖的独立进程运行，真实 DDS 还需 ROS 2、CycloneDDS 及消息类型。测试依赖无需打包到驱动镜像。离线结果无法验证真机跟随、智能体选工具或现场避障。
+
+现场验收需区分空跑与真机，记录版本、机型、现场观察、接管与交权、`action_id` 和最终回执。分别验证 `draw` 和 `follow_path` 的实测跟踪、帧间隔、模型间隙和到位误差。另测手势与遥操互斥、外部流短时和长时中断后恢复、暂停和停止。交权故障用隔离的模拟写入器验证，占用未清除时禁止启动其他控制源。
 
 在驱动仓库根目录运行 `python -m pytest -q tests/test_g1_arm_servo.py`。将 [ActuCore #544](https://github.com/4paradigm/phanthymotus/pull/544) 的仓库根目录加入 `PYTHONPATH` 并安装 NumPy 后，两个集成用例会加载真实 IK 插件。验证版本为 `9f5de5346e3ec022b271b97ed634d439f28f5ecc`。测试替代 ROS 传输与 ACP 回调，按理想跟随回填合成反馈，覆盖左右臂独立位移、另一臂保持和双臂同步。未连接 DDS 或实机。
 

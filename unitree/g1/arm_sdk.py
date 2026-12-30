@@ -602,6 +602,11 @@ class ArmSdkChannel:
         with self._lock:
             if self._arm_pub is None or self._message is None:
                 raise RuntimeError('arm_stream_not_open')
+            # The SDK reuses this message. Hold and handback must only reuse
+            # values from a write with a successful receipt.
+            previous_weight = self._weight
+            previous = [(self._message.motor_cmd[i].q, self._message.motor_cmd[i].tau)
+                        for i in self._driven_arm_ids]
             for i, motor_id in enumerate(self._driven_arm_ids):
                 cmd = self._message.motor_cmd[motor_id]
                 # G1_23 visible-follow hardware.py (2026-09-19): arm weak
@@ -613,8 +618,16 @@ class ArmSdkChannel:
                 if tau_ff is not None:
                     cmd.tau = float(tau_ff[i])
             self._weight = float(weight)
-            if self._write(self._message) is not True:
-                raise RuntimeError('arm_sdk_write_failed')
+            try:
+                if self._write(self._message) is not True:
+                    raise RuntimeError('arm_sdk_write_failed')
+            except Exception:
+                self._weight = previous_weight
+                self._message.motor_cmd[WEIGHT_MOTOR_ID].q = previous_weight
+                for motor_id, (q, tau) in zip(self._driven_arm_ids, previous):
+                    cmd = self._message.motor_cmd[motor_id]
+                    cmd.q, cmd.tau = q, tau
+                raise
             self._last_target = list(radians)
             return True
 

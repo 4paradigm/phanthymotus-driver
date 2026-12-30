@@ -315,9 +315,20 @@ def test_actual_sdk_stream_writes_only_ten_selected_joints_and_checks_receipt():
     assert all((message.motor_cmd[i].kp,message.motor_cmd[i].kd)==((40.,1.5) if i in (19,26) else (80.,3.)) for i in MOTOR_IDS)
     assert message.motor_cmd[WEIGHT_MOTOR_ID].q==.4
     assert all(message.motor_cmd[i].q==0 for i in set(range(35))-set(MOTOR_IDS)-{WEIGHT_MOTOR_ID})
-    publisher.Write=lambda _:False
-    with pytest.raises(RuntimeError,match='write_failed'):channel.publish_stream([.4]*10,[.5]*10,weight=.4)
-    assert channel._last_target==[.2]*10
+    # An unacknowledged command must not leak torque or weight into handback.
+    for failure in (False, RuntimeError('DDS write_failed')):
+        def fail(_):
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        publisher.Write = fail
+        with pytest.raises(RuntimeError, match='write_failed'):
+            channel.publish_stream([.4]*10, [.5]*10, weight=.8)
+        assert channel._last_target == [.2]*10 and channel.weight == .4
+        assert all(message.motor_cmd[i].q == .2 for i in MOTOR_IDS)
+        publisher.Write = lambda _: True
+        assert channel.publish_stream(channel._last_target, None, weight=.4)
+        assert all(message.motor_cmd[i].tau == .3 for i in MOTOR_IDS)
 
 
 def test_prepare_requires_fresh_feedback_without_hardware_writes(tmp_path):
