@@ -680,17 +680,17 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         max_step_deg = math.degrees(servo2._sink.descriptor.max_delta_per_step[TORSO_DOF + ARM_DOF + 1])
         assert abs(head_first[0]["joint_data"][1] - 22.0) <= max_step_deg + 1e-4
         assert head_first[0]["joint_data"][1] < 22.0  # moving inward toward 20.0 deg
-        # Hold publishes raw unclamped measured pose (+24.8 deg pitch) and rebases ControlSink
-        # directly to the confirmed raw hold pose (+24.8 deg) with zero baseline divergence.
+        # Hold publishes measured pose (+24.8 deg pitch, within +/-25 deg mechanical stop) and rebases
+        # ControlSink to the pulled-in soft bound (+22.0 deg) so subsequent inward commands never deadlock.
         bundle2.ros1.published.clear()
         hold_err = servo2._hold()
         assert hold_err is None
         head_holds = [msg for topic, _, msg in bundle2.ros1.published if topic == "/robot_head_motion_data"]
         assert len(head_holds) == 1
         assert head_holds[0]["joint_data"][1] == pytest.approx(24.8, abs=1e-4)
-        assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(24.8, abs=1e-4)
-        # Even if a joint sagged past +25.0 deg (+26.5 deg), _hold() publishes raw measured +26.5 deg
-        # consistently across _pause/_stop/preempt/watchdog so hold freezes in place without commanding motion.
+        assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(22.0, abs=1e-4)
+        # If a joint sagged past the +/-25.0 deg mechanical stop (+26.5 deg), _hold() clamps the published
+        # hold to the mechanical stop (+25.0 deg) and rebases ControlSink to +22.0 deg soft bound.
         q_sag = list(q_rest)
         q_sag[TORSO_DOF + ARM_DOF + 1] = math.radians(26.5)
         bundle2.sensors.joint_positions = lambda: (q_sag, time.monotonic(), None)
@@ -698,8 +698,8 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         assert servo2._hold() is None
         head_raw = [msg for topic, _, msg in bundle2.ros1.published if topic == "/robot_head_motion_data"]
         assert len(head_raw) == 1
-        assert head_raw[0]["joint_data"][1] == pytest.approx(26.5, abs=1e-4)
-        assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(26.5, abs=1e-4)
+        assert head_raw[0]["joint_data"][1] == pytest.approx(25.0, abs=1e-4)
+        assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(22.0, abs=1e-4)
     finally:
         servo2.close()
 

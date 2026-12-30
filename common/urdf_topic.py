@@ -79,14 +79,14 @@ class LatchedUrdfPublisher:
         if not xml:
             return False
         digest = hashlib.sha256(xml.encode("utf-8")).hexdigest()
-        with self._lock:
-            if self._published and self._published_hash == digest:
-                return True
-            pub = self._publisher
         try:
             from std_msgs.msg import String
-            if pub is None:
-                pub = node.create_publisher(String, self.topic, _qos_latched())
+            with self._lock:
+                if self._published and self._published_hash == digest:
+                    return True
+                if self._publisher is None:
+                    self._publisher = node.create_publisher(String, self.topic, _qos_latched())
+                pub = self._publisher
             msg = String()
             msg.data = xml
             pub.publish(msg)
@@ -102,8 +102,6 @@ class LatchedUrdfPublisher:
                 self._last_error = err
             return False
         with self._lock:
-            if self._publisher is None:
-                self._publisher = pub
             self._published = True
             self._published_hash = digest
             self._last_error = None

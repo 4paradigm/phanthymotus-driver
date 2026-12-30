@@ -209,6 +209,28 @@ def _parse_urdf_head_bounds(
     return out
 
 
+def _pull_head_pitch_inward(q: list[float]) -> list[float]:
+    """Clamp ONLY head pitch to soft command bounds (+/-22 deg) for ControlSink rebase."""
+    out = list(q)
+    pitch_idx = TORSO_DOF + ARM_DOF + 1
+    if pitch_idx < len(out):
+        p_lo, p_hi = HEAD_BOUNDS_RAD[1]
+        if out[pitch_idx] < p_lo or out[pitch_idx] > p_hi:
+            out[pitch_idx] = max(p_lo, min(p_hi, out[pitch_idx]))
+    return out
+
+
+def _clamp_head_pitch_mechanical(q: list[float]) -> list[float]:
+    """Clamp ONLY head pitch to mechanical/firmware stop (+/-25 deg) for published hold frames."""
+    out = list(q)
+    pitch_idx = TORSO_DOF + ARM_DOF + 1
+    if pitch_idx < len(out):
+        h_lo, h_hi = HEAD_BASELINE_BOUNDS_RAD[1]
+        if out[pitch_idx] < h_lo or out[pitch_idx] > h_hi:
+            out[pitch_idx] = max(h_lo, min(h_hi, out[pitch_idx]))
+    return out
+
+
 def _check_baseline_in_bounds(
     q0: list[float],
     desc: dict,
@@ -562,11 +584,7 @@ class WholeBodyServo:
                 # If head pitch sagged slightly past the +/-22 deg soft command bound (up to +/-25 deg
                 # admitted by _check_baseline_in_bounds), pull ONLY head pitch inward to the soft bound
                 # before ControlSink rebase so inward commands are never deadlocked by step clamping.
-                q_init = list(q_now)
-                pitch_idx = TORSO_DOF + ARM_DOF + 1
-                p_lo, p_hi = HEAD_BOUNDS_RAD[1]
-                if q_init[pitch_idx] < p_lo or q_init[pitch_idx] > p_hi:
-                    q_init[pitch_idx] = max(p_lo, min(p_hi, q_init[pitch_idx]))
+                q_init = _pull_head_pitch_inward(q_now)
                 self._publish_atomic(q_init, expected_session=expected_session, count_as_applied=False)
                 if sink is not None:
                     sink.rebase(q_init)
@@ -1110,7 +1128,7 @@ class WholeBodyServo:
             require_observation=True,
         )
         if q0 is not None:
-            new_sink.rebase(q0)
+            new_sink.rebase(_pull_head_pitch_inward(q0))
 
         with self._lock:
             if not self._running or self._sink is None:
@@ -1436,11 +1454,11 @@ class WholeBodyServo:
             if expected_session is not None and self._session != expected_session:
                 raise InterruptedError("whole_body_servo hold superseded by session change")
             sink = self._sink
-        q_hold = list(q)
+        q_hold = _clamp_head_pitch_mechanical(q)
         try:
             self._publish_atomic(q_hold, expected_session=expected_session, allow_paused=allow_paused, count_as_applied=False)
             if sink is not None:
-                sink.rebase(q_hold)
+                sink.rebase(_pull_head_pitch_inward(q_hold))
             return None
         except InterruptedError:
             raise
