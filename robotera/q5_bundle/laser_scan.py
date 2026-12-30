@@ -474,6 +474,7 @@ class Plugin:
         self._last_points_count = 0
         self._last_scan_mono: float | None = None
         self._publish_errors = 0
+        self._restore_errors = 0
         self._last_error = ""
 
     def _scan_interface(self) -> dict:
@@ -658,9 +659,19 @@ class Plugin:
             saved = encode_host_ip_cfg(hip, hp, lp or LIVOX_MID360_POINT_PORT)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            self._send_set_param(sock, lidar_ip, cmd_port, [(KEY_POINT_DATA_HOST_IP_CFG, saved)])
-        except Exception:
-            pass
+            restored = self._send_set_param(sock, lidar_ip, cmd_port, [(KEY_POINT_DATA_HOST_IP_CFG, saved)])
+            if not restored:
+                msg = f"failed to restore Mid-360 ({lidar_ip}) original host_point_ipcfg (no ACK)"
+                print(f"[laser_scan] {msg}", flush=True)
+                with self._lock:
+                    self._restore_errors += 1
+                    self._last_error = msg
+        except Exception as exc:
+            msg = f"failed to restore Mid-360 ({lidar_ip}) original host_point_ipcfg: {exc}"
+            print(f"[laser_scan] {msg}", flush=True)
+            with self._lock:
+                self._restore_errors += 1
+                self._last_error = msg
         finally:
             sock.close()
 
@@ -937,6 +948,7 @@ class Plugin:
                 "last_points_count": self._last_points_count,
                 "last_scan_age_ms": last_scan_age_ms,
                 "publish_errors": self._publish_errors,
+                "restore_errors": self._restore_errors,
                 "last_error": self._last_error,
             }
 

@@ -148,11 +148,11 @@ class _RobotInterlocks:
 
 
 class Plugin:
-    def __init__(self, config, namespace, executor, client, router=None):
+    def __init__(self, config, namespace, executor, client, router=None, bridge=None):
         self._client = client
         self._executor = executor
         self._router = router if router is not None else get_router(client, executor)
-        self._bridge = getattr(client, "head_servo_bridge", None)
+        self._bridge = bridge if bridge is not None else getattr(client, "head_servo_bridge", None)
         self._dry_run = config.get("dry_run", True)
         self._signs = (config.get("pitch_sign", 1), config.get("yaw_sign", 1))
         if type(self._dry_run) is not bool or any(type(v) is not int or v not in (-1, 1) for v in self._signs):
@@ -676,5 +676,5 @@ class Plugin:
                     self._deactivate("error" if self._state == "loading" else "paused")
 
 
-def make_plugin(config, namespace, executor, client, router=None):
-    return Plugin(config, namespace, executor, client, router=router)
+def make_plugin(config, namespace, executor, client, router=None, bridge=None):
+    return Plugin(config, namespace, executor, client, router=router, bridge=bridge)

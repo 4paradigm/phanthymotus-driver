@@ -191,14 +191,25 @@ def load_urdf_chain(
     return tuple(chain)
 
 
-_DEFAULT_CHAIN = load_urdf_chain()
+_DEFAULT_CHAIN = None
+_CHAIN_LOCK = threading.Lock()
+
+
+def default_urdf_chain():
+    """Lazily parse and cache the bundled Q5 URDF kinematic chain on first use."""
+    global _DEFAULT_CHAIN
+    if _DEFAULT_CHAIN is None:
+        with _CHAIN_LOCK:
+            if _DEFAULT_CHAIN is None:
+                _DEFAULT_CHAIN = load_urdf_chain()
+    return _DEFAULT_CHAIN
 
 
 def compute_body_from_camera(
     joints: dict[str, float],
     *,
     base_ground_z_m: float = DEFAULT_BASE_GROUND_Z_M,
-    chain=_DEFAULT_CHAIN,
+    chain=None,
 ) -> list[list[float]]:
     """Compute ground-projected 4x4 ``base_link <- camera_color_optical_frame``."""
     if not _is_finite(base_ground_z_m) or not 0.0 <= float(base_ground_z_m) <= 0.5:
@@ -206,8 +217,9 @@ def compute_body_from_camera(
     if not isinstance(joints, dict):
         raise ValueError("joints must be a mapping of joint_name -> radians")
 
+    active_chain = default_urdf_chain() if chain is None else chain
     tf = _origin_tf((0.0, 0.0, float(base_ground_z_m)), (0.0, 0.0, 0.0))
-    for jname, origin_mat, axis in chain:
+    for jname, origin_mat, axis in active_chain:
         tf = _matmul4(tf, origin_mat)
         if jname is not None:
             raw_angle = joints.get(jname)
@@ -329,7 +341,7 @@ class Q5HeadBodyMount:
         self._base_ground_z_m = float(base_ground_z_m)
         self._position_unit = joint_state_position_unit
         self._joint_topic = str(joint_topic)
-        self._chain = load_urdf_chain(urdf_path) if urdf_path is not None else _DEFAULT_CHAIN
+        self._chain = load_urdf_chain(urdf_path) if urdf_path is not None else default_urdf_chain()
         self._required_joints = tuple(jname for jname, _, _ in self._chain if jname is not None)
 
         self._lock = threading.Lock()

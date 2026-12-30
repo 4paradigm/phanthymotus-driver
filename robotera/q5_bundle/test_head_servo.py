@@ -143,6 +143,20 @@ def test_router_acquire_head_hands_over_to_head_gesture_without_client_lookup(ri
     assert rig.router.owner is None
 
 
+def test_head_servo_accepts_explicit_bridge_without_client_attribute(rig):
+    bare_client = SimpleNamespace(
+        snapshot=lambda: dict(joints=rig.joints, fresh=True, age_ms=10),
+        sensor_snapshot=lambda name: rig.robot,
+        get_lifecycle_state=lambda *, max_age_s=None: rig.robot["lifecycle"],
+    )
+    servo = head_servo.Plugin(
+        {"dry_run": True}, "test", None, bare_client, router=rig.router, bridge=rig.bridge
+    )
+    assert not hasattr(bare_client, "head_servo_bridge")
+    assert servo.dispatch("start", WIRE)["ok"]
+    assert servo.dispatch("stop", {})["state"] == "idle"
+
+
 @pytest.mark.parametrize("failure", ["hold", "unsubscribe"])
 def test_head_handover_refuses_failed_pause(rig, failure):
     servo = rig.make(False)

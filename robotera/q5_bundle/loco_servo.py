@@ -380,6 +380,7 @@ class Plugin:
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
         self._inbox = _LatestControlInbox()
+        self._pending_io: list[tuple] | None = None
         self._worker_stop = threading.Event()
         self._worker_thread: threading.Thread | None = None
 
@@ -818,6 +819,7 @@ class Plugin:
         cfg_sub = getattr(self._client, "configure_velocity_input", None)
         if callable(cfg_sub):
             cfg_sub(topic, generation)
+        print(f"[loco_servo] resumed streaming from {topic}", flush=True)
         return {"state": "running", "input": topic}
 
     def _stop(self) -> dict:
@@ -877,15 +879,16 @@ class Plugin:
             self._inbox.activate(self._generation, False)
             was_moving = self._hardware_moving
             dry_run = self._dry_run
-            if brake and was_moving and not dry_run:
-                self._hold(f"preempted:{reason}" if reason else "preempted")
-            else:
+            need_hold = bool(brake and was_moving and not dry_run)
+            if not need_hold:
                 self._hardware_moving = False
                 self._last_applied_values = ZERO
             if self._sink is not None:
                 self._sink.rebase(ZERO)
+        if need_hold:
+            self._hold(f"preempted:{reason}" if reason else "preempted")
         print(
-            "[loco_servo] paused by explicit base_drive command"
+            "[loco_servo] paused by explicit base command"
             + (f": {reason}" if reason else ""),
             flush=True,
         )
@@ -919,24 +922,78 @@ class Plugin:
                 elif isinstance(item, str):
                     self._inbox.put(item)
 
+        actions: list[tuple] = []
         with self._lock:
             if not self._running or self._paused or self._sink is None:
                 return
             sink = self._sink
+            self._pending_io = actions
+            try:
+                raw_json = self._inbox.take()
+                if raw_json is not None:
+                    self._submit_raw(raw_json, sink)
 
-            raw_json = self._inbox.take()
-            if raw_json is not None:
-                self._submit_raw(raw_json, sink)
+                if self._running and not self._paused and self._sink is sink:
+                    outcome = sink.tick()
+                    if outcome is not None and not outcome.applied:
+                        sink.rebase(ZERO)
+                        self._last_command = {
+                            "verdict": outcome.verdict.value,
+                            "reason": outcome.reason,
+                            "at": time.time(),
+                        }
+            finally:
+                self._pending_io = None
 
-            if self._running and not self._paused and self._sink is sink:
-                outcome = sink.tick()
-                if outcome is not None and not outcome.applied:
-                    sink.rebase(ZERO)
-                    self._last_command = {
-                        "verdict": outcome.verdict.value,
-                        "reason": outcome.reason,
-                        "at": time.time(),
-                    }
+        # Dispatch subprocess publish/stop calls strictly outside self._lock so
+        # pause/stop/info (including on_interrupt_motion) can never stall behind
+        # a CycloneDDS publisher respawn.
+        for item in actions:
+            kind = item[0]
+            if kind == "move":
+                _, vx, wz, lease_s, applied, generation = item
+                with self._lock:
+                    still_active = (
+                        self._running
+                        and not self._paused
+                        and self._generation == generation
+                    )
+                if not still_active or self._router.explicit_owner_active():
+                    continue
+                ok = self._transport.stream_velocity(vx, wz, lease_s)
+                post_stop = False
+                with self._lock:
+                    if ok:
+                        if (
+                            self._running
+                            and not self._paused
+                            and self._generation == generation
+                        ):
+                            self._hardware_moving = True
+                        else:
+                            # Paused/stopped concurrently while stream_velocity
+                            # was in flight; ensure the chassis does not coast.
+                            self._hardware_moving = False
+                            post_stop = True
+                        if applied == 1 or applied % 50 == 0:
+                            print(
+                                f"[loco_servo] Twist(vx={vx:+.3f}, wz={wz:+.3f}) [#{applied}]",
+                                flush=True,
+                            )
+                    else:
+                        self._publish_errors += 1
+                        errs = self._publish_errors
+                        if errs == 1 or errs % 100 == 0:
+                            print(
+                                f"[loco_servo] 底盘发布失败（第 {errs} 次）："
+                                f"vx={vx:+.3f}, wz={wz:+.3f}",
+                                flush=True,
+                            )
+                if post_stop and not self._router.explicit_owner_active():
+                    self._transport.stop()
+            elif kind == "stop":
+                _, reason, force_physical = item
+                self._execute_physical_stop(reason, force_physical=force_physical)
 
     def _submit_raw(self, raw_json: str, sink: ControlSink) -> None:
         try:
@@ -1056,7 +1113,14 @@ class Plugin:
                 self._hold("zero_command")
                 return
 
-            ok = self._transport.stream_velocity(vx, wz, self._effective_command_lease_s())
+            lease_s = self._effective_command_lease_s()
+            generation = self._generation
+            if self._pending_io is not None:
+                self._pending_io.append(("move", vx, wz, lease_s, applied, generation))
+                return
+
+        ok = self._transport.stream_velocity(vx, wz, lease_s)
+        with self._lock:
             if ok:
                 self._hardware_moving = True
                 if applied == 1 or applied % 50 == 0:
@@ -1078,6 +1142,13 @@ class Plugin:
         with self._lock:
             self._holds += 1
             self._last_applied_values = ZERO
+            if self._pending_io is not None:
+                self._pending_io.append(("stop", reason, force_physical))
+                return True
+        return self._execute_physical_stop(reason, force_physical=force_physical)
+
+    def _execute_physical_stop(self, reason: str = "", *, force_physical: bool = False) -> bool:
+        with self._lock:
             dry_run = self._dry_run and not force_physical
 
         # Never queue a physical stop onto the shared subprocess while an

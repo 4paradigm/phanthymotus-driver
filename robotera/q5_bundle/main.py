@@ -71,14 +71,12 @@ def _resolve_namespace(cfg: dict) -> str:
 
 # Cards that drive the base through the shared BaseCommandRouter (base_command.py).
 BASE_CARDS = ("base_drive", "loco_relative_move", "loco_servo")
-# Cards that share the neck lease and handover through BodyCommandRouter (body_command.py).
-HEAD_CARDS = ("head_servo", "head_control", "head_gesture")
 
 
 class Q5Bundle:
     """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。"""
 
-    def __init__(self, cfg, namespace, executor, client):
+    def __init__(self, cfg, namespace, executor, client, *, bridge=None):
         self._plugins = []
         pc = cfg.get("plugins", {}) or {}
         # base_drive, loco_relative_move, and loco_servo share one cmd_vel
@@ -104,14 +102,15 @@ class Q5Bundle:
                 )
             except Exception as e:
                 print(f"[bundle] 共享 base router 初始化失败: {e}", flush=True)
+        head_cards = frozenset()
         body_router = None
-        if any(isinstance(pc.get(c), dict) and pc[c].get("enabled") for c in HEAD_CARDS):
-            try:
-                from body_command import get_router as get_body_router
+        try:
+            from body_command import HEAD_CARDS as head_cards, get_router as get_body_router
 
+            if any(isinstance(pc.get(c), dict) and pc[c].get("enabled") for c in head_cards):
                 body_router = get_body_router(client, executor)
-            except Exception as e:
-                print(f"[bundle] 共享 body router 初始化失败: {e}", flush=True)
+        except Exception as e:
+            print(f"[bundle] 共享 body router 初始化失败: {e}", flush=True)
         for card, conf in pc.items():
             if not (isinstance(conf, dict) and conf.get("enabled")):
                 continue
@@ -122,8 +121,10 @@ class Q5Bundle:
                 mod = importlib.import_module(card)
                 if card in BASE_CARDS:
                     extra = {"router": router}
-                elif card in HEAD_CARDS and body_router is not None:
+                elif card in head_cards and body_router is not None:
                     extra = {"router": body_router}
+                    if card == "head_servo" and bridge is not None:
+                        extra["bridge"] = bridge
                 else:
                     extra = {}
                 self._plugins.append(mod.make_plugin(conf, namespace, executor, client, **extra))
@@ -402,7 +403,7 @@ def main():
     except Exception as exc:
         print(f"[bundle] camera worker unavailable, using in-process cards: {exc}", flush=True)
 
-    _bundle = Q5Bundle(cfg, namespace, executor, client)
+    _bundle = Q5Bundle(cfg, namespace, executor, client, bridge=bridge)
     _bundle.start_all()
 
     if executor is not None:

@@ -330,6 +330,10 @@ def declare(
         merged_vendor = dict(fields.get("vendor") or {})
         merged_vendor["frame_id"] = resolved_frame
         merged_vendor["clock_id"] = head_body_mount.DEFAULT_CLOCK_ID
+        # ActuCore navi/camera.py:mount_topic() requires "source_capture_mapped"
+        # for dynamic pose-paired mounts; Q5 NUC->Orin LAN RTT is ~1 ms while
+        # NUC wall clock can skew several seconds, so Orin stamps depth and
+        # /joint_states together on host_realtime receipt.
         merged_vendor["timestamp_semantics"] = "source_capture_mapped"
         merged_vendor["clock_reference"] = {
             "domain_id": resolved_ns,

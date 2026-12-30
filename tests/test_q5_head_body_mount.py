@@ -197,11 +197,26 @@ def test_joint_buffer_interpolates_holds_and_degrades_on_stale_or_missing():
     yaw_h, _ = hbm.extract_camera_yaw_pitch(hold["matrix"])
     assert yaw_h == pytest.approx(0.4, abs=1e-5)
 
-    # Beyond 150 ms hold -> fails closed to unavailable.
+    # Beyond 150 ms hold -> fails closed to unavailable and increments unavailable_packets.
     stale = src.compute_packet(t2 + 300_000_000)
     assert stale["status"] == "unavailable"
     assert "matrix" not in stale
     assert "stale" in stale["reason"]
+    assert src.status()["unavailable_packets"] == 1
+    assert _navi_capture_mount(
+        {
+            "frame_id": hbm.DEFAULT_CHILD_FRAME,
+            "clock_id": hbm.DEFAULT_CLOCK_ID,
+            "timestamp_semantics": "source_capture_mapped",
+            "clock_reference": {
+                "domain_id": "nvidia_desktop",
+                "clock_id": hbm.DEFAULT_CLOCK_ID,
+                "timestamp_basis": hbm.DEFAULT_CLOCK_ID,
+            },
+            "body_mount": src.declaration(),
+        },
+        stale,
+    ) is None
 
     # Degree-unit mode converts degrees to radians.
     deg_src = hbm.Q5HeadBodyMount(
@@ -215,6 +230,14 @@ def test_joint_buffer_interpolates_holds_and_degrades_on_stale_or_missing():
     assert deg_pkt["status"] == "available"
     yaw_d, _ = hbm.extract_camera_yaw_pitch(deg_pkt["matrix"])
     assert yaw_d == pytest.approx(math.radians(30.0), abs=1e-5)
+
+
+def test_module_import_does_not_eagerly_parse_urdf():
+    fresh = _load_q5_module("q5_head_body_mount_lazy_test", "head_body_mount.py")
+    assert fresh._DEFAULT_CHAIN is None
+    chain = fresh.default_urdf_chain()
+    assert len(chain) == 7
+    assert fresh._DEFAULT_CHAIN is chain
 
 
 def test_camera_specs_and_worker_proxy_satisfy_navi_mount_contract_end_to_end():

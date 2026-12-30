@@ -470,6 +470,43 @@ def test_config_disabling_dry_run_pauses_instead_of_moving_silently():
         card.dispatch("stop", {})
 
 
+def test_pause_does_not_stall_behind_blocking_subproc_move():
+    """Subprocess publish I/O runs outside self._lock so pause/interrupt never stalls."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingDriver(FakeSubprocDriver):
+        def move(self, linear_x: float, angular_z: float, duration_s: float) -> bool:
+            entered.set()
+            release.wait(timeout=2.0)
+            return super().move(linear_x, angular_z, duration_s)
+
+    driver = BlockingDriver()
+    card, client, _, _, mono, wall = _make_card(dry_run=False, driver=driver)
+    try:
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert entered.wait(timeout=1.0)
+
+        # While the worker thread is blocked inside driver.move(), pause must
+        # acquire self._lock and return immediately rather than stalling.
+        t0 = time.monotonic()
+        paused = card.dispatch("pause", {})
+        elapsed = time.monotonic() - t0
+        assert paused["state"] == "paused"
+        assert elapsed < 0.25
+        stops_before_release = driver.stops
+
+        # Once the blocked move finishes, loco_servo must issue a follow-up stop
+        # so the late move cannot leave the chassis coasting while paused.
+        release.set()
+        assert _wait_until(lambda: driver.stops > stops_before_release)
+        assert card.dispatch("info", {})["state"] == "paused"
+    finally:
+        release.set()
+        card.dispatch("stop", {})
+
+
 def test_stale_lifecycle_refuses_physical_output_and_brakes():
     """Cached lifecycle='active' older than LIFECYCLE_MAX_AGE_S must fail closed."""
     card, client, driver, _, mono, wall = _make_card(dry_run=False)
