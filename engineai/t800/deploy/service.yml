@@ -22,7 +22,7 @@ engineai-t800:
     - PULSE_SERVER=unix:/run/user/1000/pulse/native
     - AGENT_CORE_URL=${T800_AGENT_CORE_URL:-https://phanthy-motus:15678}
     - AGENT_CORE_CA_CERT=${T800_AGENT_CORE_CA_CERT:-/opt/phanthy-motus/data/certs/cert.pem}
-    # aplay 经 PulseAudio 路由的 tsched 延迟上限（毫秒），保证实时音频播放
+    # PulseAudio tsched 延迟上限（毫秒），保证实时音频播放（pacat/aplay 通用）
     - PULSE_LATENCY_MSEC=40
     - PYTHONUNBUFFERED=1
   healthcheck:

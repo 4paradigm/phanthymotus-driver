@@ -51,7 +51,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `tts` | actuator | 众擎 TTS 消息；topic 可配置 |
 | `mic` | sensor | 内置麦克风 PCM-16 16kHz 采集，缓冲 1024 字节发布（满足 perception ASR 协议） |
 | `ext_mic` | sensor | 按实例选择 T800 上的 USB 麦克风，经 PulseAudio 输出 16 kHz 单声道音频，可连接 ASR |
-| `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经官方 ALSA `aplay` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
+| `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经原生 PulseAudio `pacat` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
 | `pointcloud` | sensor | Odin2 原始/SLAM 点云转发（`sensor/pointcloud` 二进制渲染流） |
 | `camera` | sensor | Odin2 双目 JPEG 图像转发（左/右目 `image/jpeg` 流） |
 | `depth` | sensor | Odin2 官方标定深度图转 640×480 毫米 16UC1、zlib 压缩（`image/depth-zlib`） |
@@ -289,13 +289,16 @@ Odin2 主驱动和标定深度节点由 `deploy/engineai-odin2.service` 与
 `parec` 请求 16 kHz、单声道、S16_LE，重采样及声道混合由宿主音频服务负责。
 每条 `audio_msgs/msg/AudioChunk` 含 1024 字节（32 ms），格式为 `audio/pcm-16k`。
 
-`speaker` 按众擎飞书《ROS2 接口开发文档》第8章实现：播放走官方 ALSA
-接口 `aplay`（`-t raw -f S16_LE -r 16000 -c 1`，从 stdin 流式播放），
-系统音量走官方 `pactl` 接口（`get-sink-volume`/`set-sink-volume
-@DEFAULT_SINK@`，0-100）。画布把音频文件解码与用户 mic 采集统一转为
+`speaker` 按众擎飞书《ROS2 接口开发文档》第8章音频契约实现：系统音量走官方
+`pactl` 接口（`get-sink-volume`/`set-sink-volume @DEFAULT_SINK@`，0-100）；
+流式播放直接走原生 PulseAudio 客户端 `pacat`（`--playback --raw --format=s16le
+--rate=16000 --channels=1 --latency-msec=40 --process-time-msec=20
+--client-name=t800_speaker`，与 `mic`/`ext_mic` 的 `parec` 同属
+`pulseaudio-utils`）。画布把音频文件解码与用户 mic 采集统一转为
 `audio/pcm-16k` 块流发布到 `topic_in`（与 G1 speaker 契约一致，含
-utterance 结束的 8 字节 EOF magic），driver 只负责流式播放。镜像已含
-`alsa-utils`；容器经 `-v /dev:/dev` 挂载声卡节点。
+utterance 结束的 8 字节 EOF magic），driver 负责 2 字节帧对齐、带超时保护
+的非阻塞写入与异常自愈重启。镜像仍保留 `alsa-utils` 与 `libasound2-plugins`
+及 `/etc/asound.conf` 以兼容宿主机/调试侧 ALSA 命令。
 
 开机音与 `unitree/g1` 使用同一份 256,000 字节、16kHz 单声道 PCM 资源，
 音频时长严格为 8 秒（SHA256
@@ -308,17 +311,16 @@ utterance 结束的 8 字节 EOF magic），driver 只负责流式播放。镜�
 Docker 构建仍按固定 SHA256 校验内容完整性。
 `alsa-utils` 提供 `aplay`，`libasound2-plugins` 提供 `/etc/asound.conf`
 所需的 PulseAudio PCM backend；构建日志确认二者不在固定的 ros-base 中，
-因此对应包体增长是该官方播放路径的必要运行时成本。ARM64 APT 构建事务报告
+因此对应包体增长是该兼容路径的必要运行时成本。ARM64 APT 构建事务报告
 两个直接包的 `Installed-Size` 分别为 2,420 KiB 与 282 KiB（合计 2,702 KiB，
 镜像层还会包含固定基础镜像缺失的共享库依赖）；安装已用
 `--no-install-recommends` 且清理 `/var/lib/apt/lists`，没有额外推荐包或缓存可删。
 
-实时性：镜像内置 `/etc/asound.conf` 把 ALSA 默认设备路由到宿主
-PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前提
-（dmix 直通硬件时 pactl 音量不作用于播放输出，且 dmix 默认 ~341ms
-缓冲会造成明显延迟）。`aplay` 带 `--buffer-time=100000 --period-time=20000`
-压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
-tsched 延迟上限（见 `deploy/service.yml`）。
+实时性与稳定性：真机实测 Ubuntu 22.04 上的 `libasound2-plugins 1.2.6` 在
+`aplay → type pulse` 桥接层（`pulse_poll_revents ↔ snd_pcm_write_areas`）
+会在播报打断后陷入 100% CPU 死循环并阻塞管道写入；切换为直连宿主
+PulseAudio 的原生 `pacat` 后彻底绕过该桥接层，同时保持 ~40 ms 低延迟与
+`pactl` 音量原生生效（部署侧 `PULSE_LATENCY_MSEC=40` 见 `deploy/service.yml`）。
 
 ### 导航不使用 Nav2
 

@@ -14,6 +14,7 @@ import numbers
 import os
 import queue
 import re
+import select
 import sqlite3
 import struct
 import subprocess
@@ -6069,16 +6070,21 @@ def _create_isolated_subscription(node, msg_type, topic, callback, qos):
 class SpeakerPlugin:
     """Canvas PCM sink that plays through the T800 built-in speaker.
 
-    按众擎飞书《ROS2 接口开发文档》第8章实现：回放走官方 ALSA 接口
-    ``aplay``（8.2.2，``-t raw`` 从 stdin 流式播放 PCM-16 16 kHz 单声道），
-    系统音量走官方 ``pactl`` 接口（8.2.3 / 8.3.1，0-100）。画布 / Agent
-    Core 把音频文件与用户 mic 统一转成 ``audio/pcm-16k`` 块流（与 G1
-    speaker 契约一致）发布到 topic_in，本卡写入 aplay stdin 经内置喇叭
-    播放。
+    按众擎飞书《ROS2 接口开发文档》第8章音频契约实现：系统音量走官方
+    ``pactl`` 接口（8.2.3 / 8.3.1，0-100）；流式回放使用容器已预装的原生
+    PulseAudio 客户端 ``pacat``（与 ``MicPlugin`` / ``ExtMicPlugin`` 的
+    ``parec`` 同属 ``pulseaudio-utils``），绕过 Ubuntu 22.04 上
+    ``libasound2-plugins 1.2.6`` 在 ALSA-Pulse 桥接层（``pulse_poll_revents``
+    ↔ ``snd_pcm_write_areas``）的 100% CPU 死循环。画布 / Agent Core 把
+    音频文件与用户 mic 统一转成 ``audio/pcm-16k`` 块流（与 G1 speaker 契约
+    一致）发布到 topic_in，本卡经带超时保护的非阻塞管道写入 ``pacat`` stdin。
     """
 
     PREFIX = "speaker"
     _EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"  # G1 契约：utterance 结束标记
+    _WRITE_TIMEOUT_SEC = 2.0
+    _MAX_PLAYER_RECOVERIES = 3
+    _RECOVERY_BACKOFF_SEC = 0.1
 
     def __init__(self, config: dict, namespace: str, ros2):
         self._ros2 = ros2
@@ -6165,8 +6171,8 @@ class SpeakerPlugin:
             "name": "speaker",
             "type": "actuator",
             "multiInstance": False,
-            "description": "T800 speaker — 订阅画布连接的 PCM-16k 音频流，经官方 ALSA aplay "
-                           "接口流式播放到机器人喇叭；音量经官方 pactl 接口控制",
+            "description": "T800 speaker — 订阅画布连接的 PCM-16k 音频流，经原生 PulseAudio pacat "
+                           "流式播放到机器人喇叭；音量经官方 pactl 接口控制",
             "inputSchema": schema,
             "topic_in": [{"format": "audio/pcm-16k"}],
         }
@@ -6189,32 +6195,52 @@ class SpeakerPlugin:
         with self._lifecycle_lock:
             return self._startup_action_id is not None
 
-    def _close_player(self, process) -> None:
+    def _close_player(
+        self,
+        process,
+        *,
+        wait_sec: float = 0.15,
+        force_kill: bool = False,
+    ) -> None:
         if process is None:
             return
         try:
             if process.stdin is not None:
                 process.stdin.close()
         except Exception:
-            pass  # 已退出的 aplay 可能已关闭/回收 stdin
+            pass  # 已退出的 pacat 可能已关闭/回收 stdin
         try:
             if process.poll() is None:
-                process.terminate()
+                if force_kill:
+                    process.kill()
+                else:
+                    process.terminate()
+                if wait_sec > 0:
+                    try:
+                        process.wait(timeout=wait_sec)
+                    except subprocess.TimeoutExpired:
+                        if process.poll() is None:
+                            process.kill()
         except Exception:
             try:
                 if process.poll() is None:
                     process.kill()
             except Exception:
                 pass  # stop 必须对已消失或已回收的进程幂等
-        threading.Thread(
-            target=self._reap_process,
-            args=(process,),
-            daemon=True,
-            name="t800-speaker-reap",
-        ).start()
+        try:
+            still_alive = process.poll() is None
+        except Exception:
+            still_alive = False
+        if still_alive:
+            threading.Thread(
+                target=self._reap_process,
+                args=(process,),
+                daemon=True,
+                name="t800-speaker-reap",
+            ).start()
 
     def interrupt_playback(self) -> dict:
-        """Flush active playback and restart aplay without dropping the topic subscription."""
+        """Flush active playback and restart pacat without dropping the topic subscription."""
         with self._lifecycle_lock:
             if self._state == "idle" or not self._input_topic:
                 return {"state": self._state, "interrupted": False}
@@ -6253,7 +6279,7 @@ class SpeakerPlugin:
                 }
             if new_process is None or new_process.poll() is not None:
                 code = new_process.returncode if new_process is not None else "unknown"
-                self._last_error = f"aplay exited with code {code}"
+                self._last_error = f"pacat exited with code {code}"
                 self._state = "error"
                 return {
                     "state": "error",
@@ -6335,17 +6361,121 @@ class SpeakerPlugin:
                 pass
 
     def _spawn_player(self):
-        # 官方 8.2.2：aplay 回放；-t raw 表示从 stdin 流式读原始 PCM。
-        # 默认设备已路由到 PulseAudio（/etc/asound.conf），--buffer-time/
-        # --period-time 压低 aplay 读前缓冲（默认 500ms 会让 remote_mic
-        # 等实时音频源产生明显延迟），PulseAudio 侧延迟由 PULSE_LATENCY_MSEC 控制。
+        # 切换为原生 PulseAudio pacat（与 MicPlugin / ExtMicPlugin 的 parec 同属
+        # pulseaudio-utils）：规避 Ubuntu 22.04 libasound2-plugins 1.2.6 在
+        # ALSA-Pulse 桥接层（pulse_poll_revents <-> snd_pcm_write_areas）的
+        # 100% CPU 死循环；保持 ~40ms 低延迟与 pactl 音量控制原生生效。
         return subprocess.Popen(
-            ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1",
-             "--buffer-time=100000", "--period-time=20000", "-"],
+            [
+                "pacat",
+                "--playback",
+                "--raw",
+                "--format=s16le",
+                "--rate=16000",
+                "--channels=1",
+                "--latency-msec=40",
+                "--process-time-msec=20",
+                "--client-name=t800_speaker",
+            ],
             stdin=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
+
+    def _write_pcm(
+        self,
+        process,
+        data: bytes,
+        *,
+        timeout_sec: float | None = None,
+        cancel_event: threading.Event | None = None,
+        session: int | None = None,
+    ) -> None:
+        if not data:
+            return
+        if process is None or process.poll() is not None or process.stdin is None:
+            raise RuntimeError("pacat is not running")
+        fd = None
+        if os.name != "nt" and hasattr(process.stdin, "fileno"):
+            try:
+                fd = process.stdin.fileno()
+            except Exception:
+                fd = None
+        if fd is None:
+            process.stdin.write(data)
+            process.stdin.flush()
+            return
+        os.set_blocking(fd, False)
+        view = memoryview(data)
+        offset = 0
+        limit = self._WRITE_TIMEOUT_SEC if timeout_sec is None else timeout_sec
+        last_progress = self._clock()
+        while offset < len(view):
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                session is not None and self._session != session
+            ):
+                raise RuntimeError("speaker write cancelled")
+            if process.poll() is not None:
+                raise RuntimeError(f"pacat exited with code {process.returncode}")
+            remaining = limit - (self._clock() - last_progress)
+            if remaining <= 0:
+                raise TimeoutError(f"pacat stdin write timed out after {limit:.1f}s")
+            try:
+                _, writable, _ = select.select([], [fd], [], min(0.05, remaining))
+            except InterruptedError:
+                continue
+            if not writable:
+                continue
+            try:
+                written = os.write(fd, view[offset:])
+            except (BlockingIOError, InterruptedError):
+                continue
+            if written > 0:
+                offset += written
+                last_progress = self._clock()
+
+    def _recover_player(
+        self,
+        session: int,
+        failed_process,
+        exc: Exception,
+        attempts: int,
+    ):
+        with self._lifecycle_lock:
+            if (
+                self._session != session
+                or not self._running
+                or self._process is not failed_process
+            ):
+                return None
+            self._process = None
+            self._close_player(failed_process, force_kill=True)
+            self._last_error = str(exc)
+            if attempts >= self._MAX_PLAYER_RECOVERIES:
+                self._state = "error"
+                self._running = False
+                return None
+            if self._RECOVERY_BACKOFF_SEC > 0:
+                time.sleep(self._RECOVERY_BACKOFF_SEC)
+            if self._session != session or not self._running:
+                return None
+            try:
+                replacement = self._spawn_player()
+            except Exception as spawn_exc:
+                self._last_error = f"{exc}; respawn failed: {spawn_exc}"
+                self._state = "error"
+                self._running = False
+                return None
+            if replacement is None or replacement.poll() is not None:
+                code = replacement.returncode if replacement is not None else "unknown"
+                if replacement is not None:
+                    self._close_player(replacement, force_kill=True)
+                self._last_error = f"{exc}; pacat exited with code {code}"
+                self._state = "error"
+                self._running = False
+                return None
+            self._process = replacement
+            return replacement
 
     def _check_pulse(self) -> None:
         subprocess.run(["pactl", "info"], capture_output=True, text=True, timeout=3, check=True)
@@ -6389,7 +6519,7 @@ class SpeakerPlugin:
             return {"state": "error", "message": f"speaker playback failed: {exc}"}
         if self._process is None or self._process.poll() is not None:
             code = self._process.returncode if self._process is not None else "unknown"
-            self._last_error = f"aplay exited with code {code}"
+            self._last_error = f"pacat exited with code {code}"
             self._stop_locked()
             return {"state": "error", "message": self._last_error}
         process = self._process  # 捕获当前进程供播放线程独占持有
@@ -6473,15 +6603,19 @@ class SpeakerPlugin:
                 f"unexpected startup sound size: {len(pcm)} bytes"
             )
         if process is None or process.poll() is not None or process.stdin is None:
-            raise RuntimeError("aplay is not running")
+            raise RuntimeError("pacat is not running")
         block_size = 9600
         for offset in range(0, len(pcm), block_size):
             if cancel_event.is_set() or self._session != session:
                 raise RuntimeError("speaker startup cancelled")
             block = pcm[offset:offset + block_size]
             write_started = self._clock()
-            process.stdin.write(block)
-            process.stdin.flush()
+            self._write_pcm(
+                process,
+                block,
+                cancel_event=cancel_event,
+                session=session,
+            )
             write_elapsed = max(0.0, self._clock() - write_started)
             remaining = max(0.0, len(block) / 32000.0 - write_elapsed)
             if remaining > 0 and self._startup_wait(cancel_event, remaining):
@@ -6534,10 +6668,12 @@ class SpeakerPlugin:
         process: subprocess.Popen | None,
         live_queue: queue.Queue,
     ) -> None:
-        # 会话隔离：stop() 会递增 _session 并关闭 aplay stdin，旧线程随后
+        # 会话隔离：stop() 会递增 _session 并关闭 pacat stdin，旧线程随后
         # 在写失败/队列超时处退出，其状态更新不得覆盖新会话。
         # 每个线程独占持有自己的 process 引用，防止旧线程在 stop/start
-        # 之后写入新会话的 aplay stdin。
+        # 之后写入新会话的 pacat stdin。
+        pending_byte = b""
+        recovery_attempts = 0
         while self._running and self._session == session:
             try:
                 pcm = live_queue.get(timeout=0.1)
@@ -6548,23 +6684,38 @@ class SpeakerPlugin:
                     self._state = "ready"
                 continue
             # 队列 get() 与写入之间必须重新检查 session：
-            # stop() 仅 join 旧线程 1 秒，阻塞在 get() 上的旧线程醒来后
-            # 若不重检 session，会把旧队列残留 PCM 写到新会话的 aplay stdin。
+            # stop() 仅有限等待旧线程，阻塞在 get() 上的旧线程醒来后
+            # 若不重检 session，会把旧队列残留 PCM 写到新会话的 pacat stdin。
             if self._session != session:
                 return
+            if pending_byte:
+                pcm = pending_byte + pcm
+                pending_byte = b""
+            # S16_LE 每帧 2 字节，跨块缓存尾字节防止半采样错位。
+            if len(pcm) & 1:
+                pending_byte = pcm[-1:]
+                pcm = pcm[:-1]
+            if not pcm:
+                continue
             try:
-                if process is None or process.poll() is not None or process.stdin is None:
-                    raise RuntimeError("aplay is not running")
-                process.stdin.write(pcm)
-                process.stdin.flush()
+                self._write_pcm(process, pcm, session=session)
                 self._chunks_played += 1
                 self._state = "playing"
+                if recovery_attempts > 0 and self._session == session:
+                    recovery_attempts = 0
+                    self._last_error = ""
             except Exception as exc:
-                if self._session == session:
-                    self._last_error = str(exc)
-                    self._state = "error"
-                    self._running = False
-                break
+                if self._session != session or not self._running:
+                    break
+                new_process = self._recover_player(
+                    session, process, exc, recovery_attempts
+                )
+                if new_process is None:
+                    break
+                process = new_process
+                pending_byte = b""
+                recovery_attempts += 1
+                continue
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "play"):

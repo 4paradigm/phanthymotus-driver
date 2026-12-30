@@ -90,6 +90,7 @@ RUN . /opt/ros/humble/setup.sh && \
     . /t800_ws/install/setup.sh && \
     command -v pactl >/dev/null && \
     command -v parec >/dev/null && \
+    command -v pacat >/dev/null && \
     ros2 pkg prefix rmw_cyclonedds_cpp >/dev/null && \
     ros2 pkg prefix rmw_fastrtps_cpp >/dev/null && \
     python3 -c "import main; from ext_mic import ExtMicPlugin; from audio_msgs.msg import AudioChunk; import lcm, numpy, yaml; from scipy import fft, ndimage, spatial; print('T800 runtime imports ok')"
