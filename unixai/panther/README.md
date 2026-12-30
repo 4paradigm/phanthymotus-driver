@@ -328,10 +328,12 @@ mix frames. Until the live model arrives, or if it lacks that joint, scans keep
 their own frame on ROS only. Core receives only `base_link` points; `info` reports `cloud_frame` and the reason in `mount_error`.
 The vendor URDF bundled with the driver is not used for this: it names the link
 `link_front_lidar` and places it about 2-3 cm from the live pose. The card publishes `sensor/pointcloud` at up to 5 Hz on
-`/<namespace>/panther/laser_scan/pointcloud`, keeping the binary stream separate
+`/<namespace>/panther/laser_scan/points`, keeping the binary stream separate
 from the legacy JSON topic. ROS consumers on
 the body domain can subscribe to `/<namespace>/panther/laser_scan/points`
 as `sensor_msgs/msg/PointCloud2` with the scan timestamp.
+
+Core domain 42 publishes binary XYZ on `/laser_scan/points` (suffix) and mirrors it to the legacy `/laser_scan/pointcloud`. Refresh saved edges to resolve the new port. Domain 0 uses PointCloud2.
 
 Wire `laser_scan` port 0 directly to Navi's `sensor/pointcloud` input alongside
 VOP (from `camera_color`), registered `camera_depth` and `odom`. Connect Navi

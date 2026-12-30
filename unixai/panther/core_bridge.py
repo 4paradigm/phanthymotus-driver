@@ -21,7 +21,7 @@ TOPIC_SUFFIXES = {
     "body_mount": ("camera/body_mount", "state/extrinsic"),
     "odom": ("state/odom", "state/odom"),
     # Keep the binary type off the legacy laser_scan JSON topic.
-    "laser_scan": ("laser_scan/pointcloud", "sensor/pointcloud"),
+    "laser_scan": ("laser_scan/points", "sensor/pointcloud"),
     "camera_color": ("camera/rgb", "image/jpeg"),
     "camera_depth": ("camera/depth", "image/depth-zlib"),
     "camera_left": ("camera/left", "image/jpeg"),
@@ -209,6 +209,10 @@ def _run_lane(messages, profile: str, domain: int, namespace: str, card: str) ->
     else:
         message_type = String
     publisher = node.create_publisher(message_type, spec["topic"], qos)
+    # Saved canvases may still subscribe to the original binary topic.
+    legacy = None
+    if card == "laser_scan":
+        legacy = node.create_publisher(message_type, f"/{namespace}/panther/laser_scan/pointcloud", qos)
     print(f"[bridge] ready lane={card} domain={domain} topic={spec['topic']}", flush=True)
     try:
         while True:
@@ -231,6 +235,8 @@ def _run_lane(messages, profile: str, domain: int, namespace: str, card: str) ->
                 message = String()
                 message.data = wire["data"]
             publisher.publish(message)
+            if legacy is not None:
+                legacy.publish(message)
     finally:
         node.destroy_node()
         if rclpy.ok():
