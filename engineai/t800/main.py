@@ -24,6 +24,7 @@ import uuid
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import yaml
@@ -37,6 +38,7 @@ except ImportError:  # a checkout rather than the container image, where
     _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[2]))
     from common import lifecycle as _lifecycle
 
+from common.vendor_runtime import DriverBundle
 
 _REGISTRATION_STATUS_LOCK = threading.Lock()
 _REGISTRATION_STATUS = {
@@ -140,7 +142,7 @@ class DualDomainROS2:
 
 class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
-        "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
+        "loco", "safe_motion_mode", "dance", "joint_plan", "gesture", "waist",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
         "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
     })
@@ -267,6 +269,16 @@ class T800DeviceBundle:
             instances["dance"] = instance
             self._plugins.append(instance)
 
+        waist_config = plugins.get("waist", {})
+        if waist_config.get("enabled") and state in self._plugins and "joint_plan" in instances:
+            from waist import WaistPlugin
+
+            instance = WaistPlugin(state, instances["joint_plan"], motion_interrupt_group,
+                                   waist_config, self._pause_streams_for)
+            instances[instance.PREFIX] = instance
+            motion_interrupt_group.register(instance.PREFIX, instance.halt, instance.motion_active)
+            self._plugins.append(instance)
+
         if plugins.get("gesture", {}).get("enabled", True) and "joint_plan" in instances:
             instance = GesturePlugin(instances["joint_plan"])
             instance.set_interrupt_group(motion_interrupt_group)
@@ -377,7 +389,7 @@ class T800DeviceBundle:
                     instances[key]
                     for key in (
                         "locomotion", "joint_override", "joint_bridge",
-                        "virtual_gamepad", "gesture", "motion_recorder", "head",
+                        "virtual_gamepad", "gesture", "motion_recorder", "head", "waist",
                         "head_servo", "speaker", "teleop_control",
                     )
                     if key in instances
@@ -388,12 +400,24 @@ class T800DeviceBundle:
         if native_config.get("enabled", False):
             self._plugins.append(NativeSdkPlugin(native_config, namespace, ros2))
 
+    def action_response_sent(self, action_id) -> None:
+        if self._started:
+            self._receipts.action_response_sent(action_id)
+
+    def action_response_failed(self, action_id) -> None:
+        if self._started:
+            self._failed_receipts.action_response_sent(action_id)
+
     def start_all(self) -> None:
         if self._started:
             return
         self._active_plugins = []
         self._startup_errors = {}
         for plugin in self._plugins:
+            ready = getattr(plugin, "dependencies_ready", None)
+            if ready and not ready(self._active_plugins):
+                self._startup_errors[type(plugin).__name__] = "required plugin failed to start"
+                continue
             try:
                 plugin.start()
                 print(f"[bundle] {type(plugin).__name__} started", flush=True)
@@ -407,6 +431,13 @@ class T800DeviceBundle:
                     print(f"[bundle] {plugin_name} cleanup failed: {stop_exc}", flush=True)
             else:
                 self._active_plugins.append(plugin)
+        self._receipts = DriverBundle(self._active_plugins)
+        # Adapt only the failure hook. DriverBundle handles fan-out, legacy
+        # response_sent hooks and per-plugin exception isolation for both paths.
+        self._failed_receipts = DriverBundle(
+            SimpleNamespace(response_sent=p.response_failed) if hasattr(p, "response_failed") else p
+            for p in self._active_plugins
+        )
         self._started = True
 
     def stop_all(self) -> None:
@@ -531,8 +562,7 @@ class T800DeviceBundle:
                         if gate and (ticket is None or ticket is not interrupt_group.motion_ticket(tool_name)):
                             return {"state": "error", "code": "motion_cancelled",
                                     "error": "motion request cancelled", "tool": tool_name, "action": action}
-                        # 取得准入资格后先释放跟随覆盖，再检查其他输出是否仍占用。
-                        if exclusive:
+                        if exclusive and not getattr(plugin, "pauses_streams_after_admission", False):
                             self._pause_streams_for(tool_name, action)
                         # Plugins with an admission policy check their own blockers under the gate.
                         if exclusive and not policy:
@@ -568,19 +598,20 @@ class T800DeviceBundle:
     # streaming servo running (the robot may talk while it tracks a face).
     _NON_JOINT_OUTPUTS = frozenset({"speaker"})
 
-    def _pause_streams_for(self, tool_name: str, action: str) -> None:
+    def _pause_streams_for(self, tool_name: str, action: str) -> list[str]:
         """An explicit motion command outranks a running policy stream.
 
-        Every motion output except audio pauses the stream-shaped cards first;
-        no list of "actions that touch the head" to keep in sync. A stream whose
-        release failed stays `motion_active()`, so the gate that follows refuses
-        the explicit command instead of letting two writers fight.
+        A plugin with pauses_streams_after_admission validates and reserves
+        its output before calling this method. A failed release keeps the
+        stream motion_active(), blocking publication by the new writer.
         """
         if tool_name in self._NON_JOINT_OUTPUTS:
-            return
+            return []
+        paused = []
         for name, servo in getattr(self, "_streaming_servos", {}).items():
-            if name != tool_name:
-                servo.pause_for_explicit_command(f"{tool_name}.{action}")
+            if name != tool_name and servo.pause_for_explicit_command(f"{tool_name}.{action}"):
+                paused.append(name)
+        return paused
 
     def _report_head_servo_activity(self, entry: dict) -> None:
         motion_events = getattr(self, "_motion_events", None)
@@ -727,19 +758,21 @@ def make_handler():
             with sse_sessions_lock:
                 sse_client = sse_sessions.get(session_id)
 
-            def response(payload: dict) -> None:
+            def response(payload: dict) -> bool:
                 if sse_client is None:
                     self._send_json(200, payload)
-                    return
+                    return True
                 self.send_response(202)
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 if not sse_client._send_sse("message", json.dumps(payload, ensure_ascii=False)):
                     with sse_sessions_lock:
                         sse_sessions.pop(session_id, None)
+                    return False
+                return True
 
             def ok(result):
-                response({"jsonrpc": "2.0", "id": request_id, "result": result})
+                return response({"jsonrpc": "2.0", "id": request_id, "result": result})
 
             def error(code, message):
                 response({"jsonrpc": "2.0", "id": request_id,
@@ -754,12 +787,25 @@ def make_handler():
                 elif method == "tools/list":
                     ok({"tools": _bundle.get_all_tools()})
                 elif method == "tools/call":
+                    from common.vendor_runtime import marked_strings
+
                     name = params.get("name", "")
-                    result = _bundle.dispatch(name, params.get("arguments") or {})
+                    bundle = _bundle
+                    result = bundle.dispatch(name, params.get("arguments") or {})
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
+                        # Cache the marked values before writing. A plugin may
+                        # update its result while an SSE client is blocked.
+                        receipts = marked_strings(result)
+                        written = False
+                        try:
+                            written = ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]})
+                        finally:
+                            # HTTP raises on failure, while SSE can return False after HTTP 202.
+                            for action_id in receipts:
+                                notify = bundle.action_response_sent if written else bundle.action_response_failed
+                                notify(action_id)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

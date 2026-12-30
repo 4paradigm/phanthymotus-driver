@@ -395,6 +395,22 @@ def validate_parallel_arrays(indices: Sequence[int], **arrays: Sequence[float]) 
             raise ValueError(f"{name} must be empty or match joint_indices length")
 
 
+def waist_feedback(snapshot: dict) -> tuple[float, float] | None:
+    """Return measured J12 yaw and speed in radians and rad/s from one fresh frame."""
+    index = T800_JOINT_INDEX["J12_TORSO_YAW"]
+    joints = snapshot.get("joints", ())
+    if snapshot.get("stale", True) or len(joints) <= index:
+        return None
+    joint = joints[index]
+    if joint["name"] != T800_JOINT_NAMES[index] or joint["idx"] != index:
+        return None
+    angle, speed = joint["q"], joint["dq"]
+    low, high = T800_JOINT_POSITION_LIMITS[index]
+    if not low <= angle <= high or not math.isfinite(speed):
+        return None
+    return angle, speed
+
+
 def joint_payload(
     position: Sequence[float],
     velocity: Sequence[float],

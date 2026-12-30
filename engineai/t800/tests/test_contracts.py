@@ -12,6 +12,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +111,55 @@ class McpHttpContractTests(unittest.TestCase):
         response = self.rpc("tools/call", {"name": "echo", "arguments": {"value": 7}})
         content = response["result"]["content"]
         self.assertEqual({"echo": {"value": 7}}, json.loads(content[0]["text"]))
+
+    def test_tools_call_reports_write_outcome_only_for_marked_admissions(self):
+        class Receipt(str):
+            response_mark = "test_admitted"
+
+        replies = Queue()
+        result = {"state": "running", "action_id": Receipt("move-1")}
+        bundle = types.SimpleNamespace(
+            dispatch=lambda name, args: result,
+            action_response_sent=lambda value: replies.put((str(value), True)),
+            action_response_failed=lambda value: replies.put((str(value), False)),
+        )
+        handler = self.server.RequestHandlerClass
+        send_json = handler._send_json
+
+        def fail_result_write(request, status, payload):
+            if "result" in payload:
+                raise BrokenPipeError("simulated write failure")
+            send_json(request, status, payload)
+
+        with patch.object(self.module, "_bundle", bundle):
+            response = self.rpc("tools/call", {"name": "move"})
+            self.assertEqual(json.loads(response["result"]["content"][0]["text"]), result)
+            self.assertEqual(replies.get(timeout=1), ("move-1", True))
+            result["action_id"] = "move-1"
+            self.rpc("tools/call", {"name": "status"})
+            result["action_id"] = Receipt("move-2")
+            with patch.object(handler, "_send_json", fail_result_write):
+                self.rpc("tools/call", {"name": "move"})
+            self.assertEqual(replies.get(timeout=1), ("move-2", False))
+        self.assertTrue(replies.empty())
+
+    def test_failed_reply_reaches_only_started_plugins_and_preserves_legacy_hook(self):
+        from unittest.mock import Mock
+
+        bundle = self.module.T800DeviceBundle.__new__(self.module.T800DeviceBundle)
+        legacy = Mock(spec=["start", "stop", "response_sent"])
+        aware = Mock(spec=["start", "stop", "response_sent", "response_failed"])
+        broken = Mock(spec=["start", "stop", "response_sent", "response_failed"])
+        broken.response_failed.side_effect = RuntimeError("test hook failed")
+        bundle._plugins = [broken, legacy, aware]
+        bundle._started = False
+        bundle.start_all()
+        bundle.action_response_failed("one")
+        bundle.stop_all()
+        bundle.action_response_failed("late")
+        aware.response_failed.assert_called_once_with("one")
+        aware.response_sent.assert_not_called()
+        legacy.response_sent.assert_called_once_with("one")
 
     def test_gait_stable_key_survives_actual_mcp_tools_call_envelope(self):
         response = self.rpc("tools/call", {
