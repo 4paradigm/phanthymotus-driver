@@ -13,8 +13,8 @@ CAPTURE_BYTES = 2 * FRAME_BYTES  # 640 samples, above the Core ASR minimum of 51
 class HikvisionMicrophonePlugin(AudioActions):
     PREFIX = "microphone"
 
-    def __init__(self, nodes, namespace, cfg, audio):
-        super().__init__(cfg, audio)
+    def __init__(self, nodes, namespace, audio):
+        super().__init__(audio)
         self.nodes = nodes
         self._output = {"topic": f"/{namespace}/lynx_m20/microphone",
                         "format": FORMAT, "message_type": MESSAGE_TYPE}
@@ -74,9 +74,6 @@ class HikvisionMicrophonePlugin(AudioActions):
         pending.clear()
 
     def _open(self, cancelled):
-        # Direct use outside the driver factory must also opt in to capture.
-        if self.cfg.get("enabled") is not True:
-            return {"state": "error", "error": "microphone disabled; explicit authorization required"}
         current = self._info()
         if current["state"] in ("starting", "running", "reconnecting"):
             return current

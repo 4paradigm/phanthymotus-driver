@@ -1129,9 +1129,9 @@ class M20ProNavigationPlugin:
 def _register_audio(plugins, nodes, namespace, config):
     if not nodes.is_pro:
         return
-    from deep_robotics.lynx_m20.audio_common import card_config, device_config
+    from deep_robotics.lynx_m20.audio_common import card_enabled, device_config
 
-    microphone = card_config(config, "microphone")
+    microphone = card_enabled(config, "microphone")
     if not microphone:
         return
     from deep_robotics.lynx_m20.microphone import HikvisionMicrophonePlugin
@@ -1147,7 +1147,7 @@ def _register_audio(plugins, nodes, namespace, config):
             # Keep enabled cards discoverable even if their transport cannot load.
             logging.getLogger(__name__).warning("Audio backend unavailable (%s)", type(exc).__name__)
 
-    capture = HikvisionMicrophonePlugin(nodes, namespace, microphone, audio)
+    capture = HikvisionMicrophonePlugin(nodes, namespace, audio)
     if settings is None:
         capture.config_error = "invalid audio.backend or audio.hikvision settings"
     try:

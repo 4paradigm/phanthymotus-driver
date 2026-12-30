@@ -43,16 +43,17 @@ def _audio_options(section, prefix, *keys):
     return options
 
 
-def card_config(config, name):
+def card_enabled(config, name):
     cfg = _audio_options(config.get(name, {}), name, "enabled")
-    return cfg if cfg and cfg.get("enabled") is True else None
+    return bool(cfg) and cfg.get("enabled") is True
 
 
 def device_config(config):
     audio = config.get("audio")
     if not isinstance(audio, dict) or audio.get("backend") != "hikvision":
         return None
-    return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host", "tls_server_name")
+    return _audio_options(audio.get("hikvision"), "audio", "exclusive", "host",
+                          "tls_server_name", "baseline_sha256")
 
 
 def device_host(cfg):
@@ -117,11 +118,10 @@ class AudioActions:
 
     PREFIX = ""
 
-    def __init__(self, cfg, audio):
+    def __init__(self, audio):
         if not self.PREFIX:
             raise TypeError("audio card requires a tool prefix")
         self.audio = audio
-        self.cfg = cfg
         self.error = None
         self.config_error = None if audio is not None else "audio transport unavailable; check Driver dependencies"
         self.lock = threading.RLock()

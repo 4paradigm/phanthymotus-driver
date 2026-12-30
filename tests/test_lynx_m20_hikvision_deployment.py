@@ -40,6 +40,10 @@ class AudioConfigurationTests(unittest.TestCase):
     def test_read_only_hikvision_directory(self):
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())[SERVICE]
         self.assertIn("/opt/phanthy-motus/.env", service["env_file"])
+        for key in ("M20_AUDIO_EXCLUSIVE", "M20_AUDIO_HOST", "M20_AUDIO_TLS_SERVER_NAME",
+                    "M20_AUDIO_BASELINE_SHA256",
+                    "M20_MICROPHONE_ENABLED"):
+            self.assertIn(key, service["environment"])
         self.assertFalse(any(item.split("=", 1)[0] == "CONFIG_PATH" for item in service["environment"]))
         mounts = [v for v in service["volumes"] if isinstance(v, dict)
                   and v["target"] == "/run/secrets/hikvision"]
@@ -53,10 +57,11 @@ class AudioConfigurationTests(unittest.TestCase):
     def test_audio_config_does_not_import_gas_card(self):
         import runpy
         with patch.dict(sys.modules, {"deep_robotics.lynx_m20.gas_sensor": None}), \
-             patch.dict(os.environ, {"M20_AUDIO_EXCLUSIVE": " TRUE "}, clear=True):
+             patch.dict(os.environ, {"M20_AUDIO_EXCLUSIVE": " TRUE ", "M20_AUDIO_BASELINE_SHA256": "f" * 64}, clear=True):
             module = runpy.run_path(str(DRIVER / "audio_common.py"))
             settings = module["device_config"]({"audio": {"backend": "hikvision", "hikvision": {}}})
             self.assertIs(settings["exclusive"], True)
+            self.assertEqual("f" * 64, settings["baseline_sha256"])
 
     @patch.dict(os.environ, {}, clear=True)
     def test_status_and_stop_during_slow_core_preflight(self):

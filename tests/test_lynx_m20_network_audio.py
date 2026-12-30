@@ -104,7 +104,7 @@ class NetworkAudioTests(unittest.TestCase):
         transport.open = open_device
         transport.receive = Mock()
         audio = AudioSession(transport)
-        card = HikvisionMicrophonePlugin(SimpleNamespace(core=Mock()), "test", {"enabled": True}, audio)
+        card = HikvisionMicrophonePlugin(SimpleNamespace(core=Mock()), "test", audio)
         started, stopped = [], []
         with patch.dict(sys.modules, {"audio_msgs.msg": SimpleNamespace(AudioChunk=Mock())}):
             card.prepare_core()
@@ -296,6 +296,28 @@ class FailureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "baseline"):
             t.open()
         self.assertEqual((1, 1), (state["opens"], state["closes"]))
+        # Explicitly approved profile. No config writes, even on a failed verification retry.
+        import hashlib
+        import json
+        approved = state["raw"]
+        state["closes"] = 0
+        fields = {n.tag.split("}")[-1]: n.text for n in ET.fromstring(approved)}
+        digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        t.config.update(baseline_sha256=digest, speaker_volume=37)
+        t._xml = Mock(side_effect=xml)
+        state["raw"] = approved.replace(b"37", b"36")
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            t.open()
+        state["raw"] = approved
+        t.open()
+        state["raw"] = original
+        for _ in range(2):
+            with self.assertRaisesRegex(OSError, "restore"):
+                t.close()
+        state["raw"] = approved
+        t.close()
+        self.assertFalse(any(c.args[:2] == ("PUT", CHANNEL) for c in t._xml.call_args_list))
+        self.assertIsNone(t.original)
 
 
 class TransportTests(unittest.TestCase):

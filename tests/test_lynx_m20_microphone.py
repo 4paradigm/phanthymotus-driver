@@ -21,7 +21,7 @@ def _hold_publication(generation):
 class Tests(unittest.TestCase):
     def card(self):
         from deep_robotics.lynx_m20.hikvision_audio import AudioSession
-        return HikvisionMicrophonePlugin(Mock(), "test", {"enabled": True}, AudioSession(Mock(cleanup_failures=[])))
+        return HikvisionMicrophonePlugin(Mock(), "test", AudioSession(Mock(cleanup_failures=[])))
 
     def test_invalid_callback_refuses_start_without_blocking_stop(self):
         card = self.card()
@@ -248,8 +248,7 @@ class AudioFlowTests(unittest.TestCase):
         core = Mock()
         core.create_publisher.return_value = types.SimpleNamespace(
             publish=published.append, set_active=Mock(), dropped=lambda: 2, expired=lambda: 1, max_wait_ms=lambda: 203)
-        card = HikvisionMicrophonePlugin(types.SimpleNamespace(core=core), "test",
-                                        {"enabled": True}, audio)
+        card = HikvisionMicrophonePlugin(types.SimpleNamespace(core=core), "test", audio)
         with patch.dict(sys.modules, modules()):
             card.prepare_core()
             self.assertEqual("running", card.dispatch("start", {})["state"])
@@ -359,7 +358,7 @@ class AudioFlowTests(unittest.TestCase):
         child.start()
         child.join(5)
         self.assertEqual(0, child.exitcode)
-        card = HikvisionMicrophonePlugin(Mock(), "test", {"enabled": True}, Mock())
+        card = HikvisionMicrophonePlugin(Mock(), "test", Mock())
         card.publisher = publisher
         card.audio.info.return_value = {"state": "idle", "last_error": None}
         card.audio.stop.return_value = {"state": "idle"}
