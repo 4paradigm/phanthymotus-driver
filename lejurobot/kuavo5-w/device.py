@@ -1129,7 +1129,7 @@ class ArmGesturePlugin(_KuavoPlugin):
 
     def _frame_count(self, origin, target, speed):
         distance = max(abs(a-b) for a, b in zip(origin, target))
-        return max(1, math.ceil(distance * math.pi / (2 * speed * self.PERIOD)))
+        return max(1, math.ceil(distance * arm_gestures.PEAK_INTERPOLATION_RATE / (speed * self.PERIOD)))
 
     def _plan(self, action, args):
         snapshot = self.bundle.sensors.teleop_snapshot()
@@ -1287,6 +1287,8 @@ class ArmGesturePlugin(_KuavoPlugin):
         max_frame_gap = 0.
         verified_waypoints = []
         after_hold = True
+        next_frame_at = time.monotonic() + self.PERIOD
+        sampled_at = None
         try:
             with self.tracker.lock:
                 if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
@@ -1301,9 +1303,7 @@ class ArmGesturePlugin(_KuavoPlugin):
                 origin = list(command)
                 elapsed = 0.
                 while elapsed < duration:
-                    # Count waypoint verification toward the next interval.
-                    # A late frame never triggers catch-up publishes.
-                    delay = self.PERIOD if sent is None else max(0., sent + self.PERIOD - time.monotonic())
+                    delay = max(0., next_frame_at - time.monotonic())
                     if cancelled.wait(delay):
                         return
                     with self.tracker.lock:
@@ -1321,16 +1321,23 @@ class ArmGesturePlugin(_KuavoPlugin):
                         # Sample by elapsed time, excluding the previous
                         # waypoint's settle/hold from both motion and metrics.
                         first = elapsed == 0.
-                        advance = self.PERIOD if first else min(now - sent, self.MAX_ADVANCE_S)
+                        advance = self.PERIOD if first else min(now - sampled_at, self.MAX_ADVANCE_S)
                         elapsed = min(duration, elapsed + advance)
                         if math.isclose(elapsed, duration):
                             elapsed = duration
                             command = list(target)
                         else:
-                            ratio = .5 * (1-math.cos(math.pi * elapsed/duration))
+                            ratio = arm_gestures.motion_ratio(elapsed/duration)
                             command = [a+(b-a)*ratio for a, b in zip(origin, target)]
                         self._send(command)
                         completed_at = time.monotonic()
+                        sampled_at = now
+                        # Include checking/serialization in the normal period.
+                        # A transport overrun starts a new interval without a
+                        # burst of overdue commands.
+                        next_frame_at = now + self.PERIOD
+                        if completed_at >= next_frame_at:
+                            next_frame_at = completed_at + self.PERIOD
                         if sent is not None and not after_hold:
                             max_frame_gap = max(max_frame_gap, completed_at - sent)
                         sent = completed_at
@@ -1343,6 +1350,7 @@ class ArmGesturePlugin(_KuavoPlugin):
                     worst = max(worst, error)
                     verified_waypoints.append(point['label'])
                     after_hold = True
+                    next_frame_at = max(next_frame_at, time.monotonic())
             with self.tracker.lock:
                 if cancelled.is_set() or not self.tracker.current(self.CHANNEL, aid):
                     return
@@ -1572,15 +1580,17 @@ class HeadGesturePlugin(_KuavoPlugin):
         self._gesture = self._generation = None
 
     def tool(self):
-        tool = self.schema('Kuavo 5-W 头部动作。固定中速，点头、摇头和左右扫视后归中，与 head 共用头部控制权。',
-                           gestures.FIELDS, gestures.ACTIONS, self.CHANNEL, gestures.MOTIONS)
+        fields = {**gestures.FIELDS, 'whole_body': {'type': 'boolean', 'default': False}}
+        tool = self.schema('Kuavo 5-W 头部动作。固定速度，点头、摇头和左右扫视后归中，与 head 共用头部控制权。',
+                           fields, gestures.ACTIONS, self.CHANNEL, gestures.MOTIONS, stop='stop')
         schema = tool['inputSchema']
         schema['additionalProperties'] = False
         schema['properties']['action']['oneOf'] = [
             {'const': key, 'title': title} for key, (_, title) in gestures.ACTIONS.items()]
-        # A global interrupt cancels other cards in Core as well. Keep the
-        # card-local cancel/stop distinct from Kuavo's whole-body pause.
-        schema['x-hooks']['on_interrupt_all'] = {'action': 'stop_move'}
+        # Lifecycle stop stays out of the split LLM tools, matching arm_gesture.
+        del schema['x-action-params']['stop']
+        schema['x-hooks'] = {hook: {'action': 'stop', 'params': {'whole_body': True}}
+                             for hook in ('on_interrupt_motion', 'on_interrupt_all')}
         tool['multiInstance'] = False
         return tool
 
@@ -1589,7 +1599,12 @@ class HeadGesturePlugin(_KuavoPlugin):
         return _head_target([math.degrees(v) for v in q[18:20]]), captured, stamp
 
     def dispatch(self, action, args):
-        if action in ('cancel', 'stop'):
+        if action == 'stop':
+            whole_body = args.get('whole_body', False)
+            if type(whole_body) is not bool:
+                return {'state': 'error', 'error': 'whole_body_must_be_boolean'}
+            return self.bundle.pause('stopped_by_request') if whole_body else self.stop()
+        if action == 'cancel':  # Legacy direct callers; absent from the card.
             return self.stop()
         if action in ('start', 'stop_move'):
             return super().dispatch(action, args)
@@ -1599,6 +1614,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                 active = owner and owner[1] == self.PREFIX
                 status = {'state': 'executing' if active else 'ready',
                           'motion_enabled': self.state.motion_enabled,
+                          'peak_speed_deg_s': gestures.PEAK_SPEED_DEG_S,
                           'head_owner': owner[1] if owner else None,
                           'gesture': self._gesture if active else None,
                           'limits_deg': {name: [lo, hi] for name, lo, hi in HEAD_LIMITS_DEG},
@@ -1608,6 +1624,7 @@ class HeadGesturePlugin(_KuavoPlugin):
                               'relative_error_fraction': gestures.RELATIVE_ERROR_FRACTION,
                               'command_lead_limit_deg': gestures.MAX_COMMAND_LEAD_DEG,
                               'tracking_abort_deg': gestures.MAX_TRACKING_DEG,
+                              'peak_stable_s': gestures.PEAK_STABLE_S,
                               'settle_timeout_s': gestures.SETTLE_TIMEOUT},
                           'control_ownership': self.bundle.control_ownership()}
                 try:
@@ -1790,7 +1807,10 @@ class HeadGesturePlugin(_KuavoPlugin):
 
     def _settle(self, aid, cancelled, generation, deadline, stamp, target, hold, final, center, relative_tolerance):
         sent = time.monotonic()
-        exact, plateau = _StableFeedback(.3), _StableFeedback(1.)
+        exact = _StableFeedback(.3)
+        # Keep the full residual observation at home/reset. Interior peaks
+        # already have an absolute and fixed-centre relative arrival check.
+        plateau = _StableFeedback(1. if final or center is None else gestures.PEAK_STABLE_S)
         reached = None
         while not cancelled.wait(.02):
             with self.tracker.lock:

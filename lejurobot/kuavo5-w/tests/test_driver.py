@@ -491,7 +491,8 @@ class DriverContractTests(unittest.TestCase):
                 self.assertLessEqual(set(schema['x-action-params']), actions)
             else:
                 lifecycle_only = {"base_servo": {"start", "stop", "info"},
-                                  "head_servo": {"start", "stop", "info"}, "arm_gesture": {"stop"}}
+                                  "head_servo": {"start", "stop", "info"},
+                                  "arm_gesture": {"stop"}, "head_gesture": {"stop"}}
                 self.assertEqual(actions - lifecycle_only.get(name, set()), set(schema["x-action-params"]))
             self.assertTrue(all(set(a["params"]) <= set(schema["properties"])
                                 for a in schema["x-action-params"].values()))

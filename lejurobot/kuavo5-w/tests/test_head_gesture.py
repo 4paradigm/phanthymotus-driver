@@ -26,7 +26,7 @@ class HeadGestureTests(unittest.TestCase):
         reply = self.call('head_gesture', action, **params)
         self.assertEqual(reply['state'], 'executing', reply)
         self.assertEqual(marked_strings(reply), [reply['action_id']])
-        self.assertEqual((reply['speed'], reply['peak_speed_deg_s']), ('medium', 18.))
+        self.assertEqual((reply['speed'], reply['peak_speed_deg_s']), ('medium', 24.))
         self.bundle.action_response_sent(reply['action_id'])
         return reply['action_id']
 
@@ -373,11 +373,16 @@ class HeadGestureTests(unittest.TestCase):
         schema = tool['inputSchema']
         fields = schema['properties']
         self.assertEqual(schema['x-resource'], 'head')
-        self.assertEqual(schema['x-hooks']['on_interrupt_motion']['action'], 'stop_move')
-        self.assertEqual(schema['x-hooks']['on_interrupt_all']['action'], 'stop_move')
+        self.assertEqual(schema['x-hooks'], {hook: {'action': 'stop', 'params': {'whole_body': True}}
+                         for hook in ('on_interrupt_motion', 'on_interrupt_all')})
         self.assertEqual(schema['x-completion']['actions'], ['nod', 'shake', 'scan', 'reset'])
         self.assertNotIn('speed', fields)
-        self.assertEqual(gestures.PEAK_SPEED_DEG_S, 18.)
+        self.assertNotIn('cancel', fields['action']['enum'])
+        self.assertNotIn('stop_move', fields['action']['enum'])
+        self.assertNotIn('stop', schema['x-action-params'])
+        self.assertEqual([item['title'] for item in fields['action']['oneOf']],
+                         ['Start', 'Info', 'Nod', 'Shake head', 'Scan', 'Reset', 'Stop'])
+        self.assertEqual(gestures.PEAK_SPEED_DEG_S, 24.)
         for action, default in [('nod', 22), ('shake', 25), ('scan', 25)]:
             field = fields[action + '_amplitude_deg']
             self.assertEqual((field['minimum'], field['default'], field['maximum']), (5, default, 25))
@@ -495,6 +500,38 @@ class HeadGestureTests(unittest.TestCase):
         self.assertEqual(reply['state'], 'paused')
         self.assert_terminal(aid, 'cancelled')
 
+    def test_hidden_interrupt_hook_still_pauses_head_and_other_motion(self):
+        tracker = self.bundle.tracker
+        arms, _ = tracker.begin('arms', 'arm', notify=False)
+        self.addCleanup(tracker.cancel, 'arms', 'cleanup')
+        aid = self.start_motion('nod')
+        schema = next(t['inputSchema'] for t in self.bundle.get_all_tools()
+                      if t['name'] == 'head_gesture')
+        binding = schema['x-hooks']['on_interrupt_all']
+        reply = self.call('head_gesture', binding['action'], **binding['params'])
+        self.assertEqual(reply['scope'], 'whole_body')
+        self.assertEqual(reply['state'], 'paused')
+        self.assert_terminal(aid, 'cancelled')
+        self.assertFalse(tracker.current('arms', arms))
+
+    def test_interior_residual_confirmation_is_shorter_than_final_home_confirmation(self):
+        sent = []
+        publish = self.bundle.head_position
+
+        def observe(target):
+            sent.append((time.monotonic(), tuple(target)))
+            publish(target)
+
+        with patch.object(self.bundle, 'head_position', side_effect=observe):
+            self.follow_motion('nod', cycles=1, nod_amplitude_deg=10., start=(0., 2.),
+                               feedback=lambda yaw, pitch: (yaw, pitch + 2.))
+        i = next(i for i, (_, target) in enumerate(sent) if target == (0., 10.))
+        pause = sent[i+1][0] - sent[i][0]
+        final_confirmation = time.monotonic() - sent[-1][0]
+        self.assertGreaterEqual(pause, .18)
+        self.assertGreaterEqual(final_confirmation, .95)
+        self.assertLess(pause, final_confirmation - .35)
+
     def test_reconnect_during_gesture_never_resumes(self):
         aid = self.start_motion('shake')
         self.ros.connection = (True, 2)
@@ -533,8 +570,8 @@ class PlannerTests(unittest.TestCase):
                 elapsed = 0.
                 for target, hold in [(gestures.HOME, 0.)] + path:
                     for frame in gestures.segment(previous, target):
-                        self.assertLessEqual(gestures.distance(frame, previous), 18. * gestures.PERIOD + 1e-9)
-                        self.assertLessEqual(gestures.distance(frame, previous), .36 + 1e-9)
+                        self.assertLessEqual(gestures.distance(frame, previous), 24. * gestures.PERIOD + 1e-9)
+                        self.assertLessEqual(gestures.distance(frame, previous), .48 + 1e-9)
                         self.assertLessEqual(abs(frame[0]), 30)
                         self.assertLessEqual(abs(frame[1]), 25)
                         elapsed += gestures.PERIOD
@@ -549,4 +586,4 @@ class PlannerTests(unittest.TestCase):
         frames.extend(gestures.segment(peak, gestures.HOME))
         self.assertIn(peak, frames)
         self.assertEqual(frames[-1], gestures.HOME)
-        self.assertLess(len(frames) * gestures.PERIOD, 4.5)
+        self.assertLess(len(frames) * gestures.PERIOD, 3.3)

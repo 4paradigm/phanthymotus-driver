@@ -17,6 +17,12 @@ SPEED_MIN, SPEED_MAX, DEFAULT_SPEED = .2, .8, .3
 DEFAULT_CYCLES = 2
 MIRROR_SIGNS = (1., -1., -1., 1., -1., -1., 1.)
 JOINT_NAMES = tuple(ARM_NAMES['left']) + tuple(ARM_NAMES['right'])
+PEAK_INTERPOLATION_RATE = 15 / 8
+
+
+def motion_ratio(phase):
+    """Minimum-jerk interpolation with zero velocity/acceleration at each end."""
+    return phase ** 3 * (10 + phase * (-15 + 6 * phase))
 
 # Left-arm angles in the checked-in v63 geometry. Positive shoulder roll
 # abducts the left arm, negative shoulder pitch raises it forward, and negative

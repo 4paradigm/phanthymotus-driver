@@ -4,11 +4,12 @@ from __future__ import annotations
 import math
 
 # A single fixed speed. Smaller frames keep feedback pacing responsive.
-PEAK_SPEED_DEG_S = 18.
+PEAK_SPEED_DEG_S = 24.
 MOTIONS = ('nod', 'shake', 'scan', 'reset')
 PERIOD = .02
 HOME = (0., 0.)
 SETTLE_TIMEOUT = 2.5
+PEAK_STABLE_S = .2
 # Software policies, not measured hardware safety limits. Historical v63
 # absolute-position tests show direction-dependent residuals (see
 # ROBOT_INSPECTION.md, 2026-11-18/19), not a fixed 5 degree offset.
@@ -24,20 +25,18 @@ MAX_TRACKING_DEG = 8.
 # threshold. Reserve the remaining 1.5 deg for changes between samples.
 MAX_COMMAND_LEAD_DEG = 6.5
 # Longest path: centre from 30 deg, then three +/-25 deg scans (330 deg total).
-# At 18 deg/s cosine easing takes under 29 s including frame rounding.
+# At 24 deg/s cosine easing takes under 22 s including frame rounding.
 # Holds (6 s) and 8 x 2.5 s settling bring that to under 70 s.
 # Feedback waits count against the same 105 s deadline, inside the 125 s ACP timeout.
 RUN_TIMEOUT = 105.
 ACTIONS = {
-    'start': ([], '启动卡片'),
-    'info': ([], '查看头部状态'),
-    'nod': (['cycles', 'nod_amplitude_deg'], '点头'),
-    'shake': (['cycles', 'shake_amplitude_deg'], '摇头'),
-    'scan': (['cycles', 'scan_amplitude_deg', 'scan_hold_s'], '左右扫视'),
-    'reset': ([], '归中'),
-    'cancel': ([], '取消并保持当前姿态'),
-    'stop': ([], '停止本卡动作'),
-    'stop_move': ([], '请求全身软件暂停'),
+    'start': ([], 'Start'),
+    'info': ([], 'Info'),
+    'nod': (['cycles', 'nod_amplitude_deg'], 'Nod'),
+    'shake': (['cycles', 'shake_amplitude_deg'], 'Shake head'),
+    'scan': (['cycles', 'scan_amplitude_deg', 'scan_hold_s'], 'Scan'),
+    'reset': ([], 'Reset'),
+    'stop': (['whole_body'], 'Stop'),
 }
 
 

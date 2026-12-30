@@ -318,8 +318,8 @@ class ArmGestureTests(unittest.TestCase):
         self.assertEqual(result['verified_waypoints'], ['display', 'final'])
         # Discard excess delay, then advance by actual elapsed time. Never
         # carry the lost time forward into a later frame.
-        self.assertAlmostEqual(poses[2][-1], .005 * (1-math.cos(math.pi * 2.5/4)))
-        self.assertAlmostEqual(poses[3][-1], .005 * (1-math.cos(math.pi * 3.68/4)))
+        self.assertAlmostEqual(poses[2][-1], .01 * .72479248046875)
+        self.assertAlmostEqual(poses[3][-1], .01 * .9954747392)
         for i, (a, b) in enumerate(zip(times, times[1:])):
             if i == 7:
                 self.assertGreaterEqual(b - a, .2)
@@ -327,6 +327,46 @@ class ArmGestureTests(unittest.TestCase):
                 self.assertAlmostEqual(b - a, 1/60 + {0: .05, 1: .003, 4: .03}.get(i, 0.))
         for a, b in zip(poses, poses[1:]):
             self.assertLessEqual(abs(a[-1] - b[-1]), .0075)
+
+    def test_normal_checking_and_sending_time_is_included_in_the_frame_period(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
+        tracker = self.bundle.tracker
+        aid, cancelled = tracker.begin('arms', 'arm_gesture', notify=False)
+        self.addCleanup(tracker.cancel, 'arms', 'cleanup')
+        now = 0.
+        sent, poses = [], [START]
+        target = START[:-1] + [.02]
+        plan = {'runtime_urdf_sha256': 'fixture', 'action': 'reset', 'speed': .3,
+                'start_positions_rad': START, 'waypoints': [
+                    {'label': 'reset', 'positions_rad': target, 'hold_s': .2}]}
+
+        def wait(delay):
+            nonlocal now
+            now += delay
+            return cancelled.is_set()
+
+        def feedback(*_):
+            nonlocal now
+            now += .001
+            return {'q': [0.] * 4 + poses[-1] + [0., 0.], 'captured_at': now,
+                    'capture_ns': round(now * 1e9)}
+
+        def send(pose):
+            nonlocal now
+            now += .004
+            sent.append(now)
+            poses.append(pose)
+
+        with patch.object(fixtures.driver, 'time') as clock, patch.object(cancelled, 'wait', wait), \
+                patch.object(plugin, '_checked', feedback), patch.object(plugin, '_send', send), \
+                patch.object(plugin, '_settle', return_value=0.):
+            clock.monotonic.side_effect = lambda: now
+            plugin._run(aid, cancelled, self.ros.connection[1], 0., plan)
+        self.assertEqual(self.call('info')['last_result']['status'], 'completed')
+        self.assertGreater(len(sent), 2)
+        for a, b in zip(sent, sent[1:]):
+            self.assertAlmostEqual(b - a, 1/60 + .001)
+        self.assert_pose(poses[-1], target)
 
     def test_unconfirmed_reset_cannot_cancel_or_replace_an_active_action(self):
         aid = self.start('salute')

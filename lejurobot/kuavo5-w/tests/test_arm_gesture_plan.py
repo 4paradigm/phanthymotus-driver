@@ -18,6 +18,19 @@ from kuavo_teleop.model import BODY_NAMES, HEAD_NAMES, PreviewModel, quaternion_
 
 
 class ArmGesturePlanTests(unittest.TestCase):
+    def test_interpolation_is_monotone_speed_bounded_and_has_smooth_ends(self):
+        ratio = gestures.motion_ratio
+        self.assertEqual((ratio(0.), ratio(.5), ratio(1.)), (0., .5, 1.))
+        step = 1e-4
+        for i in range(10000):
+            a, b = ratio(i * step), ratio((i + 1) * step)
+            self.assertGreaterEqual(b - a, -1e-12)
+            self.assertLessEqual((b - a) / step, 15/8 + 1e-7)
+        for boundary, sign in ((0., 1.), (1., -1.)):
+            a, b, c = [ratio(boundary + sign * step * i) for i in range(3)]
+            self.assertLess(abs((b - a) / step), 1e-6)
+            self.assertLess(abs((c - 2 * b + a) / step**2), .007)
+
     def setUp(self):
         self.urdf = (DRIVER / 'resource/kuavo5w_model.urdf').read_text()
         self.model = PreviewModel(urdf=self.urdf)
