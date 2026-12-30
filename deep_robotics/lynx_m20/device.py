@@ -461,6 +461,14 @@ class M20Nodes:
                             "stop_delay": max(0.0, actual - command["duration"]),
                             "stop_frames": 3,
                         })
+                    elif self.charging is not None and self.charging.busy:
+                        # External docking can start after run_motion accepted this stream.
+                        self._stop_stream_locked(command)
+                        self._motion_command = None
+                        self._active_motion = None
+                        event = ("motion_stopped", {
+                            "reason": "charging", "previous": command["motion"], "stop_frames": 3,
+                        })
                     else:
                         self._send_stream_frame_locked(command)
                         sent = time.monotonic()
@@ -836,8 +844,8 @@ class M20ChargePlugin:
                 raise RuntimeError("guarded docking/reset unavailable on Standard M20")
             command = "dock" if action == "start_charging" else "reset"
             return controller.legacy_command(command, transport, args)
-        # Only exit remains available without the Pro controller's guarded checks.
-        if action == "stop_charging" and controller is not None and controller.enabled:
+        # Pro can check external charging even when direct docking is disabled.
+        if controller is not None and controller.native.enabled:
             return controller.cancel(transport)
         return self.nodes.run_motion(
             self.nodes.send_charge, values[action], transport,

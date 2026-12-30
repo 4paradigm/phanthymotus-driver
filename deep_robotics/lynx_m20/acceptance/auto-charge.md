@@ -1,14 +1,33 @@
 # M20 Pro 桩前充电实机验证记录表
 
-**最新实测基线。** [2026-12-29 团队山猫 M20 Pro 实机日志与仪表盘采样](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8188474065) 对应 `224768d4`、[镜像 release.261229.2f37dc2](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8188265012)。北京时间 22:12:17 启动。容器内 auto_charge.py 与该提交逐文件校验一致。下述时间均来自驱动阶段日志，不包含未记录的原始请求参数。反馈中断恢复改动尚未上机。
-
-**上一版记录。** [2026-12-29 实机日志与 11 次回读](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8187147164) 对应团队山猫 M20 Pro、提交 `b1793c8b`、[镜像 release.261229.3a2eb7b](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8186456585)。容器于北京时间 21:23:11 启动，容器内 auto_charge.py 的 SHA-256 与该提交一致。该次记录没有设备序号、确切固件版本、仓库 digest 或操作员信息。后续代码改动仍待同版复测。
-
-部署前逐台核实 BMS 充电电流极性。该机观察到正向电流，使用 `current_sign: 1`。极性相反时应配置 `-1`。确认现场急停与独占控制条件，禁止根据上一台机器的读数推定其他设备的极性。
+部署前逐台核实 BMS 充电电流极性。历史实测设备观察到正向电流，使用 `current_sign: 1`。极性相反时应配置 `-1`。确认现场急停与独占控制条件，禁止根据上一台机器的读数推定其他设备的极性。
 
 每次测试记录设备编号、固件、完整提交、镜像 tag 和 digest、部署时间、操作员、电流极性及配置。只在现场授权、有人监护、控制权独占、原厂急停可用且前后区域清空时执行。异常时停止测试并按现场规程处理。
 
 每行附带时间戳的原始日志，包含工具入口、参数、回执、Charge、HES、MotionState、导航状态、两槽电流与接收年龄、phase、busy 和错误码。区分预期与实测。未执行的项目保留待测。
+
+## 本轮候选版本（待同版实机验证）
+
+[本轮评审](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8209538971) 对应 `e3e78d91`。[该版镜像](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8209374441) 未包含本轮修订。合并前须用包含修订的候选镜像完成下列验证，逐项附原始记录。历史数据仅供对照。
+
+| 设备编号与固件 | 完整提交 | 镜像仓库、tag 与 digest | 部署时间与操作员 | basic_server、直充开关与电流极性 |
+| --- | --- | --- | --- | --- |
+| 待记录 | 待记录 | 待记录 | 待记录 | 待记录 |
+
+| 场景 | 需要核对的结果 | 观察、时间与日志 |
+| --- | --- | --- |
+| 默认只读与启用直充两种配置 | 分别记录外部进桩、充电和退桩时的 Charge=1/2/3。隔离运动输出，核对运动、导航、定位、休眠均被拒绝，事件与回执均含 reason=charging，停止和急停通道可用 | 待测 |
+| 已启动的速度流 | 隔离运动输出后模拟外部进桩反馈，核对原生轴控、原生速度和 ROS 2 速度流均沿原通道发三帧零速，记录 motion_stopped 及 reason=charging，解锁后不续发旧指令 | 待测 |
+| 进桩与退桩 | 启用并逐台标定后记录 dock、充电电流与阶段，分别验证 cancel 和旧卡 stop_charging。另测默认只读配置下旧卡退桩。核对实际离桩、新空闲反馈和互锁释放时刻 | 待测 |
+| 复位与启动超时 | 隔离输出核对 60 秒超时后新空闲反馈触发 unknown，保持互锁且无重发。按现场规程核验两个 reset 入口、休眠时的受保护复位及复位后新反馈 | 待测 |
+| 急停与恢复 | 记录软急停锁存、原厂急停状态、现场解除和 rearm 回执。分别核验默认不动与显式请求起立，检查恢复后互锁 | 待测 |
+| 推送中断 | 隔离输出分别核验 1002/6、1002/7 过期或缺失，记录退桩和复位拒绝原因、断线期间互锁及恢复后的状态，确认未自动重发 | 待测 |
+
+## 历史实测
+
+**最新实测基线。** [2026-12-29 团队山猫 M20 Pro 实机日志与仪表盘采样](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8188474065) 对应 `224768d4`、[镜像 release.261229.2f37dc2](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8188265012)。北京时间 22:12:17 启动。容器内 auto_charge.py 与该提交逐文件校验一致。下述时间均来自驱动阶段日志，不包含未记录的原始请求参数。反馈中断恢复改动尚未上机。
+
+**上一版记录。** [2026-12-29 实机日志与 11 次回读](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8187147164) 对应团队山猫 M20 Pro、提交 `b1793c8b`、[镜像 release.261229.3a2eb7b](https://github.com/4paradigm/phanthymotus-driver/pull/1058#issuecomment-8186456585)。容器于北京时间 21:23:11 启动，容器内 auto_charge.py 的 SHA-256 与该提交一致。该次记录没有设备序号、确切固件版本、仓库 digest 或操作员信息。后续代码改动仍待同版复测。
 
 | 项目 | 核验内容 | 观察与日志 |
 | --- | --- | --- |

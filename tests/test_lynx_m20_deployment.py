@@ -46,10 +46,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("always", svc["restart"])
         self.assertEqual("local", svc["logging"]["driver"])
         dockerfile = (DRIVER / "Dockerfile").read_text()
-        self.assertIn("domain_bridge.py", dockerfile)
-        self.assertIn("fastdds-robot.xml.in", dockerfile)
-        self.assertIn("battery_plugin.py", dockerfile)
-        self.assertIn("auto_charge.py", dockerfile)
+        self.assertIn("COPY *.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/",
+                      dockerfile.splitlines())
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))

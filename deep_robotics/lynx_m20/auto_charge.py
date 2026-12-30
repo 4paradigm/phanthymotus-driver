@@ -74,7 +74,8 @@ class ChargingController:
     def _activity(self):
         if self.phase not in _IDLE:
             return self.phase
-        if not self.enabled:
+        # External docking is visible even before this unit is calibrated for dock commands.
+        if not self.native.enabled:
             return None
         stamp, push = self.native.report(1002, 6)
         if self._pending((2, 24), stamp):
@@ -112,7 +113,10 @@ class ChargingController:
     def _report(self, cmd, field):
         stamp, data = self.native.report(1002, cmd)
         if stamp is None or not 0 <= self.clock() - stamp <= _CONTROLLER_FRESH_S:
-            raise FeedbackGap(f"stale or missing push 1002/{cmd}")
+            raise FeedbackGap(
+                f"stale or missing push 1002/{cmd}：basic_server 在最近 {_CONTROLLER_FRESH_S} 秒内"
+                "未提供有效反馈，暂时无法退桩或复位。请检查连接，等待推送恢复后现场核实底盘状态。"
+            )
         body = data["PatrolDevice"]
         if (body["Type"], body["Command"]) != (1002, cmd):
             raise ValueError("invalid pushed report")
@@ -492,7 +496,23 @@ class ChargingController:
         """Use the legacy card's transport and retain its response envelope."""
         if transport not in ("native", "ros2"):
             raise ValueError(f"Unsupported charging transport: {transport}")
+        if not self.enabled:
+            return self.nodes.run_motion(self._external_exit, transport, allow_while_charging=True)
         return self.nodes.run_motion(self._command, "cancel", {}, transport, allow_while_charging=True)
+
+    def _external_exit(self, transport):
+        # No phase timer in read-only mode. Keep the interlock driven by native pushes.
+        def check():
+            if self._check("cancel") == 3:
+                raise RuntimeError("机器人正在退桩，未重复发送指令")
+
+        def begin():
+            check()
+            # ROS 2 has no native acknowledgement to invalidate the pre-exit report.
+            self.submitted_at = self.clock()
+
+        check()
+        return self.nodes.send_charge(0, transport, before_send=begin, write_lock=self._stop_lock)
 
     def _command(self, action, args, legacy_transport=None):
         if action not in _COMMANDS and action != "rearm":
@@ -544,8 +564,10 @@ class AutoCharge:
 
     def get_tool(self):
         if not self.controller.enabled:
-            return tool("auto_charge", "actuator", self._disabled_message(),
-                        action_schema({"status": ([], "查看停用原因和启用方法")}, {}))
+            schema = action_schema({"status": ([], "查看停用原因和启用方法")}, {})
+            schema["x-resource"] = "base"
+            schema["x-is-dangerous"] = False
+            return tool("auto_charge", "actuator", self._disabled_message(), schema)
         schema = action_schema({
             "status": ([], "查询进桩阶段及电流证据，仅 charging 确认充电"),
             "dock": (["confirm_at_dock"], "现场确认安全后传 confirm_at_dock=true，随后轮询 status"),
