@@ -176,9 +176,6 @@ class LynxM20ContractTests(unittest.TestCase):
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
-            rtsp_streams = {
-                "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
-            }
 
         plugin = m20.M20StatePlugin(FakeStateNodes())
         static_topics = {
@@ -186,13 +183,13 @@ class LynxM20ContractTests(unittest.TestCase):
             for definition in plugin.get_tools()
             if "topic_out" in definition
         }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "sensor/skeleton", "video/h265"}
+        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "sensor/skeleton"}
 
         for topic_out in static_topics.values():
             for output in topic_out:
                 self.assertIn(output["format"], canvas_formats)
 
-        for name in (*FakeStateNodes.streams, *FakeStateNodes.rtsp_streams):
+        for name in FakeStateNodes.streams:
             info = plugin.dispatch("info", {"_tool_name": name})
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
@@ -335,6 +332,83 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn("create_timer(0.05, self._send_active_native_velocity)", source)
         self.assertNotIn("create_timer(0.1, self._publish_active_velocity)", source)
 
+    def test_camera_identity_and_enable_gate(self):
+        for name, disabled in (("camera_front", "camera_rear"), ("camera_rear", "camera_front")):
+            nodes = Mock(is_pro=False, streams={})
+            with (self.subTest(camera=name), patch.dict(os.environ, {}, clear=True),
+                  patch.object(m20, "M20Nodes", return_value=nodes),
+                  patch.dict(sys.modules, {"sensor_msgs.msg": Mock(), "std_msgs.msg": Mock()})):
+                config = {disabled: {"enabled": False}, "battery": {"enabled": False}}
+                plugins = m20.build_plugins(config, "host", Mock())
+                card, = (p for p in plugins if isinstance(p, m20.M20CameraPlugin))
+                self.assertEqual(name, card.PREFIX)
+                self.assertEqual(name, card.get_tool()["name"])
+                card.start()
+                self.assertEqual("idle", card.dispatch("info", {})["stream_state"])
+                read = card.dispatch("read", {})
+                self.assertEqual(card.url, read["url"])
+                self.assertEqual("video/h265", read["format"])
+                topics = [c.args[1] for c in nodes.core.create_publisher.call_args_list]
+                self.assertNotIn(f"/host/lynx_m20/{disabled}", topics)
+
+    def test_camera_rate_gate_tolerates_timestamp_jitter(self):
+        from deep_robotics.lynx_m20 import rtsp_jpeg
+
+        with patch.object(rtsp_jpeg, "ffmpeg_executable", return_value="/media/ffmpeg"):
+            command = rtsp_jpeg.rtsp_jpeg_command("rtsp://camera", width=480, height=360, fps=30)
+        video_filter = command[command.index("-vf") + 1]
+        self.assertIn("ceil(", video_filter)
+        self.assertNotIn("floor(", video_filter)
+
+    def test_camera_stop_reports_stopping_until_worker_exits(self):
+        from deep_robotics.lynx_m20 import camera
+
+        nodes = Mock()
+        nodes.core.errors.return_value = {}
+        messages = SimpleNamespace(CompressedImage=lambda **args: SimpleNamespace(header=SimpleNamespace(), **args))
+        with patch.dict(sys.modules, {"sensor_msgs.msg": messages}):
+            card = camera.M20CameraPlugin(nodes, "host", "camera_front", "rtsp://camera")
+        card._stop.clear()
+        worker = Mock()
+        worker.is_alive.return_value = True
+        card._thread = worker
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
+        self.assertEqual("stopping", card.dispatch("info", {})["stream_state"])
+        worker.is_alive.return_value = False
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
+
+    def test_camera_reconnects_after_worker_failure_and_missing_reference(self):
+        from deep_robotics.lynx_m20 import camera
+
+        nodes = Mock()
+        nodes.core.errors.return_value = {}
+        messages = SimpleNamespace(CompressedImage=lambda **args: SimpleNamespace(header=SimpleNamespace(), **args))
+        with patch.dict(sys.modules, {"sensor_msgs.msg": messages}):
+            card = camera.M20CameraPlugin(nodes, "host", "camera_front", "rtsp://camera")
+        old, latest = b"\xff\xd8old\xff\xd9", b"\xff\xd8new\xff\xd9"
+        with (patch("deep_robotics.lynx_m20.rtsp_jpeg.ffmpeg_executable", return_value="/media/ffmpeg"),
+              patch.object(camera, "Popen") as spawn, patch.object(camera.select, "select") as ready,
+              patch.object(card._stop, "wait", side_effect=[False] * 5 + [True]), patch("builtins.print") as log):
+            process = spawn.return_value
+            spawn.side_effect = [process] + [RuntimeError("worker failed")] * 2 + [process] * 3
+            proc = process.__enter__.return_value
+            proc.poll.return_value = None
+            proc.returncode = 1
+            proc.stdout.read.side_effect = [old + latest + old[:1], old[1:]] + [latest, b""] * 3
+            proc.stderr.read.side_effect = [b"Could not find ref with POC 0", b"Error constructing the frame RPS."]
+            out = ([proc.stdout], [], [])
+            both = ([proc.stderr, proc.stdout], [], [])
+            ready.side_effect = [both, out, both] + [out] * 6
+            card.dispatch("start", {})
+            card._thread.join(2)
+            self.assertFalse(card._thread.is_alive())
+            self.assertIn(card.dispatch("info", {})["stream_state"], ("waiting", "unavailable"))
+            self.assertEqual("idle", card.dispatch("stop", {})["stream_state"])
+        self.assertEqual(1, str(log.call_args_list).count("streaming"))
+        self.assertEqual(1, str(log.call_args_list).count("reconnecting"))
+        frames = [call.args[0].data.tobytes() for call in card.publisher.publish.call_args_list]
+        self.assertEqual([latest, old] + [latest] * 3, frames)
+
     def test_tcp_wait_cannot_block_udp_velocity(self):
         class FakeUdp:
             def __init__(self): self.sent = []
@@ -388,7 +462,6 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
                          "odometry": {"topic": "/host/lynx_m20/odometry", "format": "data/odometry"}}
-        nodes.rtsp_streams = {"camera_front": {"url": "rtsp://robot/front", "format": "video/h265"}}
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),

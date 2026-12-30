@@ -13,6 +13,7 @@ import time
 from array import array
 
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
+from deep_robotics.lynx_m20.camera import M20CameraPlugin
 from common.vendor_runtime import action_schema, jsonable, tool
 from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
@@ -145,10 +146,6 @@ class M20Nodes:
         self._active_motion = None
         self._last_motion_state = None
         self._last_gait = None
-        self.rtsp_streams = {
-            "camera_front": {"url": f"rtsp://{self.native.host}:8554/video1", "format": "video/h265"},
-            "camera_rear": {"url": f"rtsp://{self.native.host}:8554/video2", "format": "video/h265"},
-        }
         self._motion_thread = threading.Thread(
             target=self._motion_stream_loop,
             daemon=True,
@@ -610,39 +607,26 @@ class M20StatePlugin:
     def _topic_out(self, name):
         if name == "state":
             return self.nodes.state_output
-        item = self.streams.get(name) or self.nodes.rtsp_streams.get(name)
-        if item:
-            return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
+        stream = self.streams[name]
+        return [{"topic": stream["topic"], "format": stream["format"]}]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=self._topic_out(key)) for key in self.streams)
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
-        result.extend([
-            tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
-            tool("native_device_status", "sensor", "查询双电池、温度和相机状态（Type=1002 Cmd=5）；不含可用的灯光回读"),
-            tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
-            tool("model", "resource", "云深处山猫 M20 关节骨架模型"),
-        ])
+        result.append(tool("model", "resource", "云深处山猫 M20 关节骨架模型"))
         return result
     def start(self): self.nodes.native.start()
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name == "model": return {"urdf": kinematic_urdf()}
-        native_queries = {"native_motion_status": 4, "native_device_status": 5, "native_basic_status": 6}
-        if name in native_queries:
-            if action in ("info", "start"): return {"state": "ready"}
-            if action == "stop": return {"state": "idle"}
-            return self.nodes.native.request(1002, native_queries[name])
-        if name != "state" and name not in self.streams and name not in self.nodes.rtsp_streams:
+        if name != "state" and name not in self.streams:
             return None
         if state := self.LIFECYCLE_STATES.get(action):
             return {"state": state, "topic_out": self._topic_out(name)}
         if name == "state": return self.nodes.snapshot()
         if name in LIDAR_CARDS: return {**self.streams[name], **self.nodes.lidar_status(name)}
-        if name in self.streams: return {"state": "running", **self.streams[name]}
-        if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
+        return {"state": "running", **self.streams[name]}
 
 
 class M20MotionPlugin:
@@ -1137,6 +1121,15 @@ def build_plugins(config, namespace, ros2):
     if nodes.is_pro:
         plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
+            section = config.get(name, {})
+            enabled = isinstance(section, dict) and section.get("enabled", True) is True
+            override = os.getenv(f"M20_{name.upper()}_ENABLED")
+            if override is not None:
+                enabled = override.strip().lower() == "true"
+            if enabled:
+                url = f"rtsp://{nodes.native.host}:8554/{stream}"
+                plugins.append(M20CameraPlugin(nodes, namespace, name, url))
         if nodes.is_pro:
             try:
                 from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, gas_config

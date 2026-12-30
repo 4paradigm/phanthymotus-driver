@@ -123,31 +123,39 @@ class RuntimeIntegrationTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
-        removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
+        removed = {"motion_info", "errors", "capabilities", "ros_graph", "device",
+                   "native_motion_status", "native_device_status", "native_basic_status", "odom"}
         self.assertTrue(expected.isdisjoint(removed))
         self.assertIn("hibernation", expected)
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
             "nav_msgs.msg": SimpleNamespace(Odometry=type("Odometry", (), {})),
-            "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {})),
+            "sensor_msgs.msg": SimpleNamespace(Imu=type("Imu", (), {}), PointCloud2=type("PointCloud2", (), {}), CompressedImage=Mock()),
             "std_msgs.msg": SimpleNamespace(String=type("String", (), {}), UInt8MultiArray=type("UInt8MultiArray", (), {})),
             "rclpy.qos": Mock(),
         }
-        for variant in ("standard", "pro"):
-            with self.subTest(variant=variant):
+        cameras = {"camera_front", "camera_rear"}
+        self.assertTrue(cameras <= expected)
+        for variant, enabled in (("standard", False), ("standard", True), ("pro", True)):
+            with self.subTest(variant=variant, cameras=enabled):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                core.errors.return_value = {}
+                env = {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}
+                if not enabled:
+                    env.update({f"M20_{name.upper()}_ENABLED": "false" for name in cameras})
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
-                with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}, clear=True), patch.object(device, "BasicServerClient", return_value=native):
+                with patch.dict(sys.modules, modules), patch.dict(os.environ, env, clear=True), patch.object(device, "BasicServerClient", return_value=native):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
                     nodes = plugins[0].nodes
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
-                        self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        visible = expected if enabled else expected - cameras
+                        self.assertCountEqual(visible | extra, [card["name"] for card in cards])
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
                                                    device.M20ProNavigationPlugin)):
@@ -169,7 +177,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertIn("/MOTION_INFO", [call.args[1] for call in robot.create_subscription.call_args_list])
                         self.assertEqual(1, topics.count(f"{base}/state/joints"))
                         self.assertNotIn(f"{base}/joints", topics)
-                        with patch.object(nodes, "stop_velocity") as safe_stop:
+                        fake_thread = SimpleNamespace(start=lambda: None, is_alive=lambda: False,
+                                                      join=lambda timeout: None)
+                        with patch.object(nodes, "stop_velocity") as safe_stop, patch("threading.Thread", return_value=fake_thread):
                             for card in cards:
                                 name = card["name"]
                                 with self.subTest(card=name):
@@ -197,7 +207,12 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])
-                                        if name in ("joints", "imu"):
+                                        if name in cameras and action == "info":
+                                            spec, = reply["camera_info"]
+                                            self.assertEqual([spec["id"], f"{spec['id']}/ffmpeg-scale-pad-480x360"], spec["pipeline"])
+                                            self.assertEqual((480, 360, None, "unknown"), (spec["width"], spec["height"], spec["half_fov_rad"], spec["source"]))
+                                            self.assertEqual([{"topic": spec["topic"], "format": "image/jpeg"}], card["topic_out"])
+                                        if name in ("joints", "imu", "camera_front", "camera_rear"):
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         self.assertTrue(native.request.call_count)
@@ -216,7 +231,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         nodes = Mock(is_pro=True, streams={})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
-                sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {}))}):
+                sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {})), "sensor_msgs.msg": Mock()}):
             with self.assertRaisesRegex(RuntimeError, "worker unavailable"):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)
@@ -233,7 +248,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             "duplicate lane": (patch.dict(sys.modules, string_module), RuntimeError("duplicate lane")),
         }
         for name, (failure, publisher_error) in failures.items():
-            nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+            nodes = Mock(is_pro=True, streams={}, state_output=[])
             nodes.core.create_publisher.return_value = None
             nodes.core.create_publisher.side_effect = publisher_error
             with (
@@ -244,7 +259,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 patch("socket.socket") as sock,
                 self.assertLogs(level="WARNING") as logs,
             ):
-                plugins = device.build_plugins({"battery": {"enabled": False}}, "test", Mock())
+                config = {name: {"enabled": False} for name in ("battery", "camera_front", "camera_rear")}
+                plugins = device.build_plugins(config, "test", Mock())
                 bundle = DriverBundle(plugins)
                 names = {tool["name"] for tool in bundle.get_all_tools()}
                 self.assertNotIn("gas_sensor", names)
