@@ -4,9 +4,12 @@ One session per device/channel. Construction does no I/O.
 """
 
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 import ssl
+import stat
 import xml.etree.ElementTree as ET
 
 import requests
@@ -19,17 +22,49 @@ from deep_robotics.lynx_m20.audio_common import (
 from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
 
 
+@contextmanager
+def _mounted_file(path):
+    """Only read the regular file checked in the operator-owned read-only mount."""
+    entry = os.lstat(path)
+    if not stat.S_ISREG(entry.st_mode):
+        raise AudioConfigError("expected a mounted regular file")
+
+    def opener(name, flags):
+        # The Linux image also refuses links or a blocking FIFO at open time.
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", opener=opener) as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(entry, opened):
+            raise AudioConfigError("mounted file changed during open")
+        yield stream
+
+
 class DeviceTLSAdapter(HTTPAdapter):
     """Verify the device SAN, allowing CN fallback on the current firmware."""
 
-    def __init__(self, server_name):
+    def __init__(self, server_name, ca_file):
         self.server_name = server_name
-        # Requests loads the mounted CA into this context, without system roots.
         self.device_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        # Load from the verified descriptor. Requests must never reopen the path.
+        try:
+            with _mounted_file(ca_file) as stream:
+                pem = stream.read(1024 * 1024 + 1)
+            if len(pem) > 1024 * 1024:
+                raise ValueError("oversized PEM")
+            self.device_context.load_verify_locations(cadata=pem.decode("ascii"))
+        except (ValueError, OSError):
+            raise AudioConfigError("invalid mounted device certificate") from None
         # Temporary exception for this firmware's CN-only certificate.
         # Remove this fallback once the device certificate has a SAN.
         self.device_context.hostname_checks_common_name = True
         super().__init__()
+
+    def cert_verify(self, conn, url, verify, cert):
+        # The base method would add the system CA bundle to our private trust store.
+        if verify is not True or cert is not None:
+            raise AudioConfigError("device TLS policy cannot be overridden")
+        conn.cert_reqs = "CERT_REQUIRED"
 
     def build_connection_pool_key_attributes(self, request, verify, cert=None):
         host, options = super().build_connection_pool_key_attributes(request, verify, cert)
@@ -83,16 +118,16 @@ class HikvisionTransport:
         if not isinstance(self.config.get("credential_file", ""), str):
             raise AudioConfigError("invalid HIKMICRO credential file path")
         try:
-            values = credentials_from_config(self.config)
+            values = credentials_from_config(self.config, open_secret=_mounted_file)
         except (ValueError, OSError):
             raise AudioConfigError("invalid credential file") from None
         name, ca_file = tls_settings(self.config)
         host = self.config["host"]  # validated by tls_settings above
+        adapter = DeviceTLSAdapter(name, ca_file)
         session = requests.Session()
         session.trust_env = False
         session.auth = requests.auth.HTTPDigestAuth(*values)
-        session.verify = ca_file
-        session.mount(f"https://{host}/", DeviceTLSAdapter(name))
+        session.mount(f"https://{host}/", adapter)
         return session
 
     def request(self, session, method, path, *, timeout=STREAM_TIMEOUT, **kwargs):
