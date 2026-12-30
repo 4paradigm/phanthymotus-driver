@@ -2454,6 +2454,34 @@ may publish several ports and a consumer may have several inputs, so neither sid
 can join on list position — and joining on the upstream *card's name* would undo
 the reason cards dispatch inputs by what they carry.
 
+### Declaring depth registered to colour
+
+When the driver has aligned measured depth to the colour image, add
+`registration_to_color` to the existing `vendor` object in the **native depth
+port's** `camera_info` entry. For example, the [G1 driver](unitree/g1/camera_specs.py)
+reports the following field when alignment is active.
+
+```json
+{"vendor": {"registration_to_color": "registered"}}
+```
+
+Use `"registered"` only when each depth pixel corresponds to the matching
+colour ray. Use `"unknown"` when alignment cannot be guaranteed. Missing or
+unrecognised values give no assurance of registration. The RGB port does
+not need this field.
+
+For registered `image/depth-zlib`, report optical Z in millimetres in the
+colour frame. Use the same camera `id` for the pair. Declare each port's
+actual width, height and intrinsics when available. If one grid is a
+full-frame resize, scale the first and second rows of K by the horizontal
+and vertical ratios respectively. Registration alone supplies no missing
+calibration. A monocular estimate must preserve its provenance in `pipeline`.
+Copying a colour port's metadata cannot establish measured depth.
+
+For time pairing, publish nonzero ROS `header.stamp` values for both
+images using the same time base and epoch. The [G1 publisher](unitree/g1/device.py)
+assigns one timestamp to both images from the same frameset.
+
 ### How it reaches a consumer
 
 Returned from the camera tool's `info()`. agent-core already calls `info()` on
