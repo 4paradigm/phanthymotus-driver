@@ -17,7 +17,7 @@ WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py domain_bridge.py m20_model.py battery.py battery_plugin.py config.yaml driver.yaml fastdds-robot.xml.in /work/deep_robotics/lynx_m20/
 COPY resource/ /work/deep_robotics/lynx_m20/resource/
-COPY hikvision_camera.py hikvision_client.py hikvision_config.py hikvision_video.py requirements.arm64.lock /work/deep_robotics/lynx_m20/
+COPY hikvision_camera.py hikvision_config.py hikvision_video.py requirements.arm64.lock /work/deep_robotics/lynx_m20/
 # Check the target ABI and lock at build time without installing the optional wheel.
 RUN python3 -B -c 'from deep_robotics.lynx_m20 import hikvision_video as video; video.decoder_wheel(); video.decoder_digest()'
 COPY deploy/ /deploy/

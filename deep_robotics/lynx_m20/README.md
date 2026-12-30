@@ -105,17 +105,13 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
 ## inspection_camera 可见光预览
 
-M20 Pro 可选的 `inspection_camera` 从 HIKMICRO 可见光 RTSP 102 取流，向 Core 域的 `/<ns>/lynx_m20/inspection_camera` 发布一路 `image/jpeg`。仅提供实时预览，无抓拍动作或降级输出。原厂 `video1` 和 `video2` 地址查询保持不变。
+M20 Pro 可选的 HIKMICRO 卡从 RTSP 102 取流，在 Core 域的 `/<ns>/lynx_m20/inspection_camera` 发布 `image/jpeg`。仅支持实时预览。原厂 `video1` 和 `video2` 地址查询保持不变。卡片默认关闭，按需注册到 MCP，注册失败时日志只记录阶段和异常类型，其他 Pro 工具仍可用。
 
-卡片在 `config.yaml` 中默认关闭，未列入 `driver.yaml` 静态清单。启用后通过 MCP 工具列表发现。可选卡注册失败时只记录阶段和异常类型，其他 Pro 工具仍可用。
+### 准备离线解码包
 
-### 仅预览设备需要离线解码包
+Standard 和 Pro 共用 ARM64 镜像，只有启用预览的 Pro 需要准备 PyAV，**从内置 PyAV 的预览版升级也需要这一步**。云端构建固定 ROS 基础镜像摘要并校验 CPython 3.10、ARM64 扩展后缀及锁文件。升级 Python 时同步更新 wheel、锁文件和部署目录。
 
-Standard 和 Pro 共用 ARM64 镜像。如果在构建时通过 `ARG` 从 COS 下载并安装 PyAV，所有设备都要随镜像接收解码库。因此仅在要预览的 Pro 上，由管理员在部署前一次性准备 PyAV。**从内置 PyAV 的预览版升级也需要这一步。** 不启用预览的设备无需准备任何相机文件。Driver 启动和重连都不会下载或安装依赖。
-
-云端构建按摘要固定 ROS 基础镜像，并检查 Python ABI、ARM64 扩展后缀和锁文件中的版本及哈希格式。即使通过构建参数覆盖基础镜像，不兼容时也会构建失败。升级 Python 时，需要同步更新 wheel、锁文件、部署目录和下方下载命令。
-
-在联网管理机上，从本目录用锁文件下载 CPython 3.10、Linux ARM64 的 PyAV 15.1.0 wheel。保留原包中的动态库和许可证。
+在联网管理机上，从本目录下载带原始动态库和许可证的 wheel。
 
 ```sh
 python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
@@ -138,13 +134,13 @@ python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
 )
 ```
 
-通过正式流程部署，使 `pyav-15.1.0-cp310` 只读挂载到 `/opt/lynx-m20/pyav`。设备上需要约 35.83 MiB 存放原始 wheel，容器内另需约 104.46 MiB 的可执行临时空间。首次显式启动时，Driver 读取 wheel，按镜像内的锁文件校验 SHA-256，再将同一份已验证的字节解压到进程私有目录。整个过程在读取凭据前完成。仅解码子进程加载该副本，宿主机目录不加入 Python 搜索路径。
-
-同一 Driver 进程内重连、停止后再启动均复用私有副本，进程正常退出时清理。镜像通过 `M20_PYAV_TMP` 指定专用解码目录 `/work/.m20-pyav`。Standard 和 Pro 共用的 `CMD` 在每次容器启动时清理该目录，回收上次异常退出遗留的文件。换包须重新部署。回滚时恢复原镜像及其部署片段，保留原凭据及此前版本的依赖目录。
+Compose 将该目录只读挂载到 `/opt/lynx-m20/pyav`。原包约 35.83 MiB，容器内另需约 104.46 MiB 可执行临时空间。首次 `start` 在读取凭据前按镜像内锁文件校验 SHA-256，把同一份字节解压到私有目录。仅解码子进程加载该副本，凭据走标准输入，标准输出按帧传输长度、编码宽高和 JPEG。驱动不联网安装依赖。重连和再次启动复用私有副本，容器重启会清理 `/work/.m20-pyav`。换包须重新部署，回滚时恢复原镜像及部署片段并保留原凭据和依赖目录。
 
 ### 部署与授权
 
-标准部署使用 `deploy/service.yml`。请使用支持 `bind.create_host_path` 的 Docker Compose v2。仅在已获明文传输授权的隔离机器人网络上启用。通过 `env_file` 读取宿主机的 `/opt/phanthy-motus/.env`，设置以下变量。
+使用支持 `bind.create_host_path` 的 Compose v2 和标准 `deploy/service.yml`。未配置相机时允许创建空目录。启用前在宿主机目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`（root 所有，0700）放置 `m20_hikvision.json`（0600），包含 `username` 和 `password`。目录只读挂载到 `/run/secrets/hikvision`。拒绝符号链接，凭据不得写入 YAML、环境变量或 Git。
+
+RTSP 102 的 Digest 认证交换和视频均未加密。仅在获准明文传输的隔离机器人网络上，在宿主机 `/opt/phanthy-motus/.env` 中设置以下变量。
 
 ```
 M20_MODEL_VARIANT=pro
@@ -152,33 +148,18 @@ M20_INSPECTION_CAMERA_ENABLED=true
 M20_HIKVISION_ALLOW_INSECURE_RTSP=true
 ```
 
-两个开关只覆盖镜像中 `inspection_camera` 的对应设置。去除首尾空白并忽略大小写后，只有 `true` 表示开启。实测 RTSP 102 使用明文 TCP，Digest 认证交换和视频没有传输加密。画布不能授予传输权限。
+两个开关独立生效，去除首尾空白并忽略大小写后只有 `true` 表示开启。画布不能授权明文传输。要修改相机地址、端口或通道，请调整 `config.yaml` 的 `inspection_camera.host`、`rtsp_port`、`rtsp_channel_id`，在云端重新构建并按正式流程部署。
 
-标准部署从镜像内的 `config.yaml` 读取相机地址 `host`、端口 `rtsp_port` 和通道 `rtsp_channel_id`。需要变更时，维护者应修改 `inspection_camera` 下的对应字段，重新构建 M20 镜像，并通过正式部署流程发布。解码包与凭据使用独立只读目录。手工修改生成的 Compose 文件会在重新部署时被覆盖。
+### 操作与排障
 
-相机凭据沿用宿主机专属目录 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，与[仓库中其他驱动的私有配置](../../lejurobot/kuavo5-w/deploy/service.yml)一样，独立于共享数据目录。升级时无需迁移凭据。仅在启用相机前由管理员准备该目录和文件。
+- `start` 启动预览。`info` 返回状态和脱敏错误。初始和正常停止后为 `idle`，`running` 包括重连期间。`ready` 表示最近 3 秒有帧提交到 Core 桥且该话题没有已知发布故障。
+- `config` 只接受 `preview_width`、`preview_height`、`target_fps`，默认上限 704×576、25 fps。按单调时钟限帧，等比缩小，宽高向下取偶数，最小 2 像素。配置或凭据预检失败会保留原流。改配置后等新帧到达，再从 `preview_dimensions` 和 `camera_info` 读取实际尺寸。相机 ID 固定为 `deeprobotics/lynx-m20/inspection_camera`，消息时间戳为主机发布时间，画面内时间来自相机。
+- `stop` 可取消启动，最多等待工作线程 2.5 秒。正常等待时为 `stopping`。若回收失败，查看 `info` 并再次停止，确认资源释放后再启动。
+- 解码包报错时，检查只读挂载、文件名和哈希。若报 ABI 或锁文件错误，核对镜像与包版本。`offline PyAV decoder unavailable` 需检查读取权限、临时空间和动态库。加载失败会停止预览。`camera credentials unavailable` 需检查凭据挂载、权限及内容。
+- 断流、8 秒无帧或帧边界、尺寸异常时重新读取凭据并重连。重试间隔为 1、2、4、8 秒，之后保持 8 秒，收到有效帧后重置。按日志检查认证、通道、网络或编解码。
+- `preview publish failed` 只丢弃当前帧，保留连接。桥接进程报告 `publish_failed` 或 `worker_exited` 时也会清除就绪状态。`frames` 统计桥接队列接收的帧，`output_fps` 在重连后重新计算，`max_queue_age_s` 统计完整 JPEG 等待提交的最长时间。
 
-Compose 可能已创建空目录供其他卡片正常启动。放入凭据前确认目录归 root 所有、权限为 0700。目录内的 `m20_hikvision.json` 包含 `username` 和 `password`，文件权限为 0600。请直接放置凭据文件，驱动拒绝读取符号链接。目录只读挂载到 `/run/secrets/hikvision`。凭据不得写入 YAML、环境变量或 Git。
-
-### 使用与排障
-
-- Compose 可以为未启用预览的设备创建空目录。出现 `offline PyAV wheel missing` 时，检查只读挂载和原包文件名。出现 `offline PyAV wheel checksum mismatch` 时，按本次发布的锁文件重新交付原包。两种情况都会在读取凭据前中止启动。
-- `offline PyAV decoder ABI mismatch` 或 `invalid offline PyAV lock` 表示解释器、扩展模块或镜像内锁文件不匹配。请维护者核对云端构建版本、锁文件和离线包，重新发布匹配的版本。重复安装同一份 wheel 无法修复镜像内的版本错误。
-- `offline PyAV decoder unavailable` 时，检查离线包读取权限、临时空间和动态库。解码子进程无法导入 PyAV 时会停止该次预览，不循环重试。
-- `start` 启动预览，`info` 查询状态。首次启动前和正常停止后均为 `idle`。启动被拒绝时，`info` 保留脱敏原因，直到停止或再次成功启动。`running` 表示预览任务仍在运行，重连时可同时查看 `error`。`ready` 表示最近 3 秒有有效帧提交到 Core 桥，且该话题没有已知发布故障，这个窗口相当于最低帧率 1 fps 下的三个出帧周期，用于提示画面过期。首次启动或重连提示 `camera credentials unavailable` 时，检查凭据挂载、文件权限和内容。恢复挂载后，重连会重新读取凭据。
-- 重连时按提示检查相机认证或访问权限、通道、网络连接或视频编解码。无法识别原因时显示 `RTSP decoder exited`。修复后自动重试。
-- 满 8 秒无帧时重连，包括打开 4 秒、读取 3 秒和 1 秒余量。正常加载解码器后，流中断或读取线程退出也会触发重连。即使网络正常，子进程输出的单张 JPEG 帧边界或尺寸校验失败，也会关闭当前连接并重连。重试间隔为 1、2、4、8 秒，此后保持 8 秒，收到有效帧后重置。连续失败时，容器日志在第 1 次和每 100 次重试时记录固定原因。`frames` 累计本次会话中桥接队列接受的帧数，不代表下游收到的帧数，重连后 `output_fps` 从新连接的第二帧开始计算。
-- `preview publish failed` 表示消息组装或向 Core 桥提交失败。丢弃该帧，`ready` 变为 false，保留 RTSP 连接，下一帧发布成功后清除错误。桥接进程报告本话题 `publish_failed` 或 `worker_exited` 时，`ready` 同样为 false。`max_queue_age_s` 统计读取线程收到完整 JPEG 到工作线程开始发布之间的最长等待时间，不包含 Core 桥内部排队。
-- `config` 仅调整 `preview_width`、`preview_height` 和 `target_fps`。默认上限 704×576、25 fps。画面按比例缩小，不裁剪或放大。编码时宽高分别向下取偶数，最小为 2 像素。实际尺寸见 `info` 的 `preview_dimensions`。按单调时钟记录的到达时间限帧，流时间戳缺失时仍有效。运行中先校验参数和凭据，失败时保留现有流。工作线程重启失败时恢复原配置，排查后重新启动。
-- `stop` 取消尚未完成的启动，等待工作线程最多 2.5 秒。正常等待期间，`info` 返回 `state=stopping` 和 `ready=false`，停止完成后返回 `idle`。取帧轮询最多 0.2 秒，终止、强制退出、回收读取线程各 0.5 秒，余下 0.8 秒供调度和清理。停止超时或关闭失败时返回 `error` 并保留诊断。即使在启动中途遇到此类故障，也应查看 `info` 并再次停止，确认资源释放后再启动。
-
-`camera_info.id` 固定为 `deeprobotics/lynx-m20/inspection_camera`，供下游按相机身份查表。宽高取自最近发布的 JPEG，首帧前未知。修改预览尺寸后，下游应在收到新帧后重新查询 `info`，以免沿用旧尺寸。`header.stamp` 采用发布时驱动主机的 Unix 时间，时区显示由 Dashboard 处理。画面内的 OSD 时间来自相机，驱动不修改相机时区。
-
-M20 通过标准输入传入启动参数，由 PyAV 子进程在进程内拼接 RTSP 地址，避免把凭据放在命令行。标准输出只传长度前缀和 JPEG，标准错误输出丢弃。本地开发环境不挂载上述目录时，可单独安装本机平台的 `av==15.1.0` 运行编码测试。
-
-### Pro 交付前复核
-
-在获准使用的 M20 Pro 上核对最终镜像。启用后确认 `tools/list` 出现 `inspection_camera`，预览持续出帧。`stop` 后确认状态回到 `idle`、解码子进程数归零，再次启动应恢复画面。在未配置相机凭据的环境中，确认原有里程计和导航仍可用。保留现场凭据和挂载不变。
+交付前在获准使用的 M20 Pro 上检查 `tools/list`、持续出帧、停止后解码进程归零、再次启动恢复画面，以及缺少凭据时里程计和导航仍可用。本机可单独安装本机平台的 `av==15.1.0` 运行编码单元测试。
 
 ## Lights
 

@@ -902,7 +902,7 @@ def build_plugins(config, namespace, ros2):
                     stage = "camera initialization"
                     from deep_robotics.lynx_m20.hikvision_camera import Camera
 
-                    camera = Camera(nodes, namespace, Camera.PREFIX, camera_cfg)
+                    camera = Camera(nodes, namespace, camera_cfg)
                     stage = "publisher setup"
                     camera.prepare_core()
                     plugins.append(camera)

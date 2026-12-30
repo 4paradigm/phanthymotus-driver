@@ -6,10 +6,9 @@ from unittest.mock import Mock, patch
 import pytest
 import yaml
 
-from deep_robotics.lynx_m20 import device, hikvision_client as client, hikvision_video as video
+from deep_robotics.lynx_m20 import device, hikvision_config as config, hikvision_video as video
 from deep_robotics.lynx_m20.hikvision_camera import Camera
-from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
-from deep_robotics.lynx_m20.hikvision_config import camera_config
+from deep_robotics.lynx_m20.hikvision_config import camera_config, credentials_from_config
 
 DRIVER = Path(device.__file__).parent
 ENABLE = "M20_INSPECTION_CAMERA_ENABLED"
@@ -47,7 +46,7 @@ def test_optional_camera_isolated_from_navigation(pro, enabled, fail, registered
 
 
 def test_credentials_only_from_valid_mounted_secret(tmp_path, monkeypatch):
-    monkeypatch.setattr(client, "SECRET_DIR", PurePosixPath(tmp_path.as_posix()))
+    monkeypatch.setattr(config, "SECRET_DIR", PurePosixPath(tmp_path.as_posix()))
     path = tmp_path / "m20_hikvision.json"
     secret = b'{"username":"demo","password":"synthetic"}'
     with pytest.raises(ValueError):
@@ -61,7 +60,7 @@ def test_credentials_only_from_valid_mounted_secret(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="requires O_NOFOLLOW")
 def test_camera_secret_cannot_be_a_symlink(tmp_path, monkeypatch):
-    monkeypatch.setattr(client, "SECRET_DIR", PurePosixPath(tmp_path.as_posix()))
+    monkeypatch.setattr(config, "SECRET_DIR", PurePosixPath(tmp_path.as_posix()))
     target = tmp_path / "actual.json"
     target.write_text('{"username":"demo","password":"synthetic"}')
     (tmp_path / "m20_hikvision.json").symlink_to(target)

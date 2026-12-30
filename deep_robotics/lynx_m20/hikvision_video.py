@@ -13,15 +13,14 @@ import tempfile
 import threading
 import time
 import zipfile
-from contextlib import suppress
+from contextlib import closing, suppress
 from functools import lru_cache
 from importlib import util
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from urllib.parse import quote
 
-from deep_robotics.lynx_m20.hikvision_client import positive_id
-
+FRAME_HEADER = struct.Struct("!IHH")  # JPEG byte length and encoded width/height
 MAX_FRAME = 8 * 1024 * 1024
 CLOSE_STEP_S = 0.5
 FRAME_TIMEOUT_S = 8
@@ -37,11 +36,6 @@ PYAV_ROOT = Path("/opt/lynx-m20/pyav")
 PYAV_VERSION = "15.1.0"
 PYAV_ABI = "cp310"
 PYAV_LOCK = Path(__file__).with_name("requirements.arm64.lock")
-# HIKMICRO 1xx selects physical input 1 (101 main, 102 preview).
-# Keep the family check independent of the selected stream profile.
-CAMERA_INPUTS = {"inspection_camera": 1}
-
-
 PREVIEW_SCHEMA = {
     "target_fps": {"type": "integer", "minimum": 1, "maximum": 30, "default": 25},
     "preview_width": {"type": "integer", "minimum": 2, "maximum": 2688, "default": 704},
@@ -49,9 +43,7 @@ PREVIEW_SCHEMA = {
 }
 
 
-def video_settings(cfg: dict, *, require_transport: bool = True) -> tuple[dict, str, int, int]:
-    if require_transport and cfg.get("allow_insecure_rtsp") is not True:
-        raise ValueError("plaintext RTSP requires explicit allow_insecure_rtsp approval")
+def video_settings(cfg: dict) -> dict:
     settings = {}
     for key, rule in PREVIEW_SCHEMA.items():
         value = cfg.get(key, rule["default"])
@@ -60,12 +52,13 @@ def video_settings(cfg: dict, *, require_transport: bool = True) -> tuple[dict, 
         settings[key] = value
     host = str(ipaddress.IPv4Address(cfg["host"]))
     port = cfg.get("rtsp_port", 554)
+    channel = cfg.get("rtsp_channel_id")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("invalid RTSP port")
-    channel = positive_id(cfg.get("rtsp_channel_id"))
-    if CAMERA_INPUTS.get(cfg.get("camera_name")) != channel // 100:
-        raise ValueError("RTSP channel does not belong to this physical camera")
-    return settings, host, port, channel
+    # Only physical input 1 (101 main, 102 preview) is visible light.
+    if type(channel) is not int or channel // 100 != 1:
+        raise ValueError("invalid visible-light channel")
+    return dict(settings=settings, host=host, port=port, channel=channel)
 
 
 class VideoError(RuntimeError):
@@ -77,14 +70,6 @@ class DecoderUnavailable(VideoError):
 
     EXIT_CODE = 78
     MESSAGE = "offline PyAV decoder unavailable"
-
-
-class DecoderCleanupError(VideoError):
-    """Hand an incompletely started decoder back to its owner for stop()."""
-
-    def __init__(self, video):
-        super().__init__("RTSP decoder startup failed; RTSP decoder did not stop")
-        self.video = video
 
 
 def decoder_wheel() -> str:
@@ -131,135 +116,96 @@ def _unpack_decoder(package: Path) -> tempfile.TemporaryDirectory:
         return private
 
 
-class Video:
-    """One camera owns one decoder, one reader and one replaceable frame slot."""
-
-    @staticmethod
-    def prepare_decoder():
-        # Compose always mounts a directory, empty on robots without the optional wheel.
-        try:
-            if PYAV_ROOT.is_dir():
-                return _unpack_decoder(PYAV_ROOT / decoder_wheel())
-            if util.find_spec("av") is not None:
-                return None  # Local development outside Compose.
-        except (OSError, ValueError, zipfile.BadZipFile):
-            pass
+def prepare_decoder():
+    if PYAV_ROOT.is_dir():
+        return _unpack_decoder(PYAV_ROOT / decoder_wheel())
+    if util.find_spec("av") is None:  # Local development outside Compose.
         raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
 
-    def __init__(self, cfg, credentials, decoder=None):
-        settings, host, port, channel = video_settings(cfg)
-        # libav opens the URL inside the child. Neither ps nor a subprocess
-        # error can expose authentication. The child has no inherited stderr.
-        # The image sets PYTHONPATH=/work for this module and the driver entry point.
-        command = [sys.executable, "-m", "deep_robotics.lynx_m20.hikvision_video"]
-        manifest = dict(
-            settings=settings, host=host, port=port, channel=channel,
-            decoder_dir=decoder.name if decoder is not None else None, credentials=credentials,
-        )
+
+class Video:
+    """The camera worker owns the process. Only the reader drains its stdout."""
+
+    def __init__(self):
         self.available = threading.Condition()
         self.pending = None
-        self.closed = threading.Event()
-        self.close_lock = threading.Lock()
         self.frames = self.overwritten = 0
-        self.last = time.monotonic()
+        self.reader = threading.Thread(target=self._read, daemon=True, name="hikvision-reader")
         self.process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            [sys.executable, "-m", "deep_robotics.lynx_m20.hikvision_video"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
-        try:
-            # Buffered blocking pipes handle short OS reads and writes.
-            self.process.stdin.write(json.dumps(manifest).encode())
-            self.process.stdin.close()
-            self.reader = threading.Thread(
-                target=self._read, daemon=True, name=f"hikvision-video-{channel}"
-            )
-            self.reader.start()
-        except BaseException as startup:
+
+    def _read(self):
+        # Drain continuously, even when the Core bridge is busy publishing.
+        with closing(self.process.stdout) as pipe:
             try:
-                self.close()
-            except Exception as cleanup:
-                if not isinstance(startup, Exception):
-                    raise startup from cleanup
-                raise DecoderCleanupError(self) from startup
-            raise
+                while header := pipe.read(FRAME_HEADER.size):
+                    size, width, height = FRAME_HEADER.unpack(header)
+                    if not 0 < size <= MAX_FRAME:
+                        return
+                    frame = pipe.read(size)
+                    if len(frame) != size:
+                        return
+                    with self.available:
+                        if self.pending is not None:
+                            self.overwritten += 1
+                        self.frames += 1
+                        self.last = time.monotonic()
+                        self.pending = (frame, (width, height), self.last)
+                        self.available.notify()
+            except (OSError, struct.error):
+                return
 
-    def _read(self) -> None:
-        # Only this thread closes stdout, including after a stop timeout.
-        pipe = self.process.stdout
-        try:
-            while not self.closed.is_set():
-                header = pipe.read(4)
-                if len(header) != 4:
-                    return
-                (size,) = struct.unpack("!I", header)
-                if not 0 < size <= MAX_FRAME:
-                    return
-                frame = pipe.read(size)
-                if len(frame) != size:
-                    return
-                with self.available:
-                    if self.pending is not None:
-                        self.overwritten += 1
-                    self.frames += 1
-                    self.last = time.monotonic()
-                    self.pending = (frame, self.last)
-                    self.available.notify()
-        except (OSError, ValueError):
+    def samples(self, manifest, credentials, cancel):
+        # The owner can close us even if writing the manifest or starting the reader fails.
+        settings = manifest["settings"]
+        self.last = time.monotonic()
+        with closing(self.process.stdin) as pipe:
+            pipe.write(json.dumps(dict(manifest, credentials=credentials)).encode())
+        self.reader.start()
+        while not cancel.is_set():
+            with self.available:
+                if self.available.wait_for(lambda: self.pending is not None, 0.2):
+                    sample, self.pending = self.pending, None
+                elif not self.reader.is_alive():
+                    break
+                elif time.monotonic() - self.last >= FRAME_TIMEOUT_S:
+                    raise VideoError("RTSP frame timeout")
+                else:
+                    continue
+            frame, (width, height), _ = sample
+            if not (frame.startswith(b"\xff\xd8") and frame.endswith(b"\xff\xd9")
+                    and 2 <= width <= settings["preview_width"] and 2 <= height <= settings["preview_height"]):
+                raise VideoError("invalid preview frame")
+            yield sample
+        if cancel.is_set():
             return
-        finally:
-            pipe.close()
-
-    def next_frame(self, timeout=0.2):
-        with self.available:
-            if self.available.wait_for(lambda: self.pending is not None, timeout):
-                sample, self.pending = self.pending, None
-                return sample
-        status = self.process.poll()
-        if status is None and not self.reader.is_alive():
-            # EOF can precede the child exit status by a few milliseconds.
-            with suppress(subprocess.TimeoutExpired):
-                status = self.process.wait(timeout=0.05)
+        try:
+            status = self.process.wait(timeout=0.05)  # EOF may precede exit.
+        except subprocess.TimeoutExpired:
+            raise VideoError("RTSP reader exited") from None
         if status == DecoderUnavailable.EXIT_CODE:
             raise DecoderUnavailable(DecoderUnavailable.MESSAGE)
-        if status is not None:
-            raise VideoError(EXIT_ERRORS.get(status, "RTSP decoder exited"))
-        if not self.reader.is_alive():
-            raise VideoError("RTSP reader exited")
-        if time.monotonic() - self.last >= FRAME_TIMEOUT_S:
-            raise VideoError("RTSP frame timeout")
-        return None
+        raise VideoError(EXIT_ERRORS.get(status, "RTSP decoder exited"))
 
     def close(self):
-        with self.close_lock:
-            self._close()
-
-    def _close(self):
-        self.closed.set()
-        reader = getattr(self, "reader", None)
-        try:
-            for signal in (self.process.terminate, self.process.kill):
-                if self.process.poll() is not None:
-                    break
-                with suppress(ProcessLookupError):
-                    signal()
-                with suppress(subprocess.TimeoutExpired):
-                    self.process.wait(timeout=CLOSE_STEP_S)
-                    break
-            else:
-                raise RuntimeError("RTSP decoder did not stop")
-            if reader is not None and reader.ident is not None:
-                reader.join(timeout=CLOSE_STEP_S)
-                if reader.is_alive():
-                    raise RuntimeError("RTSP reader did not stop")
-        finally:
-            # Startup can fail before a reader takes ownership.
-            if reader is None or reader.ident is None:
-                self.process.stdout.close()
-            if not self.process.stdin.closed:
-                with suppress(BrokenPipeError):
-                    self.process.stdin.close()
+        for signal in (self.process.terminate, self.process.kill):
+            if self.process.poll() is not None:
+                break
+            with suppress(ProcessLookupError):
+                signal()
+            with suppress(subprocess.TimeoutExpired):
+                self.process.wait(timeout=CLOSE_STEP_S)
+                break
+        else:
+            raise RuntimeError("RTSP decoder did not stop")
+        if self.reader.ident is None:
+            self.process.stdout.close()
+        else:
+            self.reader.join(timeout=CLOSE_STEP_S)
+            if self.reader.is_alive():
+                raise RuntimeError("RTSP reader did not stop")
 
 
 def _load_av(decoder_dir):
@@ -350,7 +296,7 @@ def _stream(av, data):
                 raw = bytes(packet)
                 if len(raw) > MAX_FRAME:
                     raise ValueError("encoded frame too large")
-                sys.stdout.buffer.write(struct.pack("!I", len(raw)))
+                sys.stdout.buffer.write(FRAME_HEADER.pack(len(raw), width, height))
                 sys.stdout.buffer.write(raw)
                 sys.stdout.buffer.flush()
 

@@ -457,7 +457,7 @@ class LynxM20ContractTests(unittest.TestCase):
             for src in line.split()[1:-1]
         }
         self.assertLessEqual({
-            "hikvision_camera.py", "hikvision_client.py", "hikvision_config.py",
+            "hikvision_camera.py", "hikvision_config.py",
             "hikvision_video.py", "requirements.arm64.lock",
         }, sources)
 
