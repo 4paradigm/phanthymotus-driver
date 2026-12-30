@@ -3624,6 +3624,7 @@ class JointPlanPlugin:
         self._latest_plan_id = 0
         self._failed_plan_id = None
         self._released_waist_id = None
+        self._waist_cancel_id = None
         self._zero_idle_times: deque[float] = deque(maxlen=2)
         self._head_lock = threading.Lock()
         self._head_owner: str | None = None
@@ -3872,27 +3873,33 @@ class JointPlanPlugin:
             )
         )
 
-    def waist_progress(self, request_id: int, *, cancelled_at=None, timeout_at=None) -> tuple[bool, str]:
-        """Whether the planner is clear, and any failure that rules out success."""
+    def waist_progress(self, request_id: int, *, cancelled_at=None, timeout_at=None) -> tuple[bool, str, float]:
+        """Read terminal state, error and progress from the same planner sample."""
         with self._state_lock:
             feedback = self._last_state
             latest = self._latest_plan_id
-            error = "plan superseded" if latest > request_id else ""
+            # A cancel may be echoed under its own id. An EXECUTING echo
+            # instead means a competing plan, even if the number matches.
+            cancel_echo = latest == self._waist_cancel_id and latest not in self._executing_requests
+            error = "plan superseded" if latest > request_id and not cancel_echo else ""
             if feedback.get("request_id") != latest:
-                return False, error
-            if self._failed_plan_id == latest:
+                return False, error, 0.0
+            progress = feedback["progress"]
+            if self._failed_plan_id == latest or (cancel_echo and self._failed_plan_id == request_id):
                 # Preserve a refusal even if IDLE follows before the observer runs.
                 terminal = feedback["status"] in (
                     self._state_type.STATUS_DISABLED, self._state_type.EXITING, self._state_type.IDLE,
                 )
-                return terminal, error or "planner disabled or exiting"
+                return terminal, error or "planner disabled or exiting", progress
+            if cancel_echo and request_id in self._executing_requests:
+                return feedback["status"] == self._state_type.IDLE, "", progress
             if (not error and cancelled_at is not None and timeout_at is not None
                     and len(self._zero_idle_times) == 2
                     and self._zero_idle_times[0] > cancelled_at and self._zero_idle_times[1] > timeout_at):
                 # A cancel before EXECUTING may leave progress at zero. Require
                 # two same-id IDLEs after cancel, one after timeout. Recovery only.
-                return True, "stop unconfirmed"
-            return self.request_is_quiescent(latest, feedback), error
+                return True, "stop unconfirmed", progress
+            return self.request_is_quiescent(latest, feedback), error, progress
 
     def _idle_for_waist(self) -> bool:
         # Caller holds _state_lock. Direct plans may still await their first echo.
@@ -3956,7 +3963,11 @@ class JointPlanPlugin:
                     with self._state_lock:
                         self._executing_requests.discard(self._head_request_id)
                         if self._head_request_id is not None:
-                            self._released_waist_id = self._head_request_id
+                            self._released_waist_id = (
+                                self._waist_cancel_id if self._latest_plan_id == self._waist_cancel_id
+                                else self._head_request_id
+                            )
+                        self._waist_cancel_id = None
                 self._head_owner = None
                 self._head_request_id = None
 
@@ -4035,12 +4046,24 @@ class JointPlanPlugin:
                 ):
                     cancels_direct_head_lease = True
             msg.request_id = target_request_id
+            if owner == "waist":
+                # The controller deduplicates by wire id before handling CANCEL.
+                # Validate the lease against the original id, then reserve the
+                # next id under the same publication lock as ordinary plans.
+                with self._state_lock:
+                    if self._latest_plan_id != target_request_id:
+                        return {"error": "waist plan superseded"}
+                    if self._waist_cancel_id is not None:
+                        return {"error": "waist cancellation already published"}
+                    msg.request_id = self._request_id + 1
             msg.request_type = self._request_type.REQUEST_CANCEL
         else:
             with self._state_lock:
                 # A DDS writer can start a plan while a local servo is pausing.
                 if owner == "waist" and not self._idle_for_waist():
                     return {"error": "joint planner has not confirmed idle"}
+                if owner == "waist" and self._request_id > 2**31 - 3:
+                    return {"error": "insufficient int32 request ids for waist plan and cancel"}
                 self._request_id += 1
                 msg.request_id = self._request_id
             msg.request_type = (
@@ -4097,6 +4120,9 @@ class JointPlanPlugin:
         }
         with self._state_lock:
             self._last_request = request
+            if owner == "waist" and action == "cancel":
+                self._waist_cancel_id = request["request_id"]
+                self._request_id = max(self._request_id, self._waist_cancel_id)
             if action != "cancel":
                 self._latest_plan_id = max(self._latest_plan_id, request["request_id"])
         return {**request, "state": "requested", "published": True}

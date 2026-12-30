@@ -299,7 +299,7 @@ class WaistTests(unittest.TestCase):
                     self.card._observe(move)
                     self.assertIsNotNone(move.cancelling)
                 cancel = self.plan._publisher.messages[-1]
-                self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, move.request_id))
+                self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, move.request_id + 1))
                 self.assertEqual(self.plan.head_status()["owner"], "waist")
                 self.plan._on_state(Feedback(move.request_id, Feedback.IDLE, 1))
                 self.settle(bad)
@@ -317,7 +317,7 @@ class WaistTests(unittest.TestCase):
         self.assertIn("error", self.plan.cancel_waist(rid + 1))
         self.assertEqual(len(self.plan._publisher.messages), 1)
         self.call("stop")
-        self.assertEqual(self.plan._publisher.messages[-1].request_id, rid)
+        self.assertEqual(self.plan._publisher.messages[-1].request_id, rid + 1)
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 1))
         self.settle(0)
         self.assertIn("error", self.plan.cancel_waist(rid))
@@ -335,12 +335,104 @@ class WaistTests(unittest.TestCase):
         self.plan._on_state(Feedback(move["request_id"], Feedback.EXECUTING, 0.25))
         self.assertEqual(self.call("stop")["state"], "stopping")
         cancel = self.plan._publisher.messages[-1]
-        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, move["request_id"]))
+        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, move["request_id"] + 1))
         self.assertEqual(self.plan.head_status()["owner"], "waist")
         self.assertFalse(self.done.is_set())
         self.plan._on_state(Feedback(move["request_id"], Feedback.IDLE, 0.3))
         self.settle(3)
         self.assertEqual(self.reports[0][1], "cancelled")
+
+    def test_waist_requires_space_for_both_wire_ids(self):
+        self.plan._on_state(Feedback(2**31 - 2, Feedback.IDLE, 1))
+        self.assertIn("int32", self.call("center", confirm=True)["error"])
+        self.assertFalse(self.plan._publisher.messages)
+        self.assertIsNone(self.plan.head_status()["owner"])
+
+    def test_stop_uses_fresh_id_and_correlates_cancel_idle_with_original_action(self):
+        self.plan._on_state(Feedback(4, Feedback.IDLE, 1))
+        action = self.begin(target=5)
+        self.plan._on_state(Feedback(5, Feedback.EXECUTING, 0.3))
+        self.sample(1.05)
+        stop = self.call("stop")
+        self.assertEqual(stop["request_id"], 5)
+        self.assertEqual(stop["cancel_request_id"], 6)
+        self.assertEqual(self.call("status")["cancel_request_id"], 6)
+        plan, cancel = self.plan._publisher.messages
+        self.assertEqual((plan.request_id, cancel.request_id, cancel.request_type), (5, 6, cancel.REQUEST_CANCEL))
+        self.assertFalse(cancel.joint_indices or cancel.target_positions)
+        self.plan._on_state(Feedback(6, Feedback.IDLE, 0))
+        self.plan._on_state(Feedback(5, Feedback.IDLE, 1))
+        self.assertFalse(self.done.wait(0.07))
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.plan._on_state(Feedback(6, Feedback.IDLE, 0))
+        self.settle(1.2)
+        self.assertEqual(len(self.reports), 1)
+        ident, status, report, _ = self.reports[0]
+        self.assertEqual((ident, status), (action["action_id"], "cancelled"))
+        self.assertEqual((report["request_id"], report["cancel_request_id"]), (5, 6))
+        self.refresh_state()
+        self.call("start")
+        following = self.begin()
+        self.assertEqual(following["request_id"], 7)
+        self.plan._on_state(Feedback(7, Feedback.IDLE, 1))
+        self.settle(10)
+
+    def test_newer_planner_request_blocks_stop_even_before_monitor_tick(self):
+        with self.card.admission_lock:
+            rid = self.begin()["request_id"]
+            self.plan._on_state(Feedback(rid + 1, Feedback.EXECUTING, 0.2))
+            self.assertIn("superseded", self.call("stop")["cancel_error"])
+        self.assertEqual(len(self.plan._publisher.messages), 1)
+        self.plan._on_state(Feedback(rid + 1, Feedback.IDLE, 1))
+        self.settle(2)
+        self.assertEqual(self.reports[0][1], "error")
+
+    def test_executing_on_cancel_id_is_a_competing_plan(self):
+        rid = self.begin()["request_id"]
+        self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.3))
+        self.call("stop")
+        self.plan._on_state(Feedback(rid + 1, Feedback.EXECUTING, 0.1))
+        self.assertTrue(self.done.wait(1))
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.call("stop")
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        self.plan._on_state(Feedback(rid + 1, Feedback.IDLE, 0.4))
+        self.settle(3)
+        self.assertEqual(len(self.reports), 1)
+        self.assertIn("superseded", self.reports[0][2]["error"])
+
+    def test_cancel_before_first_echo_keeps_lease_until_recovery(self):
+        rid = self.begin()["request_id"]
+        self.call("stop")
+        self.plan._on_state(Feedback(rid + 1, Feedback.IDLE, 0))
+        self.assertTrue(self.done.wait(1))
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
+        self.call("stop")
+        self.assertEqual(len(self.plan._publisher.messages), 2)
+        self.plan._on_state(Feedback(rid + 1, Feedback.IDLE, 0))
+        self.settle(0)
+        self.assertFalse(self.plan.waist_blocker())
+        self.assertEqual([r[1] for r in self.reports], ["error"])
+
+    def test_stop_cannot_claim_cancellation_if_plan_ran_to_end(self):
+        # The same failure as a long ignored stop, but IDLE beats the timeout.
+        for progress, angle in ((1.0, 4.864), (1.0, 2), (0.4, 4.864), (math.nan, 2)):
+            with self.subTest(progress=progress, angle=angle):
+                self.refresh_state()
+                self.call("start")
+                self.done.clear()
+                self.reports.clear()
+                rid = self.begin(target=5)["request_id"]
+                self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.3))
+                self.sample(1.046)
+                self.call("stop")
+                self.plan._on_state(Feedback(rid, Feedback.IDLE, progress))
+                self.settle(angle)
+                self.assertEqual([r[1] for r in self.reports], ["error"])
+                report = self.reports[0][2]
+                self.assertTrue(report["settled"])
+                self.assertIn("cancellation unconfirmed", report["error"])
+                self.assertFalse(self.call("status")["armed"])
 
     def test_late_success_before_next_monitor_tick_cannot_complete(self):
         with self.card.admission_lock:
@@ -362,7 +454,7 @@ class WaistTests(unittest.TestCase):
             self.refresh_state()
             time.sleep(0.02)
         cancel = self.plan._publisher.messages[-1]
-        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid))
+        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid + 1))
         self.assertGreaterEqual(self.card.active.cancelling - started, 2)
         self.assertTrue(self.done.wait(4))
         report = self.reports[0][2]
@@ -449,7 +541,8 @@ class WaistTests(unittest.TestCase):
             self.sample(0)
             time.sleep(0.01)
         self.assertEqual(self.plan.head_status()["owner"], "waist")
-        self.call("stop")  # retry the targeted cancel after timeout
+        self.call("stop")  # an already published cancel must not be replayed
+        self.assertEqual(len(self.plan._publisher.messages), 2)
         for _ in range(10):
             self.plan._on_state(Feedback(rid, Feedback.IDLE, 0))
             self.sample(0, speed=0.1)
@@ -528,7 +621,7 @@ class WaistTests(unittest.TestCase):
             self.card.active.progress_at -= 2
         self.assertFalse(self.done.wait(0.08))
         cancel = self.plan._publisher.messages[-1]
-        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid))
+        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid + 1))
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.7))
         self.settle(0)
         self.assertIn("progress", self.reports[0][2]["error"])
@@ -711,7 +804,7 @@ class WaistTests(unittest.TestCase):
         self.call("stop")
         self.assertFalse(self.call("status")["cancel_error"])
         self.assertEqual(len(self.plan._publisher.messages), 2)
-        self.assertEqual(self.plan._publisher.messages[-1].request_id, rid)
+        self.assertEqual(self.plan._publisher.messages[-1].request_id, rid + 1)
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.7))
         self.settle(0)
         self.assertEqual(len(self.reports), 1)
@@ -761,7 +854,7 @@ class WaistTests(unittest.TestCase):
         self.plan._on_state(Feedback(rid, Feedback.EXECUTING, 0.1))
         safety.dispatch("idle", {})
         cancel = self.plan._publisher.messages[-1]
-        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid))
+        self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid + 1))
         self.plan._on_state(Feedback(rid, Feedback.IDLE, 0.1))
         self.settle(1)
 
@@ -816,7 +909,7 @@ class WaistTests(unittest.TestCase):
                 self.settle(10)
                 self.assertEqual(len(self.plan._publisher.messages), before + 2)
                 cancel = self.plan._publisher.messages[-1]
-                self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid))
+                self.assertEqual((cancel.request_type, cancel.request_id), (cancel.REQUEST_CANCEL, rid + 1))
                 self.assertEqual(self.reports[-1][1], "error")
                 self.assertIn(expected, self.reports[-1][2]["error"])
                 self.assertFalse(self.call("status")["armed"])

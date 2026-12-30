@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from control import T800_JOINT_INDEX, action_schema, waist_feedback
-from device import _t800_acp_notify, _t800_acp_status, _with_lifecycle
+from device import _JOINT_PLAN_COMPLETED_PROGRESS_MIN, _t800_acp_notify, _t800_acp_status, _with_lifecycle
 
 INDEX = T800_JOINT_INDEX["J12_TORSO_YAW"]
 # Provisional commissioning limits and timing budgets. See README for the
@@ -65,6 +65,7 @@ class Move:
     stable_max: float = 0.0
     last_sample: float = 0.0
     cancel_sent_at: float | None = None
+    cancel_request_id: int | None = None
 
     def travel_error(self, angle, now):
         if self.recovery_side:
@@ -280,7 +281,8 @@ class WaistPlugin:
                                   target_deg=move.target, blocked=move.error or "waist busy",
                                   cancel_error=move.cancel_error)
                     if move.cancelling is not None:
-                        result.update(stop_timed_out=move.reported, waiting_for=move.waiting_for)
+                        result.update(stop_timed_out=move.reported, waiting_for=move.waiting_for,
+                                      cancel_request_id=move.cancel_request_id)
                 return result
         if action not in ("set_angle", "center"):
             return {"error": f"unknown waist action: {action}"}
@@ -369,7 +371,8 @@ class WaistPlugin:
                 return {"state": "idle"}
             move = self.active
             self._cancel(move)
-            result = {"state": "stopping", "request_id": move.request_id}
+            result = {"state": "stopping", "request_id": move.request_id,
+                      "cancel_request_id": move.cancel_request_id}
             if move.error:
                 result["error"] = move.error
             if move.cancel_error:
@@ -383,24 +386,25 @@ class WaistPlugin:
             move.cancelling = time.monotonic()
             move.stable_since = None
             move.waiting_for = "planner"
-        if move.cancel_sent_at is not None and (not move.reported or self.closed):
+        if move.cancel_sent_at is not None:
             return
         try:
             result = self.planner.cancel_waist(move.request_id)
             move.cancel_error = result.get("error", "")
+            if not move.cancel_error:
+                move.cancel_request_id = result["request_id"]
+                move.cancel_sent_at = time.monotonic()
         except Exception as exc:  # noqa: BLE001 - 保留控制权并允许重试底层发布。
             move.cancel_error = f"cancel failed: {exc}"
         # A retry updates transport status, never the original stop reason.
         if move.cancel_error:
             move.error = move.error or move.cancel_error
-        elif move.cancel_sent_at is None:
-            move.cancel_sent_at = time.monotonic()
 
     def _observe(self, move) -> tuple[str | None, float | None]:
         """Return the outstanding confirmation and measured angle. None clears the hold."""
         now = time.monotonic()
         timeout_at = move.cancelling + STOP_TIMEOUT_S if move.reported else None
-        idle, plan_error = self.planner.waist_progress(
+        idle, plan_error, progress = self.planner.waist_progress(
             move.request_id, cancelled_at=move.cancel_sent_at, timeout_at=timeout_at,
         )
         sample, received, frame = self._read()
@@ -434,6 +438,13 @@ class WaistPlugin:
             return "stillness", angle
         if move.replied is None and not move.reported:
             return "mcp_reply", angle
+        if move.cancel_sent_at is not None and not move.error:
+            # IDLE and stillness also occur when a controller ignores CANCEL
+            # and finishes before our stop deadline. Never attest that as a cancel.
+            if not 0 <= progress < _JOINT_PLAN_COMPLETED_PROGRESS_MIN:
+                move.error = "cancellation unconfirmed: no partial planner progress"
+            elif abs(angle - move.target) <= TOLERANCE_DEG:
+                move.error = "cancellation unconfirmed: waist at target"
         return None, angle
 
     def _monitor(self, move):
@@ -463,6 +474,7 @@ class WaistPlugin:
                     if move.error:
                         status = "error"
                     self.last = {"state": status, "action_id": move.action_id, "request_id": move.request_id,
+                                 "cancel_request_id": move.cancel_request_id,
                                  "target_deg": move.target, "angle_deg": angle, "settled": settled,
                                  "error_deg": angle - move.target if angle is not None else None,
                                  "elapsed_s": now - move.started, "error": move.error,
@@ -475,9 +487,9 @@ class WaistPlugin:
                 if report["state"] != "completed":
                     # Keep raw transport exception details out of container logs.
                     logging.getLogger(__name__).warning(
-                        "[waist] action_id=%s request_id=%s state=%s settled=%s "
+                        "[waist] action_id=%s request_id=%s cancel_request_id=%s state=%s settled=%s "
                         "angle_deg=%s waiting_for=%s error=%r cancel_error=%r",
-                        move.action_id, move.request_id, report["state"], settled,
+                        move.action_id, move.request_id, move.cancel_request_id, report["state"], settled,
                         angle, move.waiting_for, report["error"].partition(":")[0],
                         report["cancel_error"].partition(":")[0],
                     )
