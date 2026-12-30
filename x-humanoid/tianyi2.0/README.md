@@ -1012,7 +1012,7 @@ Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
   refuses `execute`/`resume` while `hand` motion is in flight or `servo` is
   streaming.
 - **Measured per-finger speed ceiling & thresholds (`192.168.11.9`)**: enforces
-  per-finger `INSPIRE_HAND_MAX_VELOCITIES = [3.0, 3.0, 3.0, 2.8, 3.0, 2.3]`
+  per-finger `INSPIRE_HAND_MAX_VELOCITIES = [3.0, 3.0, 3.0, 2.79, 3.0, 2.3]`
   (normalised closure / s in `FINGER_NAMES` order) declared in `device.py` —
   each finger capped with >=10% margin below its measured native firmware
   sustained 100 ms mid-stroke speed on `/inspire_hand/state` (24.8 Hz, 2,297
@@ -1020,10 +1020,10 @@ Inspire hands (`/inspire_hand/ctrl/{left,right}_hand`, domain 0) through
   `middle=3.61`, `index=3.10`, `thumb_bend=3.92`, `thumb_rotation=2.58`; full
   0→1 close in 0.48 s), while `servo.py` retains its original conservative
   `2.0 /s` ceiling. `max_delta_per_step` is derived as
-  `min(max_step=0.20, velocity / expected_hz)` (`expected_hz: 16`, matching
-  `servo.py`'s `speed * period` convention); step 1 and the first step after
-  any watchdog hold/pause are capped to `0.9 * velocity / max_hz` (`max_hz: 30`)
-  so silence recovery never jumps. With head RGB on `RELIABLE depth=1`,
+  `min(max_step=0.20, velocity / max_hz)` at 30 Hz. The controller budgets
+  at most `0.9 * velocity / max_hz` per frame, including gaps shorter than
+  the 600 ms watchdog. At 16 Hz a 3.0 /s finger can therefore travel up to
+  1.44 full strokes per second. With head RGB on `RELIABLE depth=1`,
   `array('B')` JPEG buffer, and dedicated `executor_rgb`, head camera runs
   ~24 Hz and `capture_to_command_ms` measured ~126 ms typical / 192–236 ms p99
   (`max_obs_age_ms: 300`, `watchdog_ms: 600` above observed ~384 ms jitter

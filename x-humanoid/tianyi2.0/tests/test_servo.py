@@ -269,6 +269,12 @@ def test_hands_are_normalised_closure():
     assert d["limits"]["upper"][14:] == [1.0] * 12
 
 
+def test_servo_finger_limits_are_independent_of_imitation():
+    limits = servo_mod.build_descriptor()["limits"]
+    assert limits["max_velocity"][14:] == [2.0] * 12
+    assert limits["max_delta_per_step"][14:] == [2.0 / servo_mod.DEFAULT_EXPECTED_HZ] * 12
+
+
 def test_finger_names_follow_the_hand_tools_order():
     d = servo_mod.build_descriptor()
     assert d["joint_names"][14:20] == [f"left_{n}" for n in HandPlugin._FINGER_NAMES]

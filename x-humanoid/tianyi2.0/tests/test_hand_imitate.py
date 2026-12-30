@@ -400,12 +400,35 @@ def test_yuqiang_stress_flip_shake_and_multi_hand(rig):
     assert len(rig.messages()) == 1
 
 
+def test_gap_before_watchdog_cannot_accumulate_travel(rig):
+    rig.run()
+    assert rig.send(person(True))
+    before = rig.messages()[-1].position
+    assert not rig.send(dt=0.4)
+    assert rig.send(person(True), dt=0.1)
+    after = rig.messages()[-1].position
+    cfg = rig.mod.Settings()
+    for old, new, speed in zip(before, after, rig.device.INSPIRE_HAND_MAX_VELOCITIES):
+        assert 0 < old - new <= 0.9 * speed / cfg.max_hz + 1e-6
+
+
+def test_per_finger_limits(rig):
+    cfg = rig.mod.Settings()
+    limits = cfg.descriptor()["limits"]
+    measured = [3.49, 3.63, 3.61, 3.10, 3.92, 2.58]
+    assert len(limits["max_velocity"]) == len(measured)
+    for speed, native in zip(limits["max_velocity"], measured):
+        assert speed <= 0.9 * native + 1e-9
+    assert limits["max_delta_per_step"] == pytest.approx(
+        [min(cfg.max_step, v / cfg.max_hz) for v in limits["max_velocity"]], abs=1e-6)
+
+
 def test_ema_step_and_deadband(rig):
     rig.run()
     cfg = rig.mod.Settings()
     first = cfg.min_period_steps[0]
-    # Next frame arrives 100 ms later, capped to 1/expected_hz * 0.9 * velocity.
-    second = min(cfg.step_limits[0], 0.9 * rig.device.INSPIRE_HAND_MAX_VELOCITIES[0] / cfg.expected_hz)
+    # Next frame arrives 100 ms later, capped to 1/max_hz * 0.9 * velocity.
+    second = min(cfg.step_limits[0], 0.9 * rig.device.INSPIRE_HAND_MAX_VELOCITIES[0] / cfg.max_hz)
     steps = math.ceil(1.0 / second) + 2
     for _ in range(steps):
         rig.send(person(True))
@@ -421,7 +444,7 @@ def test_ema_step_and_deadband(rig):
     assert not any("deadband" in r for r in info["rejects"])
 
 
-@pytest.mark.parametrize("max_hz,fps", [(30.0, 30.0), (30.0, 16.0), (30.0, 8.0), (15.0, 15.0)])
+@pytest.mark.parametrize("max_hz,fps", [(30.0, 30.0), (30.0, 24.0), (30.0, 16.0), (30.0, 8.0), (15.0, 15.0)])
 def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz, fps):
     plugin = rig.mod.TianyiHandImitatePlugin(
         {"max_hz": max_hz, "expected_hz": min(16.0, max_hz)}, "test", rig.ros,
@@ -435,7 +458,7 @@ def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz, fps):
         assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
         # Saturate from open -> fist across 8..30 Hz; dt-adaptive slew stays below per-finger
         # INSPIRE_HAND_MAX_VELOCITIES with zero sink rejections.
-        for _ in range(max(10, int(fps * 0.8))):
+        for _ in range(max(14, int(fps * 0.8))):
             plugin.accept(rig.frame(person(True), dt=1.0 / fps, age=0.15))
         info = plugin.dispatch("info", {})
         sink_counters = info["control_stream"]["right"]["counters"]
@@ -449,6 +472,9 @@ def test_velocity_margin_no_sink_rejections_at_max_hz(rig, max_hz, fps):
             for obs, ceil in zip(info["peak_velocity"]["right"], rig.device.INSPIRE_HAND_MAX_VELOCITIES)
         )
         assert info["peak_velocity"]["right"][0] > 0.0
+        if fps >= 24:
+            # Continuous tracking should still exceed the legacy servo ceiling.
+            assert info["peak_velocity"]["right"][0] > 2.0
     finally:
         plugin.stop()
 

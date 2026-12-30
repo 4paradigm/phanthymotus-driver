@@ -65,10 +65,9 @@ class Settings:
 
     @property
     def step_limits(self):
-        # Derived from per-finger INSPIRE_HAND_MAX_VELOCITIES / expected_hz
-        # (matching servo.py's speed * period convention), capped by max_step.
+        # Budget a single period even when observations arrive late.
         return [
-            min(self.max_step, round(v / self.expected_hz, 6))
+            min(self.max_step, round(v / self.max_hz, 6))
             for v in INSPIRE_HAND_MAX_VELOCITIES
         ]
 
@@ -261,16 +260,12 @@ class _Hand:
         ema = target if self.ema is None else [
             a + alpha * (b - a) for a, b in zip(self.ema, target)
         ]
-        # Scale per-frame slew by elapsed dt capped to one expected_hz period so
-        # variable pose FPS stays smooth while never exceeding max_delta_per_step.
-        # On step 1 and on the first step after any hold/pause/preempt
-        # (last_sink_ms is None), cap to min_period_steps so there is no jump
-        # right after silence.
+        # Silence must not accumulate motion budget, even before watchdog expiry.
         now_ms = int(now * 1000)
         if self.last_sink_ms is None:
             deltas = self.cfg.min_period_steps
         else:
-            eff_dt = min(1.0 / self.cfg.expected_hz, max(0.0, (now_ms - self.last_sink_ms) / 1000.0))
+            eff_dt = min(1.0 / self.cfg.max_hz, max(0.0, (now_ms - self.last_sink_ms) / 1000.0))
             deltas = [
                 min(limit, VELOCITY_MARGIN * vel * eff_dt)
                 for limit, vel in zip(self.cfg.step_limits, INSPIRE_HAND_MAX_VELOCITIES)

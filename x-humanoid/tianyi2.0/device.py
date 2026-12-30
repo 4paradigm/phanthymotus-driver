@@ -5101,7 +5101,7 @@ class WaistPlugin:
 #   little=3.49, ring=3.63, middle=3.61, index=3.10, thumb_bend=3.92, thumb_rotation=2.58
 # Capped with >=10% margin below every finger's measured firmware cruise speed
 # (in FINGER_NAMES order) for continuous hand imitation.
-INSPIRE_HAND_MAX_VELOCITIES = [3.0, 3.0, 3.0, 2.8, 3.0, 2.3]
+INSPIRE_HAND_MAX_VELOCITIES = [3.0, 3.0, 3.0, 2.79, 3.0, 2.3]
 
 
 def _inspire_hand_command(angles: list):
