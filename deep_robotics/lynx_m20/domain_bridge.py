@@ -70,7 +70,7 @@ class CoreBridge:
         failed = self._context.RawValue("b", False)
         self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth,
                             generation, failed))
-        dropped = 0
+        dropped = max_lock_wait_ms = 0
         lock = threading.Lock()
 
         def publish(message):
@@ -102,18 +102,23 @@ class CoreBridge:
             return SimpleNamespace(publish=publish)
 
         def set_active(active):
-            nonlocal dropped
+            nonlocal dropped, max_lock_wait_ms
             with lock:
                 # Invalidate queued frames before waiting for the in-flight
                 # publish. A dead DDS child may never release this semaphore.
                 if not active and generation.epoch.value % 2:
                     generation.epoch.value += 1
                 # Estimated fail-safe allowance, not a measured DDS deadline.
-                if not generation.publishing.acquire(timeout=0.5):
+                started = time.monotonic()
+                acquired = generation.publishing.acquire(timeout=0.5)
+                waited = round((time.monotonic() - started) * 1000)
+                max_lock_wait_ms = max(max_lock_wait_ms, waited)
+                if not acquired:
                     return False
                 try:
                     if active and generation.epoch.value % 2 == 0:
                         dropped = generation.expired.value = generation.max_wait_ms.value = 0
+                        max_lock_wait_ms = waited
                         generation.epoch.value += 1
                     return True
                 finally:
@@ -122,7 +127,8 @@ class CoreBridge:
         return SimpleNamespace(publish=publish, set_active=set_active,
                                dropped=lambda: dropped + generation.expired.value,
                                expired=lambda: generation.expired.value,
-                               max_wait_ms=lambda: generation.max_wait_ms.value)
+                               max_wait_ms=lambda: generation.max_wait_ms.value,
+                               max_lock_wait_ms=lambda: max_lock_wait_ms)
 
     def start(self):
         if self._worker is not None or self._stop.is_set():

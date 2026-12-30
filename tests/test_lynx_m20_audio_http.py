@@ -8,7 +8,7 @@ from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import Mock, patch
 
 import requests
 import yaml
@@ -60,9 +60,11 @@ class Camera(SimpleNamespace):
             self.operations.append(path)
             if path == hw.CHANNEL:
                 self.profile = request.body
-                if self.profile == ORIGINAL and getattr(self, "lose_restore_ack", False):
+                if self.profile == ORIGINAL and self.lose_restore_ack:
                     raise requests.ReadTimeout
             data = self.session if path.endswith("/open") else b"<ResponseStatus><statusCode>1</statusCode></ResponseStatus>"
+            if path.endswith("/open"):
+                self.on_open()
         r.raw = HTTPResponse(body=io.BytesIO(data), preload_content=False)
         return r
 
@@ -72,7 +74,7 @@ class AudioTests(unittest.TestCase):
         self.cfg = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         self.cfg.update(battery={"enabled": False}, gas_sensor={"enabled": False})
         self.nodes = Mock(is_pro=True, streams={})
-        self.cam = Camera(profile=ORIGINAL, operations=[], streams=0)
+        self.cam = Camera(profile=ORIGINAL, operations=[], streams=0, on_open=Mock(), lose_restore_ack=False)
         modules = {"audio_msgs.msg": Mock(AudioChunk=Mock),
                    "rclpy.serialization": Mock(serialize_message=str, deserialize_message=lambda b, cls: b)}
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("M20_", "AGENT_CORE_"))}
@@ -94,14 +96,14 @@ class AudioTests(unittest.TestCase):
         self.bundle = DriverBundle(self.plugins)
         self.addCleanup(self.bundle.stop_all)
         self.session, = {p.audio for p in self.plugins.values()}
-        self.direction = next(iter(self.session.transport.profiles))
+        self.name, self.direction = next(iter(CARDS)), next(iter(self.session.transport.profiles))
 
     def cards(self):
         with patch.object(device, "M20Nodes", return_value=self.nodes):
             return {p.PREFIX: p for p in device.build_plugins(self.cfg, "test", Mock()) if hasattr(p, "audio")}
 
     def test_mounted_secrets(self):
-        self.assertRaises(ValueError, hw.credentials_from_config, {"credential_file": "/tmp/key"})
+        self.assertRaises(ValueError, hw.credentials_from_config, {"credential_file": "/tmp"}, open_secret=_mounted_file)
         for raw in (b"[]", b'{"username":1,"password":"p"}'):
             self.key.write_bytes(raw)
             self.assertRaises(ValueError, hw.credentials_from_config, {}, open_secret=hw._mounted_file)
@@ -122,7 +124,7 @@ class AudioTests(unittest.TestCase):
         result = self.call(name, "start")
         self.assertIn(result["state"], ("running", "ready"), result)
 
-    def test_opt_in_and_deployment(self):
+    def test_opt_in_and_ports(self):
         self.assertFalse(self.cards())
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
         self.assertEqual("30s", service["stop_grace_period"])
@@ -160,6 +162,16 @@ class AudioTests(unittest.TestCase):
             self.assertIs(adapter.device_context, opts["ssl_context"])
             self.assertTrue(client.verify and not client.trust_env)
 
+    def test_local_completion_contract(self):
+        for origin in ("http://127.0.0.1:15678", "https://localhost", "https://[::1]"):
+            with patch.dict(os.environ, AGENT_CORE_URL=origin), patch("urllib.request.urlopen") as post:
+                self.assertIsNone(audio._callback_error())
+                self.assertTrue(audio.acp_notify("test", "completed", {}, self.name, verify_hostname=True))
+                self.assertEqual(origin + "/api/acp/complete", post.call_args.args[0].full_url)
+        for origin in ("http://127.0.0.2", "https://localhost@remote", "https://[::1]bad"):
+            with patch.dict(os.environ, AGENT_CORE_URL=origin):
+                self.assertTrue(audio._callback_error())
+
     def test_stream_stop_and_restart(self):
         self.cam.lose_restore_ack = True
         name, = CARDS
@@ -172,16 +184,26 @@ class AudioTests(unittest.TestCase):
             self.assertEqual([hw.CHANNEL, hw.CHANNEL+"/open", hw.CHANNEL+"/close", hw.CHANNEL], self.cam.operations)
             self.assertEqual(ORIGINAL, self.cam.profile)
 
-    def test_async_completion_waits_for_mcp_response(self):
-        name = next(iter(CARDS))
+    def test_stop_during_open_waits_for_mcp_response(self):
+        name = self.name
         with patch.object(audio, "SYNC_WAIT", 0), patch.object(audio, "acp_notify", return_value=True) as send:
-            with self.plugins[name].lock:
-                action = self.call(name, "start")["action_id"]
-            wait_for(lambda: self.call(name, "info")["state"] == "running")
-            send.assert_not_called()
+            self.cam.on_open = lambda: self.bundle.action_response_sent(self.call(name, "stop")["action_id"])
+            action = self.call(name, "start")["action_id"]
+            wait_for(lambda: send.called)
+            self.assertEqual("completed", send.call_args.args[1])
             self.bundle.action_response_sent(action)
-            wait_for(lambda: self.call(name, "info").get("last_completion"))
-            send.assert_called_once_with(action, "completed", ANY, name, retries=2, verify_hostname=True)
+            wait_for(lambda: send.call_count == 2)
+            self.assertEqual((action, "cancelled"), send.call_args.args[:2])
+            self.assertTrue(send.call_args.kwargs["verify_hostname"])
+            self.assertEqual(ORIGINAL, self.cam.profile)
+
+    def test_foreign_profile_blocks_restore(self):
+        self.start(self.name)
+        self.cam.profile = self.cam.profile.replace(b">50<", b">17<")
+        self.assertEqual("error", self.call(self.name, "stop")["state"])
+        self.assertEqual(1, self.cam.operations.count(hw.CHANNEL))
+        self.cam.profile = ORIGINAL
+        self.assertEqual("idle", self.call(self.name, "stop")["state"])
 
     def progress(self, name):
         publish = self.nodes.core.create_publisher.return_value.publish
@@ -193,8 +215,8 @@ class AudioTests(unittest.TestCase):
     def test_unconfirmed_profile_and_open_rollback(self):
         self.cam.profile = ORIGINAL.replace(b"LineIn", b"MicIn")
         self.assertRaisesRegex(ValueError, "baseline", self.session.transport.open)
-        self.cam.profile, self.cam.session = ORIGINAL, b"<TwoWayAudioSession><sessionId/></TwoWayAudioSession>"
-        self.cam.lose_restore_ack = True
+        self.cam.profile = ORIGINAL
+        self.cam.lose_restore_ack, self.cam.session = True, b"<TwoWayAudioSession><sessionId/></TwoWayAudioSession>"
         self.assertRaises(OSError, self.session.start, self.direction, Mock())
         self.assertEqual("open_rollback_unconfirmed", self.session.info(self.direction)["session_error"])
         self.assertFalse(self.session.stop(self.direction)["session_open"])
@@ -211,7 +233,7 @@ class AudioTests(unittest.TestCase):
 
     def test_capture_timeout(self):
         self.cam.chunks = Mock(return_value=iter(()))
-        with patch("deep_robotics.lynx_m20.microphone.FIRST_CHUNK_TIMEOUT", .01):
+        with patch("deep_robotics.lynx_m20.microphone.FIRST_CHUNK_TIMEOUT", 0):
             self.assertEqual("first audio chunk timed out", self.call("microphone", "start")["last_error"])
         self.assertIsNone(self.call("microphone", "stop")["last_error"])
 
@@ -221,6 +243,7 @@ class AudioTests(unittest.TestCase):
             lane = core.create_publisher(str, "/mic", 4, ordered_audio=True)
         with core._lanes[0][4].publishing:
             self.assertFalse(lane.set_active(True))
+            self.assertGreater(lane.max_lock_wait_ms(), 0)
         with patch.object(bridge.time, "monotonic", return_value=10):
             self.assertTrue(lane.set_active(True) and lane.publish("old"))
             self.assertTrue(lane.set_active(False) and not lane.publish("stopped"))

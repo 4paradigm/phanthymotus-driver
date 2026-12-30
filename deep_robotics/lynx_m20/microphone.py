@@ -62,6 +62,7 @@ class HikvisionMicrophonePlugin(AudioActions):
                 "bridge_queue_dropped": publisher.dropped() if publisher is not None else 0,
                 "bridge_queue_expired": publisher.expired() if publisher is not None else 0,
                 "bridge_max_queue_wait_ms": publisher.max_wait_ms() if publisher is not None else 0,
+                "bridge_max_lock_wait_ms": publisher.max_lock_wait_ms() if publisher is not None else 0,
                 "last_error": result["last_error"] or self.error,
                 "topic_out": [self._output.copy()]}
 
