@@ -4,7 +4,7 @@
 
 本卡沿用 [RM75](../../realman/rm75_6f_v/camera.py) 的多实例传感器接口，目标设备为通过 USB 连接的海康机器人 MV-DB02SNU。每个实例独立配置一台设备和一路图像。没有机械臂控制命令，也不需要相机用户填写控制器 IP。
 
-**当前验证范围**　Jetson 上的 MV-DB02SNU（`2bdf:0001`）由 480M 复测到 5000M。隔离容器已通过单节点映射和 libusb 枚举检查。未取得目标型号的 ARM64 SDK，未打开相机或验证真实帧率、双路及 DDS。模拟图像只在测试中使用。
+**当前验证范围**　Jetson Orin NX 上用 MV-DB02SNU、USB 5000M 和 Linux SDK V1.4.0.3 完成隔离联调。真实 ROS 2 订阅者已解码同机彩色和深度，停一路后另一路持续发布，全部停止后可重开。SDK 取帧有跳号，仍需检查持续帧率、已知距离和现场画布。详见[验收记录](docs/ext_camera/ACCEPTANCE.md)。
 
 ## 画布操作
 
@@ -17,7 +17,7 @@
 ## 接入前提
 
 - 机械臂已有的越疆 Python SDK 与相机的海康 RGB-D SDK 各自独立。默认依赖只增加 Pillow。仓库不分发海康二进制包。实机需核实支持本机型、系统和 Linux aarch64 的厂商发行包、授权、动态库、Python 版本以及运行账号的最小 USB 访问范围。
-- 适配器延迟导入厂商的 `Mv3dRgbdImport.Mv3dRgbdApi` 和 `Mv3dRgbdImport.Mv3dRgbdDefine`。按厂商提供的结构调用，参考 [RGB-D SDK 说明](https://www.v-club.com/home/article/1467)、[SDK 头文件](https://gitee.com/Hikrobot/Mv3dRgbdSDK/blob/master/Include/Mv3dRgbdApi.h) 和 [Python 调用示例](https://www.iotword.com/34784.html)。目标发行包的函数签名、初始化与缓冲区生命周期仍须对照实物核验。使用现有设备模式，不改相机参数。
+- 适配器延迟导入厂商的 `Mv3dRgbdImport.Mv3dRgbdApi` 和 `Mv3dRgbdImport.Mv3dRgbdDefine`。按厂商提供的结构调用，参考 [RGB-D SDK 说明](https://www.v-club.com/home/article/1467)、[SDK 头文件](https://gitee.com/Hikrobot/Mv3dRgbdSDK/blob/master/Include/Mv3dRgbdApi.h) 和 [Python 调用示例](https://www.iotword.com/34784.html)。每次取帧后复制数据再请求下一帧。使用现有设备模式，不改相机参数。
 - 部署配置不自动挂载全部 USB，也不放开设备权限。`DOBOT_CONTROLLER_IP` 未设置时部署模板仍使用原 LAN2 默认地址。仅使用相机时可显式传空字符串，并确认平台没有恢复旧的关节连接参数。
 - 经验证的模式参数放在 [config.yaml](config.yaml) 的 `ext_camera` 节中，或由 `CONFIG_PATH` 指向的配置提供。四项默认均为 `null`。不同设备若标定或输出模式不同，不应共用同一份参数。
 
@@ -35,24 +35,27 @@ overlay=$(python3 -IB "$probe" --usb-only)
 printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-cra
 ```
 
-- 现场主机和测试容器均为 Ubuntu 22.04 aarch64。覆盖文件将单个 USB 字符设备按原路径映射为 `rw`，将主机 `libusb-1.0.so.0` 的实际文件只读挂载到私有库目录。跨系统版本时须重新核对动态库依赖。此检查不会写设备或更改权限。
-- 取得可信的厂商包后，按下方约定准备专用目录，改用 `--sdk-dir /path/to/staged-runtime`。脚本检查所列文件、主库的 ELF 架构和目录边界，将两个子目录只读挂载。该布局是本项目的联调约定。通过静态检查仍需确认发行包支持目标型号、所有依赖可加载、Python 3.10 绑定和初始化流程匹配。
+若要检查完整运行库，请准备来源和授权已核实的本地 Linux ZIP。以下命令与上例在相同环境下运行。[暂存脚本](deploy/stage_ext_camera_sdk.py)仅支持本次验证的 V1.4.0.3 目录与绑定布局。使用新的私有目录，现有目录不会被覆盖。脚本不运行厂商安装程序，也不修改原始压缩包、系统库或 USB 内存设置。
 
-```text
-staged-runtime/
-  lib/libMv3dRgbd.so           # 同目录放置配套的 ARM64 动态库
-  python/Mv3dRgbdImport/
-    Mv3dRgbdApi.py
-    Mv3dRgbdDefine.py
+```bash
+sdk_zip=/path/to/SDK_Mv3dRgbd_Linux_V1.4.0.3_250213.zip
+stage=$(mktemp -d)/runtime
+python3 -B dobot/cra/deploy/stage_ext_camera_sdk.py "$sdk_zip" "$stage"
+overlay=$(python3 -IB "$probe" --sdk-dir "$stage")
+printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-cra
 ```
 
+- `--usb-only` 只读挂载主机的 libusb。新版暂存目录使用 SDK 自带的 USB 库，并将下列三个目录分别只读挂载至 `/opt/dobot-camera/` 下的相同位置。保留旧版手工准备的扁平目录兼容。两个模式都只映射选中的一个 USB 节点，权限为 `rw`。
+- `Mv3dRgbdSDK/lib/aarch64` 提供 RGB-D 动态库及配置。暂存脚本检查 ARM64 文件头，未做厂商签名认证。
+- `MVS/lib/aarch64` 提供相机控制库、USB 传输库和相对链接。在 `CommonParameters.ini` 副本的 `[U3V]` 下设置 `TransferWays=1`。实测保留默认传输块 1 MiB 与缓存 5 即可启动，未调整主机 `usbfs_memory_mb`。
+- `python/Mv3dRgbdImport` 提供两个厂商绑定文件。仅在副本中把写死的 linux64 主库路径改成容器内对应的 ARM64 绝对路径。
 - 这是独立相机联调配置，显式清空控制器地址、关闭自动重启并移除 MKNOD。默认服务保持不变，平台不会自动应用它。不要将其直接用于运行中的机械臂项目。检查前确认基础服务未启用特权或全量设备挂载，合并后的配置不会自动移除已有映射。
 - USB 重连可能改变节点号。每次重插、重启后重新生成并核对，旧映射不能用于新节点。应用映射需要后续单独安排重建服务。驱动自身的重连机制仅在目标设备仍对容器可见时生效。
 
 | 键 | 约束 |
 | --- | --- |
-| `depth_scale_m` | 每个原始 C16 单位对应多少米，有限正数。未知时禁发深度 |
-| `depth_invalid_values` | 厂商无效码列表，元素为 0 到 65535 的整数。确认无额外无效码时可用空列表。不能在未知时套用其他设备的数值 |
+| `depth_scale_m` | 每个 C16 单位对应的米数。未配置时每次打开后查询浮点型 ZUnit，将毫米除以 1000。无有效单位时禁发深度 |
+| `depth_invalid_values` | 厂商无效码列表，元素为 0 到 65535 的整数。显式配置优先。仅在 ZUnit 查询成功且固件为 `V2.5.1 250228 1488529` 时自动使用 `[0]`。其他固件需明确提供无效码 |
 | `yuv422_order` | 仅对 YUV422 生效，按已确认布局设为 `yuyv` 或 `uyvy`。YUV 转换假设 BT.601 有限范围。JPEG、平面 RGB、NV12、NV21 无需此项 |
 | `mode_channels` | 可选，填设备当前模式已确认开启的通道列表，如 `["rgb"]`。不设置时按实际到帧判断。此项不下发设备模式切换 |
 
@@ -95,6 +98,7 @@ staged-runtime/
 | 状态 | 操作 |
 | --- | --- |
 | `SDK_MISSING`、`ENUM_FAILED`、`ENUM_TIMEOUT`、`NO_DEVICE` | 核对厂商库、型号和 USB 枚举。其他工具可继续使用 |
+| `START_FAILED` 且返回 `0x80060005` | 检查 USB 传输资源，以及装载的 SDK 副本是否启用了 `[U3V] TransferWays=1` |
 | `DEVICE_BUSY`、`ACCESS_DENIED` | 退出独占程序，核对进程账号和设备规则，修复后停启。厂商只返回通用拒绝时不推断被占用 |
 | `COLOR_FORMAT_UNKNOWN`、`DEPTH_UNIT_UNKNOWN`、`FRAME_INVALID` | 核对采集模式、比例、无效码、字节顺序和缓冲长度。不用伪色或未经证实的比例替代数值深度 |
 | `MODE_CONFLICT` | 保留已开通道，核对当前模式。未知组合只按实际出帧判断，缺路可能报首帧超时 |
@@ -113,4 +117,4 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests/test_dobot_*.py \
 python3 scripts/check_service_yml.py dobot/cra
 ```
 
-后续实机阶段需分项留证。先核对实际 SDK 与权限，再记录枚举、打开、单路首帧、深度单位和实际速度，最后验证彩深共用、停一路、断线恢复和资源释放。
+下阶段在现场画布检查配置重放和两路预览，使用已知距离核实深度，记录长时间运行中的帧号缺口及物理重连表现。

@@ -10,7 +10,7 @@
 | `joint_move` | actuator | 绝对/相对关节运动、停止、暂停及继续 |
 | `joints` | sensor | 六轴实际角度驱动的 CR3A 结构骨架、逐关节转角 JSON，以及共享连接配置 |
 | `teach` | actuator | 驱动控制的拖拽录制、按名称管理轨迹、到起点运动、ServoJ 流式回放及暂停/恢复 |
-| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU 外接相机，按实例选择设备及彩色或深度。需单独验证海康 ARM64 SDK 和实机模式 |
+| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU 外接相机，按实例选择设备及彩色或深度。已在 Jetson 隔离容器验证彩深双路，需另备 ARM64 SDK |
 
 `model` 为渲染器内部读取的 resource，不是可见卡片。
 本版不注册 `safe_skin` 或 `safe_skin_control`，不发布安全皮肤 topic。

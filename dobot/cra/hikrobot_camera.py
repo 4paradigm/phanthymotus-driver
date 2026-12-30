@@ -15,6 +15,7 @@ else:
 
 
 MODEL = "MV-DB02SNU"
+_ZERO_INVALID_FIRMWARE = "V2.5.1 250228 1488529"
 
 
 class CameraError(Exception):
@@ -48,7 +49,10 @@ def _check(rc, operation):
         0x8006000D: "DEVICE_OFFLINE",
         0x8006000E: "ACCESS_DENIED",
     }.get(rc, operation + "_FAILED")
-    raise CameraError(code, f"海康 RGB-D SDK {operation} 失败 (0x{rc:08X})")
+    message = f"海康 RGB-D SDK {operation} 失败 (0x{rc:08X})"
+    if operation == "START" and rc == 0x80060005:
+        message += "，请检查 USB 传输资源，并核对 SDK 的 [U3V] TransferWays=1 设置"
+    raise CameraError(code, message)
 
 
 def _text(field):
@@ -105,7 +109,7 @@ class HikrobotSDK:
         camera = api()
         _check(camera.MV3D_RGBD_OpenDevice(ct.pointer(entries[serial_number])), "OPEN")
         try:
-            stream = _Stream(camera, defs, self.settings)
+            stream = _Stream(camera, defs, self.settings, entries[serial_number])
             _check(camera.MV3D_RGBD_Start(), "START")
             return stream
         except Exception:
@@ -116,10 +120,10 @@ class HikrobotSDK:
 class _Stream:
     """One owner thread, native mode left intact. Copy before the next fetch."""
 
-    def __init__(self, camera, defs, settings):
+    def __init__(self, camera, defs, settings, device):
         self.camera = camera
         self.defs = defs
-        self.settings = settings
+        self.settings = dict(settings)  # Never reuse a device's ZUnit on another open.
         self._sequence = {}
         # Optional confirmed mode, not a request to restart or change the device.
         mode = settings.get("mode_channels")
@@ -127,6 +131,29 @@ class _Stream:
                                  any(ch not in ("rgb", "depth") for ch in mode)):
             raise CameraError("MODE_CONFLICT", "请检查配置文件中的相机模式")
         self.channels = frozenset(mode) if mode else None
+        if self.channels is None or "depth" in self.channels:
+            self._resolve_depth(device)
+
+    def _resolve_depth(self, device):
+        need_scale = self.settings.get("depth_scale_m") is None
+        need_invalid = self.settings.get("depth_invalid_values") is None
+        if not (need_scale or need_invalid):
+            return
+        try:
+            param = self.defs.MV3D_RGBD_PARAM()
+            rc = self.camera.MV3D_RGBD_GetParam("ZUnit", ct.pointer(param))
+            if rc or param.enParamType != self.defs.ParamType_Float:
+                return
+            mm = param.ParamInfo.stFloatParam.fCurValue
+            if not math.isfinite(mm) or mm <= 0:
+                return
+            if need_scale:
+                self.settings["depth_scale_m"] = mm / 1000
+            if need_invalid and _text(device.chDeviceVersion) == _ZERO_INVALID_FIRMWARE:
+                self.settings["depth_invalid_values"] = [0]
+        except Exception:
+            # Optional SDK query. Keep RGB usable and reject unresolved C16 in _copy.
+            return
 
     def close(self):
         camera, self.camera = self.camera, None

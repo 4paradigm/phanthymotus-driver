@@ -146,3 +146,46 @@ def test_missing_runtime_or_wrong_host_cannot_generate_config(host, monkeypatch)
     monkeypatch.setattr(probe.platform, "machine", lambda: "x86_64")
     with pytest.raises(ValueError, match="Jetson"):
         probe.override(None, None)
+
+
+@pytest.fixture
+def staged_sdk(sdk):
+    for folder, files in {
+        "Mv3dRgbdSDK": ["libMv3dRgbd.so", "libMv3dCalibUtil.so", "libMv3DDataProcess.so",
+                        "Mv3dRgbdCfg.ini"],
+        "MVS": ["libMvCameraControl.so", "libMvUsb3vTL.so", "libMediaProcess.so",
+                "libusb-1.0.so.0", "CommonParameters.ini"],
+    }.items():
+        libs = sdk / folder / "lib/aarch64"
+        libs.mkdir(parents=True)
+        for name in files:
+            (libs / name).write_bytes(ELF if ".so" in name else b"[test]")
+    return sdk
+
+
+def test_staged_sdk_uses_bundled_usb_and_separate_component_roots(host, staged_sdk):
+    probe.LIBUSB.unlink()
+    service = probe.override(None, staged_sdk)["services"]["dobot-cra"]
+    env = service["environment"]
+    rgbd = "/opt/dobot-camera/Mv3dRgbdSDK/lib/aarch64"
+    mvcc = "/opt/dobot-camera/MVS/lib/aarch64"
+    assert env["LD_LIBRARY_PATH"] == f"{rgbd}:{mvcc}"
+    assert env["MVCAM_COMMON_RUNENV"] + "/aarch64" == mvcc
+    assert env["MV3D_RGBD_COMMON_RUNENV"] + "/aarch64" == rgbd
+    assert env["MV3D_RGBD_SDK_PATH"] + "/lib/aarch64" == rgbd
+    assert env["DOBOT_CONTROLLER_IP"] == ""
+    assert env["PYTHONPATH"] == "/work:/opt/dobot-camera/python"
+    assert [m["target"] for m in service["volumes"]] == [
+        rgbd, mvcc, "/opt/dobot-camera/python/Mv3dRgbdImport"]
+    assert all(m["read_only"] for m in service["volumes"])
+
+
+def test_broken_staged_runtime_cannot_fall_back_to_flat_runtime(host, staged_sdk):
+    transport = staged_sdk / "MVS/lib/aarch64/libMvUsb3vTL.so"
+    transport.write_bytes(ELF[:18] + b"\x3e\x00" + ELF[20:])
+    with pytest.raises(ValueError, match="AArch64"):
+        probe.override(None, staged_sdk)
+    transport.unlink()
+    transport.symlink_to(probe.LIBUSB)
+    with pytest.raises(ValueError, match="external"):
+        probe.override(None, staged_sdk)

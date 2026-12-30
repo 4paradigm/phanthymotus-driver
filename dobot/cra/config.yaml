@@ -33,7 +33,7 @@ ros:
   core_domain_id: 42
   robot_interface: eno1
 # Optional Hikrobot RGB-D camera. Fill these only from a verified device profile.
-# null never defaults an unknown scale to millimetres or guesses a YUV byte order.
+# null reads ZUnit at open. Only verified firmware can supply missing invalid codes.
 ext_camera:
   depth_scale_m: null        # metres per raw C16 unit
   depth_invalid_values: null # list of invalid raw C16 values

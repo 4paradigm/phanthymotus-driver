@@ -10,6 +10,7 @@ from dobot.cra.hikrobot_camera import CameraError, HikrobotSDK
 
 
 MODEL = b"MV-DB02SNU"
+FIRMWARE = b"V2.5.1 250228 1488529"
 SETTINGS = {"depth_scale_m": .001, "depth_invalid_values": [0], "yuv422_order": "yuyv"}
 DEPTH = 0x011000B8
 YUV422 = 0x02100032
@@ -22,7 +23,20 @@ DENIED = 0x8006000E
 
 # These emulate Python attributes and pointer ownership, not the native ABI.
 class DeviceInfo(ct.Structure):
-    _fields_ = [("chModelName", ct.c_char * 64), ("chSerialNumber", ct.c_char * 64)]
+    _fields_ = [("chModelName", ct.c_char * 64), ("chSerialNumber", ct.c_char * 64),
+                ("chDeviceVersion", ct.c_char * 32)]
+
+
+class FloatParam(ct.Structure):
+    _fields_ = [("fCurValue", ct.c_float)]
+
+
+class ParamInfo(ct.Union):
+    _fields_ = [("stFloatParam", FloatParam)]
+
+
+class Param(ct.Structure):
+    _fields_ = [("enParamType", ct.c_int), ("ParamInfo", ParamInfo)]
 
 
 class DeviceList(ct.Structure):
@@ -52,6 +66,8 @@ def vendor(monkeypatch):
     defs.DeviceType_USB = 2
     defs.MV3D_RGBD_DEVICE_INFO_LIST = DeviceList
     defs.MV3D_RGBD_FRAME_DATA = FrameData
+    defs.MV3D_RGBD_PARAM = Param
+    defs.ParamType_Float = 3
     defs.ImageType_Depth = DEPTH
     defs.ImageType_YUV422 = YUV422
     defs.ImageType_RGB8_Planar = PLANAR
@@ -65,6 +81,7 @@ def vendor(monkeypatch):
     state = SimpleNamespace(
         devices=[(MODEL, b"A"), (MODEL, b"B")], calls=[], images=[], buffers=[],
         open_rc=0, start_rc=0, fetch_rc=0, sequence=0, frame_flags=0,
+        zunit=1.0, param_type=defs.ParamType_Float, param_rc=0,
     )
 
     class Mv3dRgbd:
@@ -85,6 +102,14 @@ def vendor(monkeypatch):
         def MV3D_RGBD_OpenDevice(self, info):
             state.calls.append(("open", info.contents.chSerialNumber))
             return state.open_rc
+
+        def MV3D_RGBD_GetParam(self, key, param):
+            state.calls.append(("get", key))
+            if isinstance(state.param_rc, Exception):
+                raise state.param_rc
+            param.contents.enParamType = state.param_type
+            param.contents.ParamInfo.stFloatParam.fCurValue = state.zunit
+            return state.param_rc
 
         def MV3D_RGBD_Start(self):
             state.calls.append("start")
@@ -199,6 +224,49 @@ def test_no_assumed_depth_scale_or_yuv_byte_order(vendor):
         assert result["rgb"].code == "COLOR_FORMAT_UNKNOWN"
 
 
+def test_read_device_zunit_before_start_on_every_open(vendor):
+    vendor.devices = [(MODEL, b"A", FIRMWARE)]
+    vendor.images = [(DEPTH, bytes(8))]
+    settings = {"depth_scale_m": None, "depth_invalid_values": None}
+    sdk = HikrobotSDK(settings)
+    for mm in (1.0, 0.25):
+        vendor.zunit = mm
+        with closing(sdk.open("A")) as stream:
+            assert vendor.calls[-3:] == [("open", b"A"), ("get", "ZUnit"), "start"]
+            depth = stream.read(50)["depth"]
+            assert depth.depth_scale_m == mm / 1000
+            assert depth.invalid_values == (0,)
+    assert settings == {"depth_scale_m": None, "depth_invalid_values": None}
+
+
+@pytest.mark.parametrize("settings,firmware,scale,invalid", [
+    ({"depth_scale_m": .002}, FIRMWARE, .002, (0,)),
+    ({"depth_invalid_values": []}, FIRMWARE, .001, ()),
+    ({"depth_invalid_values": [65535]}, b"other", .001, (65535,)),
+])
+def test_zunit_preserves_explicit_depth_settings(vendor, settings, firmware, scale, invalid):
+    vendor.devices = [(MODEL, b"A", firmware)]
+    vendor.images = [(DEPTH, bytes(8))]
+    with closing(HikrobotSDK(settings).open("A")) as stream:
+        depth = stream.read(50)["depth"]
+        assert (depth.depth_scale_m, depth.invalid_values) == (scale, invalid)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("zunit", 0), ("zunit", -1), ("zunit", float("nan")), ("zunit", float("inf")),
+    ("param_type", 1), ("param_rc", DENIED), ("param_rc", AttributeError("GetParam")),
+    ("devices", [(MODEL, b"A", FIRMWARE + b"-other")]),
+])
+def test_unverified_depth_profile_does_not_prevent_rgb(vendor, field, value):
+    vendor.devices = [(MODEL, b"A", FIRMWARE)]
+    setattr(vendor, field, value)
+    vendor.images = [(DEPTH, bytes(8)), (PLANAR, bytes(12))]
+    with closing(HikrobotSDK({}).open("A")) as stream:
+        frames = stream.read(50)
+        assert frames["depth"].code == "DEPTH_UNIT_UNKNOWN"
+        assert frames["rgb"].data == bytes(12)
+
+
 @pytest.mark.parametrize("images,code", [
     ([(DEPTH, bytes(7))], "FRAME_INVALID"),
     ([(DEPTH, bytes(8)), (DEPTH, bytes(8))], "MODE_CONFLICT"),
@@ -245,6 +313,14 @@ def test_failed_start_closes_open_device(vendor):
     vendor.start_rc = OFFLINE
     with pytest.raises(CameraError):
         HikrobotSDK(SETTINGS).open("B")
+    assert vendor.calls[-1] == "close"
+
+
+def test_usb_resource_failure_has_actionable_start_error(vendor):
+    vendor.start_rc = ct.c_int32(0x80060005).value
+    with pytest.raises(CameraError, match="0x80060005.*USB.*TransferWays=1") as error:
+        HikrobotSDK(SETTINGS).open("A")
+    assert error.value.code == "START_FAILED"
     assert vendor.calls[-1] == "close"
 
 
