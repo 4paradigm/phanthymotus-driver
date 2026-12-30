@@ -67,6 +67,8 @@ def _payload(urdf_text, bias_table=None):
         if arm_link_so.is_file():
             add('arm_link.so', arm_link_so.read_bytes())
         else:
+            # The image normally ships the prebuilt arm_link.so. This fallback
+            # only works if the factory motion container still has gcc.
             add('arm_link.c', (RESOURCE / 'arm_link.c').read_bytes())
         add('cruzr_y1.urdf', urdf_text.encode())
         if bias_table is not None:

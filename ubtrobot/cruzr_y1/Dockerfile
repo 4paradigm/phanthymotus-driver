@@ -61,6 +61,7 @@ RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /work/resource/arm_link.so \
 RUN test -s /work/resource/arm_link.so && \
     python3 -c "import ctypes; ctypes.CDLL('/work/resource/arm_link.so')"
 COPY common/logsafe.py /deploy/common/logsafe.py
+RUN PYTHONPATH=/work python3 -c "import teach"
 
 EXPOSE 15751
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /opt/cruzr-y1-audio/local_setup.bash && exec python3 /work/main.py"]

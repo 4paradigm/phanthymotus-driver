@@ -25,6 +25,8 @@ from arm_model import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, parse_arm_urdf
 
 ARMS = {'left': LEFT_ARM_JOINTS, 'right': RIGHT_ARM_JOINTS}
 OFFSETS = (0.0, 7.5, 15.0, 22.5, 30.0, 37.5, 45.0, 52.5, 60.0)
+# Estimated static sample window; the 7.5 degree grid was chosen from the
+# observed curvature of the 15 degree table rather than a formal noise study.
 SAMPLE_S = 0.6
 
 

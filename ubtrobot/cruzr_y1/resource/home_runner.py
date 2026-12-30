@@ -30,6 +30,9 @@ SIDES = ('left', 'right')
 CYCLE_S = 0.02
 HEARTBEAT_TIMEOUT_S = 1.5
 ARMLINK_CYLINDER = '/dev/shm/shm_buffer_mc_lifter_joint_states'
+# Estimated starting values; no dedicated Y1 measurement of these guards has been
+# recorded yet. MAX_LOAD_CHANGE_NM is the only stop on hand resistance during
+# home and the nine-point bias sweep.
 SKIP_TOLERANCE_DEG = 0.5
 FINAL_TOLERANCE_DEG = 0.5
 SPEED_DEG_S = 2.0

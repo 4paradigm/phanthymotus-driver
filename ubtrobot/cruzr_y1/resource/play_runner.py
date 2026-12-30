@@ -25,6 +25,8 @@ from wrist_coupling import wrist_coupling_ok
 CYCLE_S = 0.02
 HEARTBEAT_TIMEOUT_S = 1.5
 ARMLINK_CYLINDER = '/dev/shm/shm_buffer_mc_lifter_joint_states'
+# Estimated starting values; the playback guards have not been separately
+# measured on the Y1.
 MAX_GAP_MS = 150
 TOLERANCE_DEG = 0.5
 MAX_LAG_DEG = 4.0

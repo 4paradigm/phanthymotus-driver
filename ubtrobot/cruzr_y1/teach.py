@@ -22,7 +22,6 @@ from uuid import uuid4
 
 import board_follow
 import board_home
-import board_login
 import board_play
 from arm_home import HOME_DEGREES
 from arm_follow import BiasTable, FOLLOW_JOINTS
@@ -451,6 +450,7 @@ class TeachCard:
         self.active = None
         self.owner = self.stopping = None
         self.planner_dirty = False
+        self.keep_held = False
         self.cancel = threading.Event()
         self.finished = threading.Event()
         self.finished.set()
@@ -471,11 +471,8 @@ class TeachCard:
             'stop_motion': ([], '请求停止回放或录制，不是急停；使用 info 确认退出结果。'),
             'delete_trajectory': (['name'], '删除一条已录制的轨迹。'),
             'start': ([], '启动卡片：开始读取关节角度。不产生运动。'),
-            'stop': ([], '关闭卡片：退出牵引状态，停止回放，停止读取关节角度。'),
-            'config': (['board_key'], '保存在这张卡片的设置窗口里填写的内容。')},
-            {'board_key': {'type': 'string', 'format': 'password', 'x-sensitive': True,
-                           'description': '登录运控板的私钥，在卡片的设置窗口里填写。'},
-             'name': {'type': 'string', 'maxLength': 40,
+            'stop': ([], '关闭卡片：退出牵引状态，停止回放，停止读取关节角度。')},
+            {'name': {'type': 'string', 'maxLength': 40,
                       'description': '轨迹的名称，1 到 40 个字母、数字、- 或 _，以字母或数字开头。录制时不能与已有轨迹重名。'},
              'side': {'type': 'string', 'enum': ['left', 'right', 'both'], 'default': 'left',
                       'description': '哪条手臂进入牵引：left 左臂，right 右臂，both 双臂。'},
@@ -493,43 +490,12 @@ class TeachCard:
         # factory move or playback under way may still finish.
         schema['x-hooks'] = {hook: {'action': 'stop_motion'} for hook in ('on_interrupt_motion', 'on_interrupt_all')}
         definition = tool(NAME, 'actuator', 'Y1 牵引示教：查看电机状态、录制、检查和回放轨迹。', schema)
-        # Behind the gear. A secret: masked, and never packed into a shared solution.
-        definition['configSchema'] = {'type': 'object', 'properties': {'board_key': {
-            'type': 'string', 'format': 'password', 'x-sensitive': True, 'scope': 'shared',
-            'description': '登录运控板的 SSH 私钥，粘贴整个私钥文件的内容。留空不会删除已保存的私钥。'
-                           '首次连接会信任并保存运控板的身份。'}}}
         return definition
-
-    def _take_settings(self, args):
-        """Take what was saved behind the gear. It is sent when saved, and again at every start."""
-        given = args.get('board_key')
-        if not isinstance(given, str) or not given.strip():
-            return {'state': 'idle', 'board_key_saved': board_login.key_present()}
-        before = board_login.kept_key()
-        try:
-            changed = board_login.store_key(given)
-        except board_login.BoardError as exc:
-            # A code only; nothing of the key is repeated.
-            return {'state': 'error', 'error': 'board_key_rejected:' + exc.reason}
-        reply = {'state': 'completed', 'board_key_saved': True}
-        if changed:
-            try:
-                board_login.check()
-                reply['board_login'] = 'ok'
-            except board_login.BoardError as exc:
-                reply['board_login'] = exc.reason
-                if exc.reason == 'driver_key_not_authorized':
-                    # A key pasted by mistake must not shut out the one that worked.
-                    board_login.put_back(before)
-                    return {'state': 'error', 'error': 'board_key_rejected:not_accepted_by_the_board'}
-        return reply
 
     def dispatch(self, action, args):
         """What the card does when asked. Returns a dict with a state, never raises to the caller."""
         args = args or {}
         try:
-            if action == 'config':
-                return self._take_settings(args)
             if action == 'inspect_trajectory':
                 record = self.store.load(args.get('name'))
                 report = self._inspect(record, args.get('speed', '1x'))
@@ -548,8 +514,7 @@ class TeachCard:
                             'stopping': self.stopping is not None, 'hand_guiding': self.follow_status,
                             'follow_telemetry': self.follow_telemetry,
                             'last_stop': self.stop_result, 'latest': self.latest,
-                            'arm_model_error': self.arm_model_error,
-                            'board_key_saved': board_login.key_present()}
+                            'arm_model_error': self.arm_model_error}
                 return {**info, 'trajectories': self.store.list()}
             if action == 'list_trajectories':
                 return {'state': 'ready', 'trajectories': self.store.list()}
@@ -580,6 +545,7 @@ class TeachCard:
                     self.finished = threading.Event()
                     self.stop_result = None
                     self.follow_telemetry = None
+                    self.keep_held = False
                     self.playing = args.get('name') if action == 'play' else None
                     self.latest = {}
                     try:
@@ -624,7 +590,7 @@ class TeachCard:
         finally:
             with self.lock:
                 self.active = self.playing = None
-                if action in ('play', 'home', 'calibrate_bias'):
+                if action in ('play', 'home', 'calibrate_bias') and not self.keep_held:
                     for arm, why in list(self.held.items()):
                         if why in ('playing', 'homing', 'calibrating'):
                             self.held.pop(arm, None)
@@ -762,9 +728,9 @@ class TeachCard:
         if any(why == 'following' for why in self.held.values()):
             self._end_following()
         with self.lock:
-            for arm, why in list(self.held.items()):
-                if why in ('playing', 'homing', 'calibrating'):
-                    self.held.pop(arm, None)
+            remaining = sorted(self.held)
+        if remaining:
+            raise TeachError('hand_guiding_stop_unconfirmed:' + ','.join(remaining))
 
     def _end_following(self):
         """End the board session, and only then let go of the arms, once they are seen at rest."""
@@ -829,6 +795,11 @@ class TeachCard:
             if not self.planner_dirty:
                 self.gate.mark_factory_planner_stale()
                 self.planner_dirty = True
+
+    def _stop_failed(self, exc):
+        with self.lock:
+            self.keep_held = True
+        raise TeachError('hand_guiding_stop_unconfirmed:' + type(exc).__name__ + ':' + str(exc)[:120]) from exc
 
     def _subscribe_joints(self):
         with self.lock:
@@ -900,14 +871,18 @@ class TeachCard:
             outcome['physical_mode_confirmed'] = False
             if self.follow_telemetry is not None:
                 outcome['follow_telemetry'] = self.follow_telemetry
-            self._release()
             reply = {'state': 'idle', 'result': outcome}
         except Exception as exc:
             reply = {'state': 'error', 'error': str(exc)[:240], 'held': sorted(self.held)}
         with self.lock:
             self.stop_result = pending['reply'] = reply
-            self.stopping = None
             pending['done'].set()
+        try:
+            if reply['state'] == 'idle':
+                self._release()
+        finally:
+            with self.lock:
+                self.stopping = None
 
     # ---- Playback ----
 
@@ -1074,8 +1049,9 @@ class TeachCard:
             if not stopped:
                 try:
                     player.stop()
-                except board_play.BoardPlayError:
-                    pass
+                    stopped = True
+                except Exception as exc:
+                    self._stop_failed(exc)
 
     def _home(self, args):
         """Return both arms to Arms down through their direct position buffers.
@@ -1142,8 +1118,9 @@ class TeachCard:
             if not stopped:
                 try:
                     homing.stop()
-                except Exception:
-                    pass
+                    stopped = True
+                except Exception as exc:
+                    self._stop_failed(exc)
 
     def _calibrate(self, args):
         side = args.get('side')
@@ -1162,6 +1139,7 @@ class TeachCard:
             self.held[side] = 'calibrating'
         calibration = self.calibration_factory(self.urdf)
         ready, ended, stopped, rows = False, None, False, []
+        started = False
         began = time.monotonic()
         safety_due = began
         try:
@@ -1169,6 +1147,7 @@ class TeachCard:
                 calibration.start(side)
             except board_home.BoardHomeError as exc:
                 raise TeachError('calibration_start_failed:' + exc.reason) from None
+            started = True
             while True:
                 now = time.monotonic()
                 if self.cancel.is_set():
@@ -1216,11 +1195,12 @@ class TeachCard:
             return {'result': 'calibrated_bias', 'side': side, 'rows': len(table_rows),
                     'pitch_deg': [row['pitch_deg'] for row in table_rows]}
         finally:
-            if not stopped:
+            if started and not stopped:
                 try:
                     calibration.stop()
-                except Exception:
-                    pass
+                    stopped = True
+                except Exception as exc:
+                    self._stop_failed(exc)
 
     def _are_there(self, arms, wanted, now=None):
         """Whether every joint of these arms is within TOLERANCE_DEG of the angles wanted."""

@@ -434,11 +434,12 @@ class TeachCardTests(unittest.TestCase):
         self.card.dispatch('start', {})
         self.addCleanup(self.card.dispatch, 'stop', {})
 
-    def fake_board_play(self, auto_end='done', start_error=None):
+    def fake_board_play(self, auto_end='done', start_error=None, stop_error=None):
         holder = {}
 
         def make(urdf):
-            holder['play'] = FakeBoardPlay(urdf, auto_end=auto_end, start_error=start_error)
+            holder['play'] = FakeBoardPlay(urdf, auto_end=auto_end, start_error=start_error,
+                                           stop_error=stop_error)
             return holder['play']
 
         self.card.play_factory = make
@@ -473,6 +474,16 @@ class TeachCardTests(unittest.TestCase):
         self.assertEqual('confirm_motion=true is required for physical motion',
                          self.card.dispatch('start_trajectory', {'name': 'pick'})['error'])
         self.assertEqual([], self.worker.tasks_asked_for())
+
+    def test_the_card_has_no_private_key_setting(self):
+        definition = CanvasCard(self.card).get_tool()
+        schema = definition['inputSchema']
+        self.assertNotIn('config', schema['x-action-params'])
+        self.assertNotIn('board_key', schema['properties'])
+        self.assertNotIn('configSchema', definition)
+        reply = self.card.dispatch('config', {'board_key': 'x'})
+        self.assertEqual('error', reply['state'])
+        self.assertNotIn('board_key_saved', self.card.dispatch('info', {}))
 
     def home(self, **args):
         home = FakeHome(URDF, **args)
@@ -589,6 +600,44 @@ class TeachCardTests(unittest.TestCase):
         self.assertTrue(player.stopped)
         self.assertIsNone(self.gate.owner)
 
+    def test_an_unconfirmed_player_stop_keeps_the_arm_held(self):
+        holder = self.fake_board_play(auto_end=None, stop_error=board_play.BoardPlayError('ssh_exit:137:'))
+        self.store.save(self.take('board', [list(HANGING), list(HANGING), list(HANGING)]))
+        reply = self.card.dispatch('play', {'name': 'board', 'confirm_motion': True})
+        self.assertEqual('running', reply['state'], reply)
+        deadline = time.time() + 2
+        while 'play' not in holder and time.time() < deadline:
+            time.sleep(.02)
+        self.assertTrue(holder['play'].ready.wait(2))
+        self.card.dispatch('stop_motion', {})
+        latest = self.wait_for(reply['action_id'])
+        self.assertEqual('error', latest['status'], latest)
+        self.assertIn('hand_guiding_stop_unconfirmed', latest['result']['error'])
+        self.assertEqual({'left': 'playing'}, self.card.dispatch('info', {})['held'])
+        with self.assertRaises(ValueError):
+            self.gate.claim('arm_gesture')
+
+    def test_stop_reply_is_not_delayed_by_factory_resync(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.card.resync_factory = lambda: (entered.set(), release.wait(5))
+        holder = self.fake_board_play(auto_end=None)
+        self.store.save(self.take('board', [list(HANGING), list(HANGING), list(HANGING)]))
+        reply = self.card.dispatch('play', {'name': 'board', 'confirm_motion': True})
+        self.assertEqual('running', reply['state'], reply)
+        deadline = time.time() + 2
+        while 'play' not in holder and time.time() < deadline:
+            time.sleep(.02)
+        self.assertTrue(holder['play'].ready.wait(2))
+        began = time.monotonic()
+        stopped = self.card.dispatch('stop_motion', {})
+        self.assertEqual('idle', stopped['state'], stopped)
+        self.assertLess(time.monotonic() - began, .5)
+        self.assertTrue(entered.wait(3))
+        release.set()
+        self.wait_for(reply['action_id'])
+        self.assertIsNone(self.gate.owner)
+
     def test_playback_reports_held_arms_until_it_ends(self):
         holder = self.fake_board_play(auto_end=None)
         self.store.save(self.take('board', [list(HANGING), list(HANGING), list(HANGING)]))
@@ -651,6 +700,9 @@ class TeachCardTests(unittest.TestCase):
             self.assertEqual('idle', card.dispatch(hook['action'], {})['state'])
             self.assertTrue(card.started)
             self.assertTrue(self.card.joints_started)
+            deadline = time.time() + 2
+            while self.gate.owner and time.time() < deadline:
+                time.sleep(.02)
             self.assertIsNone(self.gate.owner)
 
 
@@ -1089,7 +1141,7 @@ class FakeFollow:
 class FakeBoardPlay:
     """Stands in for playback on the motion board."""
 
-    def __init__(self, urdf, auto_end='done', start_error=None):
+    def __init__(self, urdf, auto_end='done', start_error=None, stop_error=None):
         self.urdf = urdf
         self.events = queue.Queue()
         self.started = None
@@ -1097,6 +1149,7 @@ class FakeBoardPlay:
         self.ended = None
         self.auto_end = auto_end
         self.start_error = start_error
+        self.stop_error = stop_error
         self.ready = threading.Event()
 
     def start(self, record, share, seconds):
@@ -1118,6 +1171,8 @@ class FakeBoardPlay:
 
     def stop(self):
         self.stopped = True
+        if self.stop_error is not None:
+            raise self.stop_error
         if self.ended is None:
             self.ended = {'event': 'ended', 'reason': 'stopped'}
         return self.ended
