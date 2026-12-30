@@ -180,7 +180,7 @@ class FollowTests(unittest.TestCase):
                 self.assertIsNone(arm.step(hand(0, 5.)))
 
     def test_a_late_prediction_serves_until_the_arm_has_moved_on(self):
-        arm = self.arm()
+        arm = self.arm(Settings(max_prediction_age_s=2.0))
         for _ in range(20):
             arm.step(hand(0, 5.))
         since, then = arm.t, arm.f.target[0]
@@ -194,6 +194,15 @@ class FollowTests(unittest.TestCase):
             arm.step(hand(0, 5.))
         self.assertIsNone(arm.f.fault)
         self.assertGreater(arm.f.target[0], held + 1)
+
+    def test_the_default_prediction_age_stops_after_one_second(self):
+        arm = self.arm()
+        for _ in range(20):
+            arm.step(hand(0, 5.))
+        since = arm.t
+        for _ in range(51):
+            arm.step(hand(0, 5.), predicted_stamp=since)
+        self.assertEqual('torque_prediction_stale', arm.f.fault)
 
     def test_a_heavy_hand_is_followed_no_faster(self):
         arm = self.arm()

@@ -57,19 +57,17 @@ class Settings:
     leash: float = 2.0            # deg a target may lead the measured joint; the factory refuses jumps of 5
     max_lag: float = 3.5          # deg between target and joint before the arm counts as not following
     limit_margin: float = 3.0     # deg kept from the joint limits
-    # A heavy hand is followed at top speed like any other. Pushes of up to 35 Nm were seen from an
-    # operator; holding still at 20 until below 3 left the elbow standing for 13 s of a 90 s trial.
-    # Only what is hardly a hand any more, a jam or a bad estimate, holds the arm.
+    # Measured on the left arm on 2026-12-30 over 119.5 s / 5977 cycles: the operator reached
+    # 44.1 Nm on the shoulder roll and 28.6 Nm on the shoulder pitch. Keeping the hold at 50 Nm
+    # above that measured peak, and resuming below 20 Nm, holds only a jam or a bad estimate.
     hold_push_nm: float = 50.0
     resume_push_nm: float = 20.0
     max_gap_s: float = 0.1        # between joint readings
-    # The observer answers every 0.1 s but now and then stalls for over a second. Its last answer
-    # still serves while the arm has hardly moved since.
-    # The shoulder pitch needs a little more slack before a late torque
-    # prediction holds it: a hard push there can cover 3 deg before the next
-    # observer answer and was felt as a stall. The other joints keep 3 deg.
-    max_moved_since_prediction: tuple = (5.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0)
-    max_prediction_age_s: float = 2.0
+    # The same session reached 2.74 deg between torque answers (shoulder roll) and 2.28 deg
+    # (shoulder pitch), and its oldest torque answer was 0.78 s. Keep the guards just above
+    # those measured maxima.
+    max_moved_since_prediction: tuple = (3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0)
+    max_prediction_age_s: float = 1.0
     # A firm grip turns the loop into a swing: on the robot the shoulder and elbow shook at 4 Hz
     # while the forearm was being twisted. Each time a push reverses soon after it last did, that
     # joint is made less responsive; it recovers once the pushes stop reversing.
