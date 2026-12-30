@@ -457,6 +457,11 @@ class WeighEngine:
         value = (args or {}).get("side")
         return "right" if value in (None, "") else str(value)
 
+    def validate_side(self, args: dict) -> str:
+        """Validate requested side against enabled sides and return 'left', 'right', or 'both'."""
+        sides = self._sides_of(self._side_arg(args))
+        return "both" if len(sides) == 2 else sides[0]
+
     def _wait_stable_multi(self, sides, duration, timeout, extra_fatal=()):
         """轮询直到所有手的窗口都稳定、遇到致命问题或超时。返回 ({side: analysis}, waited_s, timed_out)。
 
@@ -1449,11 +1454,6 @@ class WeighPlugin:
 
     # ── 调用 ────────────────────────────────────────────────────────────────
 
-    def _validated_claim_side(self, args: dict) -> str:
-        side = self._engine._side_arg(args)
-        sides = self._engine._sides_of(side)
-        return "both" if len(sides) == 2 else sides[0]
-
     def dispatch(self, action: str, args: dict) -> dict | None:
         args = {k: v for k, v in (args or {}).items() if not k.startswith("_")}
         if action == "info":
@@ -1481,14 +1481,19 @@ class WeighPlugin:
         if action in ASYNC_ACTIONS:
             return self._start_async(action, args)
         method = {"weigh": self._engine.weigh_placed, "calibrate": self._engine.calibrate}[action]
+        claim_side = None
+        if self._hand is not None:
+            try:
+                claim_side = self._engine.validate_side(args)
+            except ValueError as exc:
+                self._busy.release()
+                return {"state": "error", "code": "internal_error", "experimental": True,
+                        "error": str(exc)[:300]}
         try:
-            if self._hand is not None:
-                with self._hand.claim_motion(self._validated_claim_side(args), f"weigh.{action}"):
+            if claim_side is not None:
+                with self._hand.claim_motion(claim_side, f"weigh.{action}"):
                     return self._run(method, args)
             return self._run(method, args)
-        except ValueError as exc:
-            return {"state": "error", "code": "internal_error", "experimental": True,
-                    "error": str(exc)[:300]}
         finally:
             self._busy.release()
 
@@ -1507,7 +1512,7 @@ class WeighPlugin:
         claim = None
         if self._hand is not None:
             try:
-                claim_side = self._validated_claim_side(args)
+                claim_side = self._engine.validate_side(args)
             except ValueError as exc:
                 self._busy.release()
                 return {"state": "error", "code": "internal_error", "experimental": True,

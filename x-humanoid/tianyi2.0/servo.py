@@ -202,6 +202,7 @@ class TianyiServoPlugin:
         self._right_hand_pub = None
         self._input_topic = ""
         self._running = False
+        self._pause_epoch = 0
         self._last_outcome = None
         self._rejects: list = []
         if self._hand is not None:
@@ -219,9 +220,11 @@ class TianyiServoPlugin:
     def preempt_from_hand(self, side: str, reason: str) -> bool:
         should_hold = False
         with self._lock:
-            if self._running and not self._paused:
-                self._paused = True
-                should_hold = True
+            if self._running:
+                self._pause_epoch += 1
+                if not self._paused:
+                    self._paused = True
+                    should_hold = True
         if should_hold:
             self._hold()
             self._record(Verdict.ABORTED.value, f"preempted by {reason} ({side})")
@@ -357,6 +360,7 @@ class TianyiServoPlugin:
             self._input_topic = topic
             self._running = True
             self._paused = True
+            pause_snap = self._pause_epoch
             preempts = list(self._stream_preempts)
 
         try:
@@ -372,9 +376,15 @@ class TianyiServoPlugin:
         for cb in preempts:
             cb("both", "servo.start")
         with self._lock:
-            if self._running:
+            if not self._running:
+                return {"state": "idle"}
+            if self._pause_epoch == pause_snap:
                 self._paused = False
+            paused = self._paused
 
+        if paused:
+            return {"state": "paused", "input": topic,
+                    "control_interface": self._descriptor_raw}
         print(f"[servo] streaming from {topic}", flush=True)
         return {"state": "running", "input": topic,
                 "control_interface": self._descriptor_raw}
@@ -401,6 +411,8 @@ class TianyiServoPlugin:
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
+            if halted:
+                self._pause_epoch += 1
             self._paused = bool(halted)
         if halted:
             self._hold()

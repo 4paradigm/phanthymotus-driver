@@ -498,3 +498,25 @@ def test_hand_state_roundtrip_and_malformed_messages_dropped():
     vec = plugin.state_vector()
     assert vec[servo_mod.LEFT_HAND] == pytest.approx([1.0] * 6)
     assert vec[servo_mod.RIGHT_HAND] == pytest.approx([1.0] * 6)
+
+
+def test_pause_during_start_open_is_preserved():
+    """A pause / interrupt hook landing while `_open()` runs unlocked must stick
+    instead of being overwritten to running when `_start()` finishes."""
+    plugin = make_plugin()
+    orig_open = plugin._open
+
+    def open_with_concurrent_pause(topic):
+        orig_open(topic)
+        assert plugin.dispatch("pause", {})["state"] == "paused"
+
+    plugin._open = open_with_concurrent_pause
+    result = plugin.dispatch("start", {"input_topic": "/actucore/vla/cmd"})
+    assert result["state"] == "paused"
+    assert plugin.dispatch("info", {})["state"] == "paused"
+    assert not plugin.is_streaming()
+    # Commands arriving while paused must be dropped.
+    plugin._arm_pub = _Publisher("/arm/cmd_pos")
+    plugin._on_message(types.SimpleNamespace(data='{"values": [0] * 26}'))
+    assert plugin._arm_pub.published == []
+    assert plugin.dispatch("stop", {})["state"] == "idle"

@@ -704,7 +704,7 @@ a publish-time fallback:
 | Field | Required | Meaning |
 |-------|----------|---------|
 | `persons` | **yes** | one entry per detected person, see below |
-| `image_stamp` | no (required by `hand_imitate`) | frame-level Unix camera capture seconds on the host clock; omitted when the camera stamps zero |
+| `image_stamp` | no (required by `hand_imitate`, `motus.pose2d.timestamped/2`) | frame-level Unix camera capture seconds on the host clock (supersedes legacy `timestamp` / `capture_timestamp`); omitted when the camera stamps zero |
 | `image_size` | no | `[width, height]` of the source frame. Without it the renderer infers an extent from the keypoints, which drifts as people move — send it |
 | `count` | no | defaults to `persons.length` |
 | `keypoint_names` | no | names in keypoint order; defaults to COCO-17 |

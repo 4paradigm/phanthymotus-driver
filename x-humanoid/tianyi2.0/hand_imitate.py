@@ -20,7 +20,7 @@ from device import (
 )
 
 POSE_INPUT_CONTRACT = {
-    "id": "motus.pose2d.timestamped/1",
+    "id": "motus.pose2d.timestamped/2",
     "format": "sensor/pose2d",
     "required": ["persons", "image_stamp"],
     "image_stamp": "finite positive Unix camera capture seconds; same host clock (no publish-time fallback)",
@@ -410,6 +410,9 @@ class _Stream:
                 body_only = True
                 continue
             hand_stamps = person.get("hand_image_stamp")
+            if not isinstance(hand_stamps, dict):
+                missing_hand_stamp = True
+                continue
             targets = {}
             stamps = {}
             hand_scale = 0.0
@@ -421,7 +424,13 @@ class _Stream:
                     target = hand_target(slice_pts, self.cfg)
                 except (ValueError, OverflowError):
                     continue
-                hs = hand_stamps.get(src_side) if isinstance(hand_stamps, dict) else None
+                if src_side not in hand_stamps:
+                    # Producer (phanthymotus#566) omits a side when that hand has
+                    # no fresh decode on this frame — treat as soft occlusion/hold
+                    # so single-side streams stay ready and hold pose cleanly.
+                    held_hand = True
+                    continue
+                hs = hand_stamps.get(src_side)
                 if not _finite(hs) or hs <= 0:
                     missing_hand_stamp = True
                     continue

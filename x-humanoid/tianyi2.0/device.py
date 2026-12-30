@@ -4489,20 +4489,20 @@ class ArmGesturePlugin:
             if check is not None:
                 return check
             baseline_seq, baseline = self._feedback_snapshot(side)
-            hand = getattr(self, "_hand", None)
-            claim = hand.claim_motion(side, "arm_gesture.reset") if hand is not None else None
-            if claim is not None:
-                claim.__enter__()
-            try:
-                palms = self._open_palms(side)
-                result = self._publish_pose(side, self._NEUTRAL, speed)
-                if "error" in result:
-                    return result
-                return {**self._wait_for_arm_feedback(
-                    side, self._NEUTRAL, baseline_seq, baseline), **palms}
-            finally:
-                if claim is not None:
-                    claim.__exit__(None, None, None)
+            if self._hand is not None:
+                with self._hand.claim_motion(side, "arm_gesture.reset"):
+                    palms = self._open_palms(side)
+                    result = self._publish_pose(side, self._NEUTRAL, speed)
+                    if "error" in result:
+                        return result
+                    return {**self._wait_for_arm_feedback(
+                        side, self._NEUTRAL, baseline_seq, baseline), **palms}
+            palms = self._open_palms(side)
+            result = self._publish_pose(side, self._NEUTRAL, speed)
+            if "error" in result:
+                return result
+            return {**self._wait_for_arm_feedback(
+                side, self._NEUTRAL, baseline_seq, baseline), **palms}
         if action not in self._GESTURES:
             return {"error": f"unknown action: {action}"}
         if not self._publisher:
@@ -4590,8 +4590,7 @@ class ArmGesturePlugin:
 
         baseline_seq, baseline = self._feedback_snapshot(side)
         action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
-        hand = getattr(self, "_hand", None)
-        claim = hand.claim_motion(side, f"arm_gesture.{action}") if hand is not None else None
+        claim = self._hand.claim_motion(side, f"arm_gesture.{action}") if self._hand is not None else None
 
         def on_done(cancelled):
             if claim is not None:

@@ -253,9 +253,10 @@ def test_invalid_observation_cannot_arm_or_drive(rig, bad):
     rig.call("start", input_topic="/camera/pose")
     rig.feed_state("right", 0.0)
     p = person(True)
-    if bad == "missing_hand_stamp":
-        p["hand_image_stamp"] = {}
     frame = rig.frame(p, age={"future": -1, "old": 2}.get(bad, 0))
+    if bad == "missing_hand_stamp":
+        # Producer without hand_image_stamp contract at all must hard-reject.
+        del frame["persons"][0]["hand_image_stamp"]
     if bad == "body":
         frame["persons"][0]["keypoints"] = frame["persons"][0]["keypoints"][:17]
     if bad == "missing_keypoints":
@@ -281,7 +282,7 @@ def test_invalid_observation_cannot_arm_or_drive(rig, bad):
     assert not rig.messages()
 
 
-@pytest.mark.parametrize("occluded", ["empty", "invisible", "nan", "edge_on", "held_hand"])
+@pytest.mark.parametrize("occluded", ["empty", "invisible", "nan", "edge_on", "held_hand", "omitted_side_stamp"])
 def test_occluded_or_edge_on_hand_arms_cleanly_and_holds(rig, occluded):
     rig.call("start", input_topic="/camera/pose")
     rig.feed_state("right", 0.0)
@@ -306,13 +307,17 @@ def test_occluded_or_edge_on_hand_arms_cleanly_and_holds(rig, occluded):
                 "left": f["image_stamp"] - 0.15,
                 "right": f["image_stamp"] - 0.15,
             }
+        elif occluded == "omitted_side_stamp":
+            # Producer (phanthymotus#566, hand_hold_s=0) omits a side from hand_image_stamp
+            # when that hand was not decoded on this frame: must hold softly, not disarm.
+            f["persons"][0]["hand_image_stamp"] = {}
         return f
 
     assert not rig.plugin.accept(make_frame())
     # Stream is fresh so operator can click execute before walking into frame!
     assert rig.call("execute", confirm_motion=True)["state"] == "running"
     assert not rig.messages()
-    if occluded == "held_hand":
+    if occluded in ("held_hand", "omitted_side_stamp"):
         assert "held or stale hand landmarks" in rig.call("info")["rejects"][-1]
     # Once hand appears with fresh capture stamp, first operator locks and tracking starts.
     assert rig.send(person(True))
