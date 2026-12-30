@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import struct
 import sys
@@ -33,10 +34,7 @@ m20 = load("lynx_m20_contract", DRIVER / "device.py")
 
 
 def load_entry():
-    # main.py does `from device import ...`; other drivers' tests leave their own
-    # top-level `device` in sys.modules, so pin it to M20's for the import.
-    with patch.dict(sys.modules, {"device": m20}):
-        return load("m20_entry", DRIVER / "main.py")
+    return load("m20_entry", DRIVER / "main.py")
 
 
 class FakeNative:
@@ -49,8 +47,13 @@ class FakeNative:
 
 
 class FakeNodes:
+    run_motion = m20.M20Nodes.run_motion
+
     def __init__(self):
         self.native = FakeNative()
+        self.chassis_command_lock = threading.Lock()
+        self.sleep_interlock = False
+        self.sleep_state_known = True
         self.last_velocity = None
         self.motion_event_topic = "/host/lynx_m20/motion_events"
         self.events = []
@@ -81,6 +84,9 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes._motion_condition = threading.Condition(threading.Lock())
         nodes._motion_command = None
         nodes._motion_shutdown = False
+        nodes.chassis_command_lock = threading.Lock()
+        nodes.sleep_interlock = False
+        nodes.sleep_state_known = True
         nodes._active_motion = None
         nodes.events = []
         nodes.nav_frames = []
@@ -166,7 +172,7 @@ class LynxM20ContractTests(unittest.TestCase):
         class FakeStateNodes:
             state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
             streams = {
-                "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
+                "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/state/joints", "format": "sensor/skeleton"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
@@ -180,7 +186,7 @@ class LynxM20ContractTests(unittest.TestCase):
             for definition in plugin.get_tools()
             if "topic_out" in definition
         }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "video/h265"}
+        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "sensor/skeleton", "video/h265"}
 
         for topic_out in static_topics.values():
             for output in topic_out:
@@ -192,26 +198,18 @@ class LynxM20ContractTests(unittest.TestCase):
             self.assertEqual(static_topics[name], info["topic_out"])
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
-        class FakePublisher:
-            def __init__(self): self.messages = []
-            def publish(self, message): self.messages.append(message)
-
-        class FakeString:
-            def __init__(self): self.data = ""
-
         class FakeImu:
             def __init__(self):
                 self.orientation = {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}
 
         nodes = object.__new__(m20.M20Nodes)
         nodes.lock = threading.Lock()
-        nodes.values = {}
-        nodes._received_at = {}
-        publisher = FakePublisher()
-        callback = nodes._callback("imu", publisher, as_json=True, string_type=FakeString)
+        nodes.values, nodes._received_at, nodes._publish_errors = {}, {}, {}
+        publisher = Mock()
+        callback = nodes._callback("imu", publisher, as_json=True, string_type=SimpleNamespace)
         callback(FakeImu())
 
-        payload = json.loads(publisher.messages[0].data)
+        payload = json.loads(publisher.publish.call_args.args[0].data)
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
         self.assertEqual(payload, nodes.values["imu"])
 
@@ -220,6 +218,35 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
         self.assertIn('("imu", Imu, "/IMU", "data/json"', source)
         self.assertIn("core_msg_type = String if as_json else msg_type", source)
+
+    def test_joint_mapping_matches_urdf_and_sdk_angles(self):
+        import xml.etree.ElementTree as ET
+
+        urdf = m20.M20StatePlugin(SimpleNamespace(streams={})).dispatch("model", {"_tool_name": "model"})["urdf"]
+        names = [joint.get("name") for joint in ET.fromstring(urdf).findall("joint")]
+        encoded = (20, -290, 48, 370, -19, -69, 313, 380, -18, 292, -46, 390, 17, 67, -315, 400)
+        angles = (-5, -61, 112, 370, 6, -62, 113, -380, -7, 63, -114, 390, 8, 64, -115, -400)
+        raw = [{"name": list(str(i).encode().ljust(4, b"\0")), "data_id": 15 - i, "position": math.radians(q)}
+               for i, q in enumerate(encoded)]
+        blank = [dict(row, name=[32] * 4, data_id=0) for row in raw]
+        zero_based = [dict(row, data_id=i) for i, row in enumerate(blank)]
+        one_based = [dict(row, data_id=i) for i, row in enumerate(blank, 1)]
+        for rows in (raw[::-1], blank, zero_based[::-1], one_based[::-1]):
+            frame = m20._joint_frame({"data": {"joints_data": rows}})
+            self.assertEqual(16, frame["joint_count"])
+            self.assertEqual(names, [joint["name"] for joint in frame["joints"]])
+            for joint, angle in zip(frame["joints"], angles):
+                self.assertAlmostEqual(angle, math.degrees(joint["q"]))
+        for rows in (blank[:-1], one_based[:-1] + [one_based[-2]], [raw[0], *blank[1:]]):
+            joints = m20._joint_frame({"data": {"joints_data": rows}})["joints"]
+            self.assertTrue(all(j["q"] is None for j in joints[1:]))
+
+    def test_joint_names_take_priority_over_motor_ids(self):
+        rows = [{"name": list(b"FLWH"), "position": 4}, {"name": "fr_wh_joint", "position": 2},
+                {"name": [256], "data_id": 11, "position": 6}, {"name": "HR_WHEEL_JOINT", "position": 8},
+                {"data_id": 3, "position": 42}]
+        joints = m20._joint_frame({"data": {"joints_data": rows}})["joints"]
+        self.assertEqual([4, -2, None, -8], [joint["q"] for joint in joints[3::4]])
 
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = FakeNodes()
@@ -326,20 +353,37 @@ class LynxM20ContractTests(unittest.TestCase):
         worker.join(1)
         self.assertEqual(1, len(client._udp.sent))
 
-    def test_device_commands_use_documented_native_protocol(self):
+    def test_tcp_keeps_mode_reports_after_the_reply_in_the_same_read(self):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        reply = protocol.encode_frame(1, 100, 100)
+        report = protocol.encode_frame(42, 1002, 6, {"ControlUsageMode": 1})
+        client._tcp.recv.return_value = reply + report
+        with patch.object(protocol.time, "monotonic", return_value=10):
+            self.assertEqual(100, client.request(100, 100)["PatrolDevice"]["Type"])
+            self.assertEqual(protocol.decode_frame(report)[1], client.read_report("1002:6", since=0, max_age=3))
+            self.assertIsNone(client.read_report("1002:6", since=10, max_age=3))
+        with patch.object(protocol.time, "monotonic", return_value=14):
+            self.assertIsNone(client.read_report("1002:6", since=0, max_age=3))
+        client.close()
+        with patch.object(protocol.time, "monotonic", return_value=11):
+            self.assertIsNone(client.read_report("1002:6", since=0, max_age=3))
+
+    def test_tcp_closed_connection_fails_immediately(self):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        client._tcp.recv.return_value = b""
+        with self.assertRaises(ConnectionError):
+            client.request(100, 100)
+
+    def test_light_commands_use_documented_native_protocol(self):
         nodes = FakeNodes()
         lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": "on", "rear": "off"})
         self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
-        plugin = m20.M20DevicePlugin(nodes)
-        mode = plugin.dispatch("mode", {"mode": "assist"})
-        self.assertEqual({"Mode": 2}, mode["items"])
-        sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
-        self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
 
     def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
         from unittest.mock import Mock
         from common.vendor_runtime import DriverBundle
-
         nodes = Mock()
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
@@ -348,10 +392,12 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
-                   m20.M20DevicePlugin(nodes), m20.M20LightsPlugin(nodes),
+                   m20.M20HibernatePlugin(nodes), m20.M20LightsPlugin(nodes),
                    m20.M20ProNavigationPlugin(nodes)]
         bundle = DriverBundle(plugins)
         for definition in bundle.get_all_tools():
+            if definition["type"] == "resource":
+                continue
             name = definition["name"]
             with self.subTest(card=name):
                 nodes.reset_mock()
@@ -372,6 +418,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_charging_actions_have_distinct_names_and_keep_protocol(self):
         from unittest.mock import Mock
         nodes = Mock()
+        nodes.run_motion.side_effect = lambda command, *args, **kwargs: command(*args)
         plugin = m20.M20ChargePlugin(nodes)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
         self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
@@ -383,9 +430,44 @@ class LynxM20ContractTests(unittest.TestCase):
             plugin.dispatch("unknown", {})
         nodes.native.request.assert_not_called()
 
-    def test_unknown_device_and_navigation_actions_fail_without_commands(self):
+    def test_base_driving_cards_declare_shared_resources(self):
+        nodes = Mock()
+        motion = m20.M20MotionPlugin(nodes).get_tool()
+        navigation = m20.M20ProNavigationPlugin(nodes).get_tool()
+        charging = m20.M20ChargePlugin(nodes).get_tool()
+        hibernation = m20.M20HibernatePlugin(nodes).get_tool()
+        self.assertEqual("base", motion["inputSchema"]["x-resource"])
+        self.assertEqual(["base", "map"], navigation["inputSchema"]["x-resource"])
+        self.assertEqual("base", charging["inputSchema"]["x-resource"])
+        self.assertEqual("base", hibernation["inputSchema"]["x-resource"])
+
+    def test_motion_summary_reports_feedback_age(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {"motion_info": {"data": {"motion_state": {"state": 4}}}}
+        nodes._received_at = {"motion_info": time.monotonic()}
+        fresh = nodes.motion_summary()
+        self.assertEqual(4, fresh["state"])
+        self.assertLess(fresh["age_s"], 1)
+
+    def test_hibernation_uses_basic_status_fallback_when_push_is_missing(self):
+        nodes = Mock(native=Mock(enabled=True), is_pro=False, sleep_interlock=False)
+        nodes.native.read_report.return_value = None
+        nodes.native.request.return_value = {
+            "PatrolDevice": {"Type": 1002, "Command": 6,
+                              "Items": {"ControlUsageMode": 0}}
+        }
+        nodes.motion_active.return_value = False
+        nodes.motion_summary.return_value = {
+            "state": 4, "age_s": 0.1, "vel_x": 0, "vel_y": 0, "vel_yaw": 0,
+        }
+        result = m20.M20HibernatePlugin(nodes)._check()
+        self.assertTrue(result["sleep_ready"])
+        nodes.native.request.assert_called_once_with(1002, 6, None)
+
+    def test_unknown_hibernation_and_navigation_actions_fail_without_commands(self):
         from unittest.mock import Mock
-        for cls in (m20.M20DevicePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
+        for cls in (m20.M20HibernatePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
             nodes = Mock()
             plugin = cls(nodes)
             with self.assertRaises(ValueError):
@@ -452,6 +534,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes = object.__new__(m20.M20Nodes)
         self.nodes.lock = threading.Lock()
         self.nodes.values, self.nodes._received_at = {}, {}
+        self.nodes._publish_errors = {}
         self.nodes.robot = Mock()
         self.nodes.core = SimpleNamespace(errors=dict)
         self.nodes.native = protocol.BasicServerClient({})
@@ -478,14 +561,42 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             status = self.nodes.lidar_status("lidar")
             self.assertEqual(("invalid", 1.0), (status["state"], status["age_s"]))
 
-    def test_motion_json_keeps_payload_and_normalizes_nonfinite_values(self):
-        pub = Mock()
+    def test_joint_stream_recovers_from_invalid_frames(self):
+        nodes = self.nodes
+        nodes._joint_drops = 0
+        nodes._joint_invalid = False
+        nodes.streams["joints"] = dict(topic="/skeleton", robot_topic="/JOINTS_DATA")
+        skeleton = Mock()
+        receive = nodes._callback("joints", skeleton, string_type=SimpleNamespace)
+        with patch("builtins.print") as log:
+            receive({})
+            receive({"data": {"joints_data": [{"data_id": 3, "position": 1}]}})
+            log.assert_called_once()
+        skeleton.publish.assert_not_called()
+        self.assertEqual("invalid", nodes.snapshot()["stream_status"]["joints"]["state"])
+        for position in (0.3, 0.4):
+            knee = {"name": "2", "position": position, "velocity": 0.5, "torque": -0.25, "motion_temp": 34}
+            msg = {"data": {"joints_data": [knee, {"name": "1", "position": "bad"}]}}
+            receive(msg)
+            self.assertEqual(msg, nodes.values["joints"])
+            joints = json.loads(skeleton.publish.call_args.args[0].data)["joints"]
+            self.assertIsNone(joints[1]["q"])
+            self.assertAlmostEqual(math.radians(160) - position, joints[2]["q"])
+            self.assertEqual((-0.5, 0.25, 34), (joints[2]["dq"], joints[2]["tau"], joints[2]["temperature"]))
+        skeleton.publish.side_effect = RuntimeError()
+        receive(msg)
+        skeleton.publish.side_effect = None
+        self.assertEqual("publish_error", nodes.snapshot()["stream_status"]["joints"]["state"])
+        receive(msg)
+        self.assertEqual("fresh", nodes.snapshot()["stream_status"]["joints"]["state"])
+        status = nodes._stream_status("joints", time.monotonic(), {"/skeleton": "failed"})
+        self.assertEqual("publish_error", status["state"])
+
+    def test_state_omits_zero_payload_and_normalizes_nonfinite_values(self):
         self.nodes._last_motion_state = self.nodes._last_gait = None
-        receive = self.nodes._callback("motion_info", pub, as_json=True, string_type=SimpleNamespace)
+        receive = self.nodes._callback("motion_info", None)
         for load in (0.0, 6.25):
             receive({"data": {"payload": load, "vel_x": float("nan")}})
-            wire = json.loads(pub.publish.call_args.args[0].data)
-            self.assertEqual({"payload": load, "vel_x": None}, wire["data"])
             cached = self.nodes.snapshot()["motion_info"]["data"]
             self.assertIsNone(cached["vel_x"])
             self.assertEqual(load or None, cached.get("payload"))
@@ -538,7 +649,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
         modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
         modules["rclpy.node"] = Mock(Node=Mock(return_value=robot))
-        modules["domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
+        modules["deep_robotics.lynx_m20.domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
         core.errors.return_value = {}
         array_type = Mock(side_effect=SimpleNamespace)
         modules["std_msgs.msg"] = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=array_type)

@@ -13,6 +13,11 @@ from telemetry import source_timing
 
 CAMERAS = {'camera-head-rgbd': 'head_front_rgbd',
            'camera-left-arm-rgbd': 'wrist_left_rgbd', 'camera-right-arm-rgbd': 'wrist_right_rgbd'}
+# Private RGB-D reader key, not a vendor stream type. It shares the color
+# topic with preview but owns its own subscription, throttle and lifetime.
+RECORD_COLOR = 'record_color'
+RECORD_FPS = 30
+FACTORY_MAX_AGE_S = 1.0
 
 
 def text_field(value):
@@ -41,7 +46,7 @@ def image_frame(message, stream_id):
 
 
 class Subscription:
-    def __init__(self, url, topics, convert, max_age=1, throttle_ms=100):
+    def __init__(self, url, topics, convert, max_age=FACTORY_MAX_AGE_S, throttle_ms=100):
         self.url, self.topics, self.convert = url, topics, convert
         self.max_age = max_age
         self.throttle_ms = throttle_ms
@@ -160,10 +165,13 @@ class FactorySensors:
             if key not in self.readers:
                 if camera_id:
                     name = CAMERAS[camera_id]
-                    base = f'/sensor/camera/{name}/{stream}'
+                    recording = stream == RECORD_COLOR
+                    channel = 'color' if recording else stream
+                    base = f'/sensor/camera/{name}/{channel}'
                     reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
                                                        (base+'/info', 'sensor_msgs/CameraInfo')],
-                                          lambda msg: image_frame(msg, stream), throttle_ms=167)
+                                          lambda msg: image_frame(msg, stream),
+                                          throttle_ms=1000 // RECORD_FPS if recording else 167)
                 else:
                     reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
                 self.readers[key] = reader.start()

@@ -57,6 +57,8 @@ plugins:
   camera:
     enabled: true
     hz: 10
+  vision_capture:
+    enabled: true
   camera_left:
     enabled: true
     hz: 6

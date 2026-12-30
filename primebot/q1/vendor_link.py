@@ -83,9 +83,11 @@ class LinkSession:
             return
         if self.motion is not None and self.motion.state["busy"]:
             # A preset RPC must not occupy the link while stop_move is needed.
+            held = self.motion.state.get("held")
             self.send(("reply", rid, {"state": "busy", "accepted": False,
                                      "execution_confirmed": False,
-                                     "message": "移动指令仍在执行，请先停止移动"}))
+                                     "message": "腰部保持中，请先用 waist 的 center 回正" if held
+                                     else "移动指令仍在执行，请先停止移动"}))
             return
         t = self.transport
         t.deadline = deadline
@@ -118,6 +120,13 @@ class LinkSession:
             t.deadline = float("inf")
         self.send(("reply", rid, result))
 
+    def close(self):
+        pass
+
+    @property
+    def streaming(self):
+        return False
+
     def tick(self):
         if self.light is not None:
             self.light.tick()
@@ -131,10 +140,11 @@ class LinkSession:
             self.tracker = self.tracker_id = self.outcome = None
 
 
-def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False):
+def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False,
+             session_factory=LinkSession):
     from common import logsafe
     logsafe.install(check_fd=False)
-    motion = speech = None
+    motion = speech = session = None
     from sdk_network import vendor_node
     try:
         try:
@@ -177,7 +187,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
-            session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
+            session = session_factory(transport, conn.send, motion, LedTransport(node, conn.send))
             speech = TtsSession(node, conn.send)
             inbox, closing = deque(), False
 
@@ -219,15 +229,24 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 rclpy.spin_once(node, timeout_sec=.05)
             conn.send(("initialized",))
             while rclpy.ok() and not closing:
+                streaming = session.streaming
+                if streaming and conn.poll():
+                    receive()
+                    if closing:
+                        break
                 if inbox:
                     session.handle(*inbox.popleft())
-                rclpy.spin_once(node, timeout_sec=.02 if locomotion else .05)
+                rclpy.spin_once(node, timeout_sec=.005 if streaming else (.02 if locomotion else .05))
                 session.tick()
         finally:
             if speech is not None:
                 speech.close()
+            if session is not None:
+                session.close()
             if motion is not None:
-                motion.close()
+                # The MC state reaches the motion worker through this node: keep it spinning
+                # while a waist turn eases back, or the turn stops on a stale state.
+                motion.close(spin=lambda: rclpy.ok() and (rclpy.spin_once(node, timeout_sec=.02) or True))
             context.__exit__(None, None, None)
     except (EOFError, BrokenPipeError):
         pass

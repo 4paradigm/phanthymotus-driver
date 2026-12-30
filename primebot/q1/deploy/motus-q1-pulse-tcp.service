@@ -1,0 +1,14 @@
+# Install as ~/.config/systemd/user/motus-q1-pulse-tcp.service for the Q1 audio user.
+[Unit]
+Description=Expose Q1 PulseAudio on the private wired link
+After=pipewire-pulse.socket pulseaudio.socket
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PULSE_SERVER=unix:%t/pulse/native
+ExecStart=/bin/bash %h/.local/lib/motus-q1-pulse-tcp
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
