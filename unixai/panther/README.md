@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Actuators: `base_drive`, `base_servo`, `arm_control`, `gripper`, `lifting`, `head`, `head_gesture`, and `head_servo`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -126,7 +126,14 @@ Camera declarations advertise the optional `state/extrinsic` sidecar
 `P/camera/body_mount` under `vendor.body_mount`. It carries
 `motus.camera_mount/1`, a capture-time `body_from_camera` 4x4 transform in metres,
 or an explicit unavailable status without a retained matrix. Lookups use the
-actual image timestamp, never latest TF. The development robot's camera and
+actual image timestamp, never latest TF. For Panther's default `base_link`,
+both RGB-D declarations and each mount sample carry `origin: ground_projected`
+because the lift model uses z=0 as the floor. The transform already includes
+the current lift and head pose. Other configured parent frames receive no
+origin assertion. Navi also requires a verified capture clock mapping, which
+the raw ROS header timestamp alone does not establish.
+
+The development robot's camera and
 `base_link` TF trees are disconnected. `estimated_body_mount` now explicitly
 connects them numerically inside this driver: capture-time `base_link <-
 link_rgbd`, a configured installation offset, then vendor `camera_link <-
@@ -203,6 +210,54 @@ stream first and refuses handover if zero output is unconfirmed. Once paused,
 old queued commands cannot resume the stream. A Nav2 cancellation retains
 ownership until its terminal result. This arbitration covers this driver's
 cards; external vendor/remote-control publishers remain separate authorities.
+
+## Continuous head velocity control: head_servo
+
+`head_servo` accepts a `control/head_velocity` (`motus.control/1`, 6-DOF `twist`)
+stream over an isolated FastDDS domain-42 receiver shared with `base_servo` in
+`servo_stream.py` (default input `/actucore/navi/head_cmd`, matching the
+ActuCore Navi port 2 producer contract in `4paradigm/phanthymotus#476`; using
+`control/head_velocity` prevents canvas auto-wiring from binding the chassis
+`control/velocity` stream; `start(input_topic)` selects another canvas wire).
+Only `wy` (pitch angular velocity, `+` = down / `+joint_head1`) and `wz` (yaw
+angular velocity, `+` = left / `+joint_head0`) are actuated; nonzero
+`vx`/`vy`/`vz`/`wx` are rejected. Accepted velocities are integrated into
+bounded `[joint_head0, joint_head1]` position targets on
+`/head_forward_position_controller/commands`, clamped directionally per axis to
+`min(max_lead_deg, |w| * LEAD_HORIZON_S)` (`LEAD_HORIZON_S = 0.20 s`,
+`max_lead_deg = 5.0°` hard cap, with zero-velocity axis latching during
+single-axis motion) around live `/joint_states` feedback (`FEEDBACK_MAX_AGE_S =
+0.15 s`, `MAX_OBS_AGE_MS = 500 ms` — sized from the measured `4–312 ms` live
+Navi/VOP observation age plus `128.6 ms` arrival jitter, a `441 ms` lease floor,
+matching `base_servo` and ActuCore Navi's `500 ms` gate) and to the intersection of configured
+head bounds, bundled URDF, and live `/robot_description` limits.
+The position card uses positive-up pitch. The servo uses positive-down controller
+pitch, so its pitch limits are the negated, reordered position bounds.
+
+`head_servo` is enabled by default (`enabled: true`, `dry_run: false`, capped
+at the hardware-validated `max_wy_rad_s = max_wz_rad_s = 0.30 rad/s` ceiling
+measured on `t-desktop` on 2026-12-28; see `VALIDATION.md`). Registration
+requires `plugins.head.enabled: true` (matching `head_gesture`), so disabling
+`head` disables all head motion cards. Operators can
+still switch `dry_run: true` via `config` while paused or stopped. On explicit
+zero commands, command TTL/observation expiry, 300 ms watchdog silence, `pause`,
+`stop`, receiver exit, or explicit `head`/`head_gesture` handover, the hold path
+latches the measured pose **once** on entry (clamped to effective limits) and
+re-publishes that fixed setpoint so `head_forward_position_controller` maintains
+restoring torque rather than drifting with measured motion; stop confirmation
+requires both a matched subscriber and a fresh active
+`head_forward_position_controller`. If `/joint_states` is stale on entry, the
+live path publishes the last verified safe measured pose from the current
+session while surfacing `stop_unconfirmed` and the feedback error; if no
+verified pose was cached yet in the current session (`_last_safe_hold is None`),
+nothing is published (never replaying a previous session's pose), the
+controller retains its last forward-lead setpoint (up to `max_lead_deg` ahead),
+and the card reports `stop_unconfirmed`. `head`,
+`head_gesture`, and `head_servo` share `_head_arb_lock`: explicit `head`
+(`look`/`home`) and `head_gesture` motions pause `head_servo` and refuse
+handover if hold confirmation fails, while explicit `head` / `head_gesture`
+`stop`/`cancel` always stop active motion and report `head_servo` hold state
+without failing on an unconfirmed servo hold.
 
 ## Controlled mapping and navigation
 

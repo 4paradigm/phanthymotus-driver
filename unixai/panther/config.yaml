@@ -156,6 +156,21 @@ plugins:
   # VALIDATION.md); shake/scan bounds derive from bundled + live URDF limits.
   head_gesture:
     enabled: true
+  # Continuous head velocity control calibrated on Panther hardware t-desktop
+  # (2026-12-28, VALIDATION.md): /joint_states ~100-104.7 Hz (max dt 15.1 ms),
+  # verified +wz=left / +wy=down polarities, validated speed ceiling 0.30 rad/s,
+  # 0.43-1.24 deg stop distances, 105-110 ms settling, 0.00 deg 1.5 s pitch hold drift.
+  # Fleet default for hardware-verified Panther motion cards (matching base_servo):
+  # ControlStreamPlugin.start() is inert until an explicit MCP start, and operators
+  # can toggle dry_run: true at runtime via config while paused or stopped.
+  head_servo:
+    enabled: true
+    dry_run: false
+    expected_hz: 10.0
+    max_wy_rad_s: 0.30
+    max_wz_rad_s: 0.30
+    angular_acceleration_rad_s2: 1.0
+    max_lead_deg: 5.0
 
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.

@@ -350,7 +350,7 @@ class PantherCameraRuntime:
             pipeline=["unixai/panther/registered-ray-rectification"], vendor=vendor)
 
     def mount_declaration(self):
-        return dict(schema="motus.camera_mount/1",
+        mount = dict(schema="motus.camera_mount/1",
                     topic=f"/{self._bridge._namespace}/panther/camera/body_mount",
                     parent_frame=self._config.get("body_frame", "base_link"),
                     child_frame=self._geometry["frame_id"] if self._geometry is not None else None,
@@ -361,6 +361,11 @@ class PantherCameraRuntime:
                     provenance={"estimated_mount_config": self._config.get("estimated_body_mount", {}),
                                 "native_tf_preferred": True},
                     status="unavailable" if self._mount_error else "available", reason=self._mount_error)
+        # Panther's lift model uses base_link z=0 as the floor. The capture-time
+        # TF already includes lift and head motion, including on the CAD path.
+        if mount["parent_frame"] == "base_link":
+            mount["origin"] = "ground_projected"
+        return mount
 
     def _lookup_matrix(self, target, source, message):
         from rclpy.time import Time

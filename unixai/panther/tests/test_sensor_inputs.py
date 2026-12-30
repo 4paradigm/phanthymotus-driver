@@ -158,6 +158,24 @@ class DepthTest(unittest.TestCase):
 
 
 class RuntimeContractTest(unittest.TestCase):
+    def test_ground_origin_is_specific_to_panther_base_link(self):
+        from camera import PantherCameraRuntime
+        runtime = object.__new__(PantherCameraRuntime)
+        runtime._lock = threading.RLock()
+        runtime._bridge = NS(_namespace='test')
+        runtime._epoch = 'epoch'
+        runtime._mount_error = runtime._geometry_error = ''
+        runtime._geometry = {'frame_id': 'optical', 'K': np.array(info().k).reshape(3, 3)}
+        runtime._config = {'body_frame': 'base_link'}
+        for kind, fmt in [('rgb', 'image/jpeg'), ('depth', 'image/depth-zlib')]:
+            with self.subTest(kind=kind):
+                declaration = runtime.declaration(kind, {'topic': '/test/' + kind, 'format': fmt})
+                mount = declaration['vendor']['body_mount']
+                self.assertEqual(mount['parent_frame'], 'base_link')
+                self.assertEqual(mount['origin'], 'ground_projected')
+        runtime._config['body_frame'] = 'body_link'
+        self.assertNotIn('origin', runtime.mount_declaration())
+
     def test_estimated_mount_composes_both_capture_time_chains_and_native_wins(self):
         from camera import PantherCameraRuntime
         runtime = object.__new__(PantherCameraRuntime)
@@ -181,11 +199,13 @@ class RuntimeContractTest(unittest.TestCase):
         packet = packets[-1]
         np.testing.assert_allclose(np.array(packet['matrix'])[:3, 3], [1.1, 2.2, 3.])
         self.assertEqual(packet['source'], 'configured_cad_estimate')
+        self.assertEqual(packet['origin'], 'ground_projected')
         self.assertFalse(packet['accuracy_validated'])
         self.assertTrue(all(c[2] is msg.header.stamp for c in calls))
         runtime._lookup_matrix = lambda *args: np.eye(4)
         runtime._publish_mount(msg)
         self.assertEqual(packets[-1]['source'], 'tf')
+        self.assertEqual(packets[-1]['origin'], 'ground_projected')
         np.testing.assert_array_equal(packets[-1]['matrix'], np.eye(4))
 
     def test_missing_optional_imu_does_not_restart_camera_service(self):

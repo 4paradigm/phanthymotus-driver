@@ -393,6 +393,17 @@ def build_plugins(config, namespace, device):
         device._base_servo = servo
         plugins.append(servo)
 
+    if on("head_servo") and not on("head"):
+        print(
+            "[head_servo] plugins.head is disabled; skipping head_servo registration",
+            flush=True,
+        )
+    if on("head") and on("head_servo"):
+        from head_servo import HeadServoPlugin
+        head_servo = HeadServoPlugin(device, enabled["head_servo"])
+        device._head_servo = head_servo
+        plugins.append(head_servo)
+
     if on("base_drive"):
         cfg = enabled["base_drive"]
         schema = _action_schema(
