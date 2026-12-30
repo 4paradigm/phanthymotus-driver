@@ -1,5 +1,5 @@
 # ROS Humble image, Python 3.10, manylinux arm64 and amd64.
-# Only yaml.safe_load is needed by vendor_runtime. Build checks system PyYAML version and boolean parsing.
+# The Dockerfile installs python3-yaml for vendor_runtime and checks the shipped audio defaults.
 # Verify Digest streaming, per-device TLS and SNI before upgrading.
 --require-hashes
 --only-binary=:all:
@@ -9,6 +9,7 @@ urllib3==2.8.1 \
     --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435
 certifi==2026.11.20 \
     --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+# Hashes in order for CPython 3.10 manylinux x86_64, CPython 3.10 manylinux aarch64 and py3-none-any.
 charset_normalizer==3.5.3 \
     --hash=sha256:b6dad86d938104f9d43404029e5fc8392f82762d171933be4f192a6008bffa53 \
     --hash=sha256:92ddc32b6a1508ea145f4f7995e00666db454b8fd3e2cae6c2ecbde4f4d44616 \
