@@ -195,12 +195,12 @@ class FollowTests(unittest.TestCase):
         self.assertIsNone(arm.f.fault)
         self.assertGreater(arm.f.target[0], held + 1)
 
-    def test_the_default_prediction_age_stops_after_one_second(self):
+    def test_the_default_prediction_age_stops_after_one_and_a_half_seconds(self):
         arm = self.arm()
         for _ in range(20):
             arm.step(hand(0, 5.))
         since = arm.t
-        for _ in range(51):
+        for _ in range(76):
             arm.step(hand(0, 5.), predicted_stamp=since)
         self.assertEqual('torque_prediction_stale', arm.f.fault)
 

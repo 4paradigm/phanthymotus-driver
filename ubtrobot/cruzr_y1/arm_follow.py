@@ -65,9 +65,10 @@ class Settings:
     max_gap_s: float = 0.1        # between joint readings
     # Across 119.5 s and 184 s sessions the largest movement between torque answers was 3.84 deg
     # (elbow yaw); 3.0 deg caused 99 waiting cycles on the second run. 4.5 deg leaves a margin,
-    # while the wrist guards stay at 3.0 deg.
+    # while the wrist guards stay at 3.0 deg. A later run saw a 1.02 s prediction stall at rest;
+    # 1.5 s keeps that stall while remaining tighter than the earlier 2.0 s.
     max_moved_since_prediction: tuple = (4.5, 4.5, 4.5, 4.5, 4.5, 3.0, 3.0)
-    max_prediction_age_s: float = 1.0
+    max_prediction_age_s: float = 1.5
     # A firm grip turns the loop into a swing: on the robot the shoulder and elbow shook at 4 Hz
     # while the forearm was being twisted. Each time a push reverses soon after it last did, that
     # joint is made less responsive; it recovers once the pushes stop reversing.
