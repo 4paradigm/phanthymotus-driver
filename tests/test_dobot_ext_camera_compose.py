@@ -1,0 +1,148 @@
+"""Host preflight and Compose fragment checks, without Docker, SDK code or USB."""
+
+import json
+import os
+from pathlib import Path
+import stat
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from dobot.cra.deploy import ext_camera_compose as probe
+
+
+ELF = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + b"\x03\x00\xb7\x00" + bytes(44)
+
+
+def camera(root, port="2-1.1", number=5):
+    directory = root / port
+    directory.mkdir(exist_ok=True)
+    fields = {"idVendor": "2bdf", "idProduct": "0001", "product": "MV-DB02SNU",
+              "busnum": 2, "devnum": number, "dev": f"189:{127 + number}", "speed": 5000}
+    for field, value in fields.items():
+        (directory / field).write_text(str(value) + "\n")
+    return directory
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    monkeypatch.setattr(probe, "SYS_USB", tmp_path / "sys")
+    probe.SYS_USB.mkdir()
+    monkeypatch.setattr(probe.sys, "platform", "linux")
+    monkeypatch.setattr(probe.platform, "machine", lambda: "aarch64")
+    library = tmp_path / "libusb-1.0.so.0"
+    library.write_bytes(ELF)
+    monkeypatch.setattr(probe, "LIBUSB", library)
+    original = Path.lstat
+
+    def node_stat(path, *args, **kwargs):
+        if path.parent == Path("/dev/bus/usb/002"):
+            return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(189, 127 + int(path.name)))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", node_stat)
+    return camera(probe.SYS_USB)
+
+
+@pytest.fixture
+def sdk(tmp_path):
+    root = tmp_path / "sdk"
+    package = root / "python/Mv3dRgbdImport"
+    package.mkdir(parents=True)
+    for name in ("Mv3dRgbdApi.py", "Mv3dRgbdDefine.py"):
+        (package / name).write_text("raise AssertionError('must not import an SDK in preflight')\n")
+    (root / "lib").mkdir()
+    (root / "lib/libMv3dRgbd.so").write_bytes(ELF)
+    return root
+
+
+def test_usb_only_targets_exact_node_and_keeps_base_opt_in(host, capsys):
+    probe.main(["--usb-only"])
+    captured = capsys.readouterr()
+    assert "SDK not checked" in captured.err
+    config = json.loads(captured.out)["services"]
+    assert list(config) == ["dobot-cra"]
+    service = config["dobot-cra"]
+    assert service["devices"] == ["/dev/bus/usb/002/005:/dev/bus/usb/002/005:rw"]
+    assert "privileged" not in service and "device_cgroup_rules" not in service
+    assert service["cap_drop"] == ["MKNOD"] and service["restart"] == "no"
+    assert service["environment"]["DOBOT_CONTROLLER_IP"] == ""
+    assert [m["source"] for m in service["volumes"]] == [str(probe.LIBUSB.resolve())]
+    base = yaml.safe_load(Path(probe.__file__).with_name("service.yml").read_text())["dobot-cra"]
+    assert not base.get("devices") and not base.get("privileged")
+    assert not base.get("device_cgroup_rules")
+    assert all(not str(v).startswith("/dev") for v in base["volumes"])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("idVendor", "0000"), ("idProduct", "0000"), ("product", "MV-EB435i"),
+    ("dev", "189:140"), ("busnum", "0"), ("devnum", "128"),
+])
+def test_wrong_device_or_stale_number_emits_no_config(host, field, value, capsys):
+    (host / field).write_text(value)
+    with pytest.raises(SystemExit) as exc:
+        probe.main(["--usb-only"])
+    assert exc.value.code == 2 and not capsys.readouterr().out
+
+
+def test_multiple_cameras_require_explicit_selection_and_refresh(host):
+    camera(probe.SYS_USB, "2-1.3", 7)
+    with pytest.raises(ValueError, match="--port"):
+        probe.override(None, None)
+    assert probe._camera("2-1.3") == "/dev/bus/usb/002/007"
+    camera(probe.SYS_USB, "2-1.3", 11)
+    assert probe._camera("2-1.3") == "/dev/bus/usb/002/011"
+    with pytest.raises(ValueError, match="No matching"):
+        probe._camera("2-1.4")
+
+
+def test_480_warns_without_claiming_a_super_speed_link(host, capsys):
+    (host / "speed").write_text("480")
+    probe.main(["--usb-only"])
+    assert "480 Mb/s" in capsys.readouterr().err
+
+
+def test_reject_regular_file_instead_of_device(host, monkeypatch):
+    monkeypatch.setattr(Path, "lstat", lambda p: SimpleNamespace(st_mode=stat.S_IFREG, st_rdev=0))
+    with pytest.raises(ValueError, match="does not match"):
+        probe._camera(None)
+
+
+def test_sdk_mounts_are_narrow_readonly_and_keep_work(host, sdk):
+    service = probe.override(None, sdk)["services"]["dobot-cra"]
+    mounts = service["volumes"]
+    assert len(mounts) == 3
+    assert all(v["type"] == "bind" and v["read_only"]
+               and not v["bind"]["create_host_path"] for v in mounts)
+    assert [v["source"] for v in mounts[1:]] == [
+        str(sdk.resolve() / "lib"), str(sdk.resolve() / "python/Mv3dRgbdImport")]
+    assert service["environment"]["PYTHONPATH"] == "/work:/opt/dobot-camera/python"
+    assert service["environment"]["LD_LIBRARY_PATH"] == "/opt/dobot-camera/usb:/opt/dobot-camera/lib"
+
+
+@pytest.mark.parametrize("data", [b"MZ", ELF[:18] + b"\x3e\x00" + ELF[20:], ELF[:24]])
+def test_wrong_architecture_or_invalid_sdk(host, sdk, data, capsys):
+    (sdk / "lib/libMv3dRgbd.so").write_bytes(data)
+    with pytest.raises(SystemExit):
+        probe.main(["--sdk-dir", str(sdk)])
+    assert capsys.readouterr().out == ""
+
+
+def test_missing_binding_or_link_outside_mount_is_rejected(host, sdk):
+    target = sdk / "python/Mv3dRgbdImport/Mv3dRgbdDefine.py"
+    target.unlink()
+    with pytest.raises(ValueError, match="SDK file"):
+        probe.override(None, sdk)
+    target.symlink_to(probe.LIBUSB)
+    with pytest.raises(ValueError, match="external"):
+        probe.override(None, sdk)
+
+
+def test_missing_runtime_or_wrong_host_cannot_generate_config(host, monkeypatch):
+    probe.LIBUSB.unlink()
+    with pytest.raises(ValueError, match="Missing library"):
+        probe.override(None, None)
+    monkeypatch.setattr(probe.platform, "machine", lambda: "x86_64")
+    with pytest.raises(ValueError, match="Jetson"):
+        probe.override(None, None)

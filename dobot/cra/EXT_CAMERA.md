@@ -4,7 +4,7 @@
 
 本卡沿用 [RM75](../../realman/rm75_6f_v/camera.py) 的多实例传感器接口，目标设备为通过 USB 连接的海康机器人 MV-DB02SNU。每个实例独立配置一台设备和一路图像。没有机械臂控制命令，也不需要相机用户填写控制器 IP。
 
-**当前验证范围**　已用假设备覆盖枚举、启停、共享会话、编解码与消息发布路径。USB 识别记录为 `2bdf:0001`、相机链路 `480M`。未验证 Jetson 上的 SDK 包、真实输出模式、ROS 网络传输、帧率、USB 带宽或双路能力。缺少厂商库时不会提供模拟图像。假设备仅在测试中使用。
+**当前验证范围**　Jetson 上的 MV-DB02SNU（`2bdf:0001`）由 480M 复测到 5000M。隔离容器已通过单节点映射和 libusb 枚举检查。未取得目标型号的 ARM64 SDK，未打开相机或验证真实帧率、双路及 DDS。模拟图像只在测试中使用。
 
 ## 画布操作
 
@@ -20,6 +20,34 @@
 - 适配器延迟导入厂商的 `Mv3dRgbdImport.Mv3dRgbdApi` 和 `Mv3dRgbdImport.Mv3dRgbdDefine`。按厂商提供的结构调用，参考 [RGB-D SDK 说明](https://www.v-club.com/home/article/1467)、[SDK 头文件](https://gitee.com/Hikrobot/Mv3dRgbdSDK/blob/master/Include/Mv3dRgbdApi.h) 和 [Python 调用示例](https://www.iotword.com/34784.html)。目标发行包的函数签名、初始化与缓冲区生命周期仍须对照实物核验。使用现有设备模式，不改相机参数。
 - 部署配置不自动挂载全部 USB，也不放开设备权限。`DOBOT_CONTROLLER_IP` 未设置时部署模板仍使用原 LAN2 默认地址。仅使用相机时可显式传空字符串，并确认平台没有恢复旧的关节连接参数。
 - 经验证的模式参数放在 [config.yaml](config.yaml) 的 `ext_camera` 节中，或由 `CONFIG_PATH` 指向的配置提供。四项默认均为 `null`。不同设备若标定或输出模式不同，不应共用同一份参数。
+
+### Jetson 单相机联调检查
+
+[检查脚本](deploy/ext_camera_compose.py)在 Linux ARM64 主机上执行，读取 sysfs，按 VID、PID 和型号选中相机并核对字符设备号。多台时请用 `--port` 指定脚本列出的物理路径。路径用于本轮挂载，画布仍按 SDK 序列号绑定。两个实例可共享这一个节点。
+
+在源码仓库根目录运行以下命令，仅检查 Compose 合并结果。第二个输入是脚本输出的临时覆盖配置。第一个输入必须是平台已经生成的完整 Compose 文件，仓库中的 `deploy/service.yml` 只是一段服务定义。
+
+```bash
+set -euo pipefail
+probe=dobot/cra/deploy/ext_camera_compose.py
+base=/opt/phanthy-motus/docker-compose.yml
+overlay=$(python3 -IB "$probe" --usb-only)
+printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-cra
+```
+
+- 现场主机和测试容器均为 Ubuntu 22.04 aarch64。覆盖文件将单个 USB 字符设备按原路径映射为 `rw`，将主机 `libusb-1.0.so.0` 的实际文件只读挂载到私有库目录。跨系统版本时须重新核对动态库依赖。此检查不会写设备或更改权限。
+- 取得可信的厂商包后，按下方约定准备专用目录，改用 `--sdk-dir /path/to/staged-runtime`。脚本检查所列文件、主库的 ELF 架构和目录边界，将两个子目录只读挂载。该布局是本项目的联调约定。通过静态检查仍需确认发行包支持目标型号、所有依赖可加载、Python 3.10 绑定和初始化流程匹配。
+
+```text
+staged-runtime/
+  lib/libMv3dRgbd.so           # 同目录放置配套的 ARM64 动态库
+  python/Mv3dRgbdImport/
+    Mv3dRgbdApi.py
+    Mv3dRgbdDefine.py
+```
+
+- 这是独立相机联调配置，显式清空控制器地址、关闭自动重启并移除 MKNOD。默认服务保持不变，平台不会自动应用它。不要将其直接用于运行中的机械臂项目。检查前确认基础服务未启用特权或全量设备挂载，合并后的配置不会自动移除已有映射。
+- USB 重连可能改变节点号。每次重插、重启后重新生成并核对，旧映射不能用于新节点。应用映射需要后续单独安排重建服务。驱动自身的重连机制仅在目标设备仍对容器可见时生效。
 
 | 键 | 约束 |
 | --- | --- |
