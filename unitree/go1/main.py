@@ -44,6 +44,18 @@ from pathlib import Path
 import yaml
 
 try:
+    from common.vendor_runtime import DriverBundle
+except ImportError:  # running directly from unitree/go1 checkout without PYTHONPATH=.
+    _repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / "common").is_dir()),
+        None,
+    )
+    if _repo_root is None:
+        raise
+    sys.path.insert(0, str(_repo_root))
+    from common.vendor_runtime import DriverBundle
+
+try:
     import rclpy
     import rclpy.executors
     _HAS_ROS2 = True
@@ -64,14 +76,28 @@ def _resolve_namespace(cfg: dict) -> str:
     return re.sub(r"[^a-zA-Z0-9_]", "_", socket.gethostname())
 
 
-class Go1Bundle:
+def _tool_uses_base(tool_def: dict) -> bool:
+    if tool_def.get("type") != "actuator":
+        return False
+    res = (tool_def.get("inputSchema") or {}).get("x-resource")
+    return res == "base" or (isinstance(res, list) and "base" in res)
+
+
+def _plugin_uses_base(plugin) -> bool:
+    tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
+    return any(_tool_uses_base(td) for td in tools)
+
+
+class Go1Bundle(DriverBundle):
     """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。
 
     装配规则：按 config.plugins 中 enabled 的卡名，从对应聚合模块调用 make_<卡名> 工厂函数。
     """
 
     def __init__(self, cfg, namespace, executor, client):
-        self._plugins = []
+        super().__init__([])
+        self._relative_move_plugin = None
+        self._base_peers = []
         pc = cfg.get("plugins", {}) or {}
 
         # 传感卡 - 从 sensors.py 导入
@@ -211,37 +237,37 @@ class Go1Bundle:
             self._plugins.append(camera.make_camera_pointcloud(pc["camera_pointcloud"], namespace, executor, client))
             print("[bundle] camera_pointcloud loaded")
 
-        print(f"[bundle] {len(self._plugins)} plugins loaded", flush=True)
+        if pc.get("loco_relative_move", {}).get("enabled", False):
+            import loco_relative_move
+            self._base_peers = [p for p in self._plugins if _plugin_uses_base(p)]
+            self._relative_move_plugin = loco_relative_move.make_loco_relative_move(
+                pc["loco_relative_move"], namespace, executor, client,
+                peer_plugins=self._base_peers,
+            )
+            self._plugins.append(self._relative_move_plugin)
+            print("[bundle] loco_relative_move loaded")
 
-    def start_all(self):
-        for i, p in enumerate(self._plugins):
-            try:
-                p.start()
-            except Exception as e:
-                print(f"[bundle] Plugin {i} ({type(p).__module__}) start() FAILED: {e}", flush=True)
-                import traceback
-                traceback.print_exc()
-        print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
+        print(f"[bundle] {len(self.plugins)} plugins loaded", flush=True)
+
+    @property
+    def _plugins(self):
+        # Backwards-compatible alias for existing Go1 tests (`test_go1_face_light.py`,
+        # `test_vision_capture.py`) that inspect `bundle._plugins`.
+        return self.plugins
 
     def stop_all(self):
-        for p in self._plugins:
+        # Overrides DriverBundle.stop_all() only for Go1 because Go1's VisionCapturePlugin
+        # exposes a distinct `shutdown()` that drains accepted recording workers beyond `stop()`.
+        for p in reversed(self.plugins):
             try:
-                getattr(p, "shutdown", p.stop)()
+                (getattr(p, "shutdown", None) or p.stop)()
             except Exception:
                 pass
         print("[bundle] All plugins stopped")
 
-    def get_all_tools(self):
-        tools = []
-        for p in self._plugins:
-            if hasattr(p, "get_tools"):
-                tools.extend(p.get_tools())
-            else:
-                tools.append(p.get_tool())
-        return tools
-
     def dispatch(self, tool_name, args):
-        for p in self._plugins:
+        args = dict(args or {})
+        for p in self.plugins:
             plugin_tools = p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()]
             for tool_def in plugin_tools:
                 if tool_def["name"] == tool_name:
@@ -249,6 +275,12 @@ class Go1Bundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args["_tool_name"] = tool_name
+                    rel = self._relative_move_plugin
+                    if rel is not None and p is not rel and _tool_uses_base(tool_def):
+                        with rel.peer_base_guard(tool_name, action, args) as guard:
+                            if guard.blocked is not None:
+                                return guard.blocked
+                            return guard.finalize(p.dispatch(action, args))
                     return p.dispatch(action, args)
         return None
 
@@ -340,15 +372,22 @@ def make_handler():
                     ok({"tools": _bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
-                    args = params.get("arguments") or {}
-                    result = _bundle.dispatch(name, args)
-                    if result is None:
-                        err(-32601, f"Unknown tool: {name}")
-                    elif isinstance(result, dict) and "__mcp_content__" in result:
-                        # 插件直接返回 MCP content（如图像），不包装为 text
-                        ok({"content": result["__mcp_content__"]})
-                    else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                    args = dict(params.get("arguments") or {})
+                    action_id = None
+                    try:
+                        result = _bundle.dispatch(name, args)
+                        if result is None:
+                            err(-32601, f"Unknown tool: {name}")
+                        elif isinstance(result, dict) and "__mcp_content__" in result:
+                            # 插件直接返回 MCP content（如图像），不包装为 text
+                            ok({"content": result["__mcp_content__"]})
+                        else:
+                            if isinstance(result, dict):
+                                action_id = result.get("action_id")
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                    finally:
+                        if action_id:
+                            _bundle.action_response_sent(action_id)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:

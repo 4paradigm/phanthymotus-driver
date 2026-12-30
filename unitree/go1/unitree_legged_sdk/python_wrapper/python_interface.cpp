@@ -42,6 +42,8 @@ PYBIND11_MODULE(robot_interface, m) {
       .def("SetAccessibleTime", &UDP::SetAccessibleTime)
       .def("Send", &UDP::Send)
       .def("Recv", &UDP::Recv)
+      .def("received_packet_count", [](const UDP &udp) { return udp.udpState.RecvCount; })
+      .def_property_readonly("udpState", [](const UDP &udp) { return udp.udpState; })
       .def("InitCmdData", py::overload_cast<HighCmd &>(&UDP::InitCmdData))
       .def("InitCmdData", py::overload_cast<LowCmd &>(&UDP::InitCmdData))
       .def("SetSend", py::overload_cast<char *>(&UDP::SetSend))

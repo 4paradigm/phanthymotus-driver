@@ -242,6 +242,16 @@ class TestRelativeController(unittest.TestCase):
                 self.assertLessEqual(controller.error['position_error_m'], RelativeController.POSITION_TOLERANCE)
                 self.assertLessEqual(abs(controller.error['angle_error_deg']), math.degrees(RelativeController.ANGLE_TOLERANCE))
 
+    def test_pure_rotation_completes_in_rotate_phase_when_position_in_tolerance(self):
+        controller = RelativeController(pose(), dict(x=0, y=0, yaw=math.pi / 2), .3, .5, 0)
+        self.assertEqual(controller.phase, 'rotate')
+        self.assertEqual(controller.step(pose(x=.02, y=-.02, yaw=math.pi / 2, now=.1), .1), ((0., 0., 0.), False))
+        # Frozen odom_stamp must not settle even as loop time advances.
+        self.assertEqual(controller.step(pose(x=.02, y=-.02, yaw=math.pi / 2, now=.1), .9), ((0., 0., 0.), False))
+        # Advancing odom_stamp completes directly in rotate without bouncing to translate.
+        self.assertEqual(controller.step(pose(x=.02, y=-.02, yaw=math.pi / 2, now=.7), .7), ((0., 0., 0.), True))
+        self.assertEqual(controller.phase, 'rotate')
+
     def test_pure_rotation_corrects_position_drift(self):
         initial = pose()
         controller = RelativeController(initial, dict(x=0, y=0, yaw=math.pi/2), .3, .5, 0)
@@ -507,6 +517,15 @@ class TestClosedLoopCard(unittest.TestCase):
                   if call.args[0].startswith('[RelativeMotionData]')]
         self.assertEqual(json.loads(''.join(chunks))['result'], original)
 
+    def test_large_diagnostics_disk_failure_logs_only_summary_by_default(self):
+        card, _, _, _ = self.card()
+        with patch.dict('os.environ', RELATIVE_MOTION_LOG_DIAGNOSTICS_FALLBACK=''), \
+                patch.object(Path, 'mkdir', side_effect=OSError('disk full')), \
+                patch('builtins.print') as output:
+            card._save_diagnostics('g1_large', 'error', {'data': 'x' * 16384})
+        output.assert_called_once()
+        self.assertIn('diagnostics_write_failed', output.call_args.args[0])
+
     def test_rotation_completes_with_only_odometry_samples(self):
         # Exercise actual cache + safety + controller + stop without an IMU callback.
         feedback = PoseFeedback()
@@ -557,6 +576,26 @@ class TestClosedLoopCard(unittest.TestCase):
         self.assertTrue(backend.calls[boundary:])
         self.assertTrue(all(not any(command) for command in backend.calls[boundary:]))
         self.assertTrue(card.faulted)
+
+    def test_confirm_stop_rejects_frozen_timestamp(self):
+        frozen_stamp = time.monotonic()
+        class FrozenStopBackend:
+            def __init__(self):
+                self.calls = []
+            def command(self, vx, vy, rate):
+                self.calls.append((vx, vy, rate))
+                return 0
+            def snapshot(self):
+                return pose(0., 0., 0., speed=0., rate=0., stamp=frozen_stamp)
+        backend = FrozenStopBackend()
+        card = LocoRelativeMovePlugin({}, backend, lambda *a, **k: None)
+        t = [frozen_stamp]
+        def fake_monotonic():
+            t[0] += 0.6
+            return t[0]
+        with patch('time.monotonic', side_effect=fake_monotonic), patch('time.sleep'):
+            self.assertFalse(card._confirm_stop())
+        self.assertTrue(backend.calls)
 
     def test_trace_is_bounded_serializable_and_marks_missing_source_time(self):
         trace = MotionTrace(pose(), {'yaw': 1.}, {})
@@ -1044,6 +1083,40 @@ class TestBaseOwnership(unittest.TestCase):
         self.assertIn('error', result[0])
         self.assertEqual(backend.calls, [])
 
+    def test_peer_base_guard_releases_handoff_lock_during_peer_dispatch(self):
+        backend = FeedbackBackend()
+        entered, release, second_entered = threading.Event(), threading.Event(), threading.Event()
+        card = LocoRelativeMovePlugin({}, backend, lambda *args, **kwargs: None,
+                                      admission=lambda: {'admitted': True})
+        def slow_peer():
+            with card.peer_base_guard('loco', 'move', {}) as guard:
+                self.assertIsNone(guard.blocked)
+                entered.set()
+                release.wait(2)
+                return guard.finalize({'ret': 0})
+        def second_peer():
+            with card.peer_base_guard('smart_motion', 'move', {}) as guard:
+                self.assertIsNone(guard.blocked)
+                second_entered.set()
+                return guard.finalize({'ret': 0})
+        t = threading.Thread(target=slow_peer, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(1))
+        # handoff_lock must be free so an interrupt/stop_move is not queued behind a slow peer.
+        acquired = card.handoff_lock.acquire(blocking=False)
+        self.assertTrue(acquired)
+        card.handoff_lock.release()
+        # A second non-stopping peer must still serialize behind the first peer.
+        t2 = threading.Thread(target=second_peer, daemon=True)
+        t2.start()
+        self.assertFalse(second_entered.wait(0.05))
+        release.set()
+        t.join(2)
+        t2.join(2)
+        self.assertTrue(second_entered.is_set())
+        self.assertFalse(t.is_alive())
+        self.assertFalse(t2.is_alive())
+
     def test_safety_owner_reports_unavailable_until_stop_repeats_are_drained(self):
         from test_g1_loco_timing import World
         path = Path(__file__).resolve().parents[1] / 'unitree/g1/safety_harness.py'
@@ -1148,3 +1221,12 @@ class TestCancelledHandoff(unittest.TestCase):
         finally:
             release.set()
             job['worker'].join(2)
+
+    def test_stopping_peer_dispatch_excludes_concurrent_relative_move(self):
+        backend = FeedbackBackend()
+        card = LocoRelativeMovePlugin({}, backend, lambda *args, **kwargs: None, admission=lambda: {'admitted': True})
+        with card.peer_base_guard('navigation', 'stop', {}) as guard:
+            self.assertIsNone(guard.blocked)
+            rejected = card.dispatch('move', dict(x=0.5))
+            self.assertIn('error', rejected)
+            self.assertFalse(card.busy)

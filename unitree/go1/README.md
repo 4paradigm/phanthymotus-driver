@@ -26,7 +26,7 @@
 | `fall_alarm` | 跌倒/侧翻告警 | `/{ns}/state/fall_alarm`：IMU roll/pitch → ok/tilted/fallen（阈值可配） |
 | `odometry` | 里程计 | `/{ns}/state/odometry`：position/yaw + 相对起点位移（只读） |
 | `obstacle_range` | 超声波避障 | `/{ns}/state/obstacle_range`：range_raw[4]（仅 HIGHLEVEL；方向/单位官方未定义，原样输出） |
-| `udp_diagnostics` | UDP 通信健康 | `/{ns}/state/udp_diagnostics`：收发计数 + CRC/丢包/标志错误计数 |
+| `udp_diagnostics` | UDP 通信健康 | `/{ns}/state/udp_diagnostics`：收发计数 + CRC/丢包/标志错误计数（`accessible` 表示近 1s 内收到新鲜 HighState） |
 | `joints` | 12 腿关节 | `/{ns}/state/joints`：q/dq/tau/temp（骨架渲染，需 `model` 卡提供 URDF） |
 | `remote_controller` | 无线遥控器 | `/{ns}/state/remote_controller`：16 按键 + 5 摇杆轴（`HighState.wirelessRemote[40]`） |
 | `activity_monitor` | 活动度统计 | `/{ns}/state/activity`：后台采样速度/模式，action=report 返回 last_30s + since_start（距离/运动占比/平均速度/峰值/当前模式） |
@@ -39,6 +39,7 @@
 | 卡片（= 文件） | 能力 | 关键动作 |
 |---|---|---|
 | `loco` | 基础运动 | `move`（三维速度）/ `stop_move` / `balance_stand` / `stand_up` / `stand_down` / `damp` / `recovery_stand` |
+| `loco_relative_move` | 闭环相对位移与转向 | `move`（起始机身坐标系 `x`/`y`/`angle`/`direction`）/ `stop_move` / `info`（基于 `HighState` 位置与 IMU 航向闭环，ACP 异步完成；默认禁用；`0.04 m / 2.0°` 容差由 `unitree5990` 实测收紧，继承的 `MotionSafety.DEFAULTS` 倾角 25°/35°、超速倍率 1.5 与停滞超时为平地四足估算保守值、尚未逐项标定，仅在 4 次短距实测中验证无误触发） |
 | `body_pose` | 机身姿态与高度 | `set_attitude`（roll/pitch/yaw）/ `set_body_height` / `set_foot_raise_height` / `reset` |
 | `switch_gait` | 步态切换 | `idle` / `trot` / `trot_run` / `climb_stair` / `trot_obstacle`（高风险步态须 `confirm=true`） |
 | `special_motion` | 特殊动作 | `jump_yaw_left` / `straight_hand`（同步阻塞执行，须 `confirm=true`） |
@@ -87,6 +88,7 @@ Nano 板 (.13/.14/.15)              Pi 驱动容器 (.161)
 - **状态卡读取**：无业务输入。`action=info`（或 `read`/`get`）返回最新数据 + `topic_out`；每条数据带 `timestamp_ms` / `control_level` / `fresh`，**无新包不伪造**。
 - **生命周期**：每张卡都处理 `start`/`stop`：`start → {"state":"running"}`、`stop → {"state":"idle"}`。
 - **`dispatch()` 返回**：一律 plain dict（或 `None`），由 MCP 处理器自动包 `{"content":[...]}`，**不要**自己预包。
+- **底盘资源仲裁（`x-resource: "base"`）**：所有底盘控制卡（`loco` / `loco_relative_move` / `body_pose` / `switch_gait` / `gesture` / `special_motion`）均声明 `"x-resource": "base"`；其余物理执行卡按真实通道声明（`mouth` / `face_light` / `camera`），只读且保留 `actuator` 权限边界的 `system_health` / `activity_monitor` 按 `README_dev.md` 不发明虚拟通道（注意：未声明 `x-resource` 的执行卡在 agent-core 资源屏障中与所有资源互斥，`loco_relative_move.move` 执行期间会排队等待其结束，最长 120s，并非卡死）。底盘卡须实现 `is_busy(snapshot=None)`（含 `stop` 动作的须实现 `stop_for_handoff()`），**当 `loco_relative_move` 启用时**由 `Go1Bundle.dispatch()` 通过 `common.relative_motion.BasePeerArbitrator`（`loco_relative_move.peer_base_guard()`，与 G1 一致）统一仲裁（默认 `enabled: false` 时不启用；详见 [CONTRIBUTING.md](CONTRIBUTING.md) §2）。
 - **ROS2 可选**：装了 rclpy → 按各卡频率发 topic；没装 → 只支持 MCP `action=info` 轮询（`topic_out` 为空）。
 - **`topic_out` 格式**：每个条目必须是 `{"topic": "/path/to/topic", "format": "data/json"}` 对象，不能是裸字符串。
 
@@ -103,6 +105,7 @@ go1_bundle/
 │                           #   activity_monitor/model
 │   ── 聚合卡文件（controllers.py = 5 张）──
 ├── controllers.py          # 运动控制合集：loco/body_pose/switch_gait/gesture/special_motion
+├── loco_relative_move.py   # 闭环相对位移与转向卡（HIGHLEVEL + HighState 闭环 + ACP 完成回调）
 │   ── 聚合卡文件（ext_devices.py = 4 张）──
 ├── ext_devices.py          # 外部设备合集：beep/speaker/face_light/system_health
 │   ── 视觉卡（三合一）──

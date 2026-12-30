@@ -74,6 +74,14 @@ def make_plugin(plugin_config, namespace, executor, client):
 | `get_tool(self)` | 声明这张卡的 MCP 工具（`name`/`type`/`description`/`inputSchema`/可选 `topic_out`） | 一个 dict（多工具卡可改实现 `get_tools()` 返回 list） |
 | `start(self)` / `stop(self)` | 生命周期钩子 | — |
 | `dispatch(self, action, args)` | 处理一次调用 | plain dict 或 `None`（`None` = 未知 action） |
+| `is_busy(self, snapshot=None)` | **仅 `x-resource: "base"` 控制卡必选**：回报当前是否正在驱动底盘（含定时任务、0.5 s 无定时速度看门狗 `MOVE_WATCHDOG_S`、未确认停机及待稳定姿态；其中未确认停机与待稳定姿态不按墙钟过期，若姿态未收敛可调用 `loco.stop` 或 `loco_relative_move.stop_move` 解除，可复用调用方传入的 `snapshot` 避免阻塞 SDK IPC） | `bool` |
+| `stop_for_handoff(self)` | **仅含 `stop` 动作的 `x-resource: "base"` 控制卡必选**：响应 `loco_relative_move.stop_move` 交接并立即停机 | plain dict（`{"ok": True, ...}`） |
+| `busy_reason(self)` | **可选（`x-resource: "base"` 控制卡）**：返回当前忙碌原因的人类可读说明，供 `BASE_BUSY` 透出 `peer_reason` | `str` |
+
+**底盘互斥与 `x-resource` 契约**（防止多张底盘卡同写 `HighCmd` 与全局屏障误阻塞）：
+
+- 所有占有物理执行资源的 `type: "actuator"` 控制卡都应在 `inputSchema` 中显式声明真实物理通道 `x-resource`（底盘用 `"base"`、发声用 `"mouth"`、面灯用 `"face_light"`、拍照录像用 `"camera"`）；纯只读不占物理执行通道且保留 `type: "actuator"` 的既有卡（如 `system_health`、`activity_monitor`）保持不声明 `x-resource` 并写明原因，不随意改为 `sensor` 以免放宽 `viewer` 角色权限（详见仓库根 `README_dev.md` 的 *Physical Resources (`x-resource`)*；注意未声明 `x-resource` 的执行卡在 agent-core 资源屏障中对所有资源互斥，因此在长耗时 `loco_relative_move.move` 运行期间会被排队等待，最长 120s，属预期行为）。
+- 凡声明 `x-resource: "base"` 的控制卡，**当 `loco_relative_move` 启用时**（默认 `config.yaml` 中 `enabled: false`），`Go1Bundle` 会按 schema 自动发现并传入 `loco_relative_move` 做驱动内底盘仲裁：`LocoRelativeMovePlugin.__init__` 会在启动时强制校验每个 base peer 实现 `is_busy(snapshot=None)`（含 `stop` 动作的还须实现 `stop_for_handoff()`），缺失直接抛 `TypeError`；运行时由 `Go1Bundle.dispatch()` 通过共享 `common.relative_motion.BasePeerArbitrator`（`rel.peer_base_guard(...)`，与 G1 共用同一仲裁模式）将非停机底盘卡与 `loco_relative_move` 及彼此通过 `_peer_lock` 互斥串行化（MCP 流量均由 `Go1Bundle.dispatch()` 调用，`loco_relative_move.stop_move` 通过已声明的 `peer.stop_for_handoff()` 钩子停机交接；默认 `loco_relative_move.enabled: false` 时不启用该驱动内仲裁，其余既有底盘卡保持原有行为）。
 
 `make_plugin` 的入参：`plugin_config` 是 `config.yaml` 里该卡的子 dict；`namespace` 用于填 topic；
 `executor` 是 rclpy executor（可能为 `None`）；`client` 是共享的只读 SDK client。
@@ -157,6 +165,7 @@ def move(self, vx, vy, vyaw, gait=1):
 - 失败：`{ok: false, code, message}`，`code` ∈ `INVALID_ARGUMENT` / `PRECONDITION_FAILED` / `SAFETY_LIMIT` / `RESOURCE_BUSY` 等。
 - **越界 / 缺 confirm 一律拒绝，不静默截断**。
 - **安全控制**：危险动作（关电、特殊动作、低层）必须在 `inputSchema` 中标记 `x-is-dangerous: true`，并要求用户通过 `confirm` 参数确认（传 `true` 才执行）。
+- **底盘共享仲裁**：新增驱动 `HighCmd` 底盘的控制卡时，必须声明 `"x-resource": "base"` 并实现 `is_busy(self, snapshot=None) -> bool`（若支持 `stop` 动作还须实现 `stop_for_handoff(self) -> dict`），以便在 `loco_relative_move` 启用时与 `loco_relative_move` 在 `Go1Bundle.dispatch()` 中完成驱动内互斥与停机交接（默认 `loco_relative_move.enabled: false` 时不启用该驱动内仲裁）。
 
 **③ 在 `config.yaml` 打开它**，**同时在 `main.py` 的 `Go1Bundle.__init__` 中添加对应导入和创建逻辑**。控制卡必须**上真机验证量程与安全**后才能上架。
 
@@ -168,7 +177,7 @@ def move(self, vx, vy, vyaw, gait=1):
 
 - `config.yaml`：加该卡的 `enabled` 开关（及卡自己的参数）。
 - `driver.yaml`：`description` 补上新卡能力（评审/上架看这里）。
-- `Dockerfile`：**新增聚合文件时添加 `COPY <文件名> /work/<文件名>`**（目前 4 个聚合文件 `sensors.py`/`controllers.py`/`ext_devices.py`/`camera.py` 各一行）；用到新系统包（如音频 `alsa-utils`）在 `apt-get install` 里补上；新增 pip 依赖写进 `requirements.txt`（注意版本约束，如 `numpy>=1.20.0`）。
+- `Dockerfile`：**新增聚合文件或独立卡模块时添加 `COPY <文件名> /work/<文件名>`**（目前 4 个聚合文件 `sensors.py`/`controllers.py`/`ext_devices.py`/`camera.py` 外加独立闭环运动模块 `loco_relative_move.py` 各一行；`loco_relative_move.py` 因包含独立位姿追踪、闭环控制与 ACP 完成生命周期而单独成文件）；用到新系统包（如音频 `alsa-utils`）在 `apt-get install` 里补上；新增 pip 依赖写进 `requirements.txt`（注意版本约束，如 `numpy>=1.20.0`）。
 - `deploy/service.yml`：一般不用改，除非新卡需要额外挂载 / 端口 / 环境变量。
 - `main.py`：**需在 `Go1Bundle.__init__` 中添加对应导入和创建逻辑**。
 

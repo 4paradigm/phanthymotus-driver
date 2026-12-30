@@ -68,6 +68,7 @@ class VisionCapturePlugin:
                     "name": {"type": "string", "description": "删除时填写完整的 .jpg 或 .mp4 文件名。"},
                 },
                 "required": ["action"], "additionalProperties": False,
+                "x-resource": "camera",
                 "x-completion": {"actions": ["record_video"], "timeout": 120},
                 "x-action-params": {
                     "start": {"params": [], "description": "准备拍照录像卡，无需启动 camera_rgb。"},

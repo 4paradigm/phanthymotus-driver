@@ -131,7 +131,13 @@ class MotionSafety:
             raise self.violation
         c = self.config
         keys = ("x", "y", "yaw", "roll", "pitch", "speed", "yaw_rate", "angular_speed", "odom_stamp")
-        if any(key not in pose or not math.isfinite(pose[key]) for key in keys):
+        if any(
+            key not in pose
+            or isinstance(pose[key], bool)
+            or not isinstance(pose[key], (int, float))
+            or not math.isfinite(pose[key])
+            for key in keys
+        ):
             self._fail("feedback_invalid", "Missing or nonfinite odometry feedback")
         if now - pose["odom_stamp"] < -1e-6:
             self._fail("feedback_invalid", "Odometry timestamp is in the future")
@@ -145,8 +151,9 @@ class MotionSafety:
             if pose.get("odom_generation", 0) != previous.get("odom_generation", 0):
                 self._fail("odom_reset", "Odometry reference reset during active move")
             dt = pose["odom_stamp"] - previous["odom_stamp"]
-            if dt < 0:
+            if dt < -1e-9:
                 self._fail("feedback_invalid", "Odometry timestamps moved backwards")
+            dt = max(0.0, dt)
             if math.hypot(pose["x"] - previous["x"], pose["y"] - previous["y"]) > (
                 self.speed_limit * dt + c["position_jump_slack_m"]
             ):

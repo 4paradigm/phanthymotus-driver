@@ -41,10 +41,17 @@ VX_MAX = 1.0            # 前后 m/s
 VY_MAX = 0.6            # 平移 m/s
 VYAW_MAX = 2.0          # 偏航 rad/s
 MOVE_WATCHDOG_S = 0.5   # 看门狗：超过此时长无新 move → 自动回 idle(mode=0) 停下（控制卡停发即自停）
+SNAPSHOT_STALE_S = 1.0  # 超过此时长未收到新 UDP HighState → snapshot()["fresh"] 置为 False
+SEND_STALE_S = 1.0      # 超过此时长未成功发出 UDP HighCmd → stop_move() 拒绝回报 stopped=True
+RECONNECT_SEND_ERRORS = 250  # 连续发送失败次数阈值（500Hz 下约 0.5s），触发重建 UDP socket
+RECONNECT_COOLDOWN_S = 2.0   # UDP 重建最小冷却间隔（秒），避免网络未就绪时高频建连
+UDP_STATE_POLL_TICKS = 100   # 每 100 次 500Hz 循环（~5Hz）同步一次底层 udpState，避免热路径高频跨 pybind 加锁
 
 # HighState.mode（Go1 legacy comm.h）
 MODE_NAMES = {0: "idle", 1: "force_stand", 2: "walk", 5: "stand_down",
               6: "stand_up", 7: "damp", 8: "recovery", 10: "jump_yaw", 11: "straight_hand"}
+# stop_move() 不会覆盖的保护性静态姿态（趴下 / 阻尼）；需显式 stand_up / balance_stand 恢复站立
+_PROTECTED_STOP_POSTURES = frozenset({5, 7})
 
 GAIT_NAMES = {0: "idle", 1: "trot", 2: "trot_run", 3: "climb_stair", 4: "trot_obstacle"}
 
@@ -185,6 +192,10 @@ class Go1HighSdkClient:
         self._running = False
         self._thread = None
         self._snapshot: dict = {}
+        self._snapshot_received_at = 0.0
+        self._last_send_ok_at = 0.0
+        self._recv_seq = 0
+        self._reconnect_fail_logged = False
         # 控制目标（move()/stop_move() 写，_loop 读并合成 HighCmd）；None=只发 idle 心跳。
         self._move_cmd = None       # (vx, vy, vyaw, gait) 或 None
         self._move_deadline = 0.0   # monotonic 截止；过期即回 idle
@@ -199,18 +210,56 @@ class Go1HighSdkClient:
         }
         self._init_sdk()
 
+    def _open_udp(self) -> None:
+        udp = self._sdk.UDP(HIGHLEVEL, self._local_port, self._target_ip, self._target_port)
+        # Go1 EDU hardware requires an explicit SetIpPort() connect before Send()
+        # delivers HighCmd frames reliably (verified on unitree5990).
+        udp.SetIpPort(self._target_ip, self._target_port)
+        cmd = self._sdk.HighCmd()
+        state = self._sdk.HighState()
+        udp.InitCmdData(cmd)   # 空闲心跳命令（mode=0），只为维持会话
+        self._udp = udp
+        self._cmd = cmd
+        self._state = state
+
+    def _reconnect_udp(self) -> bool:
+        """网络就绪滞后（如开机时 eth0 尚未拿到 IP）导致持续 send_error 时重建 UDP socket。"""
+        if self._sdk is None:
+            return False
+        with self._lock:
+            self._move_cmd = None
+            self._move_deadline = 0.0
+        self._udp = None
+        try:
+            self._open_udp()
+            if self._reconnect_fail_logged:
+                print(f"[Go1HighSdk] UDP reconnected → {self._target_ip}:{self._target_port}", flush=True)
+            self._reconnect_fail_logged = False
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._udp = None
+            if not self._reconnect_fail_logged:
+                self._reconnect_fail_logged = True
+                print(f"[Go1HighSdk] UDP reconnect failed: {e}", flush=True)
+            return False
+
     def _init_sdk(self) -> None:
         try:
             import robot_interface as sdk  # unitree_legged_sdk pybind11 绑定
-            self._sdk = sdk
-            self._udp = sdk.UDP(HIGHLEVEL, self._local_port, self._target_ip, self._target_port)
-            self._cmd = sdk.HighCmd()
-            self._state = sdk.HighState()
-            self._udp.InitCmdData(self._cmd)   # 空闲心跳命令（mode=0），只为维持会话
-            self.available = True
-            print(f"[Go1HighSdk] robot_interface ready → {self._target_ip}:{self._target_port}", flush=True)
         except Exception as e:
             print(f"[Go1HighSdk] ⚠ STUB（robot_interface 不可用: {e}）", flush=True)
+            return
+        self._sdk = sdk
+        self.available = True
+        try:
+            self._open_udp()
+            print(f"[Go1HighSdk] robot_interface ready → {self._target_ip}:{self._target_port}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            self._udp = None
+            print(
+                f"[Go1HighSdk] initial UDP open failed ({e}); will retry in background loop",
+                flush=True,
+            )
 
     def start(self) -> None:
         if self.available and not self._running:
@@ -225,22 +274,87 @@ class Go1HighSdkClient:
 
     def _loop(self) -> None:
         period = 1.0 / LOOP_HZ
+        consecutive_send_errors = 0
+        last_reconnect_at = 0.0
+        reconnect_attempts = 0
+        loop_error_logged = False
+        last_loop_error_msg = ""
+        last_loop_error_at = 0.0
+        udp_state_ticks = 0
+
+        def maybe_reconnect(reason: str, now_ts: float) -> None:
+            nonlocal consecutive_send_errors, last_reconnect_at, reconnect_attempts
+            if (self._sdk is not None
+                    and consecutive_send_errors >= RECONNECT_SEND_ERRORS
+                    and now_ts - last_reconnect_at >= RECONNECT_COOLDOWN_S):
+                consecutive_send_errors = 0
+                last_reconnect_at = now_ts
+                reconnect_attempts += 1
+                if reconnect_attempts == 1 or reconnect_attempts % 100 == 0:
+                    print(
+                        f"[Go1HighSdk] {reason}; reconnecting (attempt #{reconnect_attempts}) → "
+                        f"{self._target_ip}:{self._target_port}",
+                        flush=True,
+                    )
+                self._reconnect_udp()
+
         while self._running:
             try:
-                self._udp.Recv()
-                self._udp.GetRecv(self._state)
-                self._bump("recv_count")
+                if self._udp is None:
+                    now = time.monotonic()
+                    if now - last_reconnect_at >= RECONNECT_COOLDOWN_S:
+                        last_reconnect_at = now
+                        self._reconnect_udp()
+                    self._set_diag("accessible", False)
+                    time.sleep(period)
+                    continue
+                previous_count = self._udp.received_packet_count()
+                recv_result = self._udp.Recv()
+                # A zero status alone cannot establish that the receive buffer changed;
+                # Dockerfile verifies robot_interface.UDP.received_packet_count at build time.
+                received = recv_result >= 0 and self._udp.received_packet_count() > previous_count
+                if received:
+                    self._udp.GetRecv(self._state)
+                    self._bump("recv_count")
+                    self._parse_state(self._state)
                 self._compose_cmd()            # 合成 _cmd：默认 idle；有 move 目标且未过期则下发速度
                 self._udp.SetSend(self._cmd)
-                self._udp.Send()
-                self._bump("send_count")
-                self._set_diag("accessible", True)
-                self._read_udp_state()         # 尽力拉底层 CRC/丢包/标志错误计数
-                self._parse_state(self._state)
+                send_result = self._udp.Send()
+                if send_result < 0:
+                    self._last_send_ok_at = 0.0
+                    self._bump("send_error")
+                    consecutive_send_errors += 1
+                    maybe_reconnect("UDP send failed repeatedly", time.monotonic())
+                else:
+                    self._last_send_ok_at = time.monotonic()
+                    self._bump("send_count")
+                    consecutive_send_errors = 0
+                    reconnect_attempts = 0
+                self._set_diag(
+                    "accessible",
+                    self._snapshot_received_at > 0.0
+                    and (time.monotonic() - self._snapshot_received_at) <= SNAPSHOT_STALE_S,
+                )
+                if udp_state_ticks % UDP_STATE_POLL_TICKS == 0:
+                    self._read_udp_state()     # 降频拉底层 CRC/丢包/标志错误计数（~5Hz）
+                udp_state_ticks += 1
+                loop_error_logged = False
+                last_loop_error_msg = ""
             except Exception as e:
+                self._last_send_ok_at = 0.0
                 self._bump("send_error")
+                consecutive_send_errors += 1
                 self._set_diag("accessible", False)
-                print(f"[Go1HighSdk] loop error: {e}", flush=True)
+                now = time.monotonic()
+                err_msg = str(e)
+                if (not loop_error_logged
+                        or (err_msg != last_loop_error_msg
+                            and now - last_loop_error_at >= RECONNECT_COOLDOWN_S)):
+                    loop_error_logged = True
+                    last_loop_error_msg = err_msg
+                    last_loop_error_at = now
+                    print(f"[Go1HighSdk] loop error: {err_msg}", flush=True)
+                maybe_reconnect("UDP loop failed repeatedly", now)
             self._bump("total_count")
             time.sleep(period)
 
@@ -255,20 +369,24 @@ class Go1HighSdkClient:
             self._diag[key] = value
 
     def _read_udp_state(self) -> None:
-        """若 robot_interface.UDP 暴露了 udpState，则把底层 CRC/丢包/标志错误计数填进诊断。
+        """若 robot_interface.UDP 暴露了 udpState，则把底层 CRC/丢包/标志错误计数批量填进诊断。
         没暴露就静默跳过——绝不抛异常污染上面的 send_error 计数。"""
         us = getattr(self._udp, "udpState", None)
         if us is None:
             return
+        updates = {}
         for src, dst in (("FlagError", "flag_error"),
                          ("RecvCRCError", "recv_crc_error"),
                          ("RecvLoseError", "recv_lose_error")):
             try:
                 v = getattr(us, src, None)
                 if v is not None:
-                    self._set_diag(dst, int(v))
+                    updates[dst] = int(v)
             except Exception:
                 pass
+        if updates:
+            with self._diag_lock:
+                self._diag.update(updates)
 
     def diagnostics(self) -> dict:
         """UDP 通信健康快照（线程安全拷贝）。STUB 下计数恒为 0、accessible=False。"""
@@ -309,8 +427,13 @@ class Go1HighSdkClient:
             wr = _g(s, "wirelessRemote", None)
             out["wireless_remote"] = _to_bytes40(wr) if wr is not None else None
             out["battery"] = parse_battery(_g(s, "bms", None))
+            received_at = time.monotonic()
             with self._lock:
+                self._recv_seq += 1
+                out["recv_seq"] = self._recv_seq
+                out["received_monotonic_s"] = received_at
                 self._snapshot = out
+                self._snapshot_received_at = received_at
         except Exception as e:
             print(f"[Go1HighSdk] parse_state error: {e}", flush=True)
 
@@ -332,6 +455,14 @@ class Go1HighSdkClient:
         vy = self._clamp(vy, VY_MAX)
         vyaw = self._clamp(vyaw, VYAW_MAX)
         with self._lock:
+            if (self._posture is not None
+                    and self._posture.get("mode") in _PROTECTED_STOP_POSTURES):
+                return {
+                    "error": (
+                        f"Robot is in protected posture mode={self._posture['mode']}; "
+                        "stand up before moving"
+                    )
+                }
             g = self._desired_gait if gait is None else int(gait)
             self._move_cmd = (vx, vy, vyaw, g)
             self._move_deadline = time.monotonic() + MOVE_WATCHDOG_S
@@ -339,11 +470,23 @@ class Go1HighSdkClient:
         return {"vx": vx, "vy": vy, "vyaw": vyaw, "gait": g}
 
     def stop_move(self):
-        """清除速度目标 → 下一循环回 idle(mode=0) 停下站稳。"""
+        """清除速度目标 → 下一循环回 idle(mode=0) 停下站稳；传输不可用时如实报告未确认。
+        若当前正处于保护/趴下姿态（damp=7 / stand_down=5），保留该姿态不被切回 idle。"""
         with self._lock:
             self._move_cmd = None
             self._move_deadline = 0.0
-            self._posture = None
+            if (self._posture is not None
+                    and self._posture.get("mode") not in _PROTECTED_STOP_POSTURES):
+                self._posture = None
+        sending = (
+            self._running
+            and self._udp is not None
+            and self._last_send_ok_at > 0.0
+            and (time.monotonic() - self._last_send_ok_at) <= SEND_STALE_S
+        )
+        if not sending:
+            return {"stopped": False, "error": "UDP transport is not sending"}
+        return {"stopped": True}
 
     def set_posture(self, mode, euler=(0.0, 0.0, 0.0), body_height=0.0,
                     foot_raise=0.0, speed_level=0):
@@ -358,7 +501,7 @@ class Go1HighSdkClient:
                              "body_height": float(body_height),
                              "foot_raise": float(foot_raise),
                              "speed_level": int(speed_level)}
-        return dict(self._posture)
+            return dict(self._posture)
 
     def set_gait(self, gait) -> int:
         """设置常驻期望步态（switch_gait 卡用）；此后未显式指定 gait 的 move 都用它。
@@ -388,7 +531,7 @@ class Go1HighSdkClient:
             if mc is not None:
                 vx, vy, vyaw, gait = mc
                 self._cmd.mode = 2
-                self._cmd.gaitType = self._desired_gait
+                self._cmd.gaitType = int(gait)
                 self._cmd.velocity = [float(vx), float(vy)]
                 self._cmd.yawSpeed = float(vyaw)
             elif pose is not None:                             # 【纯新增分支】姿态命令(loco 站起/姿态、gesture)
@@ -409,5 +552,12 @@ class Go1HighSdkClient:
             print(f"[Go1HighSdk] compose_cmd error: {e}", flush=True)
 
     def snapshot(self) -> dict:
+        now = time.monotonic()
         with self._lock:
-            return dict(self._snapshot) if self._snapshot else {"fresh": False}
+            if not self._snapshot or self._snapshot_received_at <= 0.0:
+                return {"fresh": False}
+            age_s = max(0.0, now - self._snapshot_received_at)
+            out = dict(self._snapshot)
+            out["telemetry_age_sec"] = round(age_s, 3)
+            out["fresh"] = age_s <= SNAPSHOT_STALE_S
+            return out

@@ -17,6 +17,8 @@ import math
 import threading
 import time
 
+from go1_sdk_client import MOVE_WATCHDOG_S
+
 # ============================================================================
 # loco — 基础运动控制（三维速度 + 站立/姿态/身高/阻尼）
 # ============================================================================
@@ -35,7 +37,17 @@ _TROT = 1
 VX_MAX_LOCO, VY_MAX_LOCO = 1.0, 0.8
 VYAW_MAX_DEG_LOCO = 90.0
 DURATION_MAX_LOCO = 300.0
-M_FORCE_STAND_LOCO, M_STAND_DOWN_LOCO, M_STAND_UP_LOCO, M_DAMP_LOCO, M_RECOVERY_LOCO = 1, 5, 6, 7, 8
+M_FORCE_STAND_LOCO, M_WALK_LOCO, M_STAND_DOWN_LOCO, M_STAND_UP_LOCO, M_DAMP_LOCO, M_RECOVERY_LOCO = 1, 2, 5, 6, 7, 8
+_POSTURE_SETTLED_MODES_LOCO = {
+    # Exclude idle (mode 0): an idle HighState packet received milliseconds after
+    # set_posture() can reflect the pre-command state before the robot finishes standing.
+    # Include walk (mode 2) for standing postures as forward-progress confirmation.
+    M_STAND_UP_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO, M_WALK_LOCO}),
+    M_FORCE_STAND_LOCO: frozenset({M_FORCE_STAND_LOCO, M_WALK_LOCO}),
+    M_RECOVERY_LOCO: frozenset({M_FORCE_STAND_LOCO, M_STAND_UP_LOCO, M_WALK_LOCO}),
+    M_STAND_DOWN_LOCO: frozenset({M_STAND_DOWN_LOCO}),
+    M_DAMP_LOCO: frozenset({M_DAMP_LOCO}),
+}
 
 
 def _ms_loco():
@@ -65,45 +77,161 @@ def _rng_loco(v, name, lo, hi):
 class LocoPlugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
-        self._cancel = threading.Event()
+        self._cancel = None
+        self._dispatch_lock = threading.Lock()
         self._thread = None
         self._tlock = threading.Lock()
+        self._move_busy_until = 0.0
+        self._stop_unconfirmed = False
+        self._pending_posture_mode = None
+        self._pending_posture_since = 0.0
+        self._emergency_epoch = 0
+        self._emergency_posture_mode = None
+
+    def is_busy(self, snapshot=None):
+        return self._check_busy(snapshot=snapshot, include_move_watchdog=True)
+
+    def _check_busy(self, snapshot=None, *, include_move_watchdog=True):
+        with self._tlock:
+            pending_mode = self._pending_posture_mode
+            pending_since = self._pending_posture_since
+            base_busy = (self._stop_unconfirmed
+                         or (include_move_watchdog and time.monotonic() < self._move_busy_until)
+                         or (self._thread is not None and self._thread.is_alive()))
+        if base_busy:
+            return True
+        if pending_mode is None:
+            return False
+        snap = snapshot
+        if snap is None:
+            snap_fn = getattr(self._client, "snapshot", None)
+            if callable(snap_fn):
+                try:
+                    snap = snap_fn()
+                except Exception:
+                    snap = None
+        if isinstance(snap, dict) and snap.get("fresh") is True:
+            snap_ts = snap.get("received_monotonic_s")
+            snap_is_newer = (
+                snap_ts is None
+                or pending_since <= 0.0
+                or (isinstance(snap_ts, (int, float))
+                    and not isinstance(snap_ts, bool)
+                    and float(snap_ts) >= pending_since)
+            )
+            settled = _POSTURE_SETTLED_MODES_LOCO.get(pending_mode, frozenset({pending_mode}))
+            if snap_is_newer and snap.get("mode") in settled:
+                with self._tlock:
+                    if self._pending_posture_mode == pending_mode:
+                        self._pending_posture_mode = None
+                        self._pending_posture_since = 0.0
+                return False
+        return True
+
+    def busy_reason(self) -> str:
+        with self._tlock:
+            if self._stop_unconfirmed:
+                return "STOP_UNCONFIRMED (UDP transport not sending or stop unacknowledged)"
+            if self._thread is not None and self._thread.is_alive():
+                return "timed velocity move active"
+            if time.monotonic() < self._move_busy_until:
+                return "velocity watchdog active"
+            if self._pending_posture_mode is not None:
+                return (
+                    f"posture mode={self._pending_posture_mode} awaiting HighState confirmation "
+                    "(call loco.stop to clear)"
+                )
+        return ""
 
     def start(self):
         pass
 
     def stop(self):
-        self._cancel_timed()
+        with self._dispatch_lock:
+            self._cancel_timed()
+            self._stop_velocity()
+
+    def stop_for_handoff(self):
+        return self.dispatch("stop", {})
+
+    def _stop_velocity(self):
+        if getattr(self._client, "available", True) is False:
+            # STUB mode (no robot_interface/hardware): never latch _stop_unconfirmed.
+            with self._tlock:
+                self._stop_unconfirmed = False
+                self._move_busy_until = 0.0
+                self._pending_posture_mode = None
+                self._pending_posture_since = 0.0
+            return True
         try:
-            self._client.stop_move()
+            reply = self._client.stop_move()
+            confirmed = (isinstance(reply, dict) and reply.get("stopped") is True
+                         and not reply.get("error"))
         except Exception:
-            pass
-
-    def _cancel_timed(self):
+            confirmed = False
         with self._tlock:
-            th = self._thread
-            self._thread = None
-        if th and th.is_alive():
-            self._cancel.set()
-            th.join(timeout=1.0)
+            self._stop_unconfirmed = not confirmed
+            if confirmed:
+                self._move_busy_until = 0.0
+                self._pending_posture_mode = None
+                self._pending_posture_since = 0.0
+        return confirmed
 
-    def _timed_move(self, vx, vy, vyaw, duration):
+    def _cancel_timed(self, timeout=1.5):
+        with self._tlock:
+            worker, cancel = self._thread, self._cancel
+            if worker is None:
+                return True
+            cancel.set()
+        worker.join(timeout=timeout)
+        with self._tlock:
+            if worker.is_alive():
+                return False
+            if self._thread is worker:
+                self._thread = self._cancel = None
+            return True
+
+    def _timed_move(self, vx, vy, vyaw, duration, cancel, start_epoch):
         end = time.monotonic() + duration
-        while time.monotonic() < end:
-            if self._cancel.is_set():
+        while not cancel.is_set() and time.monotonic() < end:
+            with self._tlock:
+                if self._emergency_epoch != start_epoch:
+                    return
+            reply = self._client.move(vx, vy, vyaw)
+            with self._tlock:
+                preempted = self._emergency_epoch != start_epoch
+                reassert_mode = self._emergency_posture_mode if preempted else None
+            if preempted:
+                if reassert_mode is not None:
+                    try:
+                        self._client.set_posture(reassert_mode)
+                    except Exception:
+                        pass
                 return
-            self._client.move(vx, vy, vyaw, gait=_TROT)
-            time.sleep(0.1)
-        self._client.stop_move()
+            if isinstance(reply, dict) and reply.get("error"):
+                # Stop immediately on explicit SDK refusal (e.g. protected posture)
+                # without issuing a trailing stop_move().
+                return
+            if cancel.wait(0.1):
+                return
+        with self._tlock:
+            if self._emergency_epoch != start_epoch:
+                return
+        if not cancel.is_set():
+            self._stop_velocity()
 
     def _start_timed(self, vx, vy, vyaw, duration):
-        self._cancel_timed()
-        self._cancel.clear()
-        th = threading.Thread(target=self._timed_move, args=(vx, vy, vyaw, duration),
-                              daemon=True, name="go1_loco_timed_move")
         with self._tlock:
-            self._thread = th
-        th.start()
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            cancel = threading.Event()
+            start_epoch = self._emergency_epoch
+            worker = threading.Thread(target=self._timed_move,
+                                      args=(vx, vy, vyaw, duration, cancel, start_epoch),
+                                      daemon=True, name="go1_loco_timed_move")
+            worker.start()
+            self._thread, self._cancel = worker, cancel
+            return True
 
     def get_tool(self):
         return {
@@ -132,10 +260,76 @@ class LocoPlugin:
                     "recovery_stand": {"params": [], "description": "跌倒后恢复站立"},
                     "damp": {"params": [], "description": "阻尼/软停"},
                 },
+                "x-resource": "base",
             },
         }
 
+    def _apply_posture(self, action, mode):
+        """Send a posture command and update fail-closed pending-posture bookkeeping."""
+        # Hold posture as busy (fail-closed) until fresh HighState.mode confirms a
+        # settled mode or an explicit stop clears it; never expire by wall clock.
+        with self._tlock:
+            self._pending_posture_mode = mode
+            self._pending_posture_since = time.monotonic()
+        try:
+            reply = self._client.set_posture(mode)
+        except Exception:
+            reply = None
+        if (not isinstance(reply, dict) or reply.get("error")
+                or type(reply.get("mode")) is not int or reply["mode"] != mode):
+            with self._tlock:
+                self._stop_unconfirmed = True
+            return {"ok": False, "card": CARD_LOCO, "action": action,
+                    "code": "POSTURE_UNCONFIRMED",
+                    "error": "SDK did not acknowledge the requested posture"}
+        if action == "damp":
+            with self._tlock:
+                self._move_busy_until = 0.0
+        return {"ok": True, "card": CARD_LOCO, "action": action,
+                "control_level": CONTROL_LEVEL_LOCO,
+                "applied": {"mode": mode}, "timestamp_ms": _ms_loco(),
+                "sdk_acknowledged": True, "posture_confirmed_by_feedback": False}
+
     def dispatch(self, action, args):
+        if action in ("damp", "stand_down"):
+            # Signal preemption immediately and bound _dispatch_lock wait (<= 0.2 s)
+            # so a stalled SDK RPC or timed-move join cannot delay emergency posture.
+            mode = M_DAMP_LOCO if action == "damp" else M_STAND_DOWN_LOCO
+            with self._tlock:
+                self._emergency_posture_mode = mode
+                self._emergency_epoch += 1
+                if self._cancel is not None:
+                    self._cancel.set()
+            acquired = self._dispatch_lock.acquire(timeout=0.2)
+            if acquired:
+                try:
+                    return self._dispatch(action, args, emergency_preempt=True)
+                finally:
+                    self._dispatch_lock.release()
+            # Lock still held by a stalled RPC: issue ONLY the emergency posture
+            # via the shared helper without re-entering _dispatch() unlocked.
+            return self._apply_posture(action, mode)
+        pre_snap = None
+        start_epoch = None
+        # Fetch any posture-settlement snapshot OUTSIDE _dispatch_lock so an
+        # emergency damp/stop/stand_down never queues behind a 2 s snapshot RPC.
+        if action in ("move", "stand_up", "balance_stand", "recovery_stand"):
+            with self._tlock:
+                needs_snap = self._pending_posture_mode is not None
+                start_epoch = self._emergency_epoch
+            if needs_snap:
+                snap_fn = getattr(self._client, "snapshot", None)
+                if callable(snap_fn):
+                    try:
+                        pre_snap = snap_fn()
+                    except Exception:
+                        pre_snap = None
+                if not isinstance(pre_snap, dict):
+                    pre_snap = {"fresh": False}
+        with self._dispatch_lock:
+            return self._dispatch(action, args, pre_snap=pre_snap, start_epoch=start_epoch)
+
+    def _dispatch(self, action, args, *, pre_snap=None, start_epoch=None, emergency_preempt=False):
         if action == "start":
             return {"state": "ready"}
         if action == "info":
@@ -143,15 +337,11 @@ class LocoPlugin:
                     "applied": {}, "timestamp_ms": _ms_loco()}
         args = args or {}
         c = self._client
-        self._cancel_timed()
 
         def ok(applied):
             return {"ok": True, "card": CARD_LOCO, "action": action, "control_level": CONTROL_LEVEL_LOCO,
                     "applied": applied, "timestamp_ms": _ms_loco()}
 
-        if action == "stop":
-            c.stop_move()
-            return ok({"stopped": True})
         if action == "move":
             vx, e = _rng_loco(args.get("vx", 0.0), "vx", -VX_MAX_LOCO, VX_MAX_LOCO)
             if e:
@@ -166,29 +356,97 @@ class LocoPlugin:
             if e:
                 return e
             vyaw = math.radians(vyaw_deg)
-            applied = {"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg, "gait": _TROT}
+        elif action not in ("stop", "stand_up", "stand_down", "balance_stand",
+                            "recovery_stand", "damp"):
+            return None
+
+        if action in ("stop", "damp", "stand_down"):
+            emergency_mode = (
+                M_DAMP_LOCO if action == "damp"
+                else M_STAND_DOWN_LOCO if action == "stand_down"
+                else None
+            )
+            with self._tlock:
+                if not emergency_preempt:
+                    self._emergency_epoch += 1
+                self._emergency_posture_mode = emergency_mode
+        elif start_epoch is not None:
+            with self._tlock:
+                preempted = self._emergency_epoch != start_epoch
+            if preempted:
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "BASE_BUSY",
+                        "error": "Preempted by concurrent stop or emergency posture"}
+
+        # Never call client.snapshot() under _dispatch_lock: reuse pre_snap (fetched
+        # outside the lock) or a non-fresh sentinel. Both `damp` and `stand_down` are
+        # emergency posture drops whose set_posture() atomically clears _move_cmd on
+        # the SDK, so they skip _stop_velocity() and are never refused on a 0.2 s join.
+        if action in ("stop", "damp", "stand_down"):
+            was_busy = False
+        elif action == "move":
+            snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
+            was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=False)
+            with self._tlock:
+                pending_mode = self._pending_posture_mode
+                stop_unconfirmed = self._stop_unconfirmed
+                has_worker = self._thread is not None and self._thread.is_alive()
+            if pending_mode is not None and not stop_unconfirmed and not has_worker:
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "PRECONDITION_FAILED",
+                        "error": (
+                            f"posture mode={pending_mode} awaiting HighState confirmation "
+                            "(call loco.stop to clear)"
+                        )}
+        else:
+            snap_arg = pre_snap if pre_snap is not None else {"fresh": False}
+            was_busy = self._check_busy(snapshot=snap_arg, include_move_watchdog=True)
+        worker_stopped = self._cancel_timed(timeout=0.2 if emergency_preempt else 1.5)
+        stop_acknowledged = True
+        if action == "stop" or was_busy:
+            stop_acknowledged = self._stop_velocity()
+        if not worker_stopped and action not in ("damp", "stand_down"):
+            return {"ok": False, "card": CARD_LOCO, "action": action,
+                    "code": "BASE_BUSY", "error": "Timed motion worker has not exited"}
+        if not stop_acknowledged and action not in ("damp", "stand_down"):
+            return {"ok": False, "card": CARD_LOCO, "action": action,
+                    "code": "STOP_UNCONFIRMED", "error": "SDK did not acknowledge stop"}
+        if action == "stop":
+            return ok({"stopped": True})
+        if action == "move":
+            try:
+                reply = c.move(vx, vy, vyaw)
+            except Exception:
+                reply = None
+            # Explicit SDK refusal (e.g. protected damp/stand_down posture) never moved
+            # the chassis: surface the actionable reason and do not arm the watchdog
+            # or start a timed worker.
+            if isinstance(reply, dict) and reply.get("error"):
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "PRECONDITION_FAILED", "error": str(reply["error"])}
+            # Either succeeded or failed ambiguously (timeout/exception, where the RPC
+            # may still have reached the SDK before its deadline): arm the watchdog.
+            with self._tlock:
+                self._move_busy_until = time.monotonic() + MOVE_WATCHDOG_S
+            if not isinstance(reply, dict):
+                return {"ok": False, "card": CARD_LOCO, "action": action,
+                        "code": "MOVE_UNCONFIRMED", "error": "SDK did not acknowledge move"}
+            applied = {"vx": vx, "vy": vy, "vyaw_deg": vyaw_deg,
+                       "gait": reply.get("gait", _TROT)}
             if duration > 0:
-                self._start_timed(vx, vy, vyaw, duration)
+                if not self._start_timed(vx, vy, vyaw, duration):
+                    return {"ok": False, "card": CARD_LOCO, "action": action,
+                            "code": "BASE_BUSY", "error": "Timed motion worker has not exited"}
                 applied["duration"] = duration
-                return ok(applied)
-            c.move(vx, vy, vyaw, gait=_TROT)
             return ok(applied)
-        if action == "stand_up":
-            c.set_posture(M_STAND_UP_LOCO)
-            return ok({"mode": M_STAND_UP_LOCO})
-        if action == "stand_down":
-            c.set_posture(M_STAND_DOWN_LOCO)
-            return ok({"mode": M_STAND_DOWN_LOCO})
-        if action == "balance_stand":
-            c.set_posture(M_FORCE_STAND_LOCO)
-            return ok({"mode": M_FORCE_STAND_LOCO})
-        if action == "recovery_stand":
-            c.set_posture(M_RECOVERY_LOCO)
-            return ok({"mode": M_RECOVERY_LOCO})
-        if action == "damp":
-            c.set_posture(M_DAMP_LOCO)
-            return ok({"mode": M_DAMP_LOCO})
-        return None
+        mode = {
+            "stand_up": M_STAND_UP_LOCO,
+            "stand_down": M_STAND_DOWN_LOCO,
+            "balance_stand": M_FORCE_STAND_LOCO,
+            "recovery_stand": M_RECOVERY_LOCO,
+            "damp": M_DAMP_LOCO,
+        }[action]
+        return self._apply_posture(action, mode)
 
 
 def make_loco(plugin_config, namespace, executor, client):
@@ -249,6 +507,9 @@ class BodyPosePlugin:
         self._body_height = 0.0
         self._foot_raise = 0.0
 
+    def is_busy(self, snapshot=None):
+        return False
+
     def start(self):
         pass
 
@@ -294,6 +555,7 @@ class BodyPosePlugin:
                                               "description": "抬脚高度偏移(相对默认抬脚,可正可负)"},
                     "reset": {"params": [], "description": "姿态角/高度偏移/抬脚偏移全部复位为 0"},
                 },
+                "x-resource": "base",
             },
         }
 
@@ -394,6 +656,9 @@ class SwitchGaitPlugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
 
+    def is_busy(self, snapshot=None):
+        return False
+
     def start(self):
         pass
 
@@ -417,6 +682,7 @@ class SwitchGaitPlugin:
                            "description": ("切到 %s%s" % (name, "（须 confirm=true）" if need else ""))}
                     for name, (gt, need) in _GAITS.items()
                 },
+                "x-resource": "base",
             },
         }
 
@@ -488,16 +754,47 @@ class GesturePlugin:
         self._thread = None
         self._cur = {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "h": 0.0}
 
+    def is_busy(self, snapshot=None):
+        return self._lock.locked()
+
+    def stop_for_handoff(self):
+        return self.dispatch("stop", {})
+
     def start(self):
         pass
 
-    def stop(self):
+    def _stop_and_ack(self) -> tuple[bool, bool, bool]:
         self._cancel.set()
+        worker = self._thread
+        worker_stopped = True
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=2.5)
+            worker_stopped = not worker.is_alive()
+        if getattr(self._client, "available", True) is False:
+            return worker_stopped, True, True
         try:
-            self._client.stop_move()
-            self._client.set_posture(_FORCE_STAND_G)
+            stop_reply = self._client.stop_move()
+            stop_ok = (
+                isinstance(stop_reply, dict)
+                and stop_reply.get("stopped") is True
+                and not stop_reply.get("error")
+            )
         except Exception:
-            pass
+            stop_ok = False
+        try:
+            posture_reply = self._client.set_posture(_FORCE_STAND_G)
+            posture_ok = (
+                isinstance(posture_reply, dict)
+                and not posture_reply.get("error")
+                and type(posture_reply.get("mode")) is int
+                and posture_reply["mode"] == _FORCE_STAND_G
+            )
+        except Exception:
+            posture_ok = False
+        return worker_stopped, stop_ok, posture_ok
+
+    def stop(self):
+        self._stop_and_ack()
 
     def _glide(self, pitch=0.0, roll=0.0, yaw=0.0, h=0.0, dur=0.5, hz=50) -> bool:
         tgt = {"roll": _clamp_g(roll, _ATT_MAX_G), "pitch": _clamp_g(pitch, _ATT_MAX_G),
@@ -691,6 +988,7 @@ class GesturePlugin:
                     "welcome": {"params": [], "description": "欢迎套餐(作揖+点头)"},
                     "stop": {"params": [], "description": "立即停下、打断进行中的动作、回正站立"},
                 },
+                "x-resource": "base",
             },
         }
 
@@ -698,7 +996,20 @@ class GesturePlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            self.stop()
+            worker_stopped, stop_ok, posture_ok = self._stop_and_ack()
+            if not (worker_stopped and stop_ok and posture_ok):
+                reason = (
+                    "gesture worker did not exit on cancel"
+                    if not worker_stopped
+                    else "SDK did not acknowledge gesture stop"
+                )
+                return {
+                    "ok": False, "code": "STOP_UNCONFIRMED",
+                    "error": reason, "message": reason,
+                    "card": CARD_GESTURE, "action": "stop",
+                    "control_level": CONTROL_LEVEL_GESTURE,
+                    "timestamp_ms": _ms_g(),
+                }
             return {"ok": True, "card": CARD_GESTURE, "action": "stop", "control_level": CONTROL_LEVEL_GESTURE,
                     "applied": {"stopped": True}, "timestamp_ms": _ms_g()}
         if action == "info":
@@ -762,6 +1073,10 @@ class SpecialMotionPlugin:
     def __init__(self, plugin_config, namespace, executor, client):
         self._client = client
         self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._done = threading.Event()
+        self._done.set()
+        self._seq_thread = None
         self._running_seq = None
         self._seq_id = 0
 
@@ -775,14 +1090,38 @@ class SpecialMotionPlugin:
         self._stabilize_timeout = float(cfg.get("stabilize_timeout_s", 3.0))
         self._settle_s = float(cfg.get("stabilize_settle_s", 0.5))
 
+    def is_busy(self, snapshot=None):
+        with self._lock:
+            return self._running_seq is not None
+
+    def stop_for_handoff(self):
+        return self.dispatch("stop", {})
+
     def start(self):
         pass
 
-    def stop(self):
+    def _cancel_and_stand(self) -> tuple[bool, bool]:
+        self._cancel.set()
+        with self._lock:
+            seq_thread = self._seq_thread
+        if seq_thread is not None and seq_thread is not threading.current_thread():
+            seq_stopped = self._done.wait(timeout=2.5)
+        else:
+            seq_stopped = True
         try:
-            self._client.set_posture(M_FORCE_STAND_SM)
+            reply = self._client.set_posture(M_FORCE_STAND_SM)
+            posture_ok = (
+                isinstance(reply, dict)
+                and not reply.get("error")
+                and type(reply.get("mode")) is int
+                and reply["mode"] == M_FORCE_STAND_SM
+            )
         except Exception:
-            pass
+            posture_ok = False
+        return seq_stopped, posture_ok
+
+    def stop(self):
+        self._cancel_and_stand()
 
     def get_tool(self):
         return {
@@ -804,6 +1143,7 @@ class SpecialMotionPlugin:
                     "stop": {"params": [],
                              "description": "立即回到平衡站立（打断/兜底）"},
                 },
+                "x-resource": "base",
             },
         }
 
@@ -814,7 +1154,20 @@ class SpecialMotionPlugin:
             return {"ok": True, "card": CARD_SPECIAL_MOTION, "action": "info", "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
                     "applied": {"running_seq": self._running_seq}, "timestamp_ms": _ms_sm()}
         if action == "stop":
-            self._client.set_posture(M_FORCE_STAND_SM)
+            seq_stopped, posture_ok = self._cancel_and_stand()
+            if not seq_stopped or not posture_ok:
+                reason = (
+                    "special motion worker did not exit on cancel"
+                    if not seq_stopped
+                    else "SDK did not acknowledge return to balance_stand"
+                )
+                return {
+                    "ok": False, "code": "STOP_UNCONFIRMED",
+                    "error": reason, "message": reason,
+                    "card": CARD_SPECIAL_MOTION, "action": "stop",
+                    "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
+                    "timestamp_ms": _ms_sm(),
+                }
             return {"ok": True, "card": CARD_SPECIAL_MOTION, "action": "stop", "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
                     "applied": {"mode": M_FORCE_STAND_SM}, "timestamp_ms": _ms_sm()}
 
@@ -836,6 +1189,9 @@ class SpecialMotionPlugin:
                                f"special motion '{self._running_seq}' is already running")
             self._seq_id += 1
             seq_id = self._seq_id
+            self._cancel.clear()
+            self._done.clear()
+            self._seq_thread = threading.current_thread()
             self._running_seq = action
 
         try:
@@ -844,6 +1200,8 @@ class SpecialMotionPlugin:
         finally:
             with self._lock:
                 self._running_seq = None
+                self._seq_thread = None
+                self._done.set()
 
     def _current_mode(self):
         return self._client.snapshot().get("mode")
@@ -857,19 +1215,23 @@ class SpecialMotionPlugin:
     def _wait_mode(self, target: int, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if self._cancel.is_set():
+                return False
             if self._current_mode() == target:
                 return True
-            time.sleep(0.05)
-        return self._current_mode() == target
+            if self._cancel.wait(0.05):
+                return False
+        return (not self._cancel.is_set()) and self._current_mode() == target
 
     def _hold_and_sample(self, mode_code: int, duration: float) -> list:
         samples = []
         start = time.monotonic()
         deadline = start + duration
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self._cancel.is_set():
             self._client.set_posture(mode_code)
             samples.append([round(time.monotonic() - start, 2), self._current_progress()])
-            time.sleep(0.2)
+            if self._cancel.wait(0.2):
+                break
         return samples
 
     def _run_sequence(self, action: str, mode_code: int,
@@ -880,6 +1242,15 @@ class SpecialMotionPlugin:
         client.set_posture(M_FORCE_STAND_SM)
         stood = self._wait_mode(M_FORCE_STAND_SM, self._stabilize_timeout)
         steps["balance_stand_confirmed"] = stood
+        if self._cancel.is_set():
+            client.set_posture(M_FORCE_STAND_SM)
+            steps["cancelled"] = True
+            return {
+                "ok": False, "code": "CANCELLED",
+                "message": f"special motion '{action}' cancelled before firing",
+                "card": CARD_SPECIAL_MOTION, "action": action, "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
+                "sequence_id": seq_id, "state": "cancelled", "steps": steps, "timestamp_ms": _ms_sm(),
+            }
         if not stood:
             client.set_posture(M_FORCE_STAND_SM)
             return {
@@ -890,7 +1261,15 @@ class SpecialMotionPlugin:
                 "card": CARD_SPECIAL_MOTION, "action": action, "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
                 "sequence_id": seq_id, "steps": steps, "timestamp_ms": _ms_sm(),
             }
-        time.sleep(self._settle_s)
+        if self._cancel.wait(self._settle_s):
+            client.set_posture(M_FORCE_STAND_SM)
+            steps["cancelled"] = True
+            return {
+                "ok": False, "code": "CANCELLED",
+                "message": f"special motion '{action}' cancelled during pre-settle",
+                "card": CARD_SPECIAL_MOTION, "action": action, "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
+                "sequence_id": seq_id, "state": "cancelled", "steps": steps, "timestamp_ms": _ms_sm(),
+            }
 
         client.set_posture(mode_code)
         entered = self._wait_mode(mode_code, min(1.5, self._stabilize_timeout))
@@ -900,6 +1279,15 @@ class SpecialMotionPlugin:
         steps["progress_max"] = max((p for _, p in samples), default=0.0)
 
         client.set_posture(M_FORCE_STAND_SM)
+        if self._cancel.is_set():
+            steps["cancelled"] = True
+            return {
+                "ok": False, "code": "CANCELLED",
+                "message": f"special motion '{action}' cancelled",
+                "card": CARD_SPECIAL_MOTION, "action": action, "control_level": CONTROL_LEVEL_SPECIAL_MOTION,
+                "sequence_id": seq_id, "mode": mode_code, "duration_s": duration,
+                "state": "cancelled", "steps": steps, "timestamp_ms": _ms_sm(),
+            }
         returned = self._wait_mode(M_FORCE_STAND_SM, self._stabilize_timeout)
         steps["returned_to_stand"] = returned
 

@@ -159,7 +159,8 @@ class BeepPlugin:
               "beep": {"params": ["duration_sec", "frequency_hz"],
                        "description": "播放指定时长和频率的蜂鸣音"},
               "set_volume": {"params": ["volume_percent"], "description": "设置扬声器音量 0–100%"},
-              "get_volume": {"params": [], "description": "读取当前扬声器音量"}}}}
+              "get_volume": {"params": [], "description": "读取当前扬声器音量"}},
+            "x-resource": "mouth"}}
 
     def start(self):
         pass
@@ -407,7 +408,8 @@ class SpeakerPlugin:
             "required": ["action"],
             "x-action-params": {
               "set_volume": {"params": ["volume_percent"], "description": "设置扬声器音量 0–100%"},
-              "get_volume": {"params": [], "description": "读取当前扬声器音量"}}}}
+              "get_volume": {"params": [], "description": "读取当前扬声器音量"}},
+            "x-resource": "mouth"}}
 
     def start(self):
         pass
@@ -1128,6 +1130,10 @@ class SysHealthPlugin:
                  "'how is the robot / robot status / is anything wrong'. Checks the compute board "
                  "(CPU temp/load, memory, disk, power throttle, network, key process) and robot subsystems "
                  "(battery, comm link, motion state); returns per-item OK/WARNING/CRITICAL + overall verdict."),
+                # Deliberately no x-resource: read-only host/robot diagnostics occupies
+                # no physical actuator channel, and keeps type="actuator" (rather than
+                # "sensor") so viewer-role peers cannot inspect host CPU/network/process
+                # state (see README_dev.md "Physical Resources (x-resource)").
                 "inputSchema": {"type": "object",
                                 "properties": {"action": {"type": "string", "enum": ["robot_info"],
                                                            "description": "Get robot overall status / health info"}},

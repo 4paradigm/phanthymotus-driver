@@ -1005,6 +1005,9 @@ class ActivityMonitorPlugin:
         return {
             "name": _CARD_ACTIVITY, "type": "actuator",
             "multiInstance": False, "description": desc,
+            # Deliberately no x-resource: read-only activity summary occupies no
+            # physical actuator channel, and keeps its existing type="actuator"
+            # rather than retyping to "sensor" so viewer-role permissions stay unchanged.
             "inputSchema": {
                 "type": "object",
                 "properties": {

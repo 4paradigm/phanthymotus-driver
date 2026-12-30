@@ -10,6 +10,7 @@ robot_interface C 扩展的 50Hz UDP 收发循环持续争 GIL，导致其他线
 """
 
 import multiprocessing
+import time
 import threading
 
 
@@ -48,21 +49,28 @@ def _sdk_worker(cmd_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
         args = cmd.get("args", [])
         kwargs = cmd.get("kwargs", {})
 
+        def respond(payload):
+            result_q.put({"request_id": cmd["request_id"], **payload})
+
         try:
+            # Only discard expired velocity commands (`move`); never drop a late
+            # `set_posture` (which carries emergency `damp`/`stand_down`) or `stop_move`.
+            if name == "move" and time.monotonic() >= cmd["deadline"]:
+                respond({"error": "Motion request expired before execution"})
+                continue
             if name == "snapshot":
-                result_q.put({"result": client.snapshot()})
+                respond({"result": client.snapshot()})
 
             elif name == "diagnostics":
-                result_q.put({"result": client.diagnostics()})
+                respond({"result": client.diagnostics()})
 
             elif name == "move":
                 vx, vy, vyaw = args[0], args[1], args[2]
                 gait = args[3] if len(args) > 3 else kwargs.get("gait", None)
-                result_q.put({"result": client.move(vx, vy, vyaw, gait=gait)})
+                respond({"result": client.move(vx, vy, vyaw, gait=gait)})
 
             elif name == "stop_move":
-                client.stop_move()
-                result_q.put({"result": None})
+                respond({"result": client.stop_move()})
 
             elif name == "set_posture":
                 mode = args[0]
@@ -70,23 +78,23 @@ def _sdk_worker(cmd_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
                 body_height = args[2] if len(args) > 2 else kwargs.get("body_height", 0.0)
                 foot_raise = args[3] if len(args) > 3 else kwargs.get("foot_raise", 0.0)
                 speed_level = args[4] if len(args) > 4 else kwargs.get("speed_level", 0)
-                result_q.put({"result": client.set_posture(
+                respond({"result": client.set_posture(
                     mode, euler=euler, body_height=body_height,
                     foot_raise=foot_raise, speed_level=speed_level,
                 )})
 
             elif name == "set_gait":
-                result_q.put({"result": client.set_gait(args[0])})
+                respond({"result": client.set_gait(args[0])})
 
             elif name == "desired_gait":
-                result_q.put({"result": client.desired_gait()})
+                respond({"result": client.desired_gait()})
 
             else:
-                result_q.put({"error": f"unknown command: {name}"})
+                respond({"error": f"unknown command: {name}"})
 
         except Exception as e:  # noqa: BLE001
             print(f"[SdkWorker] error handling '{name}': {e}", flush=True)
-            result_q.put({"error": str(e)})
+            respond({"error": str(e)})
 
     client.stop()
     print("[SdkWorker] stopped", flush=True)
@@ -109,6 +117,7 @@ class SdkProxy:
         self._result_q = ctx.Queue()
         self._lock = threading.Lock()  # 串行化所有 put+get，避免乱序
         self._stopped = False
+        self._request_id = 0
 
         self._proc = ctx.Process(
             target=_sdk_worker,
@@ -147,9 +156,19 @@ class SdkProxy:
         with self._lock:
             if self._stopped:
                 return None
-            self._cmd_q.put({"cmd": cmd, "args": args or [], "kwargs": kwargs or {}})
+            self._request_id += 1
+            request_id = self._request_id
+            deadline = time.monotonic() + timeout
+            self._cmd_q.put({"request_id": request_id, "cmd": cmd, "deadline": deadline,
+                             "args": args or [], "kwargs": kwargs or {}})
             try:
-                r = self._result_q.get(timeout=timeout)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("RPC deadline expired")
+                    r = self._result_q.get(timeout=remaining)
+                    if r.get("request_id") == request_id:
+                        break
             except Exception as e:
                 print(f"[SdkProxy] timeout waiting for '{cmd}': {e}", flush=True)
                 return None
@@ -173,7 +192,8 @@ class SdkProxy:
         return self._call("move", args=[vx, vy, vyaw, gait], timeout=1.0)
 
     def stop_move(self):
-        self._call("stop_move", timeout=1.0)
+        res = self._call("stop_move", timeout=1.0)
+        return res if res is not None else {"stopped": False, "error": "stop_move RPC failed"}
 
     def set_posture(self, mode, euler=(0.0, 0.0, 0.0), body_height=0.0,
                     foot_raise=0.0, speed_level=0):
