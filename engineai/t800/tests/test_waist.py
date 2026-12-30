@@ -1061,6 +1061,24 @@ class WaistTests(unittest.TestCase):
                 return
             time.sleep(0.04)
 
+    def test_boot_idle_minus_one_needs_continuous_feedback_before_first_plan(self):
+        self.plan._on_state(Feedback(-1, Feedback.IDLE, 0))
+        self.assertIn("regressed", self.call("center", confirm=True)["error"])
+        self.lower_idle(-1)
+        self.assertFalse(self.call("status")["blocked"])
+        self.assertEqual(self.begin(3)["request_id"], 1)
+        self.plan._on_state(Feedback(1, Feedback.IDLE, 1))
+        self.settle(3)
+
+    def test_boot_idle_cannot_mask_execution_or_nonzero_progress(self):
+        self.lower_idle(-1)
+        self.plan._on_state(Feedback(-1, Feedback.IDLE, 0.5))
+        self.assertTrue(self.plan.waist_blocker())
+        self.plan._on_state(Feedback(-1, Feedback.EXECUTING, 0))
+        self.lower_idle(-1)
+        self.assertTrue(self.plan.waist_blocker())
+        self.assertFalse(self.plan._publisher.messages)
+
     def test_planner_id_rollback_after_idle_recovers_without_reusing_ids(self):
         self.plan._on_state(Feedback(93, Feedback.IDLE, 1))
         self.plan._on_state(Feedback(0, Feedback.IDLE, 0))
@@ -1195,6 +1213,8 @@ class WaistTests(unittest.TestCase):
         self.assertFalse(self.done.wait(0.08))
         self.call("stop")
         self.assertTrue(self.done.wait(1))
+        self.lower_idle(-1)
+        self.assertEqual(self.plan.head_status()["owner"], "waist")
         self.lower_idle()
         self.assertIn("error", self.call("start"))
         self.assertIn("error", self.plan.acquire_head("gesture"))

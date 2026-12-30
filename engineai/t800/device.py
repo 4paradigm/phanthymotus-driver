@@ -4197,7 +4197,12 @@ class JointPlanPlugin:
             return
         if feedback["status"] == self._state_type.EXECUTING:
             self._reset_busy_id = max(rid, self._reset_busy_id or 0)
-        if not self._valid_idle(feedback) or rid < (self._reset_busy_id or 0):
+        # Before its first plan the T800 reports IDLE(-1, 0). Count only
+        # that startup sequence, under the same continuous-idle checks.
+        boot_idle = (rid == -1 and feedback["progress"] == 0
+                     and not self._latest_plan_id and not self._latest_plan_feedback
+                     and self._reset_busy_id is None)
+        if not self._valid_idle(feedback) or (not boot_idle and rid < (self._reset_busy_id or 0)):
             self._reset_idle_since = None
             return
         now = time.monotonic()
