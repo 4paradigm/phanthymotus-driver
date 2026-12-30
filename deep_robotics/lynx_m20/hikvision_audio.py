@@ -56,7 +56,7 @@ class DeviceTLSAdapter(HTTPAdapter):
         except (ValueError, OSError):
             raise AudioConfigError("invalid mounted device certificate") from None
         # Temporary exception for this firmware's CN-only certificate.
-        # Remove this fallback once the device certificate has a SAN.
+        # Retire on a matching SAN and retest per acceptance/hikvision-audio.md.
         self.device_context.hostname_checks_common_name = True
         super().__init__()
 
@@ -76,6 +76,9 @@ class DeviceTLSAdapter(HTTPAdapter):
 
 CHANNEL = "/ISAPI/System/TwoWayAudio/channels/1"
 CONTROL_TIMEOUT = Timeout(total=2, connect=1, read=1.5)
+# Keep both cleanup attempts inside the normal M20 stop window. The observed
+# complete close, restore and readback took under 0.4 s on this local link.
+CLEANUP_TIMEOUT = Timeout(total=0.75)
 STREAM_TIMEOUT = (1, 2)  # Do not count stream duration against the final response.
 
 
@@ -119,6 +122,8 @@ class HikvisionTransport:
             raise AudioConfigError("invalid HIKMICRO credential file path")
         try:
             values = credentials_from_config(self.config, open_secret=_mounted_file)
+        except (FileNotFoundError, PermissionError):
+            raise AudioConfigError("missing or unreadable HIKMICRO credential mount") from None
         except (ValueError, OSError):
             raise AudioConfigError("invalid credential file") from None
         name, ca_file = tls_settings(self.config)
@@ -134,10 +139,10 @@ class HikvisionTransport:
         return session.request(method, self.base + path, timeout=timeout,
                                allow_redirects=False, **kwargs)
 
-    def _xml(self, method, path, data=None):
+    def _xml(self, method, path, data=None, *, timeout=CONTROL_TIMEOUT):
         headers = {"Content-Type": "application/xml"} if data is not None else {}
         with self.request(self.control, method, path, data=data, headers=headers,
-                           timeout=CONTROL_TIMEOUT, stream=True) as response:
+                           timeout=timeout, stream=True) as response:
             if response.status_code != 200:
                 raise AudioDeviceError("ISAPI HTTP " + str(response.status_code))
             raw = response.raw.read(65537, decode_content=True)
@@ -242,7 +247,7 @@ class HikvisionTransport:
         changed = self.opened or self.original is not None
         if self.opened:
             try:
-                self._xml("PUT", CHANNEL + "/close", b"")
+                self._xml("PUT", CHANNEL + "/close", b"", timeout=CLEANUP_TIMEOUT)
                 self.opened = False
             except Exception:
                 failures.append("close")
@@ -250,9 +255,9 @@ class HikvisionTransport:
             try:
                 # A lost readback must not replay an acknowledged profile write.
                 if not self._profile_unchanged and not self._restore_written:
-                    self._xml("PUT", CHANNEL, self.original)
+                    self._xml("PUT", CHANNEL, self.original, timeout=CLEANUP_TIMEOUT)
                     self._restore_written = True
-                _, current = self._xml("GET", CHANNEL)
+                _, current = self._xml("GET", CHANNEL, timeout=CLEANUP_TIMEOUT)
                 self._restore_written = False
                 if not _matches_profile(current, _fields(ET.fromstring(self.original))):
                     raise AudioDeviceError("audio configuration restoration not verified")
