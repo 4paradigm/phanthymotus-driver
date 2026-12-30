@@ -284,15 +284,15 @@ class AudioTests(unittest.TestCase):
         core, received = bridge.CoreBridge(__file__), []
         with patch.object(core._context, "Queue", Queue):
             core.prepare_audio_input()
-        core._worker = Mock()
-        core._replies.put(("subscribe", 1, True))
+        core._worker, self.nodes.core = Mock(), core
+        core._replies.get = Mock(side_effect=[("subscribe", 1, False), ("subscribe", 2, True), None])
+        self.assertEqual("Core audio subscription rejected", self.call("speaker", "start", input_topic="/play")["last_error"])
         token = core.create_subscription(Mock, "/play", received.append, 4)
         core._audio_in.get = Mock(side_effect=[(0, 10.2, "old"), (token, 10, "expired"), (token, 10.2, "fresh"), EOFError])
         with patch.object(time, "monotonic", return_value=10.201):
             core._receive_audio()
         self.assertEqual((["fresh"], 2), (received, core.audio_in_dropped()))
-        core._replies.put(None)
-        self.nodes.core, self.plugins["speaker"].subscription = core, token
+        self.plugins["speaker"].subscription = token
         for action in ("stop", "stop", "info"):
             self.assertEqual("error", self.call("speaker", action)["state"])
         self.assertRaisesRegex(RuntimeError, "restart", core.create_subscription, Mock, "/new", received.append, 4)

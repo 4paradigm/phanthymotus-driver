@@ -124,7 +124,8 @@ class CoreBridge:
             return
         if operation == "subscribe" and reply == (operation, token, False):
             # A confirmed refusal created no subscription. A new token is safe.
-            raise RuntimeError("Core audio subscription rejected")
+            from deep_robotics.lynx_m20.audio_common import AudioDeviceError
+            raise AudioDeviceError("Core audio subscription rejected")
         # A late reply or an unconfirmed removal makes the child state unknown.
         self._sub_fault = True
         raise RuntimeError("Core audio subscription not confirmed; restart Driver")
