@@ -9,3 +9,39 @@ ros:
   # The Adapter's vendor graph uses localhost; device streams use domain 2.
   robot_interface: "lo"
   cyclonedds_uri: "<CycloneDDS><Domain><General><Interfaces><NetworkInterface name='lo'/></Interfaces><AllowMulticast>false</AllowMulticast></General><Discovery><MaxAutoParticipantIndex>200</MaxAutoParticipantIndex></Discovery><Tracing><Verbosity>severe</Verbosity><OutputFile>/dev/null</OutputFile></Tracing></Domain></CycloneDDS>"
+plugins:
+  face_play:
+    # Fail closed by default: dragging the card onto a canvas does not move the
+    # 25-DOF face/head servos until the user opts in via Canvas card settings.
+    auto_enabled: false
+    # Continue with `laugh` then repeated `smile` beats (up to 20 beats/utterance)
+    # during long spoken replies so the robot stays visibly alive until speech ends.
+    speaking_keepalive: true
+    speaking_beat_pause_sec: 0.3
+    # Measured preset durations / RPC latency on Shenzhen U1 Pro (10.120.26.242):
+    #   blink=0.89s, nod=2.44s, smile=6.40s, thinking=7.32s,
+    #   interrupt_action_audio=~0.61s.
+    # - `min_preempt_sec: 1.0`: set above the ~0.61s interrupt round-trip so a
+    #   started preset ramps visibly before a higher stage preempts it.
+    # Policy / estimated thresholds (not hardware-measured on U1 Pro):
+    # - `cooldown_sec: 2.5`: engineering pacing policy to avoid repeatedly
+    #   re-driving the 25-DOF facial/head servos back-to-back.
+    # - `manual_hold_sec: 10.0`: policy estimate borrowed from AgiBot A3's
+    #   documented ~10s manual-priority window.
+    # - `error_hold_sec: 3.0`: policy estimate covering one error head-shake
+    #   before resuming normal speaking/idle hooks.
+    cooldown_sec: 2.5
+    min_preempt_sec: 1.0
+    manual_hold_sec: 10.0
+    error_hold_sec: 3.0
+    speech_end_grace_sec: 0.4
+    effects:
+      on_kws_wakeup: "off"
+      on_hearing: "tilt"
+      on_thinking: "thinking"
+      on_speaking: "smile"
+      on_error: "shake"
+      # Closing happy runs on silent turns and long speech (after
+      # `on_speaking` completes); shorter utterances let `smile` finish
+      # naturally instead of hard-cutting the servos.
+      on_idle: "happy"
