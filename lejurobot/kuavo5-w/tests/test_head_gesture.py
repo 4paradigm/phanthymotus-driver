@@ -109,7 +109,7 @@ class HeadGestureTests(unittest.TestCase):
         self.assertLess(poses.index([25., 0.]), poses.index([-25., 0.]))
         self.assertFalse(self.ros.sent_services)
 
-    def test_saved_high_uses_medium_and_waits_for_lagging_feedback_without_skipping_frames(self):
+    def test_saved_high_uses_fixed_speed_and_paces_lagging_feedback(self):
         sent = []
         send = self.bundle.head_position
 
@@ -125,12 +125,16 @@ class HeadGestureTests(unittest.TestCase):
         with patch.object(self.bundle, 'head_position', side_effect=observe):
             self.follow_motion('nod', cycles=1, speed='high', nod_amplitude_deg=20, feedback=delayed_pose)
         peak = (0., 20.)
-        expected = list(gestures.segment(gestures.HOME, peak))
-        expected.extend(gestures.segment(peak, gestures.HOME))
-        self.assertEqual([pose for _, pose in sent], expected)
+        positions = [pose for _, pose in sent]
+        at_peak = positions.index(peak)
+        self.assertEqual(positions[-1], gestures.HOME)
+        self.assertTrue(all(a[1] <= b[1] for a, b in zip(positions[:at_peak], positions[1:at_peak+1])))
+        self.assertTrue(all(a[1] >= b[1] for a, b in zip(positions[at_peak:], positions[at_peak+1:])))
+        for a, b in zip([gestures.HOME, *positions], positions):
+            self.assertLessEqual(gestures.distance(a, b), 24 * gestures.MAX_ADVANCE_S + 1e-9)
         intervals = [b[0] - a[0] for a, b in zip(sent, sent[1:])]
         self.assertGreaterEqual(min(intervals), gestures.PERIOD - .002)
-        self.assertGreater(max(intervals[:len(sent)//2 - 1]), 1.5 * gestures.PERIOD)
+        self.assertGreater(self.callbacks[0][3]['rate_limited_frames'], 0)
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.bundle.state.motion_blocked)
 
@@ -302,19 +306,65 @@ class HeadGestureTests(unittest.TestCase):
 
     def test_cancel_interrupts_wait_for_feedback_and_holds_once(self):
         aid = self.start_motion('nod', cycles=1, nod_amplitude_deg=20)
-        limited = [pose for pose in gestures.segment(gestures.HOME, (0., 20.)) if pose[1] <= 6.5]
+        observed = [0, time.monotonic()]
 
         def holding():
             self.measured(0., 0.)
-            return len(self.targets()) >= len(limited)
+            targets = self.targets()
+            if len(targets) != observed[0]:
+                observed[:] = [len(targets), time.monotonic()]
+            return targets and targets[-1][1] > 5. and time.monotonic() - observed[1] > .06
 
         self.assertTrue(wait_until(holding, timeout=2))
-        self.assertFalse(wait_until(lambda: holding() and len(self.targets()) > len(limited), timeout=.15))
+        before = self.targets()
+        self.assertLessEqual(before[-1][1], 6.5)
+        self.assertFalse(wait_until(lambda: holding() and len(self.targets()) > len(before), timeout=.1))
         reply = self.call('head_gesture', 'cancel')
         self.assertTrue(reply['hold_sent'])
         self.assert_terminal(aid, 'cancelled')
-        self.assertEqual(self.targets(), [list(pose) for pose in limited] + [[0., 0.]])
+        self.assertEqual(self.targets(), before + [[0., 0.]])
         self.assertFalse(self.ros.sent_services)
+
+    def test_elapsed_time_profile_does_not_accumulate_send_cost_or_catch_up_after_a_stall(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'head_gesture')
+        tracker = self.bundle.tracker
+        aid, cancelled = tracker.begin('head', 'head_gesture', notify=False)
+        self.addCleanup(tracker.cancel, 'head', 'cleanup')
+        now = 0.
+        sent, poses = [], [(0., -5.)]
+        stalled = False
+
+        def wait(delay):
+            nonlocal now, stalled
+            now += delay
+            if len(sent) == 2 and not stalled:
+                now += .1
+                stalled = True
+            return cancelled.is_set()
+
+        def feedback(*_):
+            nonlocal now
+            now += .001
+            return poses[-1], now, round(now * 1e9)
+
+        def send(pose):
+            nonlocal now
+            now += .004
+            sent.append(now)
+            poses.append(pose)
+
+        with patch.object(fixtures.driver, 'time') as clock, patch.object(cancelled, 'wait', wait), \
+                patch.object(plugin, '_checked_pose', feedback), patch.object(plugin, '_send', send), \
+                patch.object(plugin, '_settle', return_value=(gestures.HOME, 0., 0., 1)):
+            clock.monotonic.side_effect = lambda: now
+            plugin._run(aid, cancelled, self.ros.connection[1], 0., 'reset', poses[0], [(gestures.HOME, 0.)])
+        self.assertEqual(plugin._last_result['status'], 'completed')
+        self.assertEqual(poses[-1], gestures.HOME)
+        self.assertLessEqual(sent[-1], gestures.segment_duration(poses[0], gestures.HOME) + .14)
+        for a, b in zip(sent, sent[1:]):
+            self.assertGreaterEqual(b-a + 1e-9, gestures.PERIOD)
+        for a, b in zip(poses, poses[1:]):
+            self.assertLessEqual(gestures.distance(a, b), 24 * gestures.MAX_ADVANCE_S + 1e-9)
 
     def test_failed_hold_cannot_resume_when_feedback_recovers_before_global_pause(self):
         entered, release = threading.Event(), threading.Event()

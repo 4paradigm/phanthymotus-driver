@@ -24,6 +24,11 @@ def motion_ratio(phase):
     """Minimum-jerk interpolation with zero velocity/acceleration at each end."""
     return phase ** 3 * (10 + phase * (-15 + 6 * phase))
 
+
+def motion_rate(phase):
+    """Derivative of motion_ratio with respect to normalized trajectory time."""
+    return 30 * phase ** 2 * (1 - phase) ** 2
+
 # Left-arm angles in the checked-in v63 geometry. Positive shoulder roll
 # abducts the left arm, negative shoulder pitch raises it forward, and negative
 # elbow pitch flexes it. Right-arm rotations follow the reflected axis vectors.

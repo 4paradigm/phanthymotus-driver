@@ -7,6 +7,7 @@ import math
 PEAK_SPEED_DEG_S = 24.
 MOTIONS = ('nod', 'shake', 'scan', 'reset')
 PERIOD = .02
+MAX_ADVANCE_S = 2 * PERIOD
 HOME = (0., 0.)
 SETTLE_TIMEOUT = 2.5
 PEAK_STABLE_S = .2
@@ -101,10 +102,21 @@ def tracking_error(measured, command):
     return error
 
 
-def segment(start, target):
-    """Use the same cosine easing and peak speed for every head movement."""
+def segment_duration(start, target):
     steps = max(1, math.ceil(distance(start, target) * math.pi / (2 * PEAK_SPEED_DEG_S * PERIOD)))
+    return steps * PERIOD
+
+
+def interpolate(start, target, elapsed, duration):
+    if elapsed >= duration:
+        return target
+    ratio = .5 * (1. - math.cos(math.pi * elapsed / duration))
+    return tuple(a + (b-a) * ratio for a, b in zip(start, target))
+
+
+def segment(start, target):
+    """Nominal samples of the time-based cosine profile."""
+    steps = round(segment_duration(start, target) / PERIOD)
     for i in range(1, steps):
-        ratio = .5 * (1. - math.cos(math.pi * i / steps))
-        yield tuple(a + (b - a) * ratio for a, b in zip(start, target))
+        yield interpolate(start, target, i * PERIOD, steps * PERIOD)
     yield target

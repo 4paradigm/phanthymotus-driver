@@ -116,6 +116,13 @@ class ArmGestureTests(unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
         targets = self.positions()
         self.assertEqual(result['frames_sent'], len(targets))
+        frames = [msg for topic, _, msg in self.ros.published if topic == ARM_TOPIC]
+        for frame in frames:
+            velocities = frame['velocity'] or [0.] * 14
+            self.assertEqual(len(velocities), 14)
+            self.assertLessEqual(max(abs(math.radians(v)) for v in velocities), speed + 1e-9)
+        self.assertTrue(any(any(frame['velocity']) for frame in frames))
+        self.assertEqual(frames[-1]['velocity'], [0.] * 14)
         previous = start
         for target in targets:
             step = max(abs(a-b) for a, b in zip(previous, target))
@@ -271,6 +278,17 @@ class ArmGestureTests(unittest.TestCase):
             self.assertLessEqual(max(abs(x-y) for x, y in zip(a, b)), .0075 + 1e-9)
         self.assert_pose(targets[-1], [0.] * 14)
 
+    def test_native_wire_velocity_is_degrees_per_second_and_invalid_vectors_are_not_published(self):
+        self.bundle.arm_position(START, velocity_rad_s=[.1] * 14)
+        frame = self.ros.published[-1][2]
+        self.assertEqual(frame['velocity'], [math.degrees(.1)] * 14)
+        self.assertEqual(frame['position'], [math.degrees(v) for v in START])
+        count = len(self.ros.published)
+        for invalid in ([0.] * 13, [float('nan')] * 14, [True] * 14):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.bundle.arm_position(START, velocity_rad_s=invalid)
+        self.assertEqual(len(self.ros.published), count)
+
     def test_delayed_publish_does_not_burst_or_add_a_pause_at_the_next_waypoint(self):
         plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'arm_gesture')
         tracker = self.bundle.tracker
@@ -295,7 +313,7 @@ class ArmGestureTests(unittest.TestCase):
                 now += .003  # Ordinary scheduling jitter.
             return cancelled.is_set()
 
-        def send(pose):
+        def send(pose, velocity=None):
             nonlocal now
             if len(times) == 5:
                 now += .03  # The transport itself stalls in the second segment.
@@ -351,7 +369,7 @@ class ArmGestureTests(unittest.TestCase):
             return {'q': [0.] * 4 + poses[-1] + [0., 0.], 'captured_at': now,
                     'capture_ns': round(now * 1e9)}
 
-        def send(pose):
+        def send(pose, velocity=None):
             nonlocal now
             now += .004
             sent.append(now)
@@ -655,7 +673,10 @@ class ArmGestureTests(unittest.TestCase):
         self.assertTrue(fixtures.wait_until(self.positions))
         result = self.assert_terminal(aid, 'error')
         self.assertIn('stale', result['reason'])
-        self.assertEqual(len(self.positions()), 1, 'a cached feedback sample cannot advance more arm frames')
+        self.assertTrue(all(q == self.positions()[0] for q in self.positions()),
+                        'a cached feedback sample cannot advance arm positions')
+        frames = [msg for topic, _, msg in self.ros.published if topic == ARM_TOPIC]
+        self.assertFalse(any(frames[-1]['velocity']), 'feedback loss must clear velocity feedforward')
         self.assertTrue(self.bundle.state.motion_blocked)
         self.assertFalse(self.bundle.state.motion_send_uncertain)
 
@@ -683,8 +704,8 @@ class ArmGestureTests(unittest.TestCase):
     def test_large_tracking_error_aborts_before_another_frame(self):
         publish = self.bundle.arm_position
 
-        def diverge(target):
-            publish(target)
+        def diverge(target, velocity_rad_s=None):
+            publish(target, velocity_rad_s=velocity_rad_s)
             self.measured([target[0] + .21, *target[1:]])
 
         with patch.object(self.bundle, 'arm_position', side_effect=diverge):

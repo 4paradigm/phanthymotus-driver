@@ -26,6 +26,8 @@ class ArmGesturePlanTests(unittest.TestCase):
             a, b = ratio(i * step), ratio((i + 1) * step)
             self.assertGreaterEqual(b - a, -1e-12)
             self.assertLessEqual((b - a) / step, 15/8 + 1e-7)
+            self.assertLessEqual(gestures.motion_rate(i * step), 15/8)
+            self.assertAlmostEqual(gestures.motion_rate((i + .5) * step), (b - a) / step, places=6)
         for boundary, sign in ((0., 1.), (1., -1.)):
             a, b, c = [ratio(boundary + sign * step * i) for i in range(3)]
             self.assertLess(abs((b - a) / step), 1e-6)
