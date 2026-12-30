@@ -88,22 +88,20 @@ class HikvisionMicrophonePlugin(AudioActions):
             self._partial = pending = bytearray()
             with self._counts_lock:
                 self.partial_frames_dropped = self.capture_chunks = 0
-            first_at = last_received = None
+            last_received = None
 
             def publish(data):
-                nonlocal first_at, last_received
+                nonlocal last_received
                 received = time.monotonic()
                 # A reconnect can leave one 20 ms wire frame in this accumulator.
                 if pending and received - last_received > .2:
                     self._drop_partial(pending)
                 last_received = received
-                if not pending:
-                    first_at = time.time_ns()
                 pending.extend(data)
                 if len(pending) < CAPTURE_BYTES:
                     return
+                # ISAPI supplies no capture time. Leave the stamp zero so ASR treats it as untrusted.
                 msg = AudioChunk()
-                msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(first_at, 1_000_000_000)
                 msg.format, msg.data = FORMAT, bytes(pending)
                 pending.clear()
                 if self.publisher.publish(msg) is not False:

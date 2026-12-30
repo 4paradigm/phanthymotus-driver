@@ -76,7 +76,7 @@ class AudioTests(unittest.TestCase):
         self.cfg.update(battery={"enabled": False}, gas_sensor={"enabled": False})
         self.nodes = Mock(is_pro=True, streams={})
         self.cam = Camera(profile=ORIGINAL, operations=[], streams=0, on_open=Mock(), lose_restore_ack=False)
-        modules = {"audio_msgs.msg": Mock(AudioChunk=Mock),
+        modules = {"audio_msgs.msg": Mock(AudioChunk=lambda: Mock(**{"header.stamp": SimpleNamespace(sec=0, nanosec=0)})),
                    "rclpy.serialization": Mock(serialize_message=str, deserialize_message=lambda b, cls: b)}
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("M20_", "AGENT_CORE_"))}
         clean.update(M20_AUDIO_HOST=" ", M20_AUDIO_TLS_SERVER_NAME="", M20_AUDIO_BASELINE_SHA256=" ")
@@ -207,9 +207,9 @@ class AudioTests(unittest.TestCase):
 
     def progress(self, name):
         publish = self.nodes.core.create_publisher.return_value.publish
-        before = publish.call_count
-        wait_for(lambda: publish.call_count > before)
+        wait_for(lambda before=publish.call_count: publish.call_count > before)
         packet = publish.call_args.args[0]
+        self.assertEqual((0, 0), (packet.header.stamp.sec, packet.header.stamp.nanosec))
         self.assertEqual(("audio/pcm-16k", b"\xfc\x0f" * 640), (packet.format, packet.data))
 
     def test_unconfirmed_profile_and_open_rollback(self):
