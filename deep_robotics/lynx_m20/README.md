@@ -156,3 +156,36 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 `0.05 m/s` 是用于判断线速度静止的保守工程阈值，`0.05 rad/s` 是用于判断角速度静止的保守工程阈值。`2 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。M20 Pro 的导航状态 `0` 表示空闲、`4` 表示完成，`0x2300` 表示单点任务完成，`0x2302` 表示任务取消。来源是云深处 M20 导航任务接口。
 
 M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动互锁的代码变更仍应在 M20 Pro 上复测运动、导航与休眠之间的切换。仓库中的离线回归和协议回读测试也已通过。
+
+### M20 Pro 多点巡检 patrol_task
+
+仅在 M20_MODEL_VARIANT=pro 下注册。保持 basic_server 可用，人工确认地图、定位、导航模式、站立状态和急停，独占控制端。先在隔离空场验证低速单点，确认停机手段后再测试多点。以下调用会实发移动指令。
+
+PM 画布默认选中 status。选 run_patrol，在 waypoints_json 粘贴航点数组（只填下例中方括号及其内容），核对地图坐标和路径后点击执行。画布保留 start 作为系统动作，不显示在下拉框中。暂停、继续和取消分别选 pause、resume、cancel 后执行。
+
+直接调用 MCP 时仍可用 start 和原生 waypoints 数组，例如：
+
+```json
+{"action":"start","waypoints":[{"x":1,"y":0,"yaw":0,"point_type":0,"gait":"agile_flat","speed":1,"manner":0,"obs_mode":0,"nav_mode":1,"timeout":60},{"x":2,"y":0,"yaw":1.57,"speed":1}]}
+```
+
+x/y 单位米，yaw 弧度。默认任务点 1、平地 agile_flat、正常速度 0、前进 0、避障开启 0、自主导航 1、每次下发超时 120 秒。可选 agile_stairs、低速 1 / 高速 2、倒退 1、关闭避障 1、直线导航 0。当前版本仅接受过渡点 0 和任务点 1，拒绝充电点 3。
+
+status 和 /<namespace>/lynx_m20/patrol_task/state 返回零基 index、state、原始 status/error_code、results、reason。无航点 start 仅连接状态流。pause 取消并核实停止，resume 从当前点重新计时下发，cancel 终止。stop_unconfirmed=true 时禁止重启，需现场确认安全并重试 cancel。
+
+读取 1002/6、1002/7 推送，独立调用 1003/1、1007/1、1004/1，不调用其他卡。先观察执行态再接受完成，短距离可能错过执行态而超时。250 ms 为轮询间隔，网络阻塞会延长响应。异常时尝试取消，不能替代硬急停。进程内互斥不覆盖外部控制端。实机待核验 BasicStatus、定位、任务应答时序、暂停重发与制动。
+
+#### Patrol real-machine protocol compatibility
+
+M20 Pro firmware returned ErrorCode 57347 for a direct 1002/6 status query.
+The patrol controller therefore uses fresh, timestamped 1002/6 BasicStatus and
+1002/7 NavStatus/LocationStatus pushes for admission, localization and stop
+confirmation. An unsupported query response does not refresh the genuine push
+cache; disconnect invalidates it. Navigation remains blocked on stale reports,
+invalid localization, E-stop, charging, non-navigation mode, or prior nonzero
+navigation error. Patrol accepts task or transition points, not charging points.
+
+
+2026-12-27 机上测试发现，1003/1 可在机器人执行移动后仍未同步应答。巡检每点仅发送一次，独立轮询 1007/1，观察执行态后才接受完成。上一点完成后若 1002/7 仍报告行进，则复查 1007/1，确认可用才交接。临时加载源码在低速直线、避障开启下连续完成两个 0.32 m 目标。未覆盖正式镜像、画布调用、暂停恢复和硬急停。
+
+巡检的每次新航点写入也通过上游休眠/底盘互锁，巡检进行中拒绝休眠与其他底盘运动；支持现场唤醒及原巡检取消、急停流程。与新休眠卡及气体卡的组合仍需同版本实机验收。

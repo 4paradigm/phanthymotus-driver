@@ -1,0 +1,244 @@
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"))
+from patrol_task import PatrolTask
+
+P = dict(x=1, y=2, yaw=0)
+ARGS = dict(waypoints=[P, dict(P, point_type=0)])
+
+
+@pytest.fixture
+def card():
+    native = Mock()
+    native.feedback = dict(Status=0, ErrorCode=0, Value=0)
+    native.basic = dict(HES=0, ControlUsageMode=1, Version="PRO", MotionState=17, Charge=0, Sleep=0)
+    native.location = 0
+    native.calls = []
+
+    def request(kind, cmd, items=None):
+        native.calls.append((kind, cmd, items))
+        if kind == 1004:
+            native.feedback = dict(Status=0, ErrorCode=0)
+        data = {(1002, 6): native.basic, (1007, 2): dict(Location=native.location),
+                (1007, 1): native.feedback}.get((kind, cmd), dict(ErrorCode=0))
+        return {"PatrolDevice": {"Type": kind, "Command": cmd, "Items": data}}
+
+    def report(kind, cmd):
+        items = ({"BasicStatus": native.basic} if cmd == 6 else {
+            "NavStatus": native.feedback, "LocationStatus": {
+                "Location": native.location, "PosX": 0.0, "PosY": 0.0, "Yaw": 0.0}})
+        return time.monotonic(), {"PatrolDevice": {"Type": kind, "Command": cmd, "Items": items}}
+
+    native.submit_patrol_goal.side_effect = lambda items: request(1003, 1, items) and 42
+    native.request.side_effect = request
+    native.report.side_effect = report
+    return PatrolTask(SimpleNamespace(native=native, check_patrol_motion=Mock(),
+                                      run_motion=Mock(side_effect=lambda command: command())), "test")
+
+
+def test_sequence(card):
+    n = card.nodes.native
+    card.dispatch("start", ARGS)
+    n.feedback = dict(Status=4, ErrorCode=0)
+    card.tick()
+    assert card.dispatch("status", {})["index"] == 0
+    for i in range(2):
+        n.feedback = dict(Status=3, ErrorCode=0)
+        card.tick()
+        n.feedback = dict(Status=4, ErrorCode=0x2300)
+        card.tick()
+    assert card.dispatch("status", {})["state"] == "completed"
+    assert [p["PointInfo"] for k, _, p in n.calls if k == 1003] == [1, 0]
+
+
+@pytest.mark.parametrize("fault", ["estop", "mode", "location", "failure", "timeout"])
+def test_abort(card, fault):
+    card.dispatch("start", ARGS)
+    n = card.nodes.native
+    if fault == "estop":
+        n.basic["HES"] = 1
+    if fault == "mode":
+        n.basic["ControlUsageMode"] = 0
+    if fault == "location":
+        n.location = 1
+    if fault == "failure":
+        n.feedback = dict(Status=4, ErrorCode=0xA313)
+    if fault == "timeout":
+        card.deadline = 0
+    card.tick()
+    s = card.dispatch("status", {})
+    assert s["state"] == "failed" and s["reason"]
+    assert [k for k, _, _ in n.calls if k in (1003, 1004)] == [1003, 1004]
+
+
+def test_pause(card):
+    card.dispatch("start", ARGS)
+    assert card.dispatch("pause", {})["state"] == "paused"
+    assert card.dispatch("resume", {})["index"] == 0
+    assert card.dispatch("cancel", {})["state"] == "cancelled"
+
+
+def test_validate_all(card):
+    with pytest.raises(ValueError):
+        card.dispatch("start", dict(waypoints=[P, dict(P, x=float("nan"))]))
+    assert not card.nodes.native.calls
+
+
+def test_unconfirmed_cancel_blocks_restart(card):
+    card.dispatch("start", ARGS)
+    card.nodes.native.request.side_effect = TimeoutError()
+    assert card.dispatch("pause", {})["stop_unconfirmed"]
+    with pytest.raises(ValueError):
+        card.dispatch("resume", {})
+    with pytest.raises(ValueError):
+        card.dispatch("start", ARGS)
+
+
+def test_no_takeover(card):
+    n = card.nodes.native
+    n.feedback = dict(Status=3, ErrorCode=0)
+    assert card.dispatch("start", ARGS)["state"] == "failed"
+    assert not any(k in (1003, 1004) for k, _, _ in n.calls)
+
+
+def test_soft_estop(card):
+    card.dispatch("start", ARGS)
+    card.interrupt.set()
+    card.tick()
+    assert card.dispatch("status", {})["reason"] == "soft_estop"
+
+
+def test_shutdown_cancels(card):
+    card.dispatch("start", ARGS)
+    card.stop()
+    assert card.dispatch("status", {})["state"] == "cancelled"
+
+def test_real_push_and_no_unsupported_query(card):
+    n = card.nodes.native
+    assert card.dispatch("start", ARGS)["state"] == "running"
+    assert [k for k, _, _ in n.calls] == [1003]
+
+
+def test_missing_stale_push_fails_closed(card):
+    n = card.nodes.native
+    n.report.side_effect = lambda typ, cmd: (None, None)
+    assert card.dispatch("start", ARGS)["state"] == "failed"
+    assert not n.calls
+
+
+def test_native_historical_error_is_not_ignored(card):
+    n = card.nodes.native
+    n.feedback = dict(Status=0, ErrorCode=41747, Value=0)
+    result = card.dispatch("start", ARGS)
+    assert result["state"] == "failed" and "41747" in result["reason"]
+    assert not n.calls
+
+
+def test_on_dock_blocks_navigation(card):
+    n = card.nodes.native
+    n.basic["Charge"] = 2
+    assert card.dispatch("start", ARGS)["state"] == "failed"
+    assert not n.calls
+
+
+def test_charge_point_not_patrol(card):
+    with pytest.raises(ValueError):
+        card.dispatch("start", {"waypoints":[dict(P, point_type=3)]})
+    assert not card.nodes.native.calls
+
+
+def test_push_cache_does_not_accept_unsupported_protocol_reply():
+    from basic_server import BasicServerClient
+    n = BasicServerClient({})
+    good = {"PatrolDevice": {"Type":1002,"Command":6,"Items":{"BasicStatus":{"HES":0}}}}
+    bad = {"PatrolDevice": {"Type":1002,"Command":6,"Items":{"ErrorCode":57347}}}
+    n._remember(good)
+    stamp, data = n.report(1002,6)
+    assert stamp is not None and data == good
+    n._remember(bad)
+    assert n.report(1002,6) == (stamp,good)
+    n._close_tcp()
+    assert n.report(1002,6) == (None,None)
+
+
+def test_patrol_submission_does_not_wait_for_arrival():
+    from basic_server import BasicServerClient, decode_frame
+    client = BasicServerClient({})
+    client._tcp = Mock()
+    mid = client.submit_patrol_goal({"Value": 0})
+    client._tcp.recv.assert_not_called()
+    client._tcp.sendall.assert_called_once()
+    sent, payload = decode_frame(client._tcp.sendall.call_args.args[0])
+    assert sent == mid and payload["PatrolDevice"]["Type"] == 1003
+
+
+def test_poll_failure_cancels_without_retry(card):
+    n = card.nodes.native
+    card.dispatch("start", ARGS)
+    original = n.request.side_effect
+
+    def request(kind, cmd, items=None):
+        if kind == 1007:
+            raise TimeoutError("status timeout")
+        return original(kind, cmd, items)
+
+    n.request.side_effect = request
+    card.tick()
+    assert card.report["state"] == "failed"
+    assert [k for k, _, _ in n.calls] == [1003, 1004]
+
+
+def test_handoff_with_delayed_push(card):
+    n = card.nodes.native
+    card.dispatch("start", ARGS)
+    n.feedback = dict(Status=3, ErrorCode=0)
+    card.tick()
+    original = n.request.side_effect
+
+    def request(kind, cmd, items=None):
+        if kind == 1007:
+            return {"PatrolDevice": {"Type": kind, "Command": cmd,
+                    "Items": dict(Status=0, ErrorCode=0x2300, Value=0)}}
+        return original(kind, cmd, items)
+
+    n.request.side_effect = request
+    card.tick()
+    assert card.report["state"] == "running" and card.report["index"] == 1
+    assert n.submit_patrol_goal.call_count == 2
+
+
+def test_canvas_run_patrol(card):
+    schema = card.get_tool()["inputSchema"]
+    visible = [a for a in schema["properties"]["action"]["enum"]
+               if a not in {"start", "stop", "info", "config"}]
+    assert "run_patrol" in visible and visible[0] == "status"
+    assert schema["x-action-params"]["run_patrol"]["params"] == ["waypoints_json"]
+    assert schema["properties"]["waypoints_json"]["type"] == "string"
+    card.dispatch("start", {})
+    assert not card.nodes.native.calls
+    result = card.dispatch("run_patrol", {"waypoints_json": '[{"x":1,"y":2,"yaw":0,"speed":1}]'})
+    assert result["state"] == "running"
+    assert card.nodes.native.submit_patrol_goal.call_count == 1
+    assert card.nodes.native.calls[0][2]["Speed"] == 1
+
+
+@pytest.mark.parametrize("raw", [None, "", "bad", "[]", "{}", '[{"x":1,"y":2,"yaw":0},{}]'])
+def test_invalid_canvas_route_never_moves(card, raw):
+    with pytest.raises(ValueError, match="waypoints_json"):
+        card.dispatch("run_patrol", {"waypoints_json": raw})
+    assert not card.nodes.native.calls
+
+
+def test_patrol_sleep_or_chassis_interlock_blocks_goal(card):
+    for reason in ("sleep_not_cleared", "chassis_busy"):
+        card.nodes.run_motion.side_effect = None
+        card.nodes.run_motion.return_value = {"state": "precondition_failed", "reason": reason}
+        state = card.dispatch("start", ARGS)
+        assert state["state"] == "failed" and state["reason"] == reason
+        assert not card.active
+        assert not card.nodes.native.calls

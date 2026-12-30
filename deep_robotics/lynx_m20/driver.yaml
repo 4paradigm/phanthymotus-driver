@@ -10,7 +10,7 @@ description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces,
 build_context_extras:
   - ../../common
 # Keep this marketplace list in sync with config.yaml's default Standard model.
-# Pro-only odometry, navigation and optional payloads are discovered via tools/list.
+# Pro-only odometry, navigation, patrol_task and optional payloads are discovered via tools/list.
 cards:
   - { name: state,                 type: sensor }
   - { name: imu,                   type: sensor }

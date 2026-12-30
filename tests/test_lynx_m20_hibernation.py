@@ -317,6 +317,17 @@ class HibernateCardTests(unittest.TestCase):
             "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
         )
 
+    def test_active_patrol_blocks_hibernate_and_delayed_chassis_motion(self):
+        self.nodes.patrol = Mock(active=True, lock=threading.RLock())
+        result = self.call("hibernate")
+        self.assertEqual("patrol_active", result["reason"])
+        self.assertFalse(result["sleep_ready"])
+        self.assertFalse(result["physical_state_confirmed"])
+        command = Mock()
+        self.assertEqual("patrol_active", self.nodes.run_motion(command)["reason"])
+        self.native.request.assert_not_called()
+        command.assert_not_called()
+
     def test_sleep_interlock_blocks_docking_but_allows_reset_and_lights(self):
         self.nodes.sleep_interlock = True
         self.native.request.return_value = reply({"ErrorCode": 0})
