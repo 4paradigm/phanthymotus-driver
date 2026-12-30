@@ -106,6 +106,7 @@ def device_server():
                 state.config = data
             elif self.path.endswith("/open"):
                 state.opens += 1
+                return self.reply(b'<TwoWayAudioSession xmlns="urn:device"><sessionId>1</sessionId></TwoWayAudioSession>')
             elif self.path.endswith("/close"):
                 state.closes += 1
             else:

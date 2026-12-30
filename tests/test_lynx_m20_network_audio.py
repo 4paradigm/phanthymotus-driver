@@ -398,6 +398,15 @@ class TransportTests(unittest.TestCase):
             response.raw.read.return_value = f"<ResponseStatus><statusCode>{code}</statusCode></ResponseStatus>".encode()
             with self.subTest(status=code), self.assertRaises(OSError):
                 transport._xml("PUT", "/ISAPI/test", b"")
+        from deep_robotics.lynx_m20.hikvision_audio import CHANNEL
+        session = b"<TwoWayAudioSession><sessionId>1</sessionId></TwoWayAudioSession>"
+        for path, raw in ((CHANNEL, session), (CHANNEL + "/close", session),
+                          (CHANNEL + "/open", session.replace(b">1<", b"> <")),
+                          (CHANNEL + "/open", session.replace(b"sessionId", b"other")),
+                          (CHANNEL + "/open", session.replace(b"<sessionId>", b"<statusCode>4</statusCode><sessionId>"))):
+            response.raw.read.return_value = raw
+            with self.subTest(path=path, raw=raw), self.assertRaises(OSError):
+                transport._xml("PUT", path, b"")
 
     def test_device_put_delivers_raw_audio_bytes_without_chunk_delimiters(self):
         import http.server, threading, requests
