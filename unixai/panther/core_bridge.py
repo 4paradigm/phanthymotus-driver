@@ -199,7 +199,7 @@ def _run_lane(messages, profile: str, domain: int, namespace: str, card: str) ->
     rclpy.init(domain_id=domain)
     node = Node(f"panther_core_{card}", enable_rosout=False, start_parameter_services=False)
     qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
-                     history=HistoryPolicy.KEEP_LAST, depth=1)
+                     history=HistoryPolicy.KEEP_LAST, depth=4 if card == "body_mount" else 1)
     spec = output_topics(namespace)[card]
     if spec["format"] == "sensor/pointcloud":
         from std_msgs.msg import UInt8MultiArray
@@ -219,6 +219,12 @@ def _run_lane(messages, profile: str, domain: int, namespace: str, card: str) ->
             payload = messages.get()
             if payload is None:
                 break
+            if card == "body_mount" and isinstance(payload, list):
+                for sample in payload:
+                    message = String()
+                    message.data = encode_bridge_payload(card, sample)["data"]
+                    publisher.publish(message)
+                continue
             wire = encode_bridge_payload(card, payload)
             if wire["kind"] == "pointcloud":
                 message = message_type()

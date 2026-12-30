@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import subprocess
 import shlex
+import socket
 import threading
 import time
 import zlib
+from collections import deque
 from uuid import uuid4
 
 from common.camera_info import build as build_camera_info
@@ -23,6 +25,10 @@ class PantherCameraRuntime:
     DEPTH_TOPIC = "/camera/depth/image_raw"
     IMU_TOPIC = "/camera/gyro_accel/sample"
     HOST_UNIT = "panther_orbbec.service"
+    CAPTURE_CLOCK = "host_realtime"
+    CAPTURE_MAX_AGE_NS = 250_000_000
+    CAPTURE_MAX_FUTURE_NS = 5_000_000
+    RGBD_MAX_SKEW_NS = 16_000_000
     _NSENTER = ("nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--")
 
     def __init__(self, node, bridge, config: dict, sensor_qos):
@@ -57,6 +63,12 @@ class PantherCameraRuntime:
         self._imu_last_stamp = 0
         self._mount_error = "waiting for capture-time body-camera TF"
         self._mount_estimated = False
+        self._mount_epoch = uuid4().hex
+        self._capture_clock_verified = False
+        self._capture_clock_error = "waiting for Orbbec clock verification"
+        self._capture_stamps = {"rgb": 0, "depth": 0}
+        self._pair_candidates = {kind: deque(maxlen=4) for kind in ("rgb", "depth")}
+        self._rgbd_pair = None
 
         self._subscriptions = (
             node.create_subscription(Image, self.COLOR_TOPIC, self._on_rgb, sensor_qos),
@@ -106,7 +118,49 @@ class PantherCameraRuntime:
             "imu_status": {"available": imu_ready,
                            "reason": self._imu_error or ("" if imu_ready else "camera IMU idle or stale")},
             "body_mount_status": {"available": not self._mount_error, "reason": self._mount_error},
+            "capture_clock_status": {"verified": self._capture_clock_verified,
+                                     "reason": self._capture_clock_error},
         }
+
+    def _verify_capture_clock(self) -> None:
+        """Check source settings before declaring host-realtime capture stamps."""
+        if not self._config.get("use_orbbec_capture_clock", False):
+            return
+        from rcl_interfaces.msg import ParameterType
+        from rcl_interfaces.srv import GetParameters
+
+        error = ""
+        client = self._node.create_client(GetParameters, "/camera/camera/get_parameters")
+        try:
+            if not client.wait_for_service(timeout_sec=1.0):
+                raise RuntimeError("Orbbec clock parameters unavailable")
+            request = GetParameters.Request()
+            request.names = ["time_domain", "enable_frame_sync", "use_sim_time"]
+            future = client.call_async(request)
+            deadline = time.monotonic() + 1.0
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            response = future.result() if future.done() else None
+            if response is None or len(response.values) != 3:
+                raise RuntimeError("Orbbec clock parameter query failed")
+            domain, sync, sim = response.values
+            if (domain.type != ParameterType.PARAMETER_STRING or domain.string_value != "global" or
+                    sync.type != ParameterType.PARAMETER_BOOL or not sync.bool_value or
+                    sim.type != ParameterType.PARAMETER_BOOL or sim.bool_value):
+                raise RuntimeError("Orbbec requires global time, frame sync and use_sim_time=false")
+        except Exception as exc:
+            error = self._bounded_error(exc)
+        finally:
+            self._node.destroy_client(client)
+        with self._lock:
+            if self._capture_clock_verified != (not error):
+                for kind in ("rgb", "depth"):
+                    self._frames[kind] = None
+                    self._capture_stamps[kind] = 0
+                    self._pair_candidates[kind].clear()
+                self._rgbd_pair = None
+            self._capture_clock_verified = not error
+            self._capture_clock_error = error
 
     def start(self, kind: str) -> dict:
         if kind not in ("rgb", "depth", "imu"):
@@ -120,7 +174,9 @@ class PantherCameraRuntime:
                 and time.monotonic() - last < float(self._config.get("frame_stall_s", 15.0))
             )
             if already_ready:
-                return self.info(kind)
+                if (kind == "imu" or not self._config.get("use_orbbec_capture_clock", False)
+                        or self._capture_clock_verified):
+                    return self.info(kind)
             if not self._active:
                 self._watchdog_restarts = 0
             # The watchdog's first-frame grace starts when this stream is
@@ -139,13 +195,21 @@ class PantherCameraRuntime:
                 time.sleep(0.2)
             if self._node.count_publishers(required) < 1:
                 raise RuntimeError(f"no publisher appeared on {required}")
+            if kind != "imu":
+                self._verify_capture_clock()
+            clock_deadline = time.monotonic() + 1.0
 
             frame_deadline = time.monotonic() + float(
                 self._config.get("first_frame_grace_s", 30.0)
             )
             while time.monotonic() < frame_deadline:
                 with self._lock:
-                    if self._last_frame_at[kind] > 0:
+                    waiting_for_stamp = (kind != "imu"
+                                         and self._config.get("use_orbbec_capture_clock", False)
+                                         and self._capture_clock_verified
+                                         and not self._mapped_capture_clock(kind)
+                                         and time.monotonic() < clock_deadline)
+                    if self._last_frame_at[kind] > 0 and not waiting_for_stamp:
                         return self.info(kind)
                 time.sleep(0.05)
             raise RuntimeError(f"publisher appeared but no frame was received on {required}")
@@ -160,6 +224,10 @@ class PantherCameraRuntime:
         with self._lock:
             self._active.discard(kind)
             self._frames[kind] = None
+            if kind in self._pair_candidates:
+                for candidates in self._pair_candidates.values():
+                    candidates.clear()
+                self._rgbd_pair = None
         return self.info(kind)
 
     def close(self) -> None:
@@ -272,8 +340,7 @@ class PantherCameraRuntime:
     def _on_rgb(self, msg) -> None:
         with self._lock:
             if "rgb" in self._active:
-                self._frames["rgb"] = msg
-                self._last_frame_at["rgb"] = time.monotonic()
+                self._store_frame("rgb", msg)
             if self._photo_waiting and self._photo_frame is None:
                 self._photo_frame = msg
                 self._photo_ready.notify()
@@ -329,12 +396,22 @@ class PantherCameraRuntime:
         with self._lock:
             geometry = self._geometry
             error = self._geometry_error
+            capture_clock = self._mapped_capture_clock(kind)
+            mount = self.mount_declaration()
         vendor = {"camera": "Orbbec Gemini 2 RGB-D", "transport": "ros2",
                   "clock_id": CLOCK_ID, "timestamp_semantics": "source_ros_header",
                   "clock_mapping": {"verified": False, "method": "source_ros_header"},
                   "registration": "registered_rectified" if geometry is not None else "unknown",
                   "geometry_error": error,
-                  "body_mount": self.mount_declaration()}
+                  "body_mount": mount}
+        if capture_clock:
+            vendor.update(
+                clock_id=self.CAPTURE_CLOCK, timestamp_semantics="source_capture_mapped",
+                clock_reference={"clock_id": self.CAPTURE_CLOCK,
+                                 "timestamp_basis": self.CAPTURE_CLOCK,
+                                 "domain_id": socket.gethostname()},
+                clock_mapping={"verified": True, "method": "orbbec_global_ros_header"},
+            )
         if kind == "depth":
             vendor.update(depth_unit="mm", depth_source="measured", depth_scale_m=0.001,
                           invalid_value=0, depth_convention="axial_z",
@@ -355,7 +432,7 @@ class PantherCameraRuntime:
                     parent_frame=self._config.get("body_frame", "base_link"),
                     child_frame=self._geometry["frame_id"] if self._geometry is not None else None,
                     source="configured_cad_estimate" if getattr(self, "_mount_estimated", False) else "tf",
-                    version="capture_tf_v1", epoch=self._epoch, mode="dynamic",
+                    version="capture_tf_v1", epoch=getattr(self, "_mount_epoch", self._epoch), mode="dynamic",
                     length_unit="m", transform_direction="body_from_camera",
                     accuracy_validated=False,
                     provenance={"estimated_mount_config": self._config.get("estimated_body_mount", {}),
@@ -376,10 +453,11 @@ class PantherCameraRuntime:
             raise ValueError("TF frames differ from request")
         return transform_matrix(result)
 
-    def _publish_mount(self, message):
+    def _mount_packet(self, message, kind=None):
         packet = self.mount_declaration()
         packet.pop("topic")
-        packet.update(stamp_ns=stamp_ns(message), stamp_source="measurement", clock_id=CLOCK_ID,
+        clock = self.CAPTURE_CLOCK if self._mapped_capture_clock(kind) else CLOCK_ID
+        packet.update(stamp_ns=stamp_ns(message), stamp_source="measurement", clock_id=clock,
                       child_frame=message.header.frame_id)
         try:
             try:
@@ -403,7 +481,10 @@ class PantherCameraRuntime:
         except Exception as exc:
             self._mount_error = self._bounded_error(exc)
         packet.update(status="unavailable" if self._mount_error else "available", reason=self._mount_error)
-        self._bridge.publish("body_mount", packet)
+        return packet
+
+    def _publish_mount(self, message, kind=None):
+        self._bridge.publish("body_mount", self._mount_packet(message, kind))
 
     def _image_geometry(self, message, kind):
         with self._lock:
@@ -454,13 +535,56 @@ class PantherCameraRuntime:
         with self._lock:
             if "depth" not in self._active:
                 return
-            self._frames["depth"] = msg
-            self._last_frame_at["depth"] = time.monotonic()
+            self._store_frame("depth", msg)
 
-    def _take_latest(self, kind: str, hz: float):
+    def _mapped_capture_clock(self, kind) -> bool:
+        return bool(getattr(self, "_capture_clock_verified", False) and
+                    self._capture_stamps.get(kind, 0))
+
+    def _pairing_enabled(self) -> bool:
+        return self._capture_clock_verified and {"rgb", "depth"} <= self._active
+
+    def _store_frame(self, kind, message) -> None:
+        self._last_frame_at[kind] = time.monotonic()
+        if self._capture_clock_verified:
+            source_ns = stamp_ns(message)
+            age_ns = time.time_ns() - source_ns
+            if (source_ns <= self._capture_stamps[kind] or source_ns <= 0 or
+                    not -self.CAPTURE_MAX_FUTURE_NS <= age_ns <= self.CAPTURE_MAX_AGE_NS):
+                self._capture_clock_error = f"{kind} capture timestamp out of range or nonmonotonic"
+                return
+            self._capture_stamps[kind] = source_ns
+            self._capture_clock_error = ""
+        if not self._pairing_enabled():
+            self._frames[kind] = message
+            return
+        other = "depth" if kind == "rgb" else "rgb"
+        candidates = self._pair_candidates[other]
+        while candidates and stamp_ns(candidates[0]) < source_ns - self.RGBD_MAX_SKEW_NS:
+            candidates.popleft()
+        partner = min(candidates, key=lambda frame: abs(stamp_ns(frame) - source_ns), default=None)
+        if partner is None or abs(stamp_ns(partner) - source_ns) > self.RGBD_MAX_SKEW_NS:
+            self._pair_candidates[kind].append(message)
+            return
+        while candidates and stamp_ns(candidates[0]) <= stamp_ns(partner):
+            candidates.popleft()
+        self._pair_candidates[kind].clear()
+        self._rgbd_pair = (message, partner) if kind == "rgb" else (partner, message)
+
+    def _take_latest(self, kind: str, hz: float, *, paired_hz=None):
         with self._lock:
             if kind not in self._active:
                 return None
+            if self._pairing_enabled():
+                if kind == "rgb":
+                    return None
+                now = time.monotonic()
+                if now - self._last_publish_at["depth"] < 1.0 / (paired_hz or hz):
+                    return None
+                pair, self._rgbd_pair = self._rgbd_pair, None
+                if pair is not None:
+                    self._last_publish_at["depth"] = self._last_publish_at["rgb"] = now
+                return pair
             now = time.monotonic()
             if now - self._last_publish_at[kind] < 1.0 / hz:
                 return None
@@ -522,35 +646,55 @@ class PantherCameraRuntime:
                 payload, geometry = self._encode_rgb(message)
                 with self._lock:
                     if "rgb" in self._active and geometry is self._geometry and not self._closed:
-                        self._publish_mount(message)
+                        self._publish_mount(message, "rgb")
                         self._bridge.publish("camera_color", payload)
             except Exception as exc:
                 self._log_frame_failure("rgb", "camera_color", exc)
 
-    def _depth_loop(self) -> None:
+    def _encode_depth(self, message):
         import cv2
-        import numpy as np
+
+        depth = metric_depth(message, self._config.get("source_depth_unit_mm", 1.0))
+        geometry = self._image_geometry(message, "depth")
+        depth = cv2.remap(depth, geometry["depth_x"], geometry["depth_y"], cv2.INTER_NEAREST)
+        payload = self._header_payload(message)
+        payload.update(message_format="16UC1; compressedDepth zlib",
+                       data=zlib.compress(depth.astype("<u2", copy=False).tobytes(), 1))
+        return payload, geometry
+
+    def _publish_rgbd(self, rgb, depth):
+        rgb_payload, rgb_geometry = self._encode_rgb(rgb)
+        depth_payload, depth_geometry = self._encode_depth(depth)
+        with self._lock:
+            if (self._closed or not self._pairing_enabled()
+                    or rgb_geometry is not self._geometry or depth_geometry is not self._geometry):
+                return
+            # Keep both original capture stamps. TF is evaluated separately at
+            # their actual acquisition times so the moving head is not frozen.
+            mounts = [self._mount_packet(rgb, "rgb")]
+            if stamp_ns(rgb) != stamp_ns(depth):
+                mounts.append(self._mount_packet(depth, "depth"))
+            self._bridge.publish("body_mount", sorted(mounts, key=lambda item: item["stamp_ns"]))
+            self._bridge.publish("camera_color", rgb_payload)
+            self._bridge.publish("camera_depth", depth_payload)
+
+    def _depth_loop(self) -> None:
 
         hz = max(1.0, min(float(self._config.get("depth_hz", 8.0)), 15.0))
+        rgb_hz = max(1.0, min(float(self._config.get("rgb_hz", 10.0)), 20.0))
         while not self._closed:
-            message = self._take_latest("depth", hz)
+            message = self._take_latest("depth", hz, paired_hz=min(hz, rgb_hz))
             if message is None:
                 time.sleep(0.01)
                 continue
             try:
-                depth = metric_depth(message, self._config.get("source_depth_unit_mm", 1.0))
-                geometry = self._image_geometry(message, "depth")
-                depth = cv2.remap(depth, geometry["depth_x"], geometry["depth_y"], cv2.INTER_NEAREST)
-                payload = self._header_payload(message)
-                payload.update(
-                    {
-                        "message_format": "16UC1; compressedDepth zlib",
-                        "data": zlib.compress(depth.astype("<u2", copy=False).tobytes(), 1),
-                    }
-                )
+                if isinstance(message, tuple):
+                    self._publish_rgbd(*message)
+                    continue
+                payload, geometry = self._encode_depth(message)
                 with self._lock:
                     if "depth" in self._active and geometry is self._geometry and not self._closed:
-                        self._publish_mount(message)
+                        self._publish_mount(message, "depth")
                         self._bridge.publish("camera_depth", payload)
             except Exception as exc:
                 self._log_frame_failure("depth", "camera_depth", exc)

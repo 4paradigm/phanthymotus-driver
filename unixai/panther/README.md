@@ -130,8 +130,18 @@ actual image timestamp, never latest TF. For Panther's default `base_link`,
 both RGB-D declarations and each mount sample carry `origin: ground_projected`
 because the lift model uses z=0 as the floor. The transform already includes
 the current lift and head pose. Other configured parent frames receive no
-origin assertion. Navi also requires a verified capture clock mapping, which
-the raw ROS header timestamp alone does not establish.
+origin assertion.
+
+With `use_orbbec_capture_clock` enabled, the driver checks Orbbec
+`time_domain=global`, `enable_frame_sync=true` and `use_sim_time=false` before
+declaring host-realtime capture time. It rejects nonmonotonic timestamps and
+timestamps outside a 250 ms past / 5 ms future window at receipt. When both
+streams are active, it emits RGB-D pairs within 16 ms at the lower configured
+stream rate. Each image retains its own original capture stamp and has a
+dynamic mount evaluated at that exact stamp. On the Panther Pro used for
+validation, the nearest RGB and depth stamps differed by approximately 13.25 ms.
+If source settings cannot be verified, the card retains the source ROS clock
+declaration and ordinary independent streams.
 
 The development robot's camera and
 `base_link` TF trees are disconnected. `estimated_body_mount` now explicitly

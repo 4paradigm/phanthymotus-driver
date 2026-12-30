@@ -38,6 +38,8 @@ plugins:
     # Vendor ROS depth is uint16 millimetres; float32 input is always metres.
     source_depth_unit_mm: 1.0
     body_frame: "base_link"
+    # Orbbec global mode maps hardware capture time onto host realtime.
+    use_orbbec_capture_clock: true
     estimated_body_mount:
       enabled: true
       model_frame: "link_rgbd"
