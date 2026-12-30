@@ -124,7 +124,7 @@ to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 仅支持经批准的 HM-TD5767T-7/W 双向音频通道 1。镜像默认不注册音频卡，注册也不会开始采集或播放。单机只部署一个 Driver。通道状态读取与写入不是原子操作，同时启动两个容器会绕过空闲判断。
 
 1. 使用受管部署在宿主机预置 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision`，限制为服务账户可读。容器只读挂载到 `/run/secrets/hikvision`，与可见光共用目录。未配置设备时 Compose 可创建 root 所有的空目录。正式启用前由部署方预置目录与文件并核实服务账户读取权限。不要把凭据写入镜像、YAML 或日志。
-2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
+2. 在该目录提供 `m20_hikvision.json`（username 和 password）和设备信任证书 `m20_hikvision_device_cert.pem`。凭据和证书内容不得填入环境变量。若报告 `invalid credential file`，先查只读目录是否为空、挂载路径和读取权限，再查 JSON 结构及 8 KiB 上限。排障时不要输出文件内容。不要在共用 `/opt/phanthy-motus/.env` 中写入 `CONFIG_PATH`，它会影响其他 Driver。
 3. 仅支持同机 Core，使用 host 网络和回环地址。
 4. 确认解析为 Pro。音频变量与 `M20_MODEL_VARIANT` 一样由 Compose 项目环境传入。正式项目使用 `/opt/phanthy-motus/.env`。独立 PR 项目需要在启动进程中显式传入已批准的值，不能只依赖服务的 `env_file`。指定非敏感的 `M20_AUDIO_HOST`（设备 IPv4）和 `M20_AUDIO_TLS_SERVER_NAME`（已核实的证书名称）。当前固件的证书只有 CN，因此仅对指定设备名允许 CN 回退。固件提供带匹配 SAN 的证书后应移除此兼容处理并重新验证。
 5. 通过 `M20_SPEAKER_ENABLED=true` 控制注册。取得独占授权后才可设 `M20_AUDIO_EXCLUSIVE=true`。
@@ -145,7 +145,7 @@ Core 的 `/api/acp/complete` 只接受同机 Driver 回调。`AGENT_CORE_URL` �
 
 保留原输入，只将输出切换为 Speaker 并写入 `audio.hikvision.speaker_volume`（默认 50，范围 0 至 70，70 为历史设备探测用过的保守上限，并非厂商最大值）。启动期间收到停止请求时，在当前请求结束后中止后续步骤，回滚已写入的临时配置。结束后关闭通道并回读核对。只在尝试过临时配置写入时才写回原始 XML。目标与原配置一致时，全程不写通道配置。恢复未确认时禁止重开，排障后再次 stop 重试。
 
-Requests 与 urllib3 的固定版本也用于保持设备要求的流式 PUT 格式（`Content-Length: 0`，无 `Transfer-Encoding` 分块标记）。升级前先运行 `tests/test_lynx_m20_audio_http.py` 核对请求头和传输字节，再复测设备兼容性。
+Requests 与 urllib3 的固定版本也用于保持设备要求的流式 PUT 格式（`Content-Length: 0`，无 `Transfer-Encoding` 分块标记）。升级前先运行 `tests/test_lynx_m20_audio_http.py::AudioTests::test_stream_stop_and_restart` 核对请求头和传输字节，再复测设备兼容性。
 
 **停止与恢复**  正常升级前先 stop，确认 `session_open=false` 且 `cleanup_failures` 为空。镜像通过 exec 将停止信号交给 Driver。整机退出时先执行底盘停止回调，再释放音频，最后关闭共享节点。整个 M20 Driver 的退出宽限期从 30 秒延至 60 秒。正常退出无需等满，非音频故障卡住时也可能多等 30 秒才强制终止。20 秒的线程等待已包含关闭通道、恢复、回读，服务退出不经过 MCP 的 1.5 秒异步判断。控制请求的连接与读取共用 2 秒预算（连接最多 1 秒，读取最多 1.5 秒）。音频流的连接及读取超时分别为 1 和 2 秒，流持续时间不占用最终响应的等待时间。每步按含 Digest 重发的两次请求估算，流退出及关闭、恢复、回读共约 18 秒。停止在等卡锁前先发出取消信号。开流的每次控制请求后均检查取消，最多等待当前一步（按两次交换估算 4 秒），随后回滚。工作线程等待和启动失败回滚是两条退出路径。计入 20 秒线程等待预计为 24 秒。回滚失败时，同一次停止最多再尝试一次清理。恢复写入已确认、只丢回读时仅重试回读和未确认的关闭。开流取消时，当前一步及两轮完整清理估算为 28 秒。若 MCP 已在停止工作线程，整机退出可能等待这次停止及额外一轮清理，共约 32 秒。再为两次桥接变更、桥接进程退出及其他收尾预留 6、5、5 秒。本地在 MCP 与整机停止重叠时模拟关闭应答丢失、恢复回读不一致、二次恢复成功及节点退出延迟，共用约 31 至 34 秒。部署后核对实际停止窗口，并测量完整退出时间。仍未确认时保留错误，进程存活期间可在排障后再次 stop。流中断后最多重试两次，间隔为 0.5 和 1 秒。队列和超时按故障预算估算，正常启停的实测见上方单卡记录。套接字超时不能保证完整操作耗时上限。超时或回读失败时保持停用，确认现场设备状态。
 
