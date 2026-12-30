@@ -15,7 +15,7 @@ class IntegratedEntryContract(unittest.TestCase):
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "JointCommandCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
                  "PresetPosturesCard", "TeleopVendorLink", "LocoCard", "WaistCard", "LocoStateCard",
-                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard",
+                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard", "ScreenMediaCard",
                  "Q1TeleopLinkClient", "Q1TeleopControlCard", "JointServoCard", "Q1IKCard",
                  "make_joints_reader", "make_motion_reader")
         scope = {name: Mock(name=name, return_value=name) for name in names}
@@ -30,6 +30,7 @@ class IntegratedEntryContract(unittest.TestCase):
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
             return_value=type('ImuCard', (), {'samples': object()})())
+        scope['ScreenMediaCard'].from_config.return_value = type('ScreenMediaCard', (), {'screen': object()})()
         joints = type('JointsCard', (str,), {'model_path': '/models/q1/q1_v3.urdf'})
         scope['JointsCard'].return_value = joints('JointsCard')
         scope["SpeakerCard"].return_value = type("SpeakerCard", (), {"volume": object()})()
@@ -37,10 +38,14 @@ class IntegratedEntryContract(unittest.TestCase):
         scope['run_teleop_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
         ros = object()
-        result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros)
+        settings = {"effects": {"on_speaking": {"emotion": "speaking"}}}
+        result = scope[function_name]({"ros": {"robot_domain_id": 17}, "screen_media": settings}, "test_q1", ros)
+        media = scope["ScreenMediaCard"].from_config
+        media.assert_called_once_with(17, settings)
+        scope["ExpressionCard"].assert_called_once_with(media.return_value.screen)
         return result, scope
 
-    def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
+    def test_dashboard_registers_upstream_cards_and_screen_media(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
         vendor_target = constructors["TeleopVendorLink"].call_args.kwargs["target"]
         imu = result.pop(1)
@@ -49,7 +54,7 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "ActionRecordingCard", "SpeakerCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard",
-                          "JointsCard", "JointCommandCard", "Q1IKCard", "JointServoCard", "Q1TeleopControlCard", "ExpressionCard",
+                          "JointsCard", "JointCommandCard", "Q1IKCard", "JointServoCard", "Q1TeleopControlCard", "ExpressionCard", "ScreenMediaCard",
                           "CameraRgbCard", "VisionCaptureCard"])
         link = constructors["TeleopVendorLink"].return_value
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
@@ -68,12 +73,12 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual(speaker.kwargs["mic_topic"], "/test_q1/mic/audio")
         self.assertIs(speaker.kwargs["mic_server"], constructors["MicCard"].from_ros.return_value.pulse_server)
 
-    def test_jetson_serves_both_new_cards_without_robot_bundle(self):
+    def test_jetson_serves_both_screen_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")
-        self.assertEqual(result, ["JointsCard", "ExpressionCard"])
+        expression = constructors["ExpressionCard"].return_value
+        media = constructors["ScreenMediaCard"].from_config.return_value
+        self.assertEqual(result, ["JointsCard", expression, media])
         constructors["BatteryCard"].assert_not_called()
-        constructors["ExpressionCard"].assert_called_once_with(17)
-
 
 if __name__ == "__main__":
     unittest.main()

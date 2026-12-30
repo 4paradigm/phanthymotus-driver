@@ -38,6 +38,9 @@ def test_depth_ships_with_existing_helios_cards_and_service():
         "/dev:/dev:ro", "/run/udev:/run/udev:ro",
         "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro",
         "/opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw",
+        # home card: dock registry/traces and the vendor VMR runtime.
+        "/opt/phanthy-motus/data/helios_home:/var/lib/helios-home",
+        "/opt/phanthy-motus/vendor/vmr-runtime:/opt/vmr-runtime:ro",
     }
     read_only_binds = {mount["target"]: mount for mount in svc["volumes"] if isinstance(mount, dict)}
     assert set(read_only_binds) == {

@@ -21,6 +21,7 @@
 | `waist` | actuator | 四轴腰部：升降 j1–j3、偏航 j4、上下电与只读状态，与 `arm_control` 共用 iNex 会话 |
 | `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 | `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
+| `home` | actuator | 充电点管理与 VMR 自动回充，`status.charger` 含充电状态，见 [HOME_INTERFACE.md](HOME_INTERFACE.md) |
 
 ## 手臂控制 `arm_control`
 
