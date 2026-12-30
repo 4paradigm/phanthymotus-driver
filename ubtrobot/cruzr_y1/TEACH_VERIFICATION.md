@@ -3,7 +3,9 @@
 Test dates: 2026-12-29, 2026-12-30
 Robot: Cruzr Y1  
 Driver images: `release.261229.47697db`, `release.261230.b7dbe32`,
-`release.261230.e0c3facf`, `release.261230.f104e2e6` (teach default-off)
+`release.261230.e0c3facf`, `release.261230.f104e2e6`,
+`release.261230.25dc036c`, `release.261230.e9031b90`,
+`release.261230.0cab8035` (teach default-off)
 Runtime for these tests: teach explicitly re-enabled in `/work/config.yaml` and `/work/driver.yaml`  
 Motion path: board-side follow / playback / home (`/dev/shm/shm_buffer_mc_*_arm_joint_command`)
 
@@ -23,6 +25,7 @@ Verified on the robot:
 - head-image follow, playback, and home with held-arm reporting
 - physical e-stop while the left arm was moving, and recovery afterwards
 - automatic factory planner re-sync after direct teach writes
+- left-arm follow threshold measurement
 
 Not verified:
 
@@ -43,6 +46,9 @@ noted.
 | `card-both-follow-1` | both | 1257 | 62.803 s | 20 Hz | `stopped_by_user` |
 | `head-left-follow-1` | left | 1779 | 88.905 s | 20 Hz | `stopped_by_user` |
 | `resync-left-follow-1` | left | 649 | 32.403 s | 20 Hz | `stopped_by_user` |
+| `threshold-measure-1` | left | 2391 | 119.504 s | 20 Hz | `stopped_by_user` |
+| `threshold-recheck-1` | left | 3680 | 183.954 s | 20 Hz | `stopped_by_user` |
+| `threshold-recheck-2` | left | 818 | 40.852 s | 20 Hz | incomplete: `joint_feedback_duplicate_or_gap` |
 | `card-left-homefix-2` | left | 46 | 2.252 s | 19.98 Hz | incomplete: `torque_prediction_stale` |
 | `1` | left | 2028 | 101.352 s | 20 Hz | incomplete: `card_stopped` |
 
@@ -108,6 +114,30 @@ The automatic path was then tested on `release.261230.f104e2e6`: `teach home`
 completed in 14.1 s while it restarted the arm app and wrote no
 `factory-planner-stale` marker. `arm_gesture` accepted `avatar_downward`
 afterwards.
+
+## Follow threshold measurement (2026-12-30)
+
+Three left-arm follow sessions recorded per-joint peak push, prediction age
+and movement between torque answers:
+
+| Session | Image | Cycles | Duration | Peak push | Max age | Max moved | Waiting |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `threshold-measure-1` | `25dc036c` | 5977 | 119.5 s | 44.1 Nm | 0.782 s | 2.74° | 0 |
+| `threshold-recheck-1` | `e9031b90` | 9199 | 184.0 s | 25.4 Nm | 0.896 s | 3.84° | 99 |
+| `threshold-recheck-2` | `0cab8035` | 2046 | 40.9 s | 22.9 Nm | 0.618 s | 3.80° | 0 |
+
+The first peak was on the shoulder roll (`44.1 Nm`); shoulder pitch reached
+`28.6 Nm`. `overpushed_cycles` was 0 in all three sessions. With the
+shoulder-pitch movement guard at 3° the second session produced 99 waiting
+cycles; the guard was therefore set to 4.5° for the first five joints and
+3.0° for the wrist joints. The final 4.5° run produced no waiting cycles.
+
+The final guards are `hold_push_nm=50`, `resume_push_nm=20`,
+`max_prediction_age_s=1.0`, and `max_moved_since_prediction=(4.5,4.5,4.5,
+4.5,4.5,3.0,3.0)`. The hold/resume path was not triggered by these normal
+pushes; no jam or fault-injection case has been tested. The final recording
+ended incomplete with `joint_feedback_duplicate_or_gap`; its telemetry was
+still captured, but the trajectory should not be used for playback.
 
 ## Follow and home
 
@@ -225,10 +255,11 @@ driver; the factory lead-through code was then removed from the teach card.
 
 ## Current safety limits and open items
 
-- Follow limits currently include `hold_push_nm=50`, `resume_push_nm=20`,
-  shoulder-pitch prediction slack 5° and `max_prediction_age_s=2.0`. These
-  values came from tuning trials and need a measured rationale/re-verification
-  before they are considered final safety limits.
+- Follow limits are based on the three recorded sessions above:
+  `hold_push_nm=50`, `resume_push_nm=20`, `max_prediction_age_s=1.0`, and
+  `max_moved_since_prediction=(4.5,4.5,4.5,4.5,4.5,3.0,3.0)`. The normal-push
+  peak was `44.1 Nm`; the hold/resume path was not triggered and a jam test is
+  still pending.
 - The teach path writes the vendor command buffer directly and bypasses the
   factory planner. After a direct teach session the driver marks the planner
   stale, restarts `walker-motion.manipulation_robot_app`, waits for it to
