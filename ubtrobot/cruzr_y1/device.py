@@ -1054,6 +1054,7 @@ class LidarSensorPlugin:
         self_filter = None
         proximity = None
         published = 0
+        received = deadline = None
         if not error and self._points_publisher is not None:
             from std_msgs.msg import UInt8MultiArray
             from array import array

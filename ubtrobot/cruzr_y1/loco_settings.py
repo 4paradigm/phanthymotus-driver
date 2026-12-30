@@ -7,7 +7,6 @@ from common.control import parse_descriptor
 from common.vendor_runtime import action_schema, tool
 
 
-DEFAULT_TOPIC = '/actucore/navi/cmd'
 PRESETS = {'slow': 0.15, 'normal': 0.30, 'fast': 0.50}
 # Older base_servo-only deployments can omit either base_drive cap. Keep the
 # original per-axis fallback even when constructing the plugin outside build_plugins.
@@ -207,7 +206,7 @@ def definition(settings: dict, drive: dict, raw: dict) -> dict:
         field['oneOf'] = [{'const': item} for item in field.pop('enum')]
     # Canvas metadata stays out of the action form and the saved settings.
     props['input_topic'] = {'type': 'string',
-                            'description': f'画布连线话题，默认 {DEFAULT_TOPIC}。resume 时须与 start 的话题一致。'}
+                            'description': '启动时必须连接一路 control/velocity 速度源。resume 时须与 start 的话题一致。'}
     props['instance_id'] = {'type': 'string',
                             'description': '画布在 start 时提供的实例 ID。实控 resume 若随附此 ID，将核对当前实例。'}
     schema = action_schema({
@@ -224,7 +223,7 @@ def definition(settings: dict, drive: dict, raw: dict) -> dict:
         'on_interrupt_motion': {'action': 'pause'}, 'on_interrupt_all': {'action': 'pause'}}})
     result = tool('base_servo', 'actuator',
                   'Y1 底盘连续速度控制。接收 Navi 速度流，执行前后、横移和转向，默认空跑。',
-                  schema, topic_in=[{'format': 'control/velocity', 'topic': DEFAULT_TOPIC,
+                  schema, topic_in=[{'format': 'control/velocity',
                                      'desc': 'motus.control/1 twist [vx,vy,vz,wx,wy,wz]'}])
     for key, field in fields.items():
         field.update(scope='shared', default=settings[key])

@@ -9,7 +9,7 @@ import uuid
 
 from common import odom
 from device import WorkerClient
-from loco_settings import DEFAULT_TOPIC, configure, defaults, definition, descriptor
+from loco_settings import configure, defaults, definition, descriptor
 from loco_stream import NaviContract, VelocityStream, finite, monotonic_ms, wall_ms
 
 OWNER = 'cruzr_servo'
@@ -35,7 +35,7 @@ class BaseServoPlugin:
         self.watchdog = self.drive.get('watchdog_ms', 100)
         if type(self.watchdog) is not int or not 20 <= self.watchdog <= 1000:
             raise ValueError('watchdog_ms_out_of_range')
-        self.topic = DEFAULT_TOPIC
+        self.topic = ''
         self.canvas_instance = None
         self.odom_topic = f'/{namespace}/state/odom'
         self.lock = threading.RLock()
@@ -113,6 +113,9 @@ class BaseServoPlugin:
                 summary += '请核对上游设置，已运行的 Navi 需重启以重新读取本卡配置。'
             if self.paused and stream and (stream.stop_reason or '').startswith('handover:'):
                 summary += f'已为 {stream.stop_reason.split(":", 1)[1]} 暂停。'
+            port = {'format': 'control/velocity'}
+            if self.topic:
+                port['topic'] = self.topic
             return copy.deepcopy({
                 'navi_restart_required': self.navi.restart_required,
                 'navi_contract': self.navi.status,
@@ -136,7 +139,7 @@ class BaseServoPlugin:
                 'mode_transition': self.mode_transition,
                 'mode_check_required': self.unpark_unconfirmed,
                 'control_interface': self.raw, 'input_topic': self.topic,
-                'topic_in': [{'format': 'control/velocity', 'topic': self.topic}],
+                'topic_in': [port],
                 'owner': self.gate.owner, 'stop_confirmed': self.stop_confirmed,
                 'stop_reason': stream.stop_reason if stream else None,
                 'counts': dict(stream.counts) if stream else {},
@@ -405,6 +408,7 @@ class BaseServoPlugin:
             if stop:
                 self.running = False
                 self.canvas_instance = None
+                self.topic = ''
             if self.stream:
                 self.stream.pending = None
                 self.stream.hold('stop' if stop else f'handover:{handover}' if handover else 'pause')
@@ -543,7 +547,9 @@ class BaseServoPlugin:
                     topics = args.get('input_topics') or []
                     if not isinstance(topics, list) or len(topics) > 1:
                         raise ValueError('one_absolute_input_topic_required')
-                    topic = args.get('input_topic', topics[0] if topics else DEFAULT_TOPIC)
+                    topic = args.get('input_topic', topics[0] if topics else None)
+                    if topic is None or (isinstance(topic, str) and not topic.strip()):
+                        raise ValueError('input_topic is required; connect a control/velocity source')
                     if (not isinstance(topic, str) or not re.fullmatch(r'(/[A-Za-z_]\w*)+', topic, re.ASCII)
                             or (topics and topic != topics[0])):
                         raise ValueError('one_absolute_input_topic_required')
@@ -551,8 +557,7 @@ class BaseServoPlugin:
                     if overrides:
                         self._configure(overrides)
                     instance = args.get('instance_id')
-                    wired = 'input_topic' in args or bool(topics)
-                    self.canvas_instance = instance if wired and isinstance(instance, str) and instance.strip() else None
+                    self.canvas_instance = instance if isinstance(instance, str) and instance.strip() else None
                     self.topic, self.running, self.paused = topic, True, False
                     self.mode_transition = None
                     self.stream = self.feedback = self.stop_confirmed = None
@@ -562,6 +567,8 @@ class BaseServoPlugin:
                             self._activate()
                         except Exception:
                             self.running = False
+                            self.canvas_instance = None
+                            self.topic = ''
                             raise
                 elif action == 'resume':
                     if not self.running:

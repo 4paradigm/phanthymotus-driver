@@ -69,7 +69,7 @@ class ServoTests(unittest.TestCase):
 
     def activate(self, dry=False, **kwargs):
         self.assertEqual('idle', self.call('config', dry_run=dry, **kwargs)['state'])
-        self.assertEqual('ready', self.call('start')['state'])
+        self.assertEqual('ready', self.call('start', input_topic='/test/cmd')['state'])
         if not dry:
             self.assertTrue(self.call('resume', confirm_motion=True)['armed'])
         self.ms = 0
@@ -84,13 +84,52 @@ class ServoTests(unittest.TestCase):
         self.card._receive(data, self.card.stream)
         return data
 
+    def test_unwired_start_is_rejected_before_configuration_or_admission(self):
+        for dry in (True, False):
+            self.call('config', dry_run=dry)
+            for wiring in ({}, {'input_topic': ''}, {'input_topic': '   '},
+                           {'input_topics': []}, {'input_topics': ['']}):
+                with self.subTest(dry_run=dry, wiring=wiring):
+                    result = self.call('start', instance_id='one', speed_preset='fast', **wiring)
+                    self.assertEqual('error', result['state'])
+                    self.assertIn('input_topic is required', result['error'])
+                    self.assertIn('control/velocity', result['error'])
+                    info = self.call('info')
+                    self.assertEqual('idle', info['state'])
+                    self.assertEqual('normal', info['speed_preset'])
+                    self.assertFalse(info['input_topic'])
+                    self.assertNotIn('topic', info['topic_in'][0])
+                    self.assertFalse(info['awaiting_confirmation'])
+                    self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
+        self.node.create_subscription.assert_not_called()
+        self.worker.call.assert_not_called()
+        self.assertIsNone(self.gate.owner)
+
+    def test_only_explicit_unambiguous_wiring_can_subscribe(self):
+        for wiring in ({'input_topics': ['/one', '/two']},
+                       {'input_topics': '/not_a_list'},
+                       {'input_topic': '/one', 'input_topics': ['/two']}):
+            self.assertEqual('error', self.call('start', **wiring)['state'])
+        self.node.create_subscription.assert_not_called()
+        info = self.call('start', input_topic='/one', input_topics=['/one'])
+        self.assertEqual('/one', info['input_topic'])
+        self.assertEqual('/one', self.node.create_subscription.call_args_list[0].args[1])
+        self.call('pause')
+        self.assertEqual('/one', self.call('info')['input_topic'])
+        self.call('stop')
+        self.assertFalse(self.call('info')['input_topic'])
+        self.assertNotIn('topic', self.call('info')['topic_in'][0])
+        self.node.create_subscription.reset_mock()
+        self.assertEqual('error', self.call('start')['state'])
+        self.node.create_subscription.assert_not_called()
+
     def test_clean_start_and_manual_confirmation_through_canvas(self):
         self.assertEqual('idle', self.call('info')['state'])
         self.call('config', dry_run=False)
         waiting = self.call('start', input_topic='/custom/cmd', instance_id='one')
         self.assertTrue(waiting['awaiting_confirmation'])
         self.assertFalse(waiting['armed'])
-        self.assertEqual('error', self.call('start')['state'])
+        self.assertEqual('error', self.call('start', input_topic='/custom/cmd')['state'])
         for bad in (False, 1, 'true', None):
             self.assertEqual('error', self.call('resume', input_topic='/custom/cmd', confirm_motion=bad)['state'])
         self.node.create_subscription.assert_not_called()
@@ -139,7 +178,9 @@ class ServoTests(unittest.TestCase):
         self.assertFalse(self.writes)
         self.call('stop')
         self.status['estop'] = False
-        self.call('start', instance_id='card-1')
+        self.assertIn('input_topic is required', self.call('start', instance_id='card-1')['error'])
+        self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
+        self.assertTrue(self.call('start', input_topic=topic)['awaiting_confirmation'])
         self.assertIn('wired canvas', self.call('resume', input_topic=topic)['error'])
         self.assertIsNone(self.gate.owner)
 
@@ -371,11 +412,11 @@ class ServoTests(unittest.TestCase):
     def test_invalid_config_cannot_fall_back_to_real_mode(self):
         self.call('config', dry_run=False)
         self.assertEqual('error', self.call('config', confirm_motion=True)['state'])
-        self.assertEqual('error', self.call('start')['state'])
+        self.assertEqual('error', self.call('start', input_topic='/test/cmd')['state'])
         self.assertEqual('idle', self.call('config', dry_run=True)['state'])
         for topic in ('bad', '/bad/', '/bad//cmd', '/1bad', None):
             self.assertEqual('error', self.call('start', input_topic=topic)['state'])
-        self.assertEqual('ready', self.call('start')['state'])
+        self.assertEqual('ready', self.call('start', input_topic='/test/cmd')['state'])
         self.worker.call.assert_not_called()
 
     def test_dry_run_never_claims_or_calls_worker_and_ignores_stale_odom(self):
@@ -685,7 +726,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(['footprint'], changed['navi_contract']['fields'])
         self.assertEqual(['Drive', 'Stop'], [entry[1] for entry in self.writes])
         self.call('stop')
-        self.assertTrue(self.call('start')['navi_restart_required'])
+        self.assertTrue(self.call('start', input_topic='/test/cmd')['navi_restart_required'])
         self.assertEqual('error', self.call('resume', footprint_half_length=.43, confirm_motion=True)['state'])
         self.assertTrue(self.call('resume', confirm_motion=True)['navi_restart_required'])
         self.assertFalse(self.call('config', footprint_half_length=.43)['changed'])
@@ -743,7 +784,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('Stop', self.writes[-1][1])
         self.call('stop')
         self.call('config', rotate_only=False)
-        self.call('start')
+        self.call('start', input_topic='/test/cmd')
         self.call('resume', confirm_motion=True)
         self.card._tick()
         self.assertFalse(any(self.card.stream.output))
@@ -913,7 +954,7 @@ class ServoTests(unittest.TestCase):
 
     def test_failed_admission_and_partial_subscription_never_brake(self):
         self.call('config', dry_run=False)
-        self.call('start')
+        self.call('start', input_topic='/test/cmd')
         self.status['estop'] = True
         self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
         self.status['estop'] = False
@@ -1024,7 +1065,7 @@ class ServoTests(unittest.TestCase):
 
     def test_stopping_during_admission_prevents_any_output(self):
         self.call('config', dry_run=False)
-        self.call('start')
+        self.call('start', input_topic='/test/cmd')
         entered = threading.Event()
         results = []
         def slow_admission(method, **kw):
@@ -1070,7 +1111,7 @@ class ServoTests(unittest.TestCase):
 
     def test_unconfirmed_or_old_worker_cannot_arm(self):
         self.call('config', dry_run=False)
-        self.call('start')
+        self.call('start', input_topic='/test/cmd')
         self.worker.call.side_effect = lambda *a, **kw: {'admitted': True}
         self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
         self.assertTrue(self.call('read')['awaiting_confirmation'])

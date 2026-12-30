@@ -81,7 +81,9 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 | `turn_radius_m` | 默认 0 时省略，Navi 按长宽推算。显式填写时须覆盖裸底盘外接矩形半对角线（约 0.461 m）、两个半轴及实际转动最远外缘。驱动只能校验数值下限。 |
 | `footprint_source` | 车身尺寸共用一个来源。默认 `estimate`，厂商规格选 `vendor-spec`，所有已填尺寸都经当前姿态实测才选 `measured`。更换姿态、附件或载荷后须重新核对。 |
 
-输入为 Core 域 42 的 `std_msgs/String`，默认话题 `/actucore/navi/cmd`，画布接线提供的 `input_topic` 优先。协议为 `motus.control/1`，`mode=twist`，机身坐标系 `base_link`。六轴顺序为 `[vx, vy, vz, wx, wy, wz]`，只接受前后、横移和转向。转向使用 rad/s，区别于 `base_drive.move` 的度每秒。
+输入为 Core 域 42 的 `std_msgs/String`。每次 `start` 必须由画布连线或客户端显式提供一个绝对 ROS 话题，可传 `input_topic` 或单项列表 `input_topics`。缺少速度源、接入多路或两个字段不一致时，空跑和实控均拒绝启动。停止后重新启动需再次提供话题。
+
+协议为 `motus.control/1`，`mode=twist`，机身坐标系 `base_link`。六轴顺序为 `[vx, vy, vz, wx, wy, wz]`，只接受前后、横移和转向。转向使用 rad/s，区别于 `base_drive.move` 的度每秒。
 
 `ControlSink` 校验消息、时效、来源和序号。默认期望 10 Hz，速度下发上限 20 Hz。非零指令取最新帧，合法零速立即锁存停车，后续运动不能覆盖。刷新沿用原速度和截止时间。硬件看门狗超时也终止旧帧刷新。
 

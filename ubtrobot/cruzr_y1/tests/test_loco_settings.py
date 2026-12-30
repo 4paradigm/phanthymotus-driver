@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from common.control import parse_descriptor
-from loco_settings import DEFAULT_TOPIC, configure, defaults, definition, descriptor
+from loco_settings import configure, defaults, definition, descriptor
 
 
 class LocoSettingsTests(unittest.TestCase):
@@ -157,7 +157,8 @@ class LocoSettingsTests(unittest.TestCase):
         json.dumps(card, allow_nan=False)
         self.assertEqual(('base_servo', 'actuator', False),
                          (card['name'], card['type'], card['multiInstance']))
-        self.assertEqual([{'format': 'control/velocity', 'topic': DEFAULT_TOPIC,
+        self.assertNotIn('/actucore/navi/cmd', json.dumps(card))
+        self.assertEqual([{'format': 'control/velocity',
                            'desc': 'motus.control/1 twist [vx,vy,vz,wx,wy,wz]'}],
                          card['topic_in'])
         schema = card['inputSchema']

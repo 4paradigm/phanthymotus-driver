@@ -38,7 +38,7 @@ class BaseServoMigrationTests(unittest.TestCase):
                 subscribe.assert_not_called()
 
     def test_denied_or_unavailable_admission_never_subscribes(self):
-        self.card.dispatch('start', {'dry_run': False})
+        self.card.dispatch('start', {'dry_run': False, 'input_topic': '/test/cmd'})
         for reply in ({'admitted': False}, {}, TimeoutError('unavailable')):
             with self.subTest(reply=reply), patch.object(self.card, '_subscribe') as subscribe:
                 self.worker.call.side_effect = [reply]
@@ -56,7 +56,7 @@ class BaseServoMigrationTests(unittest.TestCase):
             return {'admitted': True, 'servo_session': params['servo_session']}
 
         self.worker.call.side_effect = admit
-        self.card.dispatch('start', {'dry_run': False})
+        self.card.dispatch('start', {'dry_run': False, 'input_topic': '/test/cmd'})
         with patch.object(self.card, '_subscribe') as subscribe, patch('threading.Thread') as thread:
             thread.return_value.is_alive.return_value = False
             self.assertTrue(self.card.dispatch('resume', {'confirm_motion': True})['armed'])

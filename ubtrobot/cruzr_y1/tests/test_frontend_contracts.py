@@ -324,6 +324,21 @@ class FrontendContracts(unittest.TestCase):
         card._points_publisher.publish.assert_called_once()
         self.assertEqual(2, card._json_publisher.publish.call_count)
 
+    def test_preview_only_scan_clears_previous_cloud_timing(self):
+        card, scan = self.laser_card()
+        card._publish(scan)
+        self.assertIsNotNone(card._scan_timing)
+        publisher = card._points_publisher
+        card._points_publisher = None
+        card._publish(scan)
+        self.assertIsNone(card._scan_timing)
+        publisher.publish.assert_called_once()
+        self.assertEqual(2, card._json_publisher.publish.call_count)
+        card._points_publisher = publisher
+        card._publish(scan)
+        self.assertIsNotNone(card._scan_timing)
+        self.assertEqual(2, publisher.publish.call_count)
+
     def test_cloud_and_info_share_original_scan_deadline(self):
         from telemetry import source_timing
         for reader, effective in ((1.25, 1.25), (2., 1.6)):
