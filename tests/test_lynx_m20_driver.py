@@ -362,12 +362,14 @@ class LynxM20ContractTests(unittest.TestCase):
         with patch.object(protocol.time, "monotonic", return_value=10):
             self.assertEqual(100, client.request(100, 100)["PatrolDevice"]["Type"])
             self.assertEqual(protocol.decode_frame(report)[1], client.read_report("1002:6", since=0, max_age=3))
+            self.assertEqual((10, protocol.decode_frame(report)[1]), client.report(1002, 6))
             self.assertIsNone(client.read_report("1002:6", since=10, max_age=3))
         with patch.object(protocol.time, "monotonic", return_value=14):
             self.assertIsNone(client.read_report("1002:6", since=0, max_age=3))
         client.close()
         with patch.object(protocol.time, "monotonic", return_value=11):
             self.assertIsNone(client.read_report("1002:6", since=0, max_age=3))
+            self.assertIsNone(client.report(1002, 6)[0])
 
     def test_tcp_closed_connection_fails_immediately(self):
         client = protocol.BasicServerClient({})

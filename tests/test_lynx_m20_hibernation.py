@@ -86,6 +86,16 @@ class HibernateCardTests(unittest.TestCase):
             self.bundle.dispatch("hibernation", {})
         self.native.request.assert_not_called()
 
+    def test_navigation_charge_preserves_hibernation_interlock(self):
+        self.nodes.navigation_charge = Mock(busy=True, lock=threading.RLock())
+        for action in ("hibernate", "wake"):
+            result = self.call(action)
+            self.assertEqual("charging", result["reason"])
+            self.assertFalse(result["sleep_ready"])
+            self.assertFalse(result["physical_state_confirmed"])
+        self.assertEqual({"state": "ready"}, self.call("start"))
+        self.native.request.assert_not_called()
+
     def test_preflight_uses_measured_motion_feedback_and_reported_mode(self):
         for key, value, reason in (
             ("state", 17, "fresh_lying_feedback_required"),

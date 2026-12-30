@@ -115,6 +115,30 @@ temperatures) are not decoded.
 Consumers of the former `battery_0_*`/`battery_1_*` stream keys must switch
 to `bat1_*`/`bat2_*` respectively. The output topic and units are unchanged.
 
+### M20 Pro map navigation charging (navigation_charge)
+
+Pro only, disabled by default. Use a localized, awake standing Pro in
+navigation mode with a surveyed charge point, verified BMS polarity, clear
+test area, local supervision and emergency stop. Enable navigation_charge and
+set current_sign after calibration. This Card submits a map charging point
+through the native navigation task, not a standalone reflector-relative command.
+
+Canvas lifecycle `start` acknowledges readiness only, even with saved goal parameters.
+The explicit `navigate_to_dock` action requires confirm_navigation=true from the onsite operator,
+x/y/yaw, and accepts optional z, map_id, gait, speed, timeout and
+retries. Fresh LocationStatus must indicate valid map localization and the
+navigation/charge controller must be idle. Only explicit native rejection may
+retry, within the total deadline; ambiguous submission retains the local
+chassis guard. Cancel uses navigation cancellation and conditional charge exit.
+Fresh charge state plus calibrated net BMS current confirms charging, otherwise
+evidence is uncertain. Do not use a stale pose or bypass native navigation.
+
+The process-local chassis guard interoperates with auto_charge when both are
+installed; other external writers must release control. Direct reflector docking,
+dock discovery and low-battery policy are separate. Map navigation charging
+has not been validated on hardware; the previous direct-docking run is not
+evidence for this Card.
+
 ## Lights
 
 The standalone `lights` actuator card is registered on both Lynx M20 Standard

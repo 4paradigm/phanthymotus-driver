@@ -119,6 +119,12 @@ class BasicServerClient:
                 return None
             return self.latest.get(key)
 
+    def report(self, message_type: int, command: int):
+        """Return the cached push and its actual monotonic receive time, atomically."""
+        key = f"{message_type}:{command}"
+        with self._state_lock:
+            return self._received_at.get(key), self.latest.get(key)
+
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}

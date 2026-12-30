@@ -15,6 +15,10 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+# Pro only; verify localization, exclusive control and BMS polarity.
+navigation_charge:
+  enabled: false
+  current_sign: 0
 gas_sensor:
   enabled: true
   host: "127.0.0.1"
