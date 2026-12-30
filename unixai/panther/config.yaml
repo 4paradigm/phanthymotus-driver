@@ -159,6 +159,12 @@ plugins:
       joint_ra5: 0.0
       joint_ra6: 0.0
       joint_ra7: 0.0
+  # Semantic dual-arm gestures (wave, welcome, raise, handshake, reset) built on
+  # arm_control's verified trajectory switching, URDF limits, and 30 deg/s ceiling.
+  # Hardware-verified on Beijing 3F Panther Pro (VALIDATION.md, 2026-12-28);
+  # fleet default matches head_gesture/arm_control (inert until dispatched).
+  arm_gesture:
+    enabled: true
   gripper:
     enabled: true
     open_position: 0.0
