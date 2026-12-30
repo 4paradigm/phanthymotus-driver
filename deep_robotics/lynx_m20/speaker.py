@@ -73,7 +73,7 @@ class HikvisionSpeakerPlugin(AudioActions):
         return int(value) if isinstance(value, (int, float)) else 0
 
     def _info(self):
-        result = self.audio.info()
+        result = self.audio.info("tx")
         return {**result, "input_topic": self.topic, "frames_written": result["frames"],
                 "volume": self.audio.get_volume(),
                 "chunks_rejected": self.dropped,
@@ -118,7 +118,7 @@ class HikvisionSpeakerPlugin(AudioActions):
             from audio_msgs.msg import AudioChunk
             # Make the bounded playback queue available before DDS can deliver
             # the upstream's initial TTS burst inside subscription setup.
-            state = self.audio.start(cancelled=cancelled, on_failure=failed)["state"]
+            state = self.audio.start("tx", cancelled=cancelled, on_failure=failed)["state"]
             if state not in ("starting", "running", "reconnecting") or (cancelled and cancelled.is_set()):
                 return self.stop(cancel_pending=False)
             self.subscription = self.nodes.core.create_subscription(AudioChunk, topic, receive, 10)
@@ -131,16 +131,14 @@ class HikvisionSpeakerPlugin(AudioActions):
 
     def stop(self, *, cancel_pending=True):
         if cancel_pending:
-            with self._start_intent_lock:
-                self._driver_stopped = True
-                self._start_cancel.set()
+            self._shutdown()
         if self.config_error:
             return {"state": "idle"}
         with self.lock:
             # AudioSession either cancels before joining (no failure hook)
             # or detaches the failed worker before it can wait for this lock.
             self._generation += 1
-            result = self.audio.stop()
+            result = self.audio.stop("tx")
             if not self._unsubscribe():
                 return {**self._info(), "state": "error"}
             return {**self._info(), "state": result["state"], "last_error": result.get("last_error") or self.error}

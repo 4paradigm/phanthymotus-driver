@@ -1,22 +1,22 @@
-"""One HIKMICRO playback session per channel. Construction does no I/O."""
+"""Opt-in HIKMICRO full-duplex transport.
 
-import queue
+One session per device/channel. Construction does no I/O.
+"""
+
 from concurrent.futures import CancelledError
 import hashlib
 import json
 import ssl
-import threading
 import time
 import xml.etree.ElementTree as ET
 
 import requests
-from requests import exceptions as http_errors
 from requests.adapters import HTTPAdapter
 from urllib3.util import Timeout
 
 from deep_robotics.lynx_m20.audio_common import (
     AudioConfigError, AudioDeviceError, device_host, public_error, tls_settings,
-    FRAME_BYTES, WIRE_BYTES, pcm_to_ulaw,
+    WIRE_BYTES,
 )
 from deep_robotics.lynx_m20.hikvision_client import credentials_from_config
 
@@ -40,13 +40,9 @@ class DeviceTLSAdapter(HTTPAdapter):
         options["ssl_context"] = self.device_context
         return host, options
 
-# Estimated playback budget: five initial 100 ms TTS chunks plus 300 ms
-# scheduling margin. Confirm on the target before tuning queue depth or age.
-MAX_QUEUE_FRAMES = 40
-MAX_QUEUE_AGE = MAX_QUEUE_FRAMES * 0.02  # One queue of 20 ms frames.
+
 CHANNEL = "/ISAPI/System/TwoWayAudio/channels/1"
 CONTROL_TIMEOUT = Timeout(total=2, connect=1, read=1.5)
-WORKER_JOIN_TIMEOUT = 20
 STREAM_TIMEOUT = (1, 2)  # Do not count stream duration against the final response.
 
 
@@ -69,8 +65,9 @@ def _matches_profile(root, expected):
 class HikvisionTransport:
     """Device-specific ISAPI. Credentials are provided only via mounted secret."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, capture, playback):
         self.config = dict(config)
+        self.capture, self.playback = capture, playback
         self.original = None
         self._profile_unchanged = False
         self._restore_written = False
@@ -125,13 +122,15 @@ class HikvisionTransport:
                 raise CancelledError
 
         check_cancelled()
+        if not (self.capture or self.playback):
+            raise AudioConfigError("no audio direction enabled")
         if self.config.get("exclusive") is not True:
             raise AudioConfigError("exclusive device audio access must be explicitly configured")
         host = device_host(self.config)
         if self.config.get("scheme", "https") != "https":
             raise AudioConfigError("HIKMICRO audio requires HTTPS")
         volume = self.config.get("speaker_volume", 50)
-        if type(volume) is not int or not 0 <= volume <= 70:
+        if self.playback and (type(volume) is not int or not 0 <= volume <= 70):
             raise AudioConfigError("speaker_volume (M20_AUDIO_SPEAKER_VOLUME) must be an integer from 0 to 70")
         self.base = f"https://{host}"
         if self.opened or self.original is not None:
@@ -159,22 +158,28 @@ class HikvisionTransport:
                 raise AudioConfigError("unconfirmed channel baseline; check previous session")
             check_cancelled()
             _, caps = self._xml("GET", CHANNEL + "/capabilities")
-            target = {"audioOutputType": "Speaker"}
+            # Prepare only registered directions, once, before either stream.
+            target = {}
+            if self.capture:
+                target["audioInputType"] = "MicIn"
+            if self.playback:
+                target["audioOutputType"] = "Speaker"
             for key, value in target.items():
                 node = next((n for n in caps.iter() if _name(n) == key), None)
                 if node is None or value not in node.attrib.get("opt", "").split(","):
                     raise AudioConfigError("device does not advertise required audio mode")
-            if not original.get("speakerVolume"):
-                raise AudioConfigError("missing original speaker volume")
-            limit = next((n for n in caps.iter() if _name(n) == "speakerVolume"), None)
-            if limit is not None:
-                try:
-                    allowed = int(limit.get("min", 0)) <= volume <= int(limit.get("max", 70))
-                except ValueError:
-                    raise AudioConfigError("invalid speaker volume limits") from None
-                if not allowed:
-                    raise AudioConfigError("speaker volume outside device limits")
-            target["speakerVolume"] = str(volume)
+            if self.playback:
+                if not original.get("speakerVolume"):
+                    raise AudioConfigError("missing original speaker volume")
+                limit = next((n for n in caps.iter() if _name(n) == "speakerVolume"), None)
+                if limit is not None:
+                    try:
+                        allowed = int(limit.get("min", 0)) <= volume <= int(limit.get("max", 70))
+                    except ValueError:
+                        raise AudioConfigError("invalid speaker volume limits") from None
+                    if not allowed:
+                        raise AudioConfigError("speaker volume outside device limits")
+                target["speakerVolume"] = str(volume)
             check_cancelled()
             self.original = raw
             self._profile_unchanged = target.items() <= original.items()
@@ -245,6 +250,22 @@ class HikvisionTransport:
         if changed:
             print("[m20-audio] channel 1 released, original profile verified", flush=True)
 
+    def receive(self, stop, emit):
+        with self._session() as session:
+            with self._request(session, "GET", CHANNEL + "/audioData", stream=True) as response:
+                if response.status_code != 200 or not response.headers.get("Content-Type", "").lower().startswith(("audio/", "application/octet-stream")):
+                    raise AudioDeviceError("audio input rejected")
+                buffer = bytearray()
+                for chunk in response.iter_content(chunk_size=WIRE_BYTES):
+                    if stop.is_set():
+                        return
+                    buffer.extend(chunk)
+                    while len(buffer) >= WIRE_BYTES and not stop.is_set():
+                        emit(bytes(buffer[:WIRE_BYTES]))
+                        del buffer[:WIRE_BYTES]
+        if not stop.is_set():
+            raise AudioStreamEnded("audio input ended unexpectedly")
+
     def transmit(self, stop, frame):
         with self._session() as session:
             # Obtain a Digest challenge before streaming the non-replayable body.
@@ -282,239 +303,3 @@ class HikvisionTransport:
                 # a final response. This is NOT proof that audio finished playing.
                 return "no_final_response_on_requested_stop"
         return "http_200"
-
-
-class AudioSession:
-    """Single owner of the playback session; fail closed on cleanup errors."""
-
-    def __init__(self, transport):
-        self.transport = transport
-        # Serialize ownership changes separately from frame delivery and status.
-        self._lifecycle = threading.Lock()
-        self._lock = threading.RLock()
-        self._worker = None
-        self._stats = self._initial()
-        self._tx_volume = 100
-        self._open = False
-        self._closing = False
-        self._cleanup_error = None
-        self._cleanup_retried = False
-
-    @staticmethod
-    def _initial():
-        return {"state": "idle", "frames": 0, "frames_dropped": 0,
-                "last_frame_at": None, "last_error": None, "transport_end": None,
-                "buffer_frames": 0, "buffer_high_water_frames": 0,
-                "max_queue_wait_ms": 0, "frames_expired": 0,
-                "reconnect_attempts": 0}
-
-    def info(self):
-        with self._lock:
-            return {**self._stats, "backend": "hikvision",
-                    "closing": self._closing, "session_open": self._open, "session_error": self._cleanup_error,
-                    "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
-
-    def get_volume(self):
-        with self._lock:
-            return self._tx_volume
-
-    def set_volume(self, volume):
-        if type(volume) is not int or not 0 <= volume <= 100:
-            raise ValueError("volume must be an integer from 0 to 100")
-        with self._lock:
-            self._tx_volume = volume
-            return self._tx_volume
-
-    def request_cleanup_retry(self):
-        # A new MCP stop can retry a failed restore. Queued stop handlers and
-        # Driver shutdown share one retry, even when several cards stop.
-        with self._lock:
-            if self._cleanup_error and not self._closing:
-                self._cleanup_retried = False
-
-    def _close_if_idle(self, *, retry=False):
-        # The lifecycle lock protects the snapshot until readback succeeds.
-        with self._lock:
-            if self._worker or not self._open:
-                return
-            if retry and self._cleanup_retried:
-                return
-            self._closing = True
-        failure = None
-        try:
-            self.transport.close()
-        except Exception as exc:
-            failure = public_error(exc)
-        with self._lock:
-            self._cleanup_retried = retry and failure is not None
-            self._cleanup_error = failure
-            self._open = failure is not None
-            self._closing = False
-
-    def start(self, *, cancelled=None, on_failure=None):
-        with self._lock:
-            if self._closing:
-                raise AudioDeviceError("audio channel closing")
-        with self._lifecycle:
-            if cancelled is not None and cancelled.is_set():
-                return self.info()
-            if self._worker:
-                return self.info()
-            if self._cleanup_error:
-                self._close_if_idle()
-                if self._cleanup_error:
-                    raise AudioDeviceError("previous audio cleanup unresolved")
-            cancel = threading.Event()
-            pending = queue.Queue(maxsize=MAX_QUEUE_FRAMES)
-            # Keep final close and readback alive if the bounded stop returns
-            # early during shutdown. See the service stop grace period.
-            thread = threading.Thread(target=self._run,
-                                      args=(cancel, pending, on_failure),
-                                      name="m20-audio-tx", daemon=False)
-            try:
-                self.transport.open(cancelled)
-            except CancelledError:
-                # open() has already rolled back any temporary profile.
-                return self.info()
-            except Exception:
-                if getattr(self.transport, "original", None) is not None or getattr(self.transport, "opened", False):
-                    with self._lock:
-                        self._open = True
-                        self._cleanup_error = "open_rollback_unconfirmed"
-                raise
-            with self._lock:
-                self._open = True
-            if cancelled is not None and cancelled.is_set():
-                self._close_if_idle()
-                return self.info()
-            try:
-                with self._lock:
-                    self._stats = self._initial()
-                    self._stats["state"] = "starting"
-                    self._worker = (thread, cancel, pending)
-                    thread.start()
-            except BaseException:
-                with self._lock:
-                    self._worker = None
-                    self._stats["state"] = "error"
-                self._close_if_idle()
-                raise
-            return self.info()
-
-    def _run(self, cancel, pending, on_failure):
-        state = self._stats
-        def counted():
-            state["state"] = "running"
-            state["frames"] += 1
-            state["last_frame_at"] = time.time()
-
-        def frame():
-            with self._lock:
-                if not cancel.is_set():
-                    state["state"] = "running"
-                    while not pending.empty():
-                        queued_at, chunk = pending.get_nowait()
-                        state["buffer_frames"] = pending.qsize()
-                        age = time.monotonic() - queued_at
-                        if age > MAX_QUEUE_AGE:
-                            state["frames_expired"] += 1
-                            state["frames_dropped"] += 1
-                            continue
-                        state["max_queue_wait_ms"] = max(state["max_queue_wait_ms"], round(age * 1000))
-                        counted()
-                        return pcm_to_ulaw(chunk, volume=self._tx_volume)
-            return b"\xff" * WIRE_BYTES
-
-        failure = None
-        try:
-            # Estimated short dropout budget: two retries after 0.5 s and 1 s.
-            for attempt in range(3):
-                if cancel.is_set():
-                    break
-                try:
-                    end = self.transport.transmit(cancel, frame)
-                    if not cancel.is_set():
-                        raise AudioStreamEnded("audio worker ended unexpectedly")
-                    with self._lock:
-                        state["transport_end"] = end
-                    break
-                except (AudioStreamEnded, http_errors.ConnectionError, http_errors.Timeout,
-                        http_errors.ChunkedEncodingError) as exc:
-                    if isinstance(exc, http_errors.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(exc):
-                        raise
-                    # The device may close an established TX stream without a reply.
-                    if cancel.is_set():
-                        break
-                    if attempt == 2:
-                        raise
-                    with self._lock:
-                        state["state"] = "reconnecting"
-                        state["reconnect_attempts"] += 1
-                        state["frames_dropped"] += pending.qsize()
-                        while not pending.empty():
-                            pending.get_nowait()
-                        state["buffer_frames"] = 0
-                    cancel.wait(0.5 * (attempt + 1))
-        except Exception as exc:
-            # Only the transport may classify an expected network termination
-            # during cancellation. An arbitrary worker error is never success.
-            failure = public_error(exc)
-        finally:
-            with self._lifecycle:
-                with self._lock:
-                    self._worker = None
-                    # The same lifecycle lock guards stop's lookup and cancel.
-                    # A worker selected for join can never enter the card hook.
-                    notify = on_failure if not cancel.is_set() else None
-                    state["last_error"] = failure
-                    state["state"] = "stopping"
-                    state["buffer_frames"] = 0
-                self._close_if_idle()
-                with self._lock:
-                    state["state"] = "error" if state["last_error"] or self._cleanup_error else "idle"
-            if notify:
-                notify()
-
-    def offer(self, pcm):
-        """Queue a PCM chunk validated by the speaker subscription."""
-        with self._lock:
-            item = self._worker
-            if not item or item[1].is_set():
-                return False
-            state = self._stats
-            frames = (len(pcm) + FRAME_BYTES - 1) // FRAME_BYTES
-            if state["state"] == "reconnecting":
-                state["frames_dropped"] += frames
-                return False
-            pending = item[2]
-            if pending.qsize() + frames > MAX_QUEUE_FRAMES:
-                state["frames_dropped"] += frames
-                return False
-            now = time.monotonic()
-            for offset in range(0, len(pcm), FRAME_BYTES):
-                frame = pcm[offset:offset + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")
-                pending.put_nowait((now, frame))
-            state["buffer_frames"] = pending.qsize()
-            state["buffer_high_water_frames"] = max(state["buffer_high_water_frames"], state["buffer_frames"])
-            return True
-
-    def stop(self):
-        with self._lifecycle:
-            with self._lock:
-                item = self._worker
-                if item:
-                    item[1].set()
-                    self._stats["state"] = "stopping"
-            if not item:
-                if self._cleanup_error:
-                    self._close_if_idle(retry=True)
-                with self._lock:
-                    self._stats["state"] = "error" if self._cleanup_error else "idle"
-                return self.info()
-        # Stream exit, close, restore and readback with Digest: 2 * (3 + 3 * 2) = 18 s.
-        # This only estimates socket inactivity, not a wall-clock bound.
-        item[0].join(WORKER_JOIN_TIMEOUT)
-        with self._lock:
-            if item[0].is_alive():
-                return {**self.info(), "state": "error", "last_error": "worker_stop_timeout"}
-            return self.info()

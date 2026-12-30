@@ -19,7 +19,7 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
 WORKDIR /work
 COPY common/ /work/common/
 # tests/test_dockerfile_copies.py checks sibling imports against literal names.
-COPY main.py device.py basic_server.py domain_bridge.py m20_model.py battery.py battery_plugin.py gas_sensor.py config.yaml driver.yaml fastdds-robot.xml.in audio_common.py hikvision_audio.py hikvision_client.py speaker.py /work/deep_robotics/lynx_m20/
+COPY main.py device.py basic_server.py domain_bridge.py m20_model.py battery.py battery_plugin.py gas_sensor.py config.yaml driver.yaml fastdds-robot.xml.in audio_common.py audio_session.py hikvision_audio.py hikvision_client.py speaker.py /work/deep_robotics/lynx_m20/
 COPY resource/ /work/deep_robotics/lynx_m20/resource/
 COPY deploy/ /deploy/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 RCUTILS_COLORIZED_OUTPUT=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
