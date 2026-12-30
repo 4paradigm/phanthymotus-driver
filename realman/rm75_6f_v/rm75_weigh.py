@@ -190,14 +190,14 @@ class _Cycle(MotionJob):
         if settled_since is not None:
             delay = max(0.0, delay - (time.monotonic() - settled_since))
         self.cancel.wait(delay)
-        feedback = self.transfer.check()
+        self.transfer.check()
         for attempt in range(2):
             interval = FIRST_TARE_INTERVAL_S if key == "tare" and attempt == 0 else SAMPLE_INTERVAL_S
             reading = self.scale.sample(self.cancel, interval_s=interval)
+            feedback = self.transfer.check()
             stats = self.scale.stats(reading)
             stats["pose"] = list(feedback["pose"])
             self.result[key] = stats
-            feedback = self.transfer.check()
             if not reading.noisy(empty=key == "tare"):
                 return reading
             stats["code"] = "unstable_" + key

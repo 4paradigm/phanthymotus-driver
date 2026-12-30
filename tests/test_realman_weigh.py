@@ -94,13 +94,15 @@ class ScaleTests(unittest.TestCase):
 
     def test_single_resample(self):
         cycle = Mock(result={}, scale=self.scale)
-        cycle.transfer.check.return_value = {"pose": [0] * 6}
         noisy = replace(window(2), force_span_n=.31)
         self.assertFalse(noisy.noisy(empty=False))
         self.scale.sample = Mock(side_effect=[noisy, window(2)])
+        cycle.transfer.check.side_effect = lambda: {"pose": [self.scale.sample.call_count] * 6}
         weigh._Cycle._sample(cycle, "tare")
         self.assertEqual(self.scale.sample.call_count, 2)
         self.assertEqual(cycle.result["resampled"]["tare"]["code"], "unstable_tare")
+        self.assertEqual(cycle.result["resampled"]["tare"]["pose"], [1] * 6)
+        self.assertEqual(cycle.result["tare"]["pose"], [2] * 6)
 
 
 class CardTests(unittest.TestCase):
