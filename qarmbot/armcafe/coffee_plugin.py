@@ -1511,14 +1511,21 @@ class CoffeePlugin:
         sum_subtotals = sum(
             int(it.get("subtotal_fen", int(it["unit_price_fen"]) * int(it["qty"]))) for it in priced_items
         )
-        has_allocated = all("allocated_paid_fen" in it for it in priced_items)
-        sum_allocated = sum(int(it["allocated_paid_fen"]) for it in priced_items) if has_allocated else -1
-        if sum_subtotals != total_fen and not (has_allocated and sum_allocated == total_fen and 0 < total_fen <= sum_subtotals):
+        # Allow both full-price orders (total_fen == sum_subtotals) and couponed/discounted
+        # external-OMS orders (0 < total_fen <= sum_subtotals; Core's dispatcher sends the 5-key
+        # _priced_items list and binds both items_priced and total_fen under Ed25519 quote_hash).
+        if total_fen > sum_subtotals:
             raise PaymentGrantError(
-                f"Sum of _priced_items (subtotal={sum_subtotals}, allocated={sum_allocated}) "
-                f"does not match _total_fen ({total_fen})",
+                f"Paid total_fen ({total_fen}) exceeds sum of _priced_items subtotals ({sum_subtotals})",
                 code="quote_hash_mismatch",
             )
+        if all("allocated_paid_fen" in it for it in priced_items):
+            sum_allocated = sum(int(it["allocated_paid_fen"]) for it in priced_items)
+            if sum_allocated != total_fen:
+                raise PaymentGrantError(
+                    f"Sum of _priced_items allocated_paid_fen ({sum_allocated}) does not match _total_fen ({total_fen})",
+                    code="quote_hash_mismatch",
+                )
 
         expected_hash = compute_quote_hash(
             currency=currency,

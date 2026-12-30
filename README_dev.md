@@ -2604,8 +2604,8 @@ under `/opt/phanthy-motus/data/grants`.
   post-dispatch ambiguity using `error_code`:
   - `PRE_DISPATCH_BUSY`: Machine is temporarily busy (e.g. arm parking / status `423`) strictly **before** invoking hardware. Call `release_unused_reservation()` first; Core safely re-queues the order in `PAID_QUEUED`.
   - `PRE_DISPATCH_UNAVAILABLE`: Machine offline / out of materials / not operating strictly **before** invoking hardware. Call `release_unused_reservation()`; Core safely triggers `PRE_DISPATCH_UNAVAILABLE` auto-refund.
-  - `PRE_DISPATCH_REJECTED`: Validation rejected strictly **before** invoking hardware. Call `release_unused_reservation()`; Core triggers `DISPATCH_DEFINITELY_NOT_SENT` auto-refund.
-  - `AMBIGUOUS` (or any exception / omitted `error_code`): Hardware may already have been invoked — **never** release the reservation; Core enters `NEEDS_RECONCILIATION` and queries `fulfill_status` instead of blind-refunding.
+  - `PRE_DISPATCH_REJECTED`: Validation rejected strictly **before** invoking hardware (including quote/grant lifecycle rejections when a grant was supplied: `expired`, `quote_hash_mismatch`, `invalid_format`, `tool_mismatch`, `alg_mismatch`). Call `release_unused_reservation()`; Core triggers `DISPATCH_DEFINITELY_NOT_SENT` auto-refund.
+  - `AMBIGUOUS` (or any exception / omitted `error_code`): Hardware may already have been invoked — **never** release the reservation; Core enters `NEEDS_RECONCILIATION` and queries `fulfill_status` instead of blind-refunding. Security/integrity grant failures (`missing_grant`, `bad_signature`, `grant_replayed`, `ledger_corrupt`, `ledger_write_failed`, `verifier_not_configured`) intentionally raise `PaymentGrantError` fail-closed exceptions rather than returning `PRE_DISPATCH_REJECTED`.
 - **ACP completion payload**: Paid async completions MUST echo `order_id`,
   `fulfill_nonce` (from `_payment_grant`), and per-item `item_outcomes`.
 - **Customer display hooks**: Screen cards (e.g. `phanthy/office` `avatar_screen`)

@@ -1106,21 +1106,22 @@ def test_golden_quote_hash_couponed_external_oms_and_fulfill_status_survives_led
     decorated = plugin._menu_with_prices([{'id': 205, 'goodsName': '冷萃', 'price': 22.0}])
     assert decorated[0]['makeConfigId'] == 205
 
-    # 3. Couponed external-OMS order: subtotal 1800+1200=3000, customer paid 2500 via coupon -> MUST brew!
+    # 3. Couponed external-OMS order using the EXACT 5-key _priced_items payload Core's
+    # FulfillmentDispatcher sends (no allocated_paid_fen key): subtotal 1800+1200=3000, paid 2500 -> MUST brew!
     quote = bundle.dispatch('coffee_maker', {
         'action': 'quote',
         'target_action': 'make_batch',
         'params': {'items': [{'sku_id': '101', 'qty': 1}, {'sku_id': '102', 'qty': 1}]},
     })
     coupon_priced = [
-        {'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800, 'allocated_paid_fen': 1500},
-        {'item_key': 'item_1', 'sku_id': '102', 'qty': 1, 'unit_price_fen': 1200, 'subtotal_fen': 1200, 'allocated_paid_fen': 1000},
+        {'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800},
+        {'item_key': 'item_1', 'sku_id': '102', 'qty': 1, 'unit_price_fen': 1200, 'subtotal_fen': 1200},
     ]
     qhash_coupon = compute_quote_hash(
         currency='CNY', machine_ref=quote['machine_ref'],
         items_priced=coupon_priced, total_fen=2500, canonical_request=quote['canonical_request'],
     )
-    # Tampered total_fen (2499 != sum(allocated_paid_fen)=2500) still rejected
+    # Tampered total_fen (2499 != signed quote_hash total_fen=2500) still rejected
     bad_grant = _sign_hmac_grant(
         hmac_key=hmac_key, order_id='ord_coupon_bad', jti='jti_coupon_bad',
         tool='coffee_maker', quote_hash=qhash_coupon, paid_fen=2499,
@@ -1135,6 +1136,26 @@ def test_golden_quote_hash_couponed_external_oms_and_fulfill_status_survives_led
     })
     assert res_bad['error_code'] == 'PRE_DISPATCH_REJECTED'
     assert res_bad['grant_error_code'] == 'quote_hash_mismatch'
+
+    # Over-subtotal total_fen (3500 > sum(subtotal_fen)=3000) rejected
+    qhash_over = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=coupon_priced, total_fen=3500, canonical_request=quote['canonical_request'],
+    )
+    over_grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_coupon_over', jti='jti_coupon_over',
+        tool='coffee_maker', quote_hash=qhash_over, paid_fen=3500,
+    )
+    res_over = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': over_grant,
+        '_priced_items': coupon_priced,
+        '_total_fen': 3500,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert res_over['error_code'] == 'PRE_DISPATCH_REJECTED'
+    assert res_over['grant_error_code'] == 'quote_hash_mismatch'
 
     # Valid couponed external-OMS grant passes and brews!
     ok_grant = _sign_hmac_grant(
