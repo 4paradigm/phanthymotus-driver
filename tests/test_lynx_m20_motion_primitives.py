@@ -365,6 +365,9 @@ class OwnedVelocityStreamTests(unittest.TestCase):
         nodes.native = FakeNative()
         nodes.native_velocity_command = 25
         nodes._motion_condition = threading.Condition(threading.Lock())
+        nodes.chassis_command_lock = threading.Lock()
+        nodes.sleep_state_known = True
+        nodes.sleep_interlock = False
         nodes._motion_command = None
         nodes._motion_shutdown = False
         nodes._active_motion = None
@@ -375,6 +378,12 @@ class OwnedVelocityStreamTests(unittest.TestCase):
         self.addCleanup(self.shutdown, nodes)
 
         zero = {"X": 0.0, "Y": 0.0, "Z": 0.0, "Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0}
+        nodes.sleep_interlock = True
+        nodes.refresh_sleep_interlock = lambda: False
+        with self.assertRaisesRegex(RuntimeError, "sleep_not_cleared"):
+            nodes.start_owned_velocity("card_a", zero, duration=1.0)
+        self.assertEqual([], nodes.native.velocity_calls)
+        nodes.sleep_interlock = False
         nodes.start_owned_velocity("card_a", zero, duration=1.0)
         with self.assertRaises(RuntimeError):
             nodes.start_owned_velocity("card_b", zero, duration=1.0)

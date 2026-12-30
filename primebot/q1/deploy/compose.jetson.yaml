@@ -12,6 +12,12 @@ services:
       CONFIG_PATH: /cfg/jetson.yaml
       AGENT_CORE_URL: ${AGENT_CORE_URL:-https://127.0.0.1:15678}
       Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
+      # Empty optional overrides fall back to the mounted card configuration.
+      Q1_SCREEN_MODE: "${Q1_SCREEN_MODE:-}"
+      Q1_SCREEN_SFTP_USER: "${Q1_SCREEN_SFTP_USER:-}"
+      Q1_SCREEN_SFTP_DIR: "${Q1_SCREEN_SFTP_DIR:-}"
+      Q1_SCREEN_IMAGE_ORIGINS: "${Q1_SCREEN_IMAGE_ORIGINS:-}"
+      Q1_SCREEN_EFFECTS: "${Q1_SCREEN_EFFECTS:-}"
       Q1_JOINT_TOPIC: ${Q1_JOINT_TOPIC:-/aima/hal/joint/state}
       Q1_IMU_TOPIC: ${Q1_IMU_TOPIC:-/aima/hal/imu/state}
       Q1_EXPRESSION_SERVICE: ${Q1_EXPRESSION_SERVICE:-/aimdk_5Fmsgs/srv/PlayEmotion}
@@ -21,6 +27,7 @@ services:
       - ./config.jetson.yaml:/cfg/jetson.yaml:ro
       - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
       - ${Q1_MODEL_DIR:?Set local official URDF directory}:/models/q1:ro
+      - "${Q1_SCREEN_AUTH_DIR:-/etc/phanthy-motus/q1-screen}:/run/q1-screen:ro"
     logging:
       driver: local
       options: {max-size: 10m, max-file: '3'}
