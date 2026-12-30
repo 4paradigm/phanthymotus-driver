@@ -1652,7 +1652,6 @@ class AudioPlugin:
         hook: str,
         *,
         preempt: bool = False,
-        stale_after_s: float = u1_face_play.AUTO_STALE_TIMEOUT_SEC,
         abort_if=None,
     ) -> dict:
         """Queue a non-ACP background `x-hooks` expression without blocking manual tools."""
@@ -1673,7 +1672,7 @@ class AudioPlugin:
                     if not active.get("auto"):
                         return {"accepted": False, "reason": "vendor_action_busy"}
                     age = now - float(active.get("started_at", now))
-                    if not preempt and age < stale_after_s:
+                    if not preempt and age < u1_face_play.AUTO_STALE_TIMEOUT_SEC:
                         return {"accepted": False, "reason": "auto_action_active"}
             if active is not None:
                 try:
@@ -2777,21 +2776,21 @@ class FacePlayPlugin:
             return {"state": "ready", **self.arbiter.info()}
         if action == "stop":
             still_active = self.arbiter.set_canvas_active(False, args.get("instance_id"))
-            stopped = {"interrupted": False}
+            stopped = {"state": "idle", "interrupted": False}
             if not still_active:
-                self.arbiter.note_cancelled()
                 stopped = self.audio.stop_owned(self.PREFIX)
-            if stopped.get("state") == "error":
-                return stopped
+                if stopped.get("state") in ("error", "busy"):
+                    return stopped
+                self.arbiter.note_cancelled()
             return {
                 "state": "ready" if still_active else "idle",
                 "interrupted": bool(stopped.get("interrupted")),
             }
         if action in ("cancel", "interrupt"):
-            self.arbiter.note_cancelled()
             stopped = self.audio.stop_owned(self.PREFIX)
-            if stopped.get("state") == "error":
+            if stopped.get("state") in ("error", "busy"):
                 return stopped
+            self.arbiter.note_cancelled()
             info = self.arbiter.info()
             return {
                 "state": "ready" if info["canvas_active"] else "idle",
@@ -2805,7 +2804,7 @@ class FacePlayPlugin:
             applied = self.arbiter.configure(clean)
             if not applied["auto_enabled"]:
                 stopped = self.audio.cancel_auto()
-                if stopped.get("state") == "error":
+                if stopped.get("state") in ("error", "busy"):
                     return {**stopped, "config": applied}
             info = self.arbiter.info()
             return {"state": "ready" if info["canvas_active"] else "idle", "config": applied}

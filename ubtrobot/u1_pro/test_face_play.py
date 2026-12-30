@@ -121,7 +121,6 @@ class FakeBackend:
         hook: str,
         *,
         preempt: bool = False,
-        stale_after_s: float = AUTO_STALE_TIMEOUT_SEC,
         abort_if=None,
     ) -> dict:
         if abort_if is not None and abort_if():
@@ -135,7 +134,7 @@ class FakeBackend:
             return {"accepted": False, "reason": "vendor_action_busy"}
         if self._auto is not None:
             age = now - self._auto["started_at"]
-            if not preempt and age < stale_after_s:
+            if not preempt and age < AUTO_STALE_TIMEOUT_SEC:
                 return {"accepted": False, "reason": "auto_action_active"}
             self.calls.append(("interrupt_auto", self._auto["expression"]))
         self._seq += 1
@@ -669,6 +668,32 @@ class U1FaceArbiterTests(unittest.TestCase):
         outcomes = self.timers.advance(DEFAULT_SPEECH_END_GRACE_SEC + 0.05)
         self.assertEqual(outcomes[0]["state"], "playing")
         self.assertEqual(outcomes[-1]["expression"], "happy")
+
+    def test_keepalive_respects_custom_on_speaking_motion(self):
+        extended = {
+            **CATALOG,
+            "nod": ("A014", "点头"),
+        }
+        arbiter = U1FaceArbiter(
+            self.backend,
+            extended,
+            {"auto_enabled": True, "on_speaking": "nod"},
+            clock=self.clock,
+            schedule=self.timers.schedule,
+        )
+        arbiter.set_canvas_active(True, "inst-1")
+        self.backend.speech_playing = True
+
+        first = arbiter.on_hook("on_speaking")
+        self.assertEqual(first["state"], "playing")
+        self.assertEqual(first["expression"], "nod")
+
+        # Keepalive must repeat the user-configured `nod`, not hardcoded `laugh`/`smile`.
+        self.timers.advance(2.5)
+        self.backend.finish_auto(arbiter)
+        outcomes = self.timers.advance(0.35)
+        self.assertEqual(outcomes[0]["state"], "playing")
+        self.assertEqual(outcomes[0]["expression"], "nod")
 
     def test_cancel_auto_rpc_busy_preserves_showing_state_and_skips(self):
         self.arbiter.configure({"on_idle": "off"})

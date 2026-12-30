@@ -2568,6 +2568,21 @@ class U1CardContractTests(unittest.TestCase):
         self.assertIn("rpc_busy", res["message"])
         self.assertEqual(res["action_id"], "busy-1")
 
+        # face_play.cancel propagates `busy` and preserves arbiter state when _rpc_lock is held.
+        face = _make_face_play(device, audio, schedule=lambda d, cb: None)
+        face.dispatch("start", {"instance_id": "canvas-1"})
+        face.dispatch("play", {"name": "blink", "action_id": "busy-cancel-1"})
+        with mock.patch.object(device, "STOP_RPC_LOCK_TIMEOUT_S", 0.05):
+            audio._rpc_lock.acquire()
+            try:
+                busy_cancel = face.dispatch("cancel", {})
+            finally:
+                audio._rpc_lock.release()
+        self.assertEqual(busy_cancel["state"], "busy")
+        self.assertEqual(busy_cancel["reason"], "rpc_busy")
+        self.assertFalse(busy_cancel["interrupted"])
+        self.assertEqual(face.arbiter.showing, "manual")
+
 
 if __name__ == "__main__":
     unittest.main()

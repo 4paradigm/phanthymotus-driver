@@ -926,9 +926,13 @@ class U1FaceArbiter:
                 return {"state": "skipped", "reason": "speech_not_active"}
             if self._effective_active_auto_locked(now) is not None:
                 return {"state": "skipped", "reason": "auto_action_active"}
-            candidates = [m for m in SPEAKING_KEEPALIVE_CYCLE if m in self.available]
-            if not candidates:
+            configured = self._settings["effects"].get("on_speaking")
+            if not configured or configured not in self.available:
                 return {"state": "skipped", "reason": "unconfigured"}
+            if configured == DEFAULT_EFFECTS["on_speaking"]:
+                candidates = [m for m in SPEAKING_KEEPALIVE_CYCLE if m in self.available] or [configured]
+            else:
+                candidates = [configured]
             beat_idx = max(0, self._speech_beats - 1)
             next_expr = candidates[beat_idx] if beat_idx < len(candidates) else candidates[-1]
             action_code, _label = self.available[next_expr]
@@ -987,7 +991,6 @@ class U1FaceArbiter:
             action_code,
             hook,
             preempt=preempt,
-            stale_after_s=AUTO_STALE_TIMEOUT_SEC,
             abort_if=lambda: self._op_seq != op_seq,
         )
         orphan_uuid: str | None = None
