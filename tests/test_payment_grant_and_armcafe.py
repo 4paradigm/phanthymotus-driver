@@ -1164,3 +1164,71 @@ def test_golden_quote_hash_couponed_external_oms_and_fulfill_status_survives_led
 
     plugin.response_sent(res_ok['action_id'])
     assert done.wait(timeout=5.0)
+
+
+def test_ram_only_ledger_warning_and_dispatching_write_failure_releases_reservation(tmp_path, monkeypatch, capsys):
+    """RAM-only ledger fallback prints prominent warning; update_order_record(status='dispatching') error releases reservation."""
+    import os
+    # 1. Unset MOTUS_PAYMENT_GRANTS_DIR + missing default dir -> RAM-only fallback MUST log WARNING
+    monkeypatch.delenv('MOTUS_PAYMENT_GRANTS_DIR', raising=False)
+    orig_exists = Path.exists
+    orig_access = os.access
+    monkeypatch.setattr(Path, 'exists', lambda self: False if str(self).startswith('/opt/phanthy-motus/data') else orig_exists(self))
+    monkeypatch.setattr(os, 'access', lambda p, m: False if str(p).startswith('/opt/phanthy-motus/data') else orig_access(p, m))
+    v_ram = PaymentGrantVerifier('ram_test_drv', hmac_key='k')
+    assert v_ram._ledger_path is None
+    captured = capsys.readouterr().out
+    assert 'in-memory ONLY' in captured
+
+    # 2. Failure on update_order_record(..., status='dispatching') BEFORE create_order triggers release_unused_reservation
+    requester, _, created_orders = _make_fake_armcafe_requester()
+    hmac_key = 'armcafe_disp_fail_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    cfg = {'coffee': {'account': 'u', 'password': 'p', 'equipment_id': 12, 'order_poll_interval_s': 0.05}}
+    plugin = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=requester),
+        notify=lambda *a: None,
+        payment_required=True,
+        grant_verifier=verifier,
+    )
+    bundle = DriverBundle([plugin])
+    quote = bundle.dispatch('coffee_maker', {
+        'action': 'quote',
+        'target_action': 'make_batch',
+        'params': {'items': [{'sku_id': '101', 'qty': 1}]},
+    })
+    priced = [{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+    grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_disp_fail', jti='jti_disp_fail',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    released = []
+    orig_release = verifier.release_unused_reservation
+
+    def spy_release(oid, jti):
+        released.append((oid, jti))
+        return orig_release(oid, jti)
+
+    def fail_dispatching_update(oid, **kwargs):
+        if kwargs.get('status') == 'dispatching':
+            raise OSError('disk full before create_order')
+
+    monkeypatch.setattr(verifier, 'release_unused_reservation', spy_release)
+    monkeypatch.setattr(verifier, 'update_order_record', fail_dispatching_update)
+    with pytest.raises(OSError, match='disk full before create_order'):
+        bundle.dispatch('coffee_maker', {
+            **quote['canonical_request'],
+            '_payment_grant': grant,
+            '_priced_items': priced,
+            '_total_fen': 1800,
+            '_currency': 'CNY',
+            '_machine_ref': quote['machine_ref'],
+        })
+    assert created_orders == []
+    assert released == [('ord_disp_fail', 'jti_disp_fail')]
+    assert plugin._order_in_progress is False

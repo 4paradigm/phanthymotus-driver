@@ -1657,12 +1657,12 @@ class CoffeePlugin:
                     item_keys.append(ik)
                 cloud_items.append({k: v for k, v in it.items() if not str(k).startswith("_")})
 
-            # Leaving pre-dispatch phase: persist 'dispatching' before create_order so a crash or
-            # exception during/after create_order is distinguishable from an unattempted 'reserved'
-            # entry and reported as 'ambiguous' (never stuck as 'running' forever).
-            pre_dispatch_phase = False
+            # Persist 'dispatching' right before create_order, flipping pre_dispatch_phase = False
+            # only after the ledger write succeeds so a write failure still releases the unused
+            # pre-dispatch reservation cleanly (create_order has not been invoked yet).
             if commerce_order_id:
                 self._grant_verifier.update_order_record(commerce_order_id, status="dispatching")
+            pre_dispatch_phase = False
             order = self.client.create_order(
                 cloud_items,
                 corp_uuid=corp_uuid,

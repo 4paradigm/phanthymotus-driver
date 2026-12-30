@@ -117,6 +117,12 @@ class PaymentGrantVerifier:
                 flush=True,
             )
             return default_dir / f'{self._driver_name}.json'
+        print(
+            f'[payment_grant] WARNING ({self._driver_name}): MOTUS_PAYMENT_GRANTS_DIR is not set and '
+            f'{default_dir} is unavailable; running anti-replay ledger in-memory ONLY (replay protection '
+            'will not survive container restart). Set MOTUS_PAYMENT_GRANTS_DIR with a persistent bind mount.',
+            flush=True,
+        )
         return None
 
     def _load_keys_from_env_if_unset(self) -> None:
@@ -167,21 +173,26 @@ class PaymentGrantVerifier:
                 env_hmac = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY', '').strip()
                 if env_hmac:
                     self._hmac_key = env_hmac
-                    print(
-                        f'[payment_grant] WARNING ({self._driver_name}): loaded dev-only symmetric '
-                        'HMAC key from MOTUS_PAYMENT_GRANT_HMAC_KEY; use Ed25519 public key in production.',
-                        flush=True,
-                    )
+                    if 'hmac_env' not in self._logged_key_warn:
+                        self._logged_key_warn.add('hmac_env')
+                        print(
+                            f'[payment_grant] WARNING ({self._driver_name}): loaded dev-only symmetric '
+                            'HMAC key from MOTUS_PAYMENT_GRANT_HMAC_KEY; use Ed25519 public key in production.',
+                            flush=True,
+                        )
                 else:
                     hmac_file = os.environ.get('MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE', '').strip()
                     if hmac_file and Path(hmac_file).is_file():
                         self._hmac_key = Path(hmac_file).read_text(encoding='utf-8').strip()
-                        print(
-                            f'[payment_grant] WARNING ({self._driver_name}): loaded dev-only symmetric '
-                            f'HMAC key from MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE={hmac_file}; '
-                            'use Ed25519 public key in production.',
-                            flush=True,
-                        )
+                        warn_key = f'hmac_file:{hmac_file}'
+                        if warn_key not in self._logged_key_warn:
+                            self._logged_key_warn.add(warn_key)
+                            print(
+                                f'[payment_grant] WARNING ({self._driver_name}): loaded dev-only symmetric '
+                                f'HMAC key from MOTUS_PAYMENT_GRANT_HMAC_KEY_FILE={hmac_file}; '
+                                'use Ed25519 public key in production.',
+                                flush=True,
+                            )
 
     @property
     def configured(self) -> bool:
