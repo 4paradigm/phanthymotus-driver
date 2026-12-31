@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import threading
 import time
 
@@ -12,6 +13,9 @@ if __package__:
 else:
     from camera_codec import encode_frame
     from hikrobot_camera import CameraError
+
+
+log = logging.getLogger(__name__)
 
 
 def camera_error(exc, fallback):
@@ -259,6 +263,7 @@ class CameraSession:
 
     def _grab(self):
         delay = self._retry_s
+        last_error_code = None
         while not self._stop.is_set():
             stream = None
             try:
@@ -274,12 +279,16 @@ class CameraSession:
                     # Opening a handle alone does not prove that streaming recovered.
                     if self._last_encoded_epoch == self._epoch:
                         delay = self._retry_s
+                        last_error_code = None
                     # Discard queued work and any late result from this handle.
                     self._epoch += 1
                     self._pending.clear()
                     self._failure = error
                     self._channels = None
                     targets = tuple(self._routes)
+                if error.code != last_error_code:
+                    log.warning("[ext_camera] %s failed: %s", "open" if stream is None else "read", error.code)
+                    last_error_code = error.code
                 for route in targets:
                     route.fail(error)
             finally:
@@ -292,8 +301,10 @@ class CameraSession:
                             self._failure = self.close_error
                         for route in self._snapshot():
                             route.fail(self.close_error)
-                        return
-            if self._stop.is_set() or self.close_error:
+            if self.close_error:
+                log.error("[ext_camera] close failed: %s", self.close_error.code)
+                return
+            if self._stop.is_set():
                 return
             if self._failure.code not in ("DEVICE_OFFLINE", "READ_FAILED"):
                 return  # Explicit stop/start after fixing permissions, mode, etc.

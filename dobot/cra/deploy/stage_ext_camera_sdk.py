@@ -15,6 +15,8 @@ RUNTIME = "/opt/dobot-camera"
 RGBD = "Mv3dRgbdSDK/lib/aarch64"
 MVS = "MVS/lib/aarch64"
 PACKAGE = "python/Mv3dRgbdImport"
+NOTICE = "Res/license/Mv3dRgbdSDK_OpenSourceSoftware_Licenses.txt"
+NOTICE_LIMIT = 2 * 1024 * 1024
 OLD_PATH = b"/opt/Mv3dRgbdSDK/lib/linux64/libMv3dRgbd.so"
 NEW_PATH = f"{RUNTIME}/{RGBD}/libMv3dRgbd.so".encode()
 LIBRARY = re.compile(r"lib[A-Za-z0-9_.+-]+\.so(?:\.\d+)*|[A-Za-z0-9_]+\.cti")
@@ -50,13 +52,6 @@ def _staged_runtime(root):
                  "libMv3DDataProcess.so", "Mv3dRgbdCfg.ini")
     _check_files(root / MVS, "libMvCameraControl.so", "libMvUsb3vTL.so",
                  "libMediaProcess.so", "libusb-1.0.so.0", "CommonParameters.ini")
-    return (RGBD, MVS, PACKAGE), {
-        "PYTHONPATH": f"/work:{RUNTIME}/python",
-        "LD_LIBRARY_PATH": f"{RUNTIME}/{RGBD}:{RUNTIME}/{MVS}",
-        "MV3D_RGBD_SDK_PATH": f"{RUNTIME}/Mv3dRgbdSDK",
-        "MV3D_RGBD_COMMON_RUNENV": f"{RUNTIME}/Mv3dRgbdSDK/lib",
-        "MVCAM_COMMON_RUNENV": f"{RUNTIME}/MVS/lib",
-    }
 
 
 def _usb_config(data):
@@ -86,15 +81,20 @@ def _copy(archive, root):
     for item in archive.infolist():
         folder, _, name = item.filename.rpartition("/")
         target = folders.get(folder)
-        if target is None:
+        if item.filename == NOTICE:
+            if item.file_size > NOTICE_LIMIT:
+                raise ValueError(f"Oversized SDK notice: {item.filename}")
+            target = "."
+        elif target is None:
             continue
-        if target == PACKAGE:
+        elif target == PACKAGE:
             if name not in ("Mv3dRgbdApi.py", "Mv3dRgbdDefine.py"):
                 continue
         elif name not in ("CommonParameters.ini", "Mv3dRgbdCfg.ini") and not LIBRARY.fullmatch(name):
             continue
         total += item.file_size
         if (stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)
+                or item.external_attr & 0x10  # DOS directory flag
                 or not item.file_size or total > 128 * 1024 * 1024):
             raise ValueError(f"Invalid SDK member: {item.filename}")
         data = archive.read(item)

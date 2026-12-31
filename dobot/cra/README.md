@@ -1,7 +1,7 @@
 # Dobot CRA joints, joint_move, teach and ext_camera
 
 基于官方 V4 Python SDK 的 Jetson Docker 驱动。本版提供 `joints`、`joint_move`、`teach` 和 `ext_camera`
-四张可见卡片，URDF 由后台 `model` 资源提供。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
+四张可见卡片，URDF 由后台 `model` 资源提供。越疆 SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
 
 ## 卡片
 
@@ -10,7 +10,7 @@
 | `joint_move` | actuator | 绝对/相对关节运动、停止、暂停及继续 |
 | `joints` | sensor | 六轴实际角度驱动的 CR3A 结构骨架、逐关节转角 JSON，以及共享连接配置 |
 | `teach` | actuator | 驱动控制的拖拽录制、按名称管理轨迹、到起点运动、ServoJ 流式回放及暂停/恢复 |
-| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU，每个实例选择一路彩色或深度，标准镜像内置 ARM64 RGB-D SDK。**实机取流仅验证到 `96737109`。修订版镜像已通过模拟输入验证，仍待实机复测。** 参见[卡片设计](docs/ext_camera/DESIGN.md)和[验收记录](docs/ext_camera/ACCEPTANCE.md) |
+| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU，每个实例选择一路彩色或深度，在 Jetson [一次预置 ARM64 RGB-D SDK](third_party/README.md)。**实机取流仅验证到 `96737109`。修订版镜像已通过模拟输入验证，仍待实机复测。** 参见[卡片设计](docs/ext_camera/DESIGN.md)和[验收记录](docs/ext_camera/ACCEPTANCE.md) |
 
 `model` 为渲染器内部读取的 resource，不是可见卡片。
 本版不注册 `safe_skin` 或 `safe_skin_control`，不发布安全皮肤 topic。
@@ -90,10 +90,10 @@ bash build.sh --mirror none dobot/cra
 
 SDK 及构建工具固定版本，源码校验 SHA-256；构建机需访问 GitHub codeload。
 多阶段构建仅在 builder 中安装构建工具，运行镜像按 [requirements.txt](requirements.txt) 安装越疆 SDK、NumPy、Pillow、requests 和 PyYAML。外接相机的彩色 JPEG 编码与校验依赖 `Pillow==12.2.0`。
-只启用机械臂时也会安装 Pillow 和海康运行库。在相同 ARM64 Docker 环境中，`docker image inspect` 的 Size 从已带 Pillow 的外部挂载版 `5e5d5bd` 的 1,230,455,168 字节增至内置版 `8a9b9a3` 的 1,257,033,294 字节，增加 26,578,126 字节。此为两版整镜像差值，包含层元数据等差异。按安装后的常规文件长度合计，海康目录为 20,099,217 字节（19.17 MiB），Pillow 12.2.0 为 23,255,318 字节（22.18 MiB，按发行包文件清单统计）。两者均不代表网络传输量。
+只启用机械臂时也会安装 Pillow。ARM64 的 Pillow 12.2.0 按发行包文件清单统计为 22.18 MiB，不代表网络传输量。海康运行库不随镜像分发。
 部署使用 `/deploy/service.yml`、host 网络、平台 DDS loopback 配置，domain 42，
 MCP 端口 `15746`，容器名 `embodied-dobot-cra`。机械臂组件无需主机 SDK 或 privileged。相机所需的厂商库、模式参数和 USB 访问条件见[外接相机说明](EXT_CAMERA.md)。
-镜像构建时按[固定摘要](third_party/README.md)复制海康运行库并断网校验加载，部署后直接在画布选设备并开启智能控制。无需在 Jetson 安装 SDK。默认容器可读写 USB 总线中的字符设备。构建依赖、限制可见 USB 目录和单节点联调步骤见[标准部署](EXT_CAMERA.md#github-标准部署)。
+相机依赖由设备维护方在 Jetson [一次预置](third_party/README.md)。用 GitHub 的一条部署命令启动时，服务只读挂载 SDK 和单条 USB 总线（默认 `002`），同一总线上的 USB 字符设备均可读写。缺少 SDK 时相机显示 `SDK_MISSING`，机械臂工具仍可注册。详见[标准部署](EXT_CAMERA.md#github-标准部署)。
 
 ```bash
 python3 -m venv .venv

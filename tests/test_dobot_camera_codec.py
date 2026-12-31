@@ -43,7 +43,7 @@ def test_planar_jpeg_matches_pillow_byte_for_byte(w, h, stride):
     assert out.data == expected.getvalue()
 
 
-@pytest.mark.parametrize("fmt", ["rgb8_planar", "yuyv", "uyvy", "nv12", "nv21"])
+@pytest.mark.parametrize("fmt", ["rgb8_planar", "yuyv", "uyvy"])
 def test_compact_color_quadrants_stride_and_length(fmt):
     # Red / blue above black / white. The luma endpoints 16 and 235
     # distinguish limited-range BT.601 from full-range JPEG YCbCr.
@@ -52,16 +52,11 @@ def test_compact_color_quadrants_stride_and_length(fmt):
             (bytes([red]) * 16 + bytes([blue]) * 16) * 16 + (bytes(16) + b"\xff" * 16) * 16
             for red, blue in [(255, 0), (0, 0), (0, 255)]
         )
-    elif fmt in ("yuyv", "uyvy"):
+    else:
         def block(y, u, v):
             return bytes([y, u, y, v] if fmt == "yuyv" else [u, y, v, y]) * 8
         data = ((block(81, 90, 240) + block(41, 240, 110)) * 16
                 + (block(16, 128, 128) + block(235, 128, 128)) * 16)
-    else:
-        y = ((bytes([81]) * 16 + bytes([41]) * 16) * 16
-             + (bytes([16]) * 16 + bytes([235]) * 16) * 16)
-        red, blue = ((90, 240), (240, 110)) if fmt == "nv12" else ((240, 90), (110, 240))
-        data = y + (bytes(red) * 8 + bytes(blue) * 8) * 8 + bytes([128]) * 256
     frame = RawFrame(data, 32, 32, fmt, stride=64 if fmt in ("yuyv", "uyvy") else 32)
     out = encode_frame("rgb", frame)
     assert out == encode_frame("rgb", replace(frame, stride=0))
@@ -78,12 +73,17 @@ def test_compact_color_quadrants_stride_and_length(fmt):
 
 @pytest.mark.parametrize("fmt,w,h,size", [
     ("yuyv", 3, 4, 24), ("uyvy", 3, 4, 24),
-    ("nv12", 3, 4, 18), ("nv21", 4, 3, 18),
     ("yuv422", 4, 4, 32),  # Does not explicitly identify the byte order.
 ])
 def test_reject_ambiguous_or_misaligned_chroma(fmt, w, h, size):
     with pytest.raises(ValueError):
         encode_frame("rgb", RawFrame(bytes(size), w, h, fmt))
+
+
+@pytest.mark.parametrize("fmt", ["nv12", "nv21"])
+def test_reject_unverified_yuv420_even_with_correct_length(fmt):
+    with pytest.raises(ValueError, match="Unsupported color pixel format"):
+        encode_frame("rgb", RawFrame(bytes(24), 4, 4, fmt))
 
 
 def test_native_depth_roundtrips_all_uint16_values_little_endian():

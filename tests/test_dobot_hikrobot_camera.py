@@ -14,6 +14,8 @@ FIRMWARE = b"V2.5.1 250228 1488529"
 SETTINGS = {"depth_scale_m": .001, "depth_invalid_values": [0], "yuv422_order": "yuyv"}
 DEPTH = 0x011000B8
 YUV422 = 0x02100032
+NV12 = 0x020C8001
+NV21 = 0x020C8002
 PLANAR = 0x02180021
 MONO8 = 0x01080001
 NO_DATA = 0x80060006
@@ -73,8 +75,8 @@ def vendor(monkeypatch):
     defs.ImageType_RGB8_Planar = PLANAR
     defs.ImageType_Mono8 = MONO8
     defs.ImageType_Jpeg = 0x80180001
-    defs.ImageType_YUV420SP_NV12 = 0x020C8001
-    defs.ImageType_YUV420SP_NV21 = 0x020C8002
+    defs.ImageType_YUV420SP_NV12 = NV12
+    defs.ImageType_YUV420SP_NV21 = NV21
     defs.MV3D_RGBD_E_NODATA = NO_DATA
     defs.MV3D_RGBD_E_DEVICE_OFFLINE = OFFLINE
     defs.MV3D_RGBD_E_ACCESS_DENIED = DENIED
@@ -241,6 +243,32 @@ def test_no_assumed_depth_scale_or_yuv_byte_order(vendor):
         assert result["rgb"].code == "COLOR_FORMAT_UNKNOWN"
 
 
+@pytest.mark.parametrize("kind,name", [(NV12, "NV12"), (NV21, "NV21")])
+def test_unverified_yuv420_rejected_without_discarding_depth(vendor, kind, name):
+    vendor.sequence = 1
+    vendor.images = [(kind, bytes(6)), (DEPTH, bytes(8))]
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        frames = stream.read(50)
+        assert frames["rgb"].code == "COLOR_FORMAT_UNKNOWN"
+        assert name in str(frames["rgb"])
+        assert frames["depth"].data == bytes(8)
+        # A rejected format must not consume the frame number for the RGB stream.
+        vendor.images = [(PLANAR, bytes(12))]
+        assert stream.read(50)["rgb"].pixel_format == "rgb8_planar"
+
+
+@pytest.mark.parametrize("order", ["uyvy", "yuyv", None, "nv12"])
+def test_yuv422_requires_explicit_byte_order(vendor, order):
+    vendor.images = [(YUV422, bytes(8)), (DEPTH, bytes(8))]
+    with closing(HikrobotSDK(dict(SETTINGS, yuv422_order=order)).open("A")) as stream:
+        frames = stream.read(50)
+        if order in ("uyvy", "yuyv"):
+            assert frames["rgb"].pixel_format == order
+        else:
+            assert frames["rgb"].code == "COLOR_FORMAT_UNKNOWN"
+        assert frames["depth"].pixel_format == "16UC1"
+
+
 def test_read_device_zunit_before_start_on_every_open(vendor):
     vendor.devices = [(MODEL, b"A", FIRMWARE)]
     vendor.images = [(DEPTH, bytes(8))]
@@ -286,16 +314,57 @@ def test_zunit_preserves_explicit_depth_settings(vendor, settings, firmware, sca
     ("zunit", .001), ("zunit", .099), ("zunit", 100.1), ("zunit", 1000),
     ("zunit", 0), ("zunit", -1), ("zunit", float("nan")), ("zunit", float("inf")),
     ("param_type", 1), ("param_rc", DENIED), ("param_rc", AttributeError("GetParam")),
-    ("devices", [(MODEL, b"A", FIRMWARE + b"-other")]),
 ])
-def test_unverified_depth_profile_does_not_prevent_rgb(vendor, field, value):
+def test_invalid_zunit_does_not_prevent_rgb(vendor, field, value):
     vendor.devices = [(MODEL, b"A", FIRMWARE)]
     setattr(vendor, field, value)
     vendor.images = [(DEPTH, bytes(8)), (PLANAR, bytes(12))]
     with closing(HikrobotSDK({}).open("A")) as stream:
         frames = stream.read(50)
         assert frames["depth"].code == "DEPTH_UNIT_UNKNOWN"
+        message = str(frames["depth"])
+        assert "ZUnit" in message and "depth_scale_m" in message
+        assert "固件" not in message
         assert frames["rgb"].data == bytes(12)
+
+
+@pytest.mark.parametrize("firmware,display", [
+    (FIRMWARE + b"-other", "V2.5.1 250228 1488529-other"),
+    (b"", "未知"), (b"\xff", "未知"), (b"bad\nlog", "未知"),
+    (b"<tag>", "未知"), (FIRMWARE + b"\n", "未知"),
+])
+def test_missing_invalid_codes_identify_only_safe_firmware_versions(vendor, firmware, display):
+    vendor.devices = [(MODEL, b"A", firmware)]
+    vendor.images = [(DEPTH, bytes(8)), (PLANAR, bytes(12))]
+    with closing(HikrobotSDK({}).open("A")) as stream:
+        frames = stream.read(50)
+        assert frames["depth"].code == "DEPTH_UNIT_UNKNOWN"
+        message = str(frames["depth"])
+        assert f"固件版本 {display}" in message and "depth_invalid_values" in message
+        assert "ZUnit" not in message and "depth_scale_m" not in message
+        assert "\n" not in message and "<tag>" not in message
+        assert frames["rgb"].data == bytes(12)
+
+
+def test_failed_zunit_cannot_infer_invalid_codes_even_with_manual_scale(vendor):
+    vendor.devices = [(MODEL, b"A", FIRMWARE)]
+    vendor.param_rc = ct.c_int32(DENIED).value
+    vendor.images = [(DEPTH, bytes(8))]
+    with closing(HikrobotSDK({"depth_scale_m": .001}).open("A")) as stream:
+        error = stream.read(50)["depth"]
+        assert error.code == "DEPTH_UNIT_UNKNOWN"
+        assert "ZUnit" in str(error) and "0x8006000E" in str(error)
+        assert "depth_invalid_values" in str(error) and "depth_scale_m" not in str(error)
+
+
+@pytest.mark.parametrize("field,value", [("depth_scale_m", 0), ("depth_invalid_values", [65536])])
+def test_invalid_manual_depth_setting_names_the_field(vendor, field, value):
+    vendor.images = [(DEPTH, bytes(8))]
+    with closing(HikrobotSDK({**SETTINGS, field: value}).open("A")) as stream:
+        error = stream.read(50)["depth"]
+        assert error.code == "DEPTH_UNIT_UNKNOWN" and field in str(error)
+        assert "ZUnit" not in str(error) and "固件" not in str(error)
+        assert ("get", "ZUnit") not in vendor.calls
 
 
 @pytest.mark.parametrize("images,code", [

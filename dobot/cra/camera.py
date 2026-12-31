@@ -13,11 +13,13 @@ from common.camera_info import build as build_camera_info
 if __package__:
     from .camera_codec import DEPTH_HEIGHT, DEPTH_WIDTH
     from .camera_session import CameraSession, Subscription, camera_error
-    from .hikrobot_camera import MODEL, CameraError, HikrobotSDK
+    from .camera_worker import HikrobotSDK
+    from .hikrobot_camera import MODEL, CameraError
 else:
     from camera_codec import DEPTH_HEIGHT, DEPTH_WIDTH
     from camera_session import CameraSession, Subscription, camera_error
-    from hikrobot_camera import MODEL, CameraError, HikrobotSDK
+    from camera_worker import HikrobotSDK
+    from hikrobot_camera import MODEL, CameraError
 
 
 FORMATS = {"rgb": "image/jpeg", "depth": "image/depth-zlib"}

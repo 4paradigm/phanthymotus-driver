@@ -1,6 +1,5 @@
 """Offline staging with synthetic ARM64 file headers and inert SDK fixtures."""
 
-from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +10,6 @@ from zipfile import ZipFile, ZipInfo
 
 import pytest
 
-from dobot.cra.deploy import build_camera_sdk as build
 from dobot.cra.deploy import stage_ext_camera_sdk as sdk
 
 
@@ -70,31 +68,38 @@ def test_stage_private_copy_with_relative_aliases_and_only_usb_change(tmp_path, 
     assert (mvs / "libMvUsb3vTL.so").read_bytes() == ELF
 
 
-def test_mirror_build_stages_synthetic_sdk_and_license(tmp_path, members, monkeypatch):
-    members[build.NOTICE] = b"synthetic notice"
-    archive = make_zip(tmp_path, members)
-    monkeypatch.setattr(build, "SHA256", sha256(archive.read_bytes()).hexdigest())
+def test_stage_retains_only_the_known_optional_notice(tmp_path, members):
+    members[sdk.NOTICE] = b"synthetic notice\r\n"
+    members["Res/license/other.txt"] = b"ignore"
+    members["Res/license/../" + Path(sdk.NOTICE).name] = b"ignore"
     output = tmp_path / "runtime"
-    build.install(archive, output)
-    assert (output / Path(build.NOTICE).name).read_bytes() == members[build.NOTICE]
-    assert not list(output.rglob("*.zip"))
-    assert not list(output.rglob("*.sh"))
-    assert (output / sdk.RGBD / "libMv3dRgbd.so").read_bytes() == ELF
-    assert (output / sdk.MVS / "libMvUsb3vTL.so").is_symlink()
+    sdk.stage(make_zip(tmp_path, members), output)
+    assert list(output.rglob("*.txt")) == [output / Path(sdk.NOTICE).name]
+    assert (output / Path(sdk.NOTICE).name).read_bytes() == members[sdk.NOTICE]
+    assert not output.stat().st_mode & 0o077
 
 
-def test_builder_can_stage_without_host_compose_script(tmp_path, members):
-    deploy = Path(sdk.__file__).parent
-    for script in ("build_camera_sdk.py", "stage_ext_camera_sdk.py"):
-        shutil.copyfile(deploy / script, tmp_path / script)
-    make_zip(tmp_path, members)
-    subprocess.run(
-        [sys.executable, "-BS", "-c",
-         "from build_camera_sdk import stage; from pathlib import Path; "
-         "stage(Path('sdk.zip'), Path('runtime'))"],
-        cwd=tmp_path, check=True, timeout=10, env={},
+def test_reject_oversized_notice_and_clean_up(tmp_path, members):
+    members[sdk.NOTICE] = b"X" * (sdk.NOTICE_LIMIT + 1)
+    output = tmp_path / "runtime"
+    with pytest.raises(ValueError, match="Oversized SDK notice"):
+        sdk.stage(make_zip(tmp_path, members), output)
+    assert not output.exists()
+
+
+def test_standalone_script_stages_with_only_the_standard_library(tmp_path, members):
+    script = tmp_path / "stage_ext_camera_sdk.py"
+    shutil.copyfile(sdk.__file__, script)
+    archive = make_zip(tmp_path, members)
+    output = tmp_path / "runtime"
+    result = subprocess.run(
+        [sys.executable, "-IBS", str(script), str(archive), str(output)],
+        cwd=tmp_path, check=True, capture_output=True, text=True, timeout=10, env={},
     )
-    assert (tmp_path / "runtime" / sdk.RGBD / "libMv3dRgbd.so").read_bytes() == ELF
+    assert result.stdout.strip() == str(output.resolve())
+    assert (output / sdk.RGBD / "libMv3dRgbd.so").read_bytes() == ELF
+    assert not (output / Path(sdk.NOTICE).name).exists()
+    assert sdk._staged_runtime(output.resolve()) is None
 
 
 def test_existing_u3v_parameter_is_replaced_not_duplicated():
@@ -104,6 +109,7 @@ def test_existing_u3v_parameter_is_replaced_not_duplicated():
 
 @pytest.mark.parametrize("member,bad", [
     (API, b"unknown loader"),
+    (sdk.NOTICE, b""),
     (INI, b"[GIGE]\n"),
     (INI, b"[U3V]\n[U3V]\n"),
     ("Libs/aarch64/libMv3dRgbd.so", ELF[:18] + b"\x3e\x00" + ELF[20:]),
@@ -123,11 +129,16 @@ def test_reject_invalid_or_incomplete_sdk_and_clean_new_directory(tmp_path, memb
     assert not output.exists()
 
 
-def test_archive_symlink_cannot_escape(tmp_path, members):
-    link = ZipInfo(API)
-    link.external_attr = (stat.S_IFLNK | 0o777) << 16
-    del members[API]
-    members[link] = b"/outside"
+@pytest.mark.parametrize("member,attributes", [
+    (API, (stat.S_IFLNK | 0o777) << 16),
+    (sdk.NOTICE, (stat.S_IFLNK | 0o777) << 16),
+    (sdk.NOTICE, 0x10),  # DOS directory attribute, even without a trailing slash
+])
+def test_reject_non_regular_archive_entries(tmp_path, members, member, attributes):
+    entry = ZipInfo(member)
+    entry.external_attr = attributes
+    members.pop(member, None)
+    members[entry] = b"/outside"
     with pytest.raises(ValueError, match="Invalid SDK member"):
         sdk.stage(make_zip(tmp_path, members), tmp_path / "runtime")
     assert not (tmp_path / "runtime").exists()

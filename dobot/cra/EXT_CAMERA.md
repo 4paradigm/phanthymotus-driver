@@ -17,65 +17,46 @@
 ## 接入前提
 
 - 彩色 JPEG 编码和校验需要运行环境安装 [requirements.txt](requirements.txt) 固定的 `Pillow==12.2.0`，深度转换使用 NumPy。Pillow 随 CRA 镜像安装，只使用机械臂时也会占用这部分空间。旧版 CRA 镜像可能缺少 Pillow。挂载厂商 SDK 不会补装 Python 依赖，联调前需核对容器内的版本和 JPEG 支持。
-- 机械臂和相机分别使用越疆 Python SDK 与海康 RGB-D SDK。标准 ARM64 镜像自带相机运行库。部署方应核对厂商许可及设备访问范围。
+- 机械臂和相机分别使用越疆 Python SDK 与海康 RGB-D SDK。海康运行库由使用方在 Jetson 上预置，标准镜像仅包含驱动适配代码和图像处理依赖。
 - 适配器延迟导入厂商的 `Mv3dRgbdImport.Mv3dRgbdApi` 和 `Mv3dRgbdImport.Mv3dRgbdDefine`。按厂商提供的结构调用，参考 [RGB-D SDK 说明](https://www.v-club.com/home/article/1467)、[SDK 头文件](https://gitee.com/Hikrobot/Mv3dRgbdSDK/blob/master/Include/Mv3dRgbdApi.h) 和 [Python 调用示例](https://www.iotword.com/34784.html)。每次取帧后复制数据再请求下一帧。使用现有设备模式，不改相机参数。
 - 标准部署启动完整驱动。`DOBOT_CONTROLLER_IP` 未设置或为空时，仍使用原 LAN2 默认地址。只在主机环境中留空无法禁用反馈。临时单相机检查见下文。
 - 经验证的模式参数放在 [config.yaml](config.yaml) 的 `ext_camera` 节中，或由 `CONFIG_PATH` 指向的配置提供。四项默认均为 `null`。不同设备若标定或输出模式不同，不应共用同一份参数。
 
 ### GitHub 标准部署
 
-停止画布项目，确认机械臂停稳后，使用 GitHub 本次构建回执中的 `run-pr-image.sh` 命令。标准镜像已包含相机运行库，Jetson 无需安装 SDK、运行准备脚本或下载厂商包。刷新画布，选择海康设备和通道后开启智能控制。原有 PR 项目可原地更新，其他项目中的同名容器或占用 15746 的旧服务需要先安排切换。
+1. **每台使用相机的 Jetson 首次接入时**，按[宿主机准备说明](third_party/README.md)把已获授权的海康 SDK 放在 `/opt/dobot-camera`。仅有旧版内置 SDK 镜像或临时测试目录的设备也要核对这一步。空目录只影响相机，其他工具仍可注册。
+2. 用 `lsusb -d 2bdf:0001` 确认 Bus 编号，`lsusb -t` 核对速率，旧版实测为 5000M。默认挂载 `002`，编号不符时在部署所用 Compose 环境里设置三位数 `DOBOT_CAMERA_USB_BUS`。服务的 `DOBOT_CAMERA_USB_DIR` 是总线目录的父目录，默认 `/dev/bus/usb`。自定义 SDK 源目录可设置 `DOBOT_CAMERA_SDK_DIR`。修改挂载源或总线后需重建服务。
+3. 停止项目，确认机械臂停稳，使用 GitHub 本次构建回执中的一条 `run-pr-image.sh` 命令。原有 PR 项目可原地更新，其他项目中的同名容器或占用 15746 的旧服务需先安排切换。刷新画布，选择设备和通道后开启智能控制。日常升级不再运行 SDK 准备脚本。
 
-- [多阶段构建](Dockerfile)默认从腾讯云镜像仓库按固定摘要复制[海康 ARM64 运行目录](third_party/README.md)，仅包含库、配置、绑定与开源许可声明。构建机须能读取该摘要。可选的归档源通过校验后复用[暂存逻辑](deploy/stage_ext_camera_sdk.py)。构建时断网检查 Python 导入和 USB3 Vision 传输库。标准服务不挂载宿主机 `/opt/dobot-camera`，请移除自行添加过的同路径挂载，以免遮住镜像内文件。
-- `DOBOT_CAMERA_USB_DIR` 默认取 `/dev/bus/usb`。目录只读挂载，允许读写其中的 USB 字符设备（主设备号 189）。这允许热插拔后发现新编号，**容器的 USB 权限覆盖总线内的其他设备**，型号过滤只在适配器中生效。未开启特权模式，移除 `MKNOD`，不映射整个 `/dev`。要求更小范围时可将该变量指向只含指定相机节点的受管目录，保留 `BBB/DDD` 层级。纯机械臂可指定空目录。
+[服务配置](deploy/service.yml)只读挂载 SDK 根目录和指定 USB 总线目录。**同一总线上所有可见 USB 字符设备均可读写**，`:ro` 只限制目录的文件系统写入。容器保留 `c 189:* rw`，不使用特权模式，移除 `MKNOD`。该范围允许同一总线内热插拔后设备号变化。可为纯机械臂指定空的受管 USB 目录，或为权限要求更严格的场景只提供含指定节点的受管目录，保留三位总线子目录。
 
-以下为可选排障命令，仅核对容器挂载、加载 SDK 并列出 USB 节点，不启动取流。正式验收还需检查设备序列号、彩色和深度解码、停止与重开。
+[相机子进程](camera_worker.py)独立加载绑定和动态库。主进程及机械臂不使用海康的 Python 路径或 `LD_LIBRARY_PATH`。枚举使用短时子进程，同一相机的所有订阅共用一个取流子进程。进程间只通过私有套接字传递有长度限制的元数据和原始帧，增加了一次跨进程传输。持续帧率和 CPU 占用需在 Jetson 上复测。
+
+排查时先看 `info.discovery_error` 和 `info.discovery_message`。以下命令只查看映射和节点。主进程没有绑定搜索路径，在普通 `docker exec python3` 中直接导入厂商包无法反映相机进程的加载结果。
 
 ```bash
 sudo docker inspect -f '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}' embodied-dobot-cra
-sudo docker exec embodied-dobot-cra python3 -B -c 'from Mv3dRgbdImport.Mv3dRgbdApi import Mv3dRgbd; print("RGB-D SDK OK")'
+sudo docker exec embodied-dobot-cra ls -l /opt/dobot-camera/python/Mv3dRgbdImport
 sudo docker exec embodied-dobot-cra ls -lR /dev/bus/usb
 ```
 
 ### Jetson 临时单相机联调检查
 
-标准部署跳过本节。保留单节点配置用于两种现场检查。一是让联调容器只接触一台已确认的相机并关闭控制器反馈，二是将候选 SDK 与镜像内置版作对照。覆盖文件用空的 tmpfs 遮住总线目录，只映射选中的设备节点。基础服务的 189 通配规则仍由 Compose 继承，容器已移除创建节点的 MKNOD 能力。设备编号改变时须重新生成覆盖文件。构建和标准启动均不使用这个脚本。
+标准部署跳过本节。[临时脚本](deploy/ext_camera_compose.py)仅生成覆盖配置，按 VID、PID 和型号选取相机，并核对字符设备号。它要求 Linux ARM64 主机，多台时用 `--port` 指定脚本列出的物理路径。两个实例可共享同一节点，画布仍按序列号绑定。
 
-[检查脚本](deploy/ext_camera_compose.py)在 Linux ARM64 主机上执行，读取 sysfs，按 VID、PID 和型号选中相机并核对字符设备号。多台时请用 `--port` 指定脚本列出的物理路径。路径用于本轮挂载，画布仍按 SDK 序列号绑定。两个实例可共享这一个节点。
-
-在源码仓库根目录运行以下命令，仅检查 Compose 合并结果。第二个输入是脚本输出的临时覆盖配置。第一个输入必须是平台已经生成的完整 Compose 文件，仓库中的 `deploy/service.yml` 只是一段服务定义。
+在源码仓库根目录执行下列命令，只检查 Compose 合并结果。第一个输入必须是平台已生成的完整 Compose 文件，仓库中的 `deploy/service.yml` 只是服务片段。核对基础配置和覆盖配置都使用同一个总线号，且合并后的相机路径只包含目标设备节点。
 
 ```bash
 set -euo pipefail
 probe=dobot/cra/deploy/ext_camera_compose.py
 base=/opt/phanthy-motus/docker-compose.yml
-overlay=$(python3 -IB "$probe" --usb-only)
-printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-cra
+overlay=$(sudo python3 -IB "$probe" --sdk-dir /opt/dobot-camera)
+printf '%s\n' "$overlay" | docker compose -f "$base" -f - config dobot-cra
 ```
 
-若要检查完整运行库，请准备来源和授权已核实的本地 Linux ZIP。以下命令与上例在相同环境下运行。[暂存脚本](deploy/stage_ext_camera_sdk.py)仅支持本次验证的 V1.4.0.3 目录与绑定布局。使用新的私有目录，现有目录不会被覆盖。脚本不运行厂商安装程序，也不修改原始压缩包、系统库或 USB 内存设置。
-
-```bash
-sdk_zip=/path/to/SDK_Mv3dRgbd_Linux_V1.4.0.3_250213.zip
-stage=$(mktemp -d)/runtime
-python3 -B dobot/cra/deploy/stage_ext_camera_sdk.py "$sdk_zip" "$stage"
-overlay=$(python3 -IB "$probe" --sdk-dir "$stage")
-printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-cra
-```
-
-- `--usb-only` 只读挂载主机的 libusb。新版暂存目录使用 SDK 自带的 USB 库，并将下列三个目录分别只读挂载至 `/opt/dobot-camera/` 下的相同位置。保留旧版手工准备的扁平目录兼容。两个模式都只映射选中的一个 USB 节点，权限为 `rw`。
-- `Mv3dRgbdSDK/lib/aarch64` 提供 RGB-D 动态库及配置。暂存脚本检查 ARM64 文件头，未做厂商签名认证。
-- `MVS/lib/aarch64` 提供相机控制库、USB 传输库和相对链接。在 `CommonParameters.ini` 副本的 `[U3V]` 下设置 `TransferWays=1`。实测保留默认传输块 1 MiB 与缓存 5 即可启动，未调整主机 `usbfs_memory_mb`。
-- `python/Mv3dRgbdImport` 提供两个厂商绑定文件。仅在副本中把写死的 linux64 主库路径改成容器内对应的 ARM64 绝对路径。
-- 临时配置用两个空的 tmpfs 遮住标准服务的 USB 目录和镜像内置 SDK，再加入指定节点和已检查的库。它显式清空控制器地址并关闭自动重启。核对合并后的配置没有其他设备映射，平台未恢复旧关节参数。完整镜像仍包含机械臂插件。不要将该配置直接用于运行中的机械臂项目。
-
-### 何时重新生成临时覆盖配置
-
-使用暂存目录的 `--sdk-dir` 会将 `PYTHONPATH` 设为 `/work:/opt/dobot-camera/python`，将 `LD_LIBRARY_PATH` 设为 `/opt/dobot-camera/Mv3dRgbdSDK/lib/aarch64:/opt/dobot-camera/MVS/lib/aarch64`。`--usb-only` 仅将库搜索路径 `LD_LIBRARY_PATH` 设为 `/opt/dobot-camera/usb`。Compose 会替换基础服务中对应变量的整项值，不会自动拼接原有路径。
-
-每次重新插拔 USB、重启主机、更换 SDK 目录，或基础镜像、服务配置、生成脚本中的 `PYTHONPATH` 或 `LD_LIBRARY_PATH` 发生变化后，都需重新运行检查脚本生成覆盖配置。若原服务依赖其他 Python 或动态库目录，需在覆盖配置中显式保留。去掉上例的 `--quiet`，在本机检查合并结果中的路径、挂载和 USB 节点，避免沿用旧映射。
-
-重新生成文件不会更新运行中的容器。应用变更需另行安排重建服务。驱动自身的重连仅在目标设备仍对容器可见时生效。
+- `--sdk-dir` 核对[标准目录](third_party/README.md)后只读挂载。改用 `--usb-only` 可隐藏 SDK，只检查 USB 映射，此时 `SDK_MISSING` 符合预期。
+- 覆盖配置用 tmpfs 遮住基础服务所挂的总线，单独绑定指定节点，继承基础服务的设备规则。显式清空控制器地址，关闭自动重启。镜像仍有机械臂插件，不要在运行中的机械臂项目上应用。
+- 重插相机、重启主机、更换运行库或改变总线后，需要重新生成覆盖配置并安排重建服务。驱动只能重连容器当前可见的设备。
 
 ### 相机模式参数
 
@@ -83,7 +64,7 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 | --- | --- |
 | `depth_scale_m` | 每个 C16 单位对应的米数。未配置时每次打开后查询浮点型 ZUnit。自动识别只接受 0.1 至 100 毫米（含边界），除以 1000 得到米。该范围用于排除量纲误报，非厂商标定范围。超界时禁发深度，彩色可用 |
 | `depth_invalid_values` | 厂商无效码列表，元素为 0 到 65535 的整数。显式配置优先。仅在 ZUnit 通过上述范围检查且固件为 `V2.5.1 250228 1488529` 时自动使用 `[0]`。其他固件需明确提供无效码 |
-| `yuv422_order` | 仅对 YUV422 生效，按已确认布局设为 `yuyv` 或 `uyvy`。YUV 转换假设 BT.601 有限范围。JPEG、平面 RGB、NV12、NV21 无需此项 |
+| `yuv422_order` | 仅对 YUV422 生效，按已确认布局设为 `yuyv` 或 `uyvy`。YUV 转换假设 BT.601 有限范围。JPEG、平面 RGB 无需此项 |
 | `mode_channels` | 可选，填设备当前模式已确认开启的通道列表，如 `["rgb"]`。不设置时按实际到帧判断。此项不下发设备模式切换 |
 
 ## 调用与发布
@@ -124,7 +105,7 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 
 按实例查询时，`info.camera_info` 中的一条[相机声明](../../common/camera_info.py)与 `topic_out` 的话题和格式一致。彩色尺寸在首帧发布后填写，深度始终声明 **640 × 480**。深度首帧发布后，`vendor.content_xywh` 给出有效区域的左上角坐标和宽高。停止或重连时清除上一轮测得的尺寸和区域。镜头未标定，`source="unknown"`，视场角、内参和畸变系数留空。预览不能直接推导机械臂坐标。
 
-彩色只接收适配器输出的平面 RGB8、JPEG、已确认顺序的 YUV422 或 NV12/NV21。深度仅接收小端 C16，输出小端 uint16 毫米值，zlib 解压后 614400 字节。无效码、换算溢出和低于 1 mm 的读数置零。仅对同一通道连续重复的非零帧号去重，避免帧号一直为零时预览卡住。
+彩色只接收适配器输出的平面 RGB8、JPEG、已确认顺序的 YUV422。NV12、NV21 未经实测，返回 `COLOR_FORMAT_UNKNOWN`，不影响同批次深度。深度仅接收小端 C16，输出小端 uint16 毫米值，zlib 解压后 614400 字节。无效码、换算溢出和低于 1 mm 的读数置零。仅对同一通道连续重复的非零帧号去重，避免帧号一直为零时预览卡住。
 
 深度按最近邻等比适配，保留源尺寸及有效矩形。旧版实测 1536 × 1280 缩至 576 × 480，左右各补 32 列。今后填入 `K` 或视场角时须换算到 640 × 480 输出坐标系，计入缩放与补边。若使用原始标定参数，须先通过 `vendor.content_xywh` 把有效像素映射回源图。
 
@@ -141,13 +122,13 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 
 ## 诊断和恢复
 
-检查 `discovery_error` 和 `discovery_message` 确认发现阶段，再按实例查 `error_code` 和 `error`。全局插件启动只预热枚举，取流按需进行。
+检查 `discovery_error` 和 `discovery_message` 确认发现阶段，再按实例查 `error_code` 和 `error`。全局插件启动只预热枚举，取流按需进行。可用 `docker logs embodied-dobot-cra` 查看打开、读取和清理错误码。连续相同的打开或读取错误去重，恢复有效帧后重新记录。
 
 保存新设备绑定时最多等待枚举 1.5 秒，超时保留原绑定并提示稍后重试。启动时仍最多等待 0.75 秒。设备清单缓存 2 秒。只要仍有相机会话，包括正在重连或等待释放的会话，列卡和查询状态都沿用缓存，避免后台 USB 枚举干扰取流。判断在线状态请查实例的 `fresh` 和错误码。要发现新接入的设备，等所有会话释放且缓存到期，再刷新工具清单。
 
 | 状态 | 操作 |
 | --- | --- |
-| `SDK_MISSING`、`ENUM_FAILED`、`ENUM_TIMEOUT`、`NO_DEVICE` | 核对厂商库、型号和 USB 枚举。其他工具可继续使用 |
+| `SDK_MISSING`、`ENUM_FAILED`、`ENUM_TIMEOUT`、`NO_DEVICE` | 依次检查宿主机 SDK、枚举过程和所选总线。`SDK_MISSING` 时先核对只读挂载，`NO_DEVICE` 时核对总线和型号。其他工具可继续使用 |
 | `START_FAILED` 且返回 `0x80060005` | 检查 USB 传输资源，以及装载的 SDK 副本是否启用了 `[U3V] TransferWays=1` |
 | `DEVICE_BUSY`、`ACCESS_DENIED` | 退出独占程序，核对进程账号和设备规则，修复后停启。厂商只返回通用拒绝时不推断被占用 |
 | `COLOR_FORMAT_UNKNOWN`、`DEPTH_UNIT_UNKNOWN`、`FRAME_INVALID` | 核对采集模式、比例、无效码、字节顺序和缓冲长度。不用伪色或未经证实的比例替代数值深度 |

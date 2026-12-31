@@ -1,0 +1,168 @@
+"""Run the real camera subprocess and adapter against a temporary Python-only SDK."""
+
+from contextlib import closing
+import os
+import sys
+
+import pytest
+
+from dobot.cra import camera_worker
+from dobot.cra.camera_codec import RawFrame
+from dobot.cra.hikrobot_camera import CameraError, Device
+
+
+_SDK_ENV = {"MV3D_RGBD_SDK_PATH", "MV3D_RGBD_COMMON_RUNENV", "MVCAM_COMMON_RUNENV"}
+_DEFINITIONS = r"""
+import ctypes as ct
+from types import SimpleNamespace
+
+DeviceType_USB, ImageType_RGB8_Planar, ImageType_Depth = 2, 3, 4
+
+class Device(ct.Structure):
+    _fields_ = [("chModelName", ct.c_char * 32), ("chSerialNumber", ct.c_char * 32)]
+
+class MV3D_RGBD_DEVICE_INFO_LIST:
+    DeviceInfo = (Device * 2)(Device(b"MV-DB02SNU", b"A"), Device(b"MV-DB02SNU", b"B"))
+
+def image(kind, data):
+    return SimpleNamespace(enImageType=kind, nWidth=640, nHeight=480,
+                           nDataLen=len(data), pData=data)
+
+class MV3D_RGBD_FRAME_DATA(ct.Structure):
+    stImageData = (image(ImageType_RGB8_Planar, bytes(range(256)) * 3600),
+                   image(ImageType_Depth, b"\x00\x00\x34\x12\xff\xff\x01\x00" * 76800))
+    nImageCount = len(stImageData)
+"""
+
+_API = r"""
+import ctypes as ct
+import os
+from pathlib import Path
+import sys
+import time
+
+root = Path(__file__).parents[2]
+assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+assert "CAMERA_TEST_PARENT_ONLY" not in os.environ
+assert os.environ["MV3D_RGBD_SDK_PATH"] == str(root / "Mv3dRgbdSDK")
+assert os.environ["MV3D_RGBD_COMMON_RUNENV"] == str(root / "Mv3dRgbdSDK/lib")
+assert os.environ["MVCAM_COMMON_RUNENV"] == str(root / "MVS/lib")
+assert os.environ["LD_LIBRARY_PATH"].split(":") == [
+    str(root / "Mv3dRgbdSDK/lib/aarch64"), str(root / "MVS/lib/aarch64")]
+
+class Mv3dRgbd:
+    @staticmethod
+    def MV3D_RGBD_GetDeviceNumber(kind, count):
+        ct.cast(count, ct.POINTER(ct.c_uint))[0] = 2
+        return 0
+
+    @staticmethod
+    def MV3D_RGBD_GetDeviceList(kind, items, capacity, count):
+        return 0  # DeviceInfo already holds both entries.
+
+    def MV3D_RGBD_OpenDevice(self, info):
+        self.failed = info.contents.chSerialNumber == b"B"
+        return 0
+
+    def MV3D_RGBD_Start(self):
+        return 0x80060005 if self.failed else 0
+
+    def MV3D_RGBD_FetchFrame(self, target, timeout_ms):
+        # Distinct requests exercise native return codes and lost workers.
+        if timeout_ms == 11:
+            os._exit(17)
+        if timeout_ms == 12:
+            time.sleep(30)
+        return {13: 0x80060006, 14: 0x8006000A}.get(timeout_ms, 0)
+
+    def MV3D_RGBD_Stop(self):
+        self.stopped = True
+        return 0
+
+    def MV3D_RGBD_CloseDevice(self):
+        if self.failed:
+            return 1
+        assert self.stopped
+        with (root / "closed").open("a") as trace:
+            trace.write(f"{os.getpid()}\n")
+        return 0
+"""
+
+
+@pytest.fixture
+def sdk(tmp_path, monkeypatch):
+    monkeypatch.setattr(camera_worker, "RUNTIME", tmp_path)
+    monkeypatch.setenv("CAMERA_TEST_PARENT_ONLY", "marker")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/parent-only")
+    for key in _SDK_ENV:
+        monkeypatch.delenv(key, raising=False)
+    package = tmp_path / "python/Mv3dRgbdImport"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "Mv3dRgbdDefine.py").write_text(_DEFINITIONS)
+    (package / "Mv3dRgbdApi.py").write_text(_API)
+    yield camera_worker.HikrobotSDK({"mode_channels": ["rgb", "depth"],
+                                     "depth_scale_m": .0005, "depth_invalid_values": [0, 65535]})
+    assert _SDK_ENV.isdisjoint(os.environ)
+    assert os.environ["LD_LIBRARY_PATH"] == "/parent-only"
+    assert str(tmp_path / "python") not in sys.path
+
+
+def test_child_sdk_roundtrip_and_reopen(sdk, tmp_path):
+    assert sdk.enumerate() == [Device("A"), Device("B")]
+    pids = []
+    for _ in range(2):
+        with closing(sdk.open("A")) as stream:
+            pids.append(str(stream._process.pid))
+            assert _SDK_ENV.isdisjoint(os.environ)
+            assert stream.channels == {"rgb", "depth"}
+            assert stream.read(13) == {}
+            with pytest.raises(CameraError) as error:
+                stream.read(14)
+            assert error.value.code == "FRAME_INVALID"
+            assert stream.read(200) == {
+                "rgb": RawFrame(bytes(range(256)) * 3600, 640, 480, "rgb8_planar"),
+                "depth": RawFrame(b"\0\0\x34\x12\xff\xff\x01\0" * 76800, 640, 480, "16UC1",
+                                  depth_scale_m=.0005, invalid_values=(0, 65535)),
+            }
+        stream.close()
+        assert stream._process.returncode == 0
+    assert (tmp_path / "closed").read_text().splitlines() == pids
+
+
+def test_channel_error_and_failed_start_cleanup(sdk):
+    with closing(camera_worker.HikrobotSDK({}).open("A")) as stream:
+        assert stream.channels is None
+        frames = stream.read(200)
+        assert isinstance(frames["rgb"], RawFrame)
+        assert frames["depth"].code == "DEPTH_UNIT_UNKNOWN"
+    with pytest.raises(CameraError) as error:
+        sdk.open("B")
+    assert error.value.code == "START_FAILED" and "0x80060005" in str(error.value)
+    assert error.value.close_error.code == "CLOSE_FAILED"
+
+
+@pytest.mark.parametrize("request_ms", [11, 12], ids=["exit", "timeout"])
+def test_lost_worker_is_reaped(sdk, monkeypatch, request_ms):
+    monkeypatch.setattr(camera_worker, "_IO_TIMEOUT", 1.)
+    stream = sdk.open("A")
+    try:
+        with pytest.raises(CameraError) as error:
+            stream.read(request_ms)
+        assert error.value.code == "READ_FAILED"
+    finally:
+        with pytest.raises(CameraError) as cleanup:
+            stream.close()
+        assert cleanup.value.code == "CLOSE_FAILED"
+    assert stream._reader.closed and stream._sock.fileno() == -1
+    if request_ms == 11:
+        assert stream._process.returncode == 17
+    else:
+        assert stream._process.returncode < 0  # Hung subprocess was terminated and reaped.
+
+
+def test_missing_runtime_is_diagnostic(tmp_path, monkeypatch):
+    monkeypatch.setattr(camera_worker, "RUNTIME", tmp_path)
+    with pytest.raises(CameraError) as error:
+        camera_worker.HikrobotSDK({}).enumerate()
+    assert error.value.code == "SDK_MISSING"

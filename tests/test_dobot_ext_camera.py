@@ -148,6 +148,7 @@ def test_card_fields_binding_replay_and_no_open_on_save(rig):
     assert not tool["topic_in"] and len(tool["topic_out"]) == 1
     fields = tool["configSchema"]["properties"]
     assert list(fields) == ["device_path", "channel"]
+    assert fields["channel"]["title"] == "channel"  # Match the RM75 gear dialog.
     assert fields["channel"]["enum"] == ["rgb", "depth"]
     assert fields["channel"]["default"] == "rgb"
     assert fields["device_path"]["oneOf"][1]["const"] == "hikrobot://B%202"
@@ -430,9 +431,32 @@ def test_reconnect_backoff_grows_without_a_valid_frame(monkeypatch, failure):
     assert all(stream.closed == 1 for stream in sdk.streams)
 
 
-def test_only_valid_frame_from_current_connection_resets_backoff(rig, monkeypatch):
+def test_open_logs_only_code_changes_and_confirmed_cleanup_failure(caplog):
+    from dobot.cra.camera_session import CameraSession
+
+    errors = iter([
+        CameraError("DEVICE_OFFLINE", "hikrobot://A-1"),
+        CameraError("DEVICE_OFFLINE", "another message"),
+        CameraError("START_FAILED", "private connection details",
+                    close_error=CameraError("CLOSE_FAILED", "private cleanup details")),
+    ])
+
+    def fail_open(serial):
+        raise next(errors)
+
+    session = CameraSession(SimpleNamespace(open=fail_open), "A-1", time.monotonic, retry_s=0)
+    session._grab()
+    assert caplog.messages == [
+        "[ext_camera] open failed: DEVICE_OFFLINE",
+        "[ext_camera] open failed: START_FAILED",
+        "[ext_camera] close failed: CLOSE_FAILED",
+    ]
+
+
+def test_only_valid_frame_from_current_connection_resets_backoff(rig, monkeypatch, caplog):
     from dobot.cra import camera_session
 
+    caplog.set_level("DEBUG", logger=camera_session.__name__)
     rig.plugin._retry_s = 2
     rig.call("start")
     wait(lambda: len(rig.sdk.streams) == 1)
@@ -476,6 +500,7 @@ def test_only_valid_frame_from_current_connection_resets_backoff(rig, monkeypatc
     disconnect()
     disconnect()
     assert delays == [2, 4, 2, 4]
+    assert caplog.messages == ["[ext_camera] read failed: DEVICE_OFFLINE"] * 2
 
 
 def test_last_stop_cancels_reconnect_for_all_subscribers(rig):
@@ -841,7 +866,7 @@ def test_concurrent_config_replay_and_normalization(monkeypatch, rig, keys):
 
 @pytest.mark.parametrize("stop_key", ["cam-a", ""])
 @pytest.mark.parametrize("failed", [False, True])
-def test_stop_handshake_polls_info_until_close_finishes(rig, stop_key, failed):
+def test_stop_handshake_polls_info_until_close_finishes(rig, stop_key, failed, caplog):
     rig.call("start")
     wait(lambda: len(rig.sdk.streams) == 1)
     stream, = rig.sdk.streams
@@ -873,6 +898,7 @@ def test_stop_handshake_polls_info_until_close_finishes(rig, stop_key, failed):
             for key in ("cam-a", "peer"):
                 assert rig.call("start", key)["state"] == "error"
             assert rig.call()["state"] == "stopping" and rig.sdk.opens == ["A-1"]
+            assert not caplog.messages
         finally:
             release.set()
     # Agent Core polls info after a pending stop, never sends a second stop.
@@ -883,6 +909,7 @@ def test_stop_handshake_polls_info_until_close_finishes(rig, stop_key, failed):
         assert final["error_code"] == ("CLOSE_FAILED" if failed else None)
         assert bool(final["error"]) == failed
     assert stream.closed == 1 and rig.pubs[0].closed
+    assert caplog.messages == (["[ext_camera] close failed: CLOSE_FAILED"] if failed else [])
 
 
 def test_stop_all_surfaces_confirmed_failure_while_another_camera_is_pending(rig):

@@ -73,8 +73,8 @@ class HikrobotSDK:
         try:
             from Mv3dRgbdImport import Mv3dRgbdDefine as defs
             from Mv3dRgbdImport.Mv3dRgbdApi import Mv3dRgbd
-        except (ImportError, OSError) as exc:
-            raise CameraError("SDK_MISSING", "无法加载海康 RGB-D SDK，请核对架构、Python 包和动态库") from exc
+        except (ImportError, OSError, SyntaxError, SystemExit) as exc:
+            raise CameraError("SDK_MISSING", "无法加载海康 RGB-D SDK，请核对 /opt/dobot-camera 中的 ARM64 库和 Python 绑定") from exc
         return Mv3dRgbd, defs
 
     def _scan(self):
@@ -143,8 +143,21 @@ class _Stream:
                                  any(ch not in ("rgb", "depth") for ch in mode)):
             raise CameraError("MODE_CONFLICT", "请检查配置文件中的相机模式")
         self.channels = frozenset(mode) if mode else None
+        self._depth_hint = None
         if self.channels is None or "depth" in self.channels:
-            self._resolve_depth(device)
+            self._depth_hint = self._resolve_depth(device)
+
+    @staticmethod
+    def _firmware(device):
+        # Only expose a bounded, printable version string from USB metadata.
+        try:
+            version = bytes(device.chDeviceVersion).split(b"\0", 1)[0].decode("ascii")
+        except (AttributeError, TypeError, ValueError):
+            return "未知"
+        if not version.strip() or len(version) > 64 or any(
+                not (c.isalnum() or c in " ._+-") for c in version):
+            return "未知"
+        return version
 
     def _resolve_depth(self, device):
         need_scale = self.settings.get("depth_scale_m") is None
@@ -154,20 +167,24 @@ class _Stream:
         try:
             param = self.defs.MV3D_RGBD_PARAM()
             rc = self.camera.MV3D_RGBD_GetParam("ZUnit", ct.pointer(param))
-            if rc or param.enParamType != self.defs.ParamType_Float:
-                return
+            if rc:
+                return f"ZUnit 读取失败 (0x{rc & 0xffffffff:08X})"
+            if param.enParamType != self.defs.ParamType_Float:
+                return "ZUnit 返回类型异常，预期浮点数"
             mm = param.ParamInfo.stFloatParam.fCurValue
-            # Guard auto-detection against metres or micrometres reported as
-            # millimetres. These are driver sanity limits, not calibration.
+            # Guard against metres or micrometres reported as millimetres.
             if not 0.1 <= mm <= 100.0:
-                return
-            if need_scale:
-                self.settings["depth_scale_m"] = mm / 1000
-            if need_invalid and _text(device.chDeviceVersion) == _ZERO_INVALID_FIRMWARE:
-                self.settings["depth_invalid_values"] = [0]
+                return "ZUnit 超出自动识别范围（0.1 至 100 毫米）"
         except Exception:
             # Optional SDK query. Keep RGB usable and reject unresolved C16 in _copy.
-            return
+            return "ZUnit 读取失败"
+        if need_scale:
+            self.settings["depth_scale_m"] = mm / 1000
+        if need_invalid:
+            firmware = self._firmware(device)
+            if firmware != _ZERO_INVALID_FIRMWARE:
+                return f"固件版本 {firmware} 的深度无效码尚未确认"
+            self.settings["depth_invalid_values"] = [0]
 
     def close(self):
         camera, self.camera = self.camera, None
@@ -193,13 +210,14 @@ class _Stream:
         return None  # Ignore IR, point clouds and unknown pixel types.
 
     def _copy(self, image, fmt):
+        if fmt in ("nv12", "nv21"):
+            raise CameraError("COLOR_FORMAT_UNKNOWN", f"{fmt.upper()} 尚未验证，请使用 RGB8 Planar")
         width, height, size = image.nWidth, image.nHeight, image.nDataLen
         if not (0 < width <= 8192 and 0 < height <= 8192 and
                 0 < size <= 64 * 1024**2 and image.pData):
             raise CameraError("FRAME_INVALID", "无效的图像尺寸或缓冲区")
         pixels = width * height
-        expected = {"16UC1": pixels * 2, "rgb8_planar": pixels * 3, "yuv422": pixels * 2,
-                    "nv12": pixels * 3 // 2, "nv21": pixels * 3 // 2}
+        expected = {"16UC1": pixels * 2, "rgb8_planar": pixels * 3, "yuv422": pixels * 2}
         if fmt in expected and size != expected[fmt]:
             raise CameraError("FRAME_INVALID", "请核对像素格式、行跨度和缓冲区长度")
         if fmt == "yuv422":
@@ -210,10 +228,14 @@ class _Stream:
         if fmt == "16UC1":
             scale = self.settings.get("depth_scale_m")
             invalid = self.settings.get("depth_invalid_values")
-            if not (type(scale) in (int, float) and math.isfinite(scale) and scale > 0
-                    and isinstance(invalid, (list, tuple))
+            if not (type(scale) in (int, float) and math.isfinite(scale) and scale > 0):
+                reason = self._depth_hint if scale is None else None
+                raise CameraError("DEPTH_UNIT_UNKNOWN",
+                                  f"{reason or '深度比例无效'}，请核对 depth_scale_m（米/单位）")
+            if not (isinstance(invalid, (list, tuple))
                     and all(type(i) is int and 0 <= i <= 65535 for i in invalid)):
-                raise CameraError("DEPTH_UNIT_UNKNOWN", "请先确认深度比例和无效码")
+                raise CameraError("DEPTH_UNIT_UNKNOWN",
+                                  f"{self._depth_hint or '深度无效码配置错误'}，请核对 depth_invalid_values")
         return RawFrame(ct.string_at(image.pData, size), width, height, fmt,
                         depth_scale_m=scale, invalid_values=tuple(invalid))
 

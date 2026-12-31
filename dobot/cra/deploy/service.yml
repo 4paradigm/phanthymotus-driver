@@ -2,8 +2,9 @@ dobot-cra:
   container_name: embodied-dobot-cra
   image: __IMAGE__
   network_mode: host
-  # USB3 Vision uses usbfs, not V4L2. Device numbers change on replug.
-  # Drop node creation and expose only the USB tree, never all of /dev.
+  # USB3 Vision uses usbfs. Camera numbers can change on replug.
+  # The directory is read-only, but every USB node on this bus can be opened
+  # read/write. Keep the three-digit bus number identical on both sides.
   device_cgroup_rules:
     - "c 189:* rw"
   cap_drop:
@@ -14,8 +15,9 @@ dobot-cra:
     - ${DOBOT_TEACH_DATA_DIR:-/opt/phanthy-motus/data/dobot-teach}:/work/data/dobot-teach
     - ${DOBOT_CA_DIR:-/opt/phanthy-motus/data/certs}:/opt/phanthy-motus/data/certs:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
-    # The SDK ships in the image. A host bind over /opt/dobot-camera would hide it.
-    - ${DOBOT_CAMERA_USB_DIR:-/dev/bus/usb}:/dev/bus/usb:ro
+    # Empty host SDK directories are allowed on arm-only systems.
+    - ${DOBOT_CAMERA_SDK_DIR:-/opt/dobot-camera}:/opt/dobot-camera:ro
+    - ${DOBOT_CAMERA_USB_DIR:-/dev/bus/usb}/${DOBOT_CAMERA_USB_BUS:-002}:/dev/bus/usb/${DOBOT_CAMERA_USB_BUS:-002}:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp

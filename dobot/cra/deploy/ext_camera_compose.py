@@ -27,7 +27,8 @@ else:
 
 SYS_USB = Path("/sys/bus/usb/devices")
 DEV_USB = Path("/dev/bus/usb")
-LIBUSB = Path("/lib/aarch64-linux-gnu/libusb-1.0.so.0")
+# Must expand to exactly the same volume target as the standard service.
+BUS_TARGET = "/dev/bus/usb/${DOBOT_CAMERA_USB_BUS:-002}"
 
 
 def _read(device, field):
@@ -69,45 +70,30 @@ def _camera(port):
     return str(node)
 
 
-def _bind(source, target):
-    source = source.resolve(strict=True)
-    if "$" in str(source) or "\n" in str(source):
-        raise ValueError("Unsupported Compose source path")
-    return {"type": "bind", "source": str(source), "target": f"{sdk.RUNTIME}/{target}",
+def _readonly_bind(source, target):
+    return {"type": "bind", "source": str(source), "target": target,
             "read_only": True, "bind": {"create_host_path": False}}
 
 
 def override(port, sdk_dir):
     if platform.machine() not in ("aarch64", "arm64") or sys.platform != "linux":
         raise ValueError("Run this check on the Linux ARM64 Jetson host")
-    root = sdk_dir.resolve(strict=True) if sdk_dir is not None else None
-    if root is not None and ((root / "Mv3dRgbdSDK").exists() or (root / "MVS").exists()):
-        folders, env = sdk._staged_runtime(root)
-        volumes = [_bind(root / sub, sub) for sub in folders]
-    else:
-        # USB-only check or a previously prepared, flat runtime directory.
-        sdk._arm64_library(LIBUSB)
-        volumes = [_bind(LIBUSB, "usb/libusb-1.0.so.0")]
-        env = {"LD_LIBRARY_PATH": f"{sdk.RUNTIME}/usb"}
-        if root is not None:
-            sdk._check_files(root / "lib", "libMv3dRgbd.so")
-            sdk._check_files(root / sdk.PACKAGE, "Mv3dRgbdApi.py", "Mv3dRgbdDefine.py")
-            volumes.extend(_bind(root / sub, sub) for sub in ("lib", sdk.PACKAGE))
-            env["PYTHONPATH"] = f"/work:{sdk.RUNTIME}/python"
-            env["LD_LIBRARY_PATH"] += f":{sdk.RUNTIME}/lib"
-    env["DOBOT_CONTROLLER_IP"] = ""
-    # Compose merges volumes by target. Mask usbfs and the in-image SDK
-    # before mounting just the selected node and the validated SDK pieces.
-    # Otherwise --usb-only would inherit a working SDK and the entire USB bus.
-    isolated = [{"type": "tmpfs", "target": path} for path in (str(DEV_USB), sdk.RUNTIME)]
     if sdk_dir is None:
-        env["PYTHONPATH"] = "/work"
+        runtime = {"type": "tmpfs", "target": sdk.RUNTIME}
+    else:
+        root = sdk_dir.resolve(strict=True)
+        if "$" in str(root) or "\n" in str(root):
+            raise ValueError("Unsupported Compose source path")
+        sdk._staged_runtime(root)
+        runtime = _readonly_bind(root, sdk.RUNTIME)
     node = _camera(port)
     return {"services": {"dobot-cra": {
-        "devices": [f"{node}:{node}:rw"],
-        "cap_drop": ["MKNOD"],
-        "volumes": isolated + volumes,
-        "environment": env,
+        # Compose merges by target. Mask the configured bus itself, even
+        # when the single selected node belongs to a different bus.
+        # Bind the device itself over the empty directory. Character-device
+        # I/O uses the base service's c 189:* rw rule, without creating nodes.
+        "volumes": [{"type": "tmpfs", "target": BUS_TARGET}, _readonly_bind(node, node), runtime],
+        "environment": {"DOBOT_CONTROLLER_IP": ""},
         # A later boot can assign the same device number to unrelated hardware.
         "restart": "no",
     }}}

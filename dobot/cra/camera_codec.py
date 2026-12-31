@@ -34,32 +34,17 @@ class EncodedFrame:
     content_xywh: tuple[int, int, int, int]
 
 
-def _yuv_to_rgb(frame: RawFrame, fmt: str):
-    """Convert named YUV formats assuming BT.601 limited range."""
+def _yuv422_to_rgb(frame: RawFrame, fmt: str):
+    """Convert explicitly ordered YUV422 assuming BT.601 limited range."""
     import numpy as np
 
     w, h = frame.width, frame.height
-    packed_422 = fmt in ("yuyv", "uyvy")
-    row_bytes = 2 * w if packed_422 else w
-    if frame.stride not in (0, row_bytes):
-        raise ValueError("Only tightly packed color planes are supported")
-    buf = np.frombuffer(frame.data, dtype=np.uint8)
-    if w % 2 or (not packed_422 and h % 2):
-        raise ValueError("Invalid dimensions for subsampled YUV")
-    if packed_422:
-        if buf.size != 2 * w * h:
-            raise ValueError("Invalid YUV422 length")
-        pairs = buf.reshape(h, w // 2, 4)
-        y_offset = 0 if fmt == "yuyv" else 1
-        y = pairs[:, :, y_offset::2]
-        uv = pairs[:, :, 1 - y_offset::2]
-    else:
-        if buf.size != w * h * 3 // 2:
-            raise ValueError("Invalid YUV420 length")
-        y = buf[:w * h].reshape(h, w // 2, 2)
-        uv = buf[w * h:].reshape(h // 2, w // 2, 2).repeat(2, axis=0)
-        if fmt == "nv21":
-            uv = uv[:, :, ::-1]
+    if w % 2 or frame.stride not in (0, 2 * w) or len(frame.data) != 2 * w * h:
+        raise ValueError("Invalid YUV422 width, stride or buffer length")
+    pairs = np.frombuffer(frame.data, dtype=np.uint8).reshape(h, w // 2, 4)
+    y_offset = 0 if fmt == "yuyv" else 1
+    y = pairs[:, :, y_offset::2]
+    uv = pairs[:, :, 1 - y_offset::2]
 
     # One U/V pair per two horizontal pixels. Keep signed headroom through
     # the matrix multiply, then clip each result before converting to uint8.
@@ -98,8 +83,8 @@ def _jpeg_bytes(frame: RawFrame) -> bytes:
             bands = tuple(Image.frombuffer("L", size, buf[i:i + pixels], "raw", "L", 0, 1)
                           for i in range(0, 3 * pixels, pixels))
             image = Image.merge("RGB", bands)
-        elif fmt in ("yuyv", "uyvy", "nv12", "nv21"):
-            image = Image.fromarray(_yuv_to_rgb(frame, fmt))
+        elif fmt in ("yuyv", "uyvy"):
+            image = Image.fromarray(_yuv422_to_rgb(frame, fmt))
         else:
             raise ValueError("Unsupported color pixel format")
         output = BytesIO()
