@@ -29,6 +29,29 @@ class CanvasStartTests(unittest.TestCase):
         self.assertEqual('running', reply['receiver']['state'])
         return reply
 
+    def test_canvas_start_keeps_saved_preset_and_footprint_in_control_interface(self):
+        # Core replays shared gear settings separately, then starts the wired instance.
+        saved = dict(dry_run=False, speed_preset='fast', footprint_source='measured',
+                     footprint_half_width=.30, footprint_half_length=.35)
+        for auto in (False, True):
+            with self.subTest(auto_arm_on_start=auto):
+                configured = self.call('config', **saved, auto_arm_on_start=auto)
+                started = self.call('start', **self.start_args)
+                self.assertEqual('ready', started['state'])
+                self.assertIs(auto, started['armed'])
+                info = self.call('info')
+                tool = self.s.card.get_tool()
+                for key in ('speed_preset', 'footprint_source'):
+                    self.assertEqual(saved[key], info[key])
+                    self.assertEqual(saved[key], tool['configSchema']['properties'][key]['default'])
+                for reply in (configured, started, info, tool):
+                    interface = reply['control_interface']
+                    self.assertEqual([.50, .50], interface['limits']['upper'][:2])
+                    self.assertEqual({'source': 'measured', 'half_width': .30, 'half_length': .35},
+                                     interface['footprint'])
+                self.call('stop')
+        self.assertFalse(self.s.writes)
+
     def test_saved_opt_in_switches_once_then_navi_can_drive(self):
         s = self.s
         s.parked_canvas(start=False)

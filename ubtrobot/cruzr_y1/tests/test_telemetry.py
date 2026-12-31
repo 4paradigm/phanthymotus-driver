@@ -223,6 +223,21 @@ class TimingTests(unittest.TestCase):
         self.assertEqual({'stamp_source': 'received'}, initial['timing'])
         self.assertEqual(initial['vendor'], card.get_tool()['odom_interface']['vendor'])
 
+    def test_odom_rejects_unknown_clock_in_discovery_and_info_without_mutating_contract(self):
+        from common.odom import OdomError
+        card = LocoStatePlugin({}, 'test', MappingWorker({}), None)
+        initial = card.get_tool()['odom_interface']
+        card._last = {'vendor': {'stamp_source': 'unsupported_clock'}}
+        with self.assertRaisesRegex(OdomError, r'timing\.stamp_source'):
+            card.get_tool()
+        info = card.dispatch('info', {})
+        self.assertEqual('error', info['state'])
+        self.assertIn('timing.stamp_source', info['error'])
+        self.assertNotIn('odom_interface', info)
+        card._last = {}
+        self.assertEqual(initial, card.get_tool()['odom_interface'])
+        self.assertEqual(initial, card.dispatch('info', {})['odom_interface'])
+
     def test_feedback_uses_latest_sample_after_preview_status_rpc(self):
         worker = Mock()
         card = LocoStatePlugin({}, 'test', worker, None)

@@ -63,6 +63,7 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 #### 运行中调参和控制权交接
 
 - **画布配置**　空跑、自动切换、速度档位、横移和转向限速、仅转向等设置均在左侧齿轮保存。`pause` 和 `resume` 均无参数表单。旧版画布若在恢复时附带调参字段，驱动会拒绝该请求，请刷新画布。
+- **启动后核对档位**　Core 先用 `config` 下发保存值，再用 `start` 传入实例和连线。核对 `base_servo.info` 中的 `speed_preset`、`vx_limit`、`footprint_source` 和 `control_interface.footprint`。若与齿轮不同，先检查旧实例配置里是否还保存着同名字段。部分版本的 Core 在合并时会优先采用实例值。旧客户端在 `start` 中显式传参也可能覆盖设置，启用自动切换时卡片会拒绝这种请求。
 - **调用约定**　`inputSchema.properties` 声明画布提供的 `instance_id` 和 `input_topic`。两者不进入齿轮配置或 `resume` 表单。画布在 `start` 时提供实例 ID 和连线，单实例执行 `resume` 时自动附带同一话题。实控恢复时若附带实例 ID，须与启动时记录的 ID 一致。
 - **实控授权风险仍未消除**　按验收要求保留无参数 `resume`。已启动的画布实例存在时，可调用该卡的 MCP 客户端可以从 `info` 读取连线话题，并据此发起实控恢复。驱动无法验证是否由操作者点击，驻车时还可能切换到自主模式。只允许经操作者确认的客户端发起实控恢复，不要让智能体自动调用。强制区分调用来源仍需 Core 提供可信的授权信号。缺少画布上下文的旧客户端须本次明确传入 `confirm_motion=true`。该字段不写入配置，显式传入其他值无法恢复实控。
 - **驱动即时调参**　通过 MCP 给 `base_servo` 发送 `{"action":"config","speed_preset":"slow"}` 等配置。相同配置不打断控制，无效组合整批拒绝。运行中收紧限速、减小加速度或切到只转时，驱动清队列并停车，实控须确认停稳，随后仅接收配置变更后的新指令。保留当前来源和序号校验，从零重新加速。等待在途写入超时或停车失败时保留旧设置和控制权，先处理故障并重试暂停。
@@ -284,7 +285,10 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 
 #### 030 号头部相机动态外参
 
-仅当原厂头部相机的原始 640×360 尺寸、帧名、K 和 D 与 030 的出厂记录匹配时启用。匹配只核对光学参数，无法识别保留原相机但改变安装位置的情况。拆装或更换相机后须重新核实手眼标定。其他内参继续走原有相机路径，状态中给出 `head_calibration_not_matched`。双腕、底盘相机和独立录像无需升降数据。
+当前标定版本为 `cruzr_y1_030_handeye_20260428_v1`。仅当原厂头部相机的原始 640×360 尺寸、帧名、K 和 D 与 030 的出厂记录匹配时启用。光学参数匹配无法识别相机安装位置的变化。双腕、底盘相机和独立录像无需升降数据。
+
+- 换机、拆装或更换相机后，先核对该机的原始 `CameraInfo`、手眼标定与升降关节坐标。即使内参相同，也要复核实际安装变换和地面高度。标定不同的设备需单独适配并验证，不能直接套用 030 的矩阵。
+- 光学参数与 030 不匹配时，符合原有发布条件的图像仍可输出，深度通道不声明动态 `body_mount`。可在深度卡的 `info.body_mount_status.reason` 或彩色卡的 `info.capture_clock_status.reason` 查看 `head_calibration_not_matched`。
 
 - 安装变换取自运控板 `/etc/walker/calibration/hand_eye_data/head_front_rgbd_transform.yaml`，与 `/etc/walker/calibration/motion/manipulation_configuration.yaml` 的 `head_camera` 一致。标定已包含光学轴旋转。D2C 深度的帧名沿用 `head_front_rgbd_color_frame`。
 - 地面原点采用 URDF 和车轮网格推得的名义偏移 0.0292 m。光心高度为 `1.1773393864 + prismatic_joint + 0.0292` m。单一高度下的地面拟合仍有厘米级偏差，所以 `accuracy_validated=false`。应在不同升降高度静态核验地面和已知距离的障碍物，不能用这份声明替代避障验收。
@@ -353,6 +357,8 @@ systemctl --user status cruzr-y1-android.service
 - 本机扬声器实测接在耳机输出：SPK无声，HP_NO_MIC和SPK_HP可听。桥默认选择HP_NO_MIC，可用主机环境CRUZR_Y1_PLAYBACK_ROUTE选择SPK/HP/HP_NO_MIC/SPK_HP；停止时仅在路由仍为本卡设置值时恢复原值，不改变系统音量。标准speaker卡PCM→DDS→主机桥→交互板5秒提示音已由操作员确认正常；TTS语音的最终听感需按实际源验证。
 
 ## ACP、依赖与验证边界
+
+镜像构建时先验证 `tf2_msgs.msg.TFMessage` 可导入，再调用 `main.build_plugins({}, "build", None)`。`device.build_plugins` 在判断各卡开关前就导入 `base_servo`，同时加载 `loco_settings` 和 `loco_stream`。这一检查只验证模块及依赖能加载，不启动设备。离线清单测试另行检查 Dockerfile 是否复制了运行所需的源码。
 
 ACP远程URL必须HTTPS，使用默认CA或 `AGENT_CORE_CA_FILE` 验证证书和主机名，拒绝重定向；不再使用CERT_NONE。默认loopback读取已挂载Core证书 `data/certs/cert.pem`，验证证书链；只对loopback跳过主机名匹配（现场证书无SAN）。缺少可信证书时失败，不回退不验证。仅支持显式loopback HTTP作为无TLS本机替代。
 

@@ -294,7 +294,8 @@ class NativeBackend:
                     result['servo_session'] = session
                 return result
 
-            # 旧 base_drive 无准入调用，只能在前一位已停止后接管。
+            # base_drive 不带伺服会话。MotionGate.claim_explicit 先暂停伺服并确认交权。
+            # 此处只检查是否仍在驱动，不能靠 _drive_active 判断空闲会话是否已交权。
             legacy_takeover = session is None and method == 'chassis.drive' and not self._drive_active
             if session != self._servo_session and not legacy_takeover:
                 if method == 'chassis.stop' and not self._drive_active:

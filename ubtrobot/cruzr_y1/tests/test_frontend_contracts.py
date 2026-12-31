@@ -164,6 +164,21 @@ class FrontendContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 card.scan_payload(bad)
 
+    def test_laser_rejects_missing_or_invalid_ranges_before_any_publish_and_recovers(self):
+        card, scan = self.laser_card()
+        missing = dict(scan)
+        del missing['ranges']
+        publishers = (card._points_publisher, card._publisher, card._json_publisher)
+        for bad in (missing, dict(scan, ranges=[]), dict(scan, ranges=tuple(scan['ranges']))):
+            with self.subTest(ranges=bad.get('ranges', 'missing')):
+                with self.assertRaisesRegex(ValueError, '^lidar_scan_invalid$'):
+                    card._publish(bad)
+                for publisher in publishers:
+                    publisher.publish.assert_not_called()
+        card._publish(scan)
+        for publisher in publishers:
+            publisher.publish.assert_called_once()
+
     def test_laser_all_invalid_returns_do_not_publish_a_clear_cloud(self):
         card, scan = self.laser_card()
         card._publish(dict(scan, ranges=[None, 0., .049, 51., math.inf]))

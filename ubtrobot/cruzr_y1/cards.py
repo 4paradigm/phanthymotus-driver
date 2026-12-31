@@ -9,7 +9,8 @@ import time
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
-from common.odom import MAX_CLOCK_SKEW_MS, build_interface, build_sample, is_fresh, resolve_stamp_ms
+from common.odom import (MAX_CLOCK_SKEW_MS, build_interface, build_sample, is_fresh,
+                         parse_interface, resolve_stamp_ms)
 from telemetry import MS, ODOM_AGE_MS, display_fields, planar_yaw, source_timing
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
@@ -113,6 +114,8 @@ class LocoStatePlugin(_JsonSensorPlugin):
         declaration = deepcopy(self._odom_contract)
         if "stamp_source" in vendor:
             declaration["timing"]["stamp_source"] = vendor["stamp_source"]
+        # Validate the advertised clock while preserving topic and vendor metadata.
+        parse_interface(declaration)
         return declaration
 
     def _ensure_ros(self):
