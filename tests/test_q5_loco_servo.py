@@ -252,16 +252,16 @@ def test_tool_schema_follows_r1_llm_and_hook_contract():
     assert tool["type"] == "actuator"
     assert tool["multiInstance"] is False
     schema = tool["inputSchema"]
-    # Lifecycle-only schema hides the canvas action box while preserving
-    # pre-start configSchema toggles (dry_run etc.) and interrupt hooks.
-    assert "x-action-params" not in schema
-    assert schema["properties"]["action"]["enum"] == ["start", "stop", "info"]
+    # Expose pause/resume in the canvas action box while keeping start/stop/config
+    # lifecycle- and configSchema-driven.
+    assert set(schema["x-action-params"]) == {"pause", "resume"}
+    assert schema["properties"]["action"]["enum"] == ["start", "stop", "pause", "resume", "info"]
     assert set(schema["properties"]) == {"action", "input_topic"}
     assert schema["x-resource"] == "base"
     assert schema["x-is-dangerous"] is True
     assert schema["x-hooks"] == {
-        "on_interrupt_motion": {"action": "pause"},
-        "on_interrupt_all": {"action": "pause"},
+        "on_interrupt_motion": {"action": "pause", "params": {"reason": "interrupt"}},
+        "on_interrupt_all": {"action": "pause", "params": {"reason": "interrupt"}},
     }
     assert tool["topic_in"][0]["format"] == "control/velocity"
     assert set(tool["configSchema"]["properties"]) == {
@@ -692,16 +692,17 @@ def test_auto_resume_after_idle_base_drive_and_blocks_unfinished_navi_stream():
         card.dispatch("stop", {})
 
 
-def test_interrupt_pause_auto_resumes_after_quiet_while_live_dry_run_switch_stays_locked():
-    """Interrupt pause recovers after quiet window; live dry_run=False switch never auto-resumes."""
+def test_interrupt_pause_auto_resumes_after_quiet_while_manual_pause_and_live_switch_stay_locked():
+    """Interrupt hook pause recovers after quiet window; manual pause & live dry_run switch lock until resume."""
     card, client, driver, _, mono, wall = _make_card(dry_run=False)
     try:
         assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
         client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
         assert _wait_until(lambda: len(driver.moves) == 1)
 
-        # on_interrupt_motion -> pause blocks continuing frames within quiet window.
-        assert card.dispatch("pause", {})["state"] == "paused"
+        # on_interrupt_motion -> pause(reason="interrupt") blocks within quiet window then auto-resumes.
+        assert card.dispatch("pause", {"reason": "interrupt"})["state"] == "paused"
+        assert card.dispatch("info", {})["auto_resume_armed"] is True
         for seq in (2, 3, 4):
             mono[0] += 200
             wall[0] += 200
@@ -718,6 +719,25 @@ def test_interrupt_pause_auto_resumes_after_quiet_while_live_dry_run_switch_stay
         assert _wait_until(lambda: len(driver.moves) == 2)
         assert card.dispatch("info", {})["state"] == "running"
 
+        # Manual card pause explicitly yields control and stays locked until manual resume.
+        assert card.dispatch("pause", {})["state"] == "paused"
+        info_manual = card.dispatch("info", {})
+        assert info_manual["auto_resume_armed"] is False
+        assert info_manual["pause_reason"] == "manual_pause"
+        mono[0] += quiet_ms + 1000
+        wall[0] += quiet_ms + 1000
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        card.poll_once()
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert len(driver.moves) == 2
+
+        # Manual resume restores control immediately.
+        assert card.dispatch("resume", {})["state"] == "running"
+        mono[0] += 100
+        wall[0] += 100
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=2, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 3)
+
         # Flipping dry_run True -> False while streaming must lock paused (no auto-resume).
         assert card.dispatch("config", {"dry_run": True})["ok"] is True
         assert card.dispatch("config", {"dry_run": False})["state"] == "paused"
@@ -727,7 +747,7 @@ def test_interrupt_pause_auto_resumes_after_quiet_while_live_dry_run_switch_stay
         client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
         card.poll_once()
         assert card.dispatch("info", {})["state"] == "paused"
-        assert len(driver.moves) == 2
+        assert len(driver.moves) == 3
     finally:
         card.dispatch("stop", {})
 

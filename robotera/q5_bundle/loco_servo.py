@@ -518,12 +518,9 @@ class Plugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        # Lifecycle-only enum: canvas filters out start/stop/info so
-                        # no manual action box is rendered on the card; pre-start
-                        # dry_run/preset switches stay in configSchema. dispatch()
-                        # still handles config/pause/resume for configSchema,
-                        # x-hooks, and explicit base-card arbitration.
-                        "enum": ["start", "stop", "info"],
+                        # `config` is handled by dispatch() from configSchema;
+                        # omitted here so the LLM cannot toggle safety switches.
+                        "enum": ["start", "stop", "pause", "resume", "info"],
                     },
                     "input_topic": {
                         "type": "string",
@@ -531,9 +528,19 @@ class Plugin:
                     },
                 },
                 "required": ["action"],
+                "x-action-params": {
+                    "pause": {
+                        "params": [],
+                        "description": "立即发送零速停止底盘、让出控制权并暂停（直到手动 resume）",
+                    },
+                    "resume": {
+                        "params": [],
+                        "description": "恢复接收新的速度指令流",
+                    },
+                },
                 "x-hooks": {
-                    "on_interrupt_motion": {"action": "pause"},
-                    "on_interrupt_all": {"action": "pause"},
+                    "on_interrupt_motion": {"action": "pause", "params": {"reason": "interrupt"}},
+                    "on_interrupt_all": {"action": "pause", "params": {"reason": "interrupt"}},
                 },
                 "x-is-dangerous": True,
                 "x-resource": "base",
@@ -594,7 +601,7 @@ class Plugin:
             if action == "stop":
                 return self._stop()
             if action == "pause":
-                return self._halt(True)
+                return self._halt(True, auto_resume=(args.get("reason") == "interrupt"))
             if action == "resume":
                 return self._halt(False)
         return None
@@ -816,7 +823,7 @@ class Plugin:
             "control_interface": self._interface(),
         }
 
-    def _halt(self, halted: bool) -> dict:
+    def _halt(self, halted: bool, *, auto_resume: bool = False) -> dict:
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
@@ -842,16 +849,27 @@ class Plugin:
                 self._paused = True
                 self._generation += 1
                 self._inbox.activate(self._sub_generation, False)
-                # Arm silence-gated auto-resume unless we are already locked
-                # against auto-resume (e.g. live dry_run=false switch).
-                if self._pause_reason not in ("dry_run_switched_live", "worker_error"):
-                    self._auto_resume_armed = True
-                    self._pause_reason = "pause"
-                    self._resume_not_before_wall_ms = max(
-                        self._resume_not_before_wall_ms, self._wall_clock()
-                    )
-                    # Require a full quiet window after an explicit pause / interrupt hook.
-                    self._last_blocked_cmd_mono = self._clock() / 1000.0
+                if auto_resume:
+                    # System interrupt hooks arm silence-gated auto-resume unless
+                    # an explicit manual pause or safety lock is already active.
+                    if self._pause_reason not in (
+                        "dry_run_switched_live",
+                        "worker_error",
+                        "manual_pause",
+                    ):
+                        self._auto_resume_armed = True
+                        self._pause_reason = "interrupt"
+                        self._resume_not_before_wall_ms = max(
+                            self._resume_not_before_wall_ms, self._wall_clock()
+                        )
+                        self._last_blocked_cmd_mono = self._clock() / 1000.0
+                else:
+                    # Manual operator pause explicitly yields control and stays
+                    # paused until a manual resume (never auto-resumes on navi).
+                    self._auto_resume_armed = False
+                    if self._pause_reason not in ("dry_run_switched_live", "worker_error"):
+                        self._pause_reason = "manual_pause"
+                    self._last_blocked_cmd_mono = None
             self._hold("pause")
             with self._lock:
                 if self._sink is not None:

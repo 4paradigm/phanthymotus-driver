@@ -264,11 +264,15 @@ def test_config_schema_start_and_resume(rig):
     plugin = rig.make(max_wy=0.12)
     tool = plugin.get_tool()
     schema = tool["inputSchema"]
-    # Lifecycle-only schema keeps the canvas card free of manual action/config
-    # boxes while preserving pre-start dry_run/limit switches in configSchema.
-    assert "x-action-params" not in schema
-    assert schema["properties"]["action"]["enum"] == ["start", "stop", "info"]
+    # Expose pause/resume in the canvas action box while keeping start/stop/config
+    # lifecycle- and configSchema-driven (no config fields leaked onto the card body).
+    assert set(schema["x-action-params"]) == {"pause", "resume"}
+    assert schema["properties"]["action"]["enum"] == ["start", "stop", "pause", "resume", "info"]
     assert set(schema["properties"]) == {"action", "input_topic", "input_topics"}
+    assert schema["x-hooks"] == {
+        "on_interrupt_motion": {"action": "pause", "params": {"reason": "interrupt"}},
+        "on_interrupt_all": {"action": "pause", "params": {"reason": "interrupt"}},
+    }
     for key in ("dry_run", "max_wy", "max_wz", "max_lead_deg",
                 "pitch_min_deg", "pitch_max_deg", "yaw_min_deg", "yaw_max_deg"):
         assert key in tool["configSchema"]["properties"]
@@ -437,10 +441,9 @@ def test_hardware_uses_both_neck_joints_and_holds_on_zero_and_watchdog(rig):
     assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(rig.joints["neck_pitch_joint"] + 0.0075)
     assert plugin.dispatch("info", {})["events"][-1]["event"] == "watchdog_recovered"
     paused = plugin.dispatch("pause", {})
-    assert paused["state"] == "paused" and paused["subscription"] == "standby"
-    assert rig.router.owner is None
-    assert plugin.dispatch("stop", {})["state"] == "idle"
-    assert rig.bridge.configured[-1] == (None, None)
+    assert paused["state"] == "paused" and paused["subscription"] == "inactive"
+    assert paused["auto_resume_armed"] is False and paused["pause_reason"] == "manual_pause"
+    assert rig.router.owner is None and rig.bridge.configured[-1] == (None, None)
 
 
 @pytest.mark.parametrize(("observation_age", "verdict", "reason"), [
@@ -893,8 +896,8 @@ def test_canvas_dry_run_switch_requires_inactive_servo_and_checks_hardware(rig, 
     tool = plugin.get_tool()
     field = tool["configSchema"]["properties"]["dry_run"]
     assert field["type"] == "boolean" and field["default"] is True
-    assert "x-action-params" not in tool["inputSchema"]
-    assert tool["inputSchema"]["properties"]["action"]["enum"] == ["start", "stop", "info"]
+    assert set(tool["inputSchema"]["x-action-params"]) == {"pause", "resume"}
+    assert tool["inputSchema"]["properties"]["action"]["enum"] == ["start", "stop", "pause", "resume", "info"]
     assert "dry_run" not in tool["inputSchema"]["properties"]
     for invalid in (0, "false", None):
         with pytest.raises(ValueError):
@@ -1226,13 +1229,14 @@ def test_head_servo_auto_resumes_after_idle_handover_and_blocks_unfinished_strea
     assert len(rig.router.messages) == msgs_after_release + 1
 
 
-def test_head_servo_interrupt_pause_auto_resumes_only_after_quiet_and_fault_never_auto_resumes(rig):
+def test_head_servo_interrupt_pause_auto_resumes_while_manual_pause_and_fault_stay_locked(rig):
     servo = rig.make(False)
     assert servo.dispatch("start", WIRE)["ok"]
     rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=1)
 
-    # on_interrupt_motion -> pause requires a full quiet window before resuming.
-    assert servo.dispatch("pause", {})["state"] == "paused"
+    # on_interrupt_motion -> pause(reason="interrupt") requires quiet window then auto-resumes.
+    assert servo.dispatch("pause", {"reason": "interrupt"})["state"] == "paused"
+    assert servo.dispatch("info", {})["auto_resume_armed"] is True
     msgs = len(rig.router.messages)
     for seq in (2, 3, 4):
         rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=seq, dt=0.2)
@@ -1243,6 +1247,20 @@ def test_head_servo_interrupt_pause_auto_resumes_only_after_quiet_and_fault_neve
     rig.tick(servo, [0, 0, 0, 0, 0, -0.2], seq=1, dt=head_servo.AUTO_RESUME_QUIET_S + 0.1)
     assert servo.dispatch("info", {})["state"] == "running"
     assert len(rig.router.messages) == msgs + 1
+
+    # Manual pause yields control, unsubscribes, and never auto-resumes until explicit resume.
+    manual = servo.dispatch("pause", {})
+    assert manual["state"] == "paused" and manual["auto_resume_armed"] is False
+    assert manual["pause_reason"] == "manual_pause" and rig.router.owner is None
+    assert rig.bridge.configured[-1] == (None, None)
+    msgs_manual = len(rig.router.messages)
+    rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=1, dt=head_servo.AUTO_RESUME_QUIET_S + 1.0)
+    assert servo.dispatch("info", {})["state"] == "paused"
+    assert len(rig.router.messages) == msgs_manual
+    assert servo.dispatch("resume", {})["ok"]
+    rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=2, dt=0.06)
+    assert servo.dispatch("info", {})["state"] == "running"
+    assert len(rig.router.messages) == msgs_manual + 1
 
     # Fault pause (e.g. mid-stream E_STOP) must disarm auto-resume permanently.
     rig.robot["state"] = 7

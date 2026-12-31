@@ -441,21 +441,24 @@ class Plugin:
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
-                    # Lifecycle-only enum & topic inputs: canvas filters out
-                    # start/stop/info and input_topic(s) so no manual action box
-                    # or config fields render on the card; pre-start dry_run and
-                    # limit switches stay in configSchema. dispatch() still
-                    # accepts config/pause/resume for configSchema, x-hooks, and
-                    # head-card arbitration.
-                    "action": {"type": "string", "enum": ["start", "stop", "info"]},
+                    # Keep config parameters in configSchema only so the canvas
+                    # card renders a clean pause/resume action box without
+                    # leaking pre-start dry_run/limit fields onto the card body.
+                    "action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info"]},
                     "input_topic": {"type": "string", "description": "画布连接的头部角速度话题"},
                     "input_topics": {"type": "array", "items": {"type": "string"},
                                      "minItems": 1, "maxItems": 1},
                 },
                 "x-resource": ["head"],
                 "x-is-dangerous": True,
-                "x-hooks": {"on_interrupt_motion": {"action": "pause"},
-                            "on_interrupt_all": {"action": "pause"}},
+                "x-action-params": {
+                    "pause": {"params": [], "description": "立即保持当前头部姿态、让出控制权并暂停（直到手动 resume）"},
+                    "resume": {"params": [], "description": "重新获取头部控制权并恢复订阅"},
+                },
+                "x-hooks": {
+                    "on_interrupt_motion": {"action": "pause", "params": {"reason": "interrupt"}},
+                    "on_interrupt_all": {"action": "pause", "params": {"reason": "interrupt"}},
+                },
             },
         }
 
@@ -501,19 +504,34 @@ class Plugin:
                         raise ValueError("resume requires a paused head_servo")
                     self._activate(self._topic, {}, resume=True)
                 elif action == "pause":
-                    if self._state in ("loading", "running"):
-                        self._deactivate(
-                            "paused",
-                            keep_subscription=True,
-                            auto_resume=True,
-                            pause_reason="pause",
-                            require_full_quiet=True,
-                        )
-                    elif self._state == "paused" and self._auto_resume_armed:
-                        self._resume_not_before_wall_ms = max(
-                            self._resume_not_before_wall_ms, int(time.time() * 1000)
-                        )
-                        self._last_blocked_cmd_mono = time.monotonic()
+                    is_interrupt = isinstance(args, dict) and args.get("reason") == "interrupt"
+                    if is_interrupt:
+                        if self._state in ("loading", "running"):
+                            self._deactivate(
+                                "paused",
+                                keep_subscription=True,
+                                auto_resume=True,
+                                pause_reason="interrupt",
+                                require_full_quiet=True,
+                            )
+                        elif self._state == "paused" and self._auto_resume_armed:
+                            self._resume_not_before_wall_ms = max(
+                                self._resume_not_before_wall_ms, int(time.time() * 1000)
+                            )
+                            self._last_blocked_cmd_mono = time.monotonic()
+                    else:
+                        # Manual operator pause explicitly yields head control and
+                        # stays paused until a manual resume (never auto-resumes).
+                        if self._state in ("loading", "running") or self._standby_session is not None:
+                            self._deactivate(
+                                "paused",
+                                keep_subscription=False,
+                                auto_resume=False,
+                                pause_reason="manual_pause",
+                            )
+                        elif self._state == "paused":
+                            self._auto_resume_armed = False
+                            self._pause_reason = "manual_pause"
                 elif action == "stop":
                     self._deactivate("idle")
                 elif action != "info":
@@ -661,7 +679,7 @@ class Plugin:
             had_sub = previous in ("running", "loading") or self._standby_session is not None
             self._standby_session = None
             self._auto_resume_armed = False
-            self._pause_reason = ""
+            self._pause_reason = pause_reason if state == "paused" else ""
             self._last_blocked_cmd_mono = None
             if had_sub or retry:
                 try:
