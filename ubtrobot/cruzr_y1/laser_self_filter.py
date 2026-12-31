@@ -9,7 +9,6 @@ class LaserSelfFilter:
 
     # The point-cloud mask is independent of the measured Loco footprint.
     HALF_LENGTH_M = HALF_WIDTH_M = LASER_BOX_HALF_EXTENT
-    CORNER_CUT_M = 0.
     PROFILE = "y1-base-link-box-350mm"
 
     def __init__(self, enabled):

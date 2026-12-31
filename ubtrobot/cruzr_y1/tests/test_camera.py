@@ -6,6 +6,22 @@ from canvas_lifecycle import CanvasCard
 
 
 class CameraTests(unittest.TestCase):
+    def test_only_rgbd_card_waits_for_calibration_as_advertised(self):
+        from device import CameraPlugin
+        rgbd = CameraCard({}, 'test', Mock(), None)
+        side = StereoCameraCard({}, 'test', Mock(), None, 'left')
+        for card in (rgbd, side):
+            self.assertEqual(card is rgbd, '1.5 秒' in card.get_tool()['description'])
+            for device in card.DEVICES:
+                with self.subTest(device=device):
+                    sensor = CameraPlugin({'camera_id': device}, 'test', Mock(), None)
+                    with patch.object(sensor._calibration_ready, 'wait') as wait:
+                        sensor.wait_for_calibration()
+                    if card is rgbd:
+                        wait.assert_called_once_with(1.5)
+                    else:
+                        wait.assert_not_called()
+
     def test_canvas_stop_while_first_camera_is_waiting_for_intrinsics(self):
         import threading
         from concurrent.futures import ThreadPoolExecutor

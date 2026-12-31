@@ -205,6 +205,19 @@ class ExternalReaderTests(unittest.TestCase):
         self.assertEqual(9, node.create_subscription.call_count)
         self.assertEqual('ready', snapshots.health()['state'])
 
+    def test_missing_lidar_retries_at_30_seconds_without_restarting_healthy_streams(self):
+        rest = ('odom', 'imu')
+        live = SnapshotBackend.REQUIRED
+        for last, retries in ((35, 1), (36, 2)):
+            with self.subTest(elapsed=last - 6):
+                ticks = [(1, live), (6, rest), (7, rest), (last, rest), (last + 1, live)]
+                node, _, snapshots, profiles, _ = self._run_fake_reader(
+                    ticks, [('192.168.1.254', '192.168.1.4', 23)] * 3)
+                self.assertEqual(1, len(profiles))
+                destroyed = [c.args[0] for c in node.destroy_subscription.call_args_list]
+                self.assertEqual(['/scan'] * retries, destroyed)
+                self.assertEqual('ready', snapshots.health()['state'])
+
     def test_no_initial_frames_backs_off_between_rebuilds(self):
         ticks = [(4, ()), (5, ()), (10, ()), (15, ()), (34, ())]
         _, _, _, profiles, _ = self._run_fake_reader(ticks, [('192.168.1.254', '192.168.1.4', 23)] * 2)

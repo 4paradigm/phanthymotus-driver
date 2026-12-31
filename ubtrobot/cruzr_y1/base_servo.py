@@ -125,11 +125,11 @@ class BaseServoPlugin:
                 state = self.navi.status['state']
                 if state == 'outside_limits':
                     violation = self.navi.last_violation
-                    summary += (f"Navi 的 {violation['axis']} 请求 {violation['requested']:g}，"
+                    summary += (f"上游的 {violation['axis']} 请求 {violation['requested']:g}，"
                                 f"超过本卡上限 ±{violation['limit']:g}，请按序号核对指令处理结果和底盘回执。")
                 else:
                     fields = '、'.join(self.navi.status['fields'])
-                    reason = 'Navi 回传与本卡不一致' if state == 'mismatch' else '本卡控制接口已变化'
+                    reason = '上游回传与本卡不一致' if state == 'mismatch' else '本卡控制接口已变化'
                     summary += f'{reason}（{fields}）。'
                 summary += '请核对上游设置，已运行的 Navi 需重启以重新读取本卡配置。'
             if self.paused and stream and (stream.stop_reason or '').startswith('handover:'):

@@ -90,7 +90,8 @@ STEREO_DEVICES = {
 class CameraCard:
     SERIALIZE_INSTANCE_LIFECYCLE = True
     NAME = 'camera'
-    DESCRIPTION = 'Y1 多实例头部/双腕 RGB-D：选择设备及 RGB/深度通道，各实例独立启停。'
+    DESCRIPTION = ('Y1 头部和双腕 RGB-D 相机。各实例独立启停，可选择彩色或深度通道。'
+                   '启动时最多等待 1.5 秒获取标定参数。期间对同一实例发出的停止请求会等到启动结束后执行。')
     DEVICES = DEVICES
     VIEWPOINT = None
     AUTO_CHANNEL = False

@@ -207,7 +207,7 @@ class FrontendContracts(unittest.TestCase):
             self.assertEqual(card.get_tool()['scan_interface'], info['scan_interface'])
             self.assertEqual(.35, info['self_filter_half_length_m'])
             self.assertEqual(.35, info['self_filter_half_width_m'])
-            self.assertEqual(0., info['self_filter_corner_cut_m'])
+            self.assertNotIn('self_filter_corner_cut_m', info)
             self.assertEqual('y1-base-link-box-350mm', info['self_filter_profile'])
             self.assertEqual(5, info['latest']['valid_points'])
             self.assertEqual({'left': 2, 'right': 1}, info['latest']['self_filter']['candidates'])

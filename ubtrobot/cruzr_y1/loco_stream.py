@@ -11,7 +11,6 @@ from loco_settings import step_limits
 
 ZERO = (0.,) * 6
 LATENCY_WINDOW = 512
-NAVI_SOURCES = ('mcp__actucore__navi', 'navi')
 
 
 def latency_stats(samples):
@@ -69,7 +68,7 @@ def _fit_translation(values, previous, limit):
 
 
 class NaviContract:
-    """比对 Navi 周期回传的下游声明。只做诊断，不修改指令、租约或底盘限制。"""
+    """比对上游周期回传的下游声明。保留 Navi 诊断字段名，不依赖发布者名称。"""
 
     def __init__(self, raw):
         self.raw = raw
@@ -100,25 +99,32 @@ class NaviContract:
             self.status = {'state': 'unknown'}
 
     def observe(self, command, received, stamp, *, requested=None):
-        if command.get('source') not in NAVI_SOURCES:
+        # 原始请求在合速缩放和排队前采样，此时还未经过 sink 校验。
+        source = command.get('source')
+        if (not isinstance(source, str) or not source
+                or command.get('schema') != self.raw['control_interface']
+                or command.get('mode') != self.raw['mode'] or command.get('dof') != self.raw['dof']):
             return
         seq = command.get('seq')
         info = {'seq': seq if type(seq) is int else None, 'received_ms': stamp}
         echo = command.get('control_interface')
         if requested is not None:
-            # 只记录 Navi 与本车声明的偏差。是否执行由 ControlSink.submit 决定。
+            # 只记录请求与本车声明的偏差。是否执行由 ControlSink.submit 决定。
             for axis, value, limit in zip(self.raw['joint_names'], requested, self.raw['limits']['upper']):
                 if abs(value) > limit:
                     self.violation_at = received
                     self.last_violation = {**info, 'axis': axis, 'requested': value, 'limit': limit}
-                    self.status = {'state': 'outside_limits', **info}
+                    self.status = {'state': 'outside_limits', 'source': source, **info}
                     if isinstance(echo, dict):
                         self.status['fields'] = self._diff(echo)
                     break
         elif isinstance(echo, dict) and received > self.violation_at:
             # 只允许已校验、未过期的新帧消除告警，不能被越界前已入队的帧清除。
             diff = self._diff(echo)
-            self.status = {'state': 'mismatch' if diff else 'echo_matched', 'fields': diff, **info}
+            if not diff and self.restart_required and self.status.get('source', source) != source:
+                return  # 其他发布者的匹配回显不能证明原发布者已重读配置。
+            self.status = {'state': 'mismatch' if diff else 'echo_matched',
+                           'source': source, 'fields': diff, **info}
 
 
 class VelocityStream:
@@ -139,7 +145,8 @@ class VelocityStream:
             'drive_interval_ms', 'rpc_ms')}
         self.last_validated_at = self.last_drive_at = None
         self.last_fresh_send = -math.inf
-        self._navi_zeros = deque(maxlen=2)
+        self._zero_stamps = deque(maxlen=2)
+        self._zero_owner = None
         self._restart_probe = None
         self.settings_barrier = None
         self._expired_stop_at = -math.inf
@@ -265,6 +272,7 @@ class VelocityStream:
         self.pending = entry
 
     def _step_budget(self, target, dt, now):
+        # ControlSink 按每帧、每轴限步。Y1 按实际间隔把合加速度分配给两个平移轴。
         dx = target[0] - self.output[0] if target[0] else 0.
         dy = target[1] - self.output[1] if target[1] else 0.
         steps = step_limits(self.settings, 1000 / dt, dx, dy)
@@ -280,10 +288,18 @@ class VelocityStream:
 
     def _wait_for_restart(self, command, received, now, wall):
         # 持续停车后，孤立的一帧非零会造成短促起步。只留校验信息，不缓存速度。
-        if len(self._navi_zeros) < 2 or command['source'] not in NAVI_SOURCES:
+        if len(self._zero_stamps) < 2:
             return False
-        after_stop = min(command['stamp_ms'], command['obs_stamp_ms']) > max(self._navi_zeros)
+        after_stop = min(command['stamp_ms'], command['obs_stamp_ms']) > max(self._zero_stamps)
         previous, self._restart_probe = self._restart_probe, None
+        # 已通过 sink 仲裁。仅在原来源仍持有通道时保留更高优先级的换源接管。
+        # 同源提权、过期换源或旧观测都不能跳过双帧保护。优先级不证明人工授权。
+        if self._zero_owner is not None and command['source'] != self._zero_owner[0]:
+            _, priority, stopped_at = self._zero_owner
+            self._zero_owner = None
+            if (after_stop and now - stopped_at <= self.rate['watchdog_ms']
+                    and int(command.get('priority', 0)) > priority):
+                return False
         if after_stop and previous is not None:
             source, seq, sent, observed, receipt, deadline, expires = previous
             if (source == command['source'] and command['seq'] == seq + 1
@@ -352,6 +368,7 @@ class VelocityStream:
         self.last_validated_at = now
         self.output = _fit_translation(result.values, self.output, self.limits[0])
         if self.output != result.values:
+            # 换向时逐轴限步仍可能超过平移合速。下一拍必须从修正后的输出限步。
             self.sink.rebase(self.output)
         self.last['step_clamped'] = result.verdict.value == 'clamped'
         self.last['vector_scaled'] = self.output != result.values or (
@@ -366,10 +383,8 @@ class VelocityStream:
             if not self.settings_barrier or (received >= self.settings_barrier[0]
                                              and command['stamp_ms'] > self.settings_barrier[1]):
                 self.navi.observe(command, received, stamp)
-            if command['source'] in NAVI_SOURCES:
-                self._navi_zeros.append(command['stamp_ms'])
-            else:
-                self._navi_zeros.clear()
+            self._zero_stamps.append(command['stamp_ms'])
+            self._zero_owner = (command['source'], int(command.get('priority', 0)), now)
             # 保持 stop_reason=zero 兼容原接口。限步过零与禁用轴归零要区分于上游主动停车。
             category = 'limited_zero' if any(target) else 'masked_zero' if any(command['values']) else 'zero'
             self.hold('zero', category=category)
@@ -395,7 +410,8 @@ class VelocityStream:
             self.navi.observe(command, received, stamp)
             if self._wait_for_restart(command, received, now, wall):
                 return True
-            self._navi_zeros.clear()
+            self._zero_stamps.clear()
+            self._zero_owner = None
             self._restart_probe = None
             self.last_step = received
         return True
@@ -415,7 +431,7 @@ class VelocityStream:
                 return
         elif not same_pending:
             # 等待起步时没有执行租约，也须拦住比过期停车更早的迟到运动。
-            if (len(self._navi_zeros) < 2 or source != self.sink.stats()['holder']
+            if (len(self._zero_stamps) < 2 or source != self.sink.stats()['holder']
                     or seq <= self.command_seq):
                 return
         if same_pending:
@@ -435,7 +451,7 @@ class VelocityStream:
     def can_restart(self):
         # Don't clear a live two-frame restart guard by clicking resume during
         # an obstacle hold. A cancelled task goes quiet on the velocity topic.
-        return (len(self._navi_zeros) < 2 or
+        return (len(self._zero_stamps) < 2 or
                 monotonic_ms() - self.last_validated_at >= self.rate['max_command_ttl_ms'])
 
     def expire(self):

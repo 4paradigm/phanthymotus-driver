@@ -906,6 +906,60 @@ class ServoTests(unittest.TestCase):
         self.assertIsNone(self.card.stream.pending)
         self.assertFalse(self.writes)
 
+    def test_renamed_source_without_echo_still_needs_two_fresh_commands(self):
+        self.activate()
+        for seq, x in enumerate((0, 0, .2, 0, .2, .01), 1):
+            self.ms += 100
+            self.send(seq, x=x, source='planner-v2', priority=4 if seq <= 2 else 9)
+            self.card._tick()
+            if seq < 6:
+                self.assertFalse(self.writes)
+                self.assertEqual(0, self.call('info')['lease_remaining_ms'])
+        self.assertEqual(2, self.card.stream.counts['restart_wait_frames'])
+        self.assertEqual(1, len(self.writes))
+        self.assertAlmostEqual(.01, self.card.stream.output[0])
+
+    def test_new_equal_priority_source_cannot_complete_previous_restart_probe(self):
+        self.activate()
+        for source, seq, x in (('a', 1, 0), ('a', 2, 0), ('a', 3, .2), ('b', 4, .2)):
+            self.ms += 100
+            self.send(seq, x=x, source=source, priority=7)
+            self.card._tick()
+            self.assertFalse(self.writes)
+        self.ms += 100
+        self.send(5, x=.02, source='b', priority=7)
+        self.card._tick()
+        self.assertAlmostEqual(.02, self.card.stream.output[0])
+
+    def test_priority_takeover_needs_new_observation_and_live_holder(self):
+        self.activate()
+        for ms, source, seq, x, age, priority in [
+            (0, 'a', 1, 0, 0, 5), (100, 'a', 2, 0, 0, 5),
+            (200, 'b', 1, .2, 100, 9),  # 观测与停车同一时刻，不能接管。
+            (300, 'b', 2, .2, 0, 9),    # 已经换源，首条新观测仍要等第二条。
+            (400, 'b', 3, 0, 0, 9), (500, 'b', 4, 0, 0, 9),
+            (900, 'c', 1, .2, 0, 10),   # 原来源已超时，按正常双帧恢复。
+        ]:
+            self.ms = ms
+            self.send(seq, x=x, source=source, priority=priority, age=age)
+            self.card._tick()
+            self.assertFalse(self.writes)
+        self.ms += 100
+        self.send(2, x=.02, source='c', priority=10)
+        self.card._tick()
+        self.assertAlmostEqual(.02, self.card.stream.output[0])
+
+    def test_renamed_source_expired_stop_cancels_restart_without_resetting_guard(self):
+        self.activate()
+        for seq, x, age in [(1, 0, 0), (2, 0, 0), (3, .2, 0), (4, 0, 501), (5, .2, 0)]:
+            self.ms += 100
+            self.send(seq, x=x, age=age, source='planner-v2')
+            self.card._tick()
+            if seq == 4:
+                self.assertEqual('expired_zero', self.card.stream.stop_reason)
+            self.assertFalse(self.writes)
+        self.assertEqual(2, self.card.stream.counts['restart_wait_frames'])
+
     def test_sustained_navi_stop_does_not_buffer_other_sources(self):
         self.activate()
         for seq, x in enumerate([0, 0, .30], 1):
@@ -1175,6 +1229,28 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('error', self.call('config', footprint_half_length=.31)['state'])
         self.assertFalse(self.call('info')['navi_restart_required'])
         self.worker.call.assert_not_called()
+
+    def test_renamed_controller_warning_requires_its_own_matching_echo(self):
+        self.activate(dry=True, wz_limit=.2)
+        current = self.call('info')['control_interface']
+        self.send(0, x=0, source='a', control_interface=current)
+        self.assertEqual('echo_matched', self.call('info')['navi_contract']['state'])
+        for bad in (dict(source=''), dict(source='a', schema='other'), dict(source='a', mode='other')):
+            self.ms += 100
+            self.send(1, w=.5, **bad)
+            self.card._tick()
+            self.assertFalse(self.call('info')['navi_restart_required'])
+        self.ms += 100
+        self.send(2, w=.5, source='a')
+        self.card._tick()
+        self.assertEqual('outside_limits', self.call('info')['navi_contract']['state'])
+        self.ms += 100
+        self.send(1, x=0, source='b', control_interface=current)
+        self.assertTrue(self.call('info')['navi_restart_required'])
+        self.assertEqual('a', self.call('info')['navi_contract']['source'])
+        self.ms += 100
+        self.send(3, x=0, source='a', control_interface=current)
+        self.assertEqual('echo_matched', self.call('info')['navi_contract']['state'])
 
     def test_navi_limit_warning_does_not_reject_or_clear_on_its_own_echo(self):
         self.activate(wz_limit=.2)

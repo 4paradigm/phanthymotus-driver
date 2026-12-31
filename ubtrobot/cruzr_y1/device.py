@@ -383,8 +383,8 @@ class CameraPlugin:
         self._camera_started = True
 
     def wait_for_calibration(self, timeout_s=1.5):
-        # Core snapshots info() immediately after start. Wait outside all
-        # lifecycle locks and keep an unavailable camera bounded.
+        # Core snapshots info() immediately after start. The camera registry
+        # lock is released, but the canvas still serializes this instance.
         if self._camera_id in FACTORY_RGBD:
             ready = self._calibration_ready.wait(timeout_s)
             if not ready and self._camera_id in WRIST_IDS:
@@ -1247,7 +1247,6 @@ class LidarSensorPlugin:
                   "self_filter_profile": LaserSelfFilter.PROFILE,
                   "self_filter_half_length_m": LaserSelfFilter.HALF_LENGTH_M,
                   "self_filter_half_width_m": LaserSelfFilter.HALF_WIDTH_M,
-                  "self_filter_corner_cut_m": LaserSelfFilter.CORNER_CUT_M,
                   "scan_interface": self._scan_interface(),
                   "native_topic": {"topic": self._topic, "type": "sensor_msgs/msg/LaserScan"},
                   "scans_published": self._scans, "clouds_published": self._clouds,
