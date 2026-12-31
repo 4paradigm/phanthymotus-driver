@@ -1678,8 +1678,9 @@ def test_process_facade_wired_in_main_and_dockerfile():
     main_text = (driver_dir / "main.py").read_text(encoding="utf-8")
     dockerfile_text = (driver_dir / "Dockerfile").read_text(encoding="utf-8")
     assert "from head_servo_process import HeadServoPlugin" in main_text
-    assert "head_servo_process.py" in dockerfile_text
-    assert "servo_ipc.py" in dockerfile_text
+    assert "COPY *.py" in dockerfile_text or (
+        "head_servo_process.py" in dockerfile_text and "servo_ipc.py" in dockerfile_text
+    )
 
 
 def test_safety_blocks_when_single_motor_goes_stale_while_others_update(monkeypatch):

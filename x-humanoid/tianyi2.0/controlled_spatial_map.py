@@ -170,11 +170,32 @@ class ControlledSpatialMapPlugin:
         self._last_cache = 0.0
         self._last_publish = 0.0
         self._startup_error = None
-        if self._head_pointcloud_enabled:
-            self._sub_node.create_subscription(
-                PointCloud2, self._head_pointcloud_topic, self._on_head_cloud,
-                qos_profile_sensor_data,
+        self._head_sub = None
+        self._head_pointcloud_msg_type = PointCloud2
+        self._head_pointcloud_qos = qos_profile_sensor_data
+
+    def _sync_head_pointcloud_subscription(self):
+        """Subscribe to the heavy PointCloud2 stream only while actively recording."""
+        with self._lock:
+            want = bool(
+                self._head_pointcloud_enabled
+                and self._running
+                and self._head_recording_enabled
             )
+            sub = self._head_sub
+            if want and sub is None and self._sub_node is not None:
+                self._head_sub = self._sub_node.create_subscription(
+                    self._head_pointcloud_msg_type,
+                    self._head_pointcloud_topic,
+                    self._on_head_cloud,
+                    self._head_pointcloud_qos,
+                )
+            elif not want and sub is not None:
+                self._head_sub = None
+                try:
+                    self._sub_node.destroy_subscription(sub)
+                except Exception:
+                    pass
 
     def get_tools(self):
         return [self.get_tool()]
@@ -202,6 +223,7 @@ class ControlledSpatialMapPlugin:
 
     def start(self):
         self._running = True
+        self._sync_head_pointcloud_subscription()
         self._thread = threading.Thread(target=self._poll, name="tianyi_spatial_map", daemon=True)
         self._thread.start()
         print(f"[ControlledSpatialMap] ready: {self._topic}")
@@ -209,6 +231,7 @@ class ControlledSpatialMapPlugin:
     def stop(self):
         self._save_cache(force=True)
         self._running = False
+        self._sync_head_pointcloud_subscription()
         if self._thread:
             self._thread.join(timeout=2)
         for node in (self._sub_node, self._pub_node):
@@ -298,9 +321,9 @@ class ControlledSpatialMapPlugin:
             # PointCloud2 may arrive at camera frame rate. Throttle the
             # expensive map projection and voxel merge.
             with self._lock:
-                recording = self._head_recording_enabled
-                if (recording and
-                        time.monotonic() - self._last_head_process < self.HEAD_PROCESS_INTERVAL):
+                if not self._running or not self._head_recording_enabled:
+                    return
+                if time.monotonic() - self._last_head_process < self.HEAD_PROCESS_INTERVAL:
                     return
             fields = {field.name: int(field.offset) for field in msg.fields}
             if not all(name in fields for name in ("x", "y", "z")) or msg.point_step < 12:
@@ -406,6 +429,7 @@ class ControlledSpatialMapPlugin:
                 self._head_recording_enabled = args["enabled"]
                 if args["enabled"]:
                     self._last_head_process = 0.0
+            self._sync_head_pointcloud_subscription()
             self._db.set_state(
                 self._RECORDING_STATE_KEY,
                 "true" if args["enabled"] else "false",

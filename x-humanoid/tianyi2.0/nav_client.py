@@ -8,12 +8,15 @@ API文档: https://docs.slamtec.com (Swagger UI)
 底盘地址默认: http://192.168.11.1:1448
 """
 
+from __future__ import annotations
+
 import json
 import urllib.request
 import urllib.error
 from typing import Optional
 
 _TIMEOUT = 5  # seconds
+_LASER_SCAN_TIMEOUT = 0.35  # seconds — bounded so a single stalled HTTP poll retries within navi freshness budget
 _UPLOAD_TIMEOUT = 30  # seconds for map upload/download
 
 
@@ -23,11 +26,11 @@ class SlamtecClient:
     def __init__(self, base_url: str = "http://192.168.11.1:1448"):
         self._base = base_url.rstrip("/")
 
-    def _get(self, path: str) -> dict:
+    def _get(self, path: str, *, timeout: float = _TIMEOUT) -> dict:
         url = f"{self._base}{path}"
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 resp_body = resp.read()
                 if not resp_body:
                     return {}
@@ -171,6 +174,14 @@ class SlamtecClient:
     def get_localization_quality(self) -> dict:
         """获取定位质量"""
         return self._get("/api/core/slam/v1/localization/quality")
+
+    def get_localization_enabled(self) -> dict:
+        """读取底盘地图定位开关。"""
+        return self._get("/api/core/slam/v1/localization/:enable")
+
+    def set_localization_enabled(self, enabled: bool) -> dict:
+        """控制底盘地图定位开关。"""
+        return self._put("/api/core/slam/v1/localization/:enable", {"enable": enabled})
 
     # ── Motion ────────────────────────────────────────────────────────────────
 
@@ -339,9 +350,9 @@ class SlamtecClient:
         """获取底盘设备信息"""
         return self._get("/api/core/system/v1/robot/info")
 
-    def get_laser_scan(self) -> dict:
-        """获取当前激光观测帧"""
-        return self._get("/api/core/system/v1/laserscan")
+    def get_laser_scan(self, timeout: float = _LASER_SCAN_TIMEOUT) -> dict:
+        """获取当前激光观测帧（使用短超时避免单次 HTTP 卡死拖垮 8Hz 雷达流）"""
+        return self._get("/api/core/system/v1/laserscan", timeout=timeout)
 
     # ── Mapping (建图) ─────────────────────────────────────────────────────────
 
@@ -391,12 +402,13 @@ class SlamtecClient:
 
     # ── Navigation Status ──────────────────────────────────────────────────────
 
-    def get_nav_status(self) -> dict:
+    def get_nav_status(self, *, strict: bool = False) -> dict:
         """获取当前导航/运动动作状态。
 
         API 返回 ActionInfo: {action_id, action_name, stage, state: {status, result, reason}}
         本方法将 state 展开到顶层，返回 {action_state, result, reason, action_id, ...}，
         action_state=-1 表示无活跃action（区别于HTTP错误）。
+        strict=True 时，无法解析的非空响应返回错误，供底盘接管预检使用。
         """
         url = f"{self._base}/api/core/motion/v1/actions/:current"
         req = urllib.request.Request(url, method="GET")
@@ -407,9 +419,11 @@ class SlamtecClient:
                     return {"action_state": -1}
                 try:
                     result = json.loads(body)
-                except (json.JSONDecodeError, ValueError):
-                    return {"action_state": -1}
+                except ValueError:
+                    result = None
                 if not isinstance(result, dict):
+                    if strict:
+                        return {"error": "invalid current action response"}
                     return {"action_state": -1}
                 # Unwrap nested state: {state: {status, result, reason}} → flat top-level
                 state = result.pop("state", None)
