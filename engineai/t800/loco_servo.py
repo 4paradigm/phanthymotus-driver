@@ -24,6 +24,17 @@ Safety properties:
     `require_standing` is enabled.
   * **Bundle motion arbitration**: integrates with `T800DeviceBundle`'s
     `MotionInterruptGroup`, `_motion_gate`, and `SafetyControlPlugin`.
+
+Separation from `head_servo.py`:
+  `loco_servo` and `head_servo` intentionally remain separate plugin classes in
+  this PR rather than sharing a common base. `loco_servo` drives chassis
+  locomotion (`BodyVelCmd` via a 100 Hz repeat loop, walk-state posture
+  admission, `dry_run`/`rotate_only`/`require_standing` toggles, and
+  `MotionInterruptGroup` `halt() -> dict` with release-failure latching),
+  whereas `head_servo` drives 2-axis neck joint overrides with independent
+  head-only arbitration and a void `halt() -> None`. Keeping them decoupled
+  avoids coupling chassis safety-latch semantics into neck control or
+  refactoring an already-merged card inside this PR.
 """
 from __future__ import annotations
 
@@ -598,21 +609,18 @@ class T800LocoServoPlugin:
         need_brake = False
         enabled_live = False
         reconfigured_desc = None
-        with self._lock:
-            will_be_live = (
-                "dry_run" in changed
-                and self._dry_run
-                and not changed["dry_run"]
-                and self._running
-                and not self._paused
-            )
-            if check_arbitration and "dry_run" in changed and not changed["dry_run"] and self._release_failed:
-                return {
-                    "error": f"previous zero velocity release failed: {self._release_error}",
-                    "code": "RELEASE_FAILED",
-                    "release_failed": True,
-                }
-            if check_arbitration and will_be_live:
+        if check_arbitration and "dry_run" in changed and not changed["dry_run"]:
+            with self._lock:
+                if self._release_failed:
+                    return {
+                        "error": f"previous zero velocity release failed: {self._release_error}",
+                        "code": "RELEASE_FAILED",
+                        "release_failed": True,
+                    }
+                need_blocker_check = self._dry_run and self._running and not self._paused
+            if need_blocker_check:
+                # Query MotionInterruptGroup outside self._lock to avoid
+                # lock-order inversion with interrupt callbacks calling halt().
                 blockers = self._blocking_outputs()
                 if blockers:
                     return {
@@ -620,6 +628,13 @@ class T800LocoServoPlugin:
                         "code": "MOTION_BUSY",
                         "blocking_outputs": blockers,
                     }
+        with self._lock:
+            if check_arbitration and "dry_run" in changed and not changed["dry_run"] and self._release_failed:
+                return {
+                    "error": f"previous zero velocity release failed: {self._release_error}",
+                    "code": "RELEASE_FAILED",
+                    "release_failed": True,
+                }
             owns_chassis = (
                 (self._running and not self._paused and not self._dry_run)
                 or self._active_motion
@@ -765,22 +780,23 @@ class T800LocoServoPlugin:
 
         with self._lock:
             target_dry_run = changed["dry_run"] if "dry_run" in changed else self._dry_run
-            if not target_dry_run:
-                blockers = self._blocking_outputs()
-                if blockers:
-                    return {
-                        "state": "error",
-                        "error": "motion output is active or still settling",
-                        "blocking_outputs": blockers,
-                    }
             if self._release_failed:
                 return {
                     "state": "error",
                     "error": f"previous zero velocity release failed: {self._release_error}",
                     "release_failed": True,
                 }
-
             token = self._lifecycle_token
+
+        if not target_dry_run:
+            # Query outside self._lock to avoid lock-order inversion with MotionInterruptGroup.
+            blockers = self._blocking_outputs()
+            if blockers:
+                return {
+                    "state": "error",
+                    "error": "motion output is active or still settling",
+                    "blocking_outputs": blockers,
+                }
 
         applied = self._apply_toggles(changed, check_arbitration=False)
         if isinstance(applied, dict) and "error" in applied:
@@ -839,14 +855,26 @@ class T800LocoServoPlugin:
                     "error": f"zero velocity release failed while switching input_topic: {self._release_error}",
                     "release_failed": True,
                 }
-            if not self._dry_run:
-                blockers = self._blocking_outputs()
-                if blockers:
-                    return {
-                        "state": "error",
-                        "error": "motion output is active or still settling",
-                        "blocking_outputs": blockers,
-                    }
+            is_dry_run = self._dry_run
+
+        if not is_dry_run:
+            blockers = self._blocking_outputs()
+            if blockers:
+                return {
+                    "state": "error",
+                    "error": "motion output is active or still settling",
+                    "blocking_outputs": blockers,
+                }
+
+        with self._lock:
+            if self._shutdown or self._lifecycle_token != token:
+                return {"state": "idle", "message": "启动已被中断"}
+            if self._release_failed:
+                return {
+                    "state": "error",
+                    "error": f"zero velocity release failed while switching input_topic: {self._release_error}",
+                    "release_failed": True,
+                }
             self._session_stamp_ms = self._wall_ms()
             sink_kwargs: dict = {
                 "apply": self._apply,
@@ -906,19 +934,20 @@ class T800LocoServoPlugin:
     def _halt_action(self, halted: bool) -> dict:
         if not halted:
             with self._lock:
-                if not self._dry_run:
-                    blockers = self._blocking_outputs()
-                    if blockers:
-                        return {
-                            "state": "error",
-                            "error": "motion output is active or still settling",
-                            "blocking_outputs": blockers,
-                        }
                 if self._release_failed:
                     return {
                         "state": "error",
                         "error": f"previous zero velocity release failed: {self._release_error}",
                         "release_failed": True,
+                    }
+                is_dry_run = self._dry_run
+            if not is_dry_run:
+                blockers = self._blocking_outputs()
+                if blockers:
+                    return {
+                        "state": "error",
+                        "error": "motion output is active or still settling",
+                        "blocking_outputs": blockers,
                     }
         resumed = False
         need_hold = False

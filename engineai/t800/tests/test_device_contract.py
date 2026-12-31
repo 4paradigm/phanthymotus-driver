@@ -852,6 +852,27 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertAlmostEqual(0.1, after_stale["twist"][0], places=5)
         self.assertEqual(1, after_stale["vendor"]["samples"])
 
+        # Non-body child_frame_id must never be published as frame="body" and
+        # degrades the declared interface until a valid body frame arrives.
+        before_count = len(plugin._motus_odom_publisher.messages)
+        plugin._on_odometry(odometry_message(
+            x=0.15, linear=(0.2, 0.0, 0.0), stamp=1.7, frame_id="odom_b", child_frame_id="odom",
+        ))
+        plugin._publish()
+        self.assertEqual(before_count, len(plugin._motus_odom_publisher.messages))
+        degraded_iface = parse_interface(plugin.dispatch("info", {})["odom_interface"])
+        self.assertFalse(degraded_iface.usable_for_control)
+        self.assertEqual((), degraded_iface.provides)
+
+        # Valid namespaced body child_frame_id (as on real T800 Odin2) restores body publishing.
+        plugin._on_odometry(odometry_message(
+            x=0.20, linear=(0.15, 0.0, 0.0), stamp=1.8, frame_id="odom_b", child_frame_id="device0/base_link",
+        ))
+        plugin._publish()
+        self.assertEqual(before_count + 1, len(plugin._motus_odom_publisher.messages))
+        restored_iface = parse_interface(plugin.dispatch("info", {})["odom_interface"])
+        self.assertTrue(restored_iface.usable_for_control)
+
     def test_safety_soft_stop_halts_loco_servo(self):
         import loco_servo
 
@@ -3355,8 +3376,14 @@ class DevicePluginContractTests(unittest.TestCase):
         right = types.SimpleNamespace(format="jpeg", data=bytes([0xFF, 0xD9]))
         plugin._on_camera_left(left)
         plugin._on_camera_right(right)
-        self.assertIs(left, plugin._cam_left_pub.messages[-1])
-        self.assertIs(right, plugin._cam_right_pub.messages[-1])
+        pub_left = plugin._cam_left_pub.messages[-1]
+        pub_right = plugin._cam_right_pub.messages[-1]
+        self.assertEqual("jpeg", pub_left.format)
+        self.assertEqual(bytes([0xFF, 0xD8]), pub_left.data)
+        self.assertGreaterEqual(pub_left.header.stamp.sec, 1_500_000_000)
+        self.assertEqual("jpeg", pub_right.format)
+        self.assertEqual(bytes([0xFF, 0xD9]), pub_right.data)
+        self.assertGreaterEqual(pub_right.header.stamp.sec, 1_500_000_000)
         # The official pcd2depth node publishes camera optical-axis depth in
         # metres.  Include invalid values and an over-range value to exercise
         # normalization into the dashboard's uint16 millimetre contract.
@@ -3448,7 +3475,8 @@ class DevicePluginContractTests(unittest.TestCase):
             self.assertIsNotNone(first_thread)
             self.assertEqual(3, len(first_node.subscriptions))
 
-            # Uptime stamp (< 1.5e9) must be normalized onto a fresh message without mutating input.
+            # Both uptime and wall-clock camera stamps are normalized onto a fresh
+            # host-receive message without mutating input, matching depth semantics.
             incoming = types.SimpleNamespace(
                 header=types.SimpleNamespace(
                     frame_id="odin2_camera0_optical_frame",
@@ -3462,6 +3490,22 @@ class DevicePluginContractTests(unittest.TestCase):
             published = plugin._cam_left_pub.messages[-1]
             self.assertIsNot(incoming, published)
             self.assertGreaterEqual(published.header.stamp.sec, 1_500_000_000)
+
+            skewed_wall = types.SimpleNamespace(
+                header=types.SimpleNamespace(
+                    frame_id="odin2_camera0_optical_frame",
+                    stamp=types.SimpleNamespace(sec=1_600_000_000, nanosec=123),
+                ),
+                format="jpeg",
+                data=bytes([0xFF, 0xD8]),
+            )
+            plugin._on_camera_left(skewed_wall)
+            self.assertEqual(1_600_000_000, skewed_wall.header.stamp.sec)
+            published_wall = plugin._cam_left_pub.messages[-1]
+            self.assertIsNot(skewed_wall, published_wall)
+            self.assertGreater(published_wall.header.stamp.sec, 1_600_000_000)
+            cam_info = plugin.dispatch("info", {"_tool_name": "camera"})["camera_info"]
+            self.assertTrue(all(c["vendor"]["timestamp_source"] == "driver_receive" for c in cam_info))
 
             plugin.dispatch("stop", {"_tool_name": "camera"})
             self.assertTrue(first_thread.is_alive())  # depth still subscribed

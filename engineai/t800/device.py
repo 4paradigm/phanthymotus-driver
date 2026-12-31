@@ -1661,20 +1661,31 @@ class OdometerPlugin:
         self._motus_burst: list[list[float | None]] = []
         self._motus_stamp_source = "received"
         self._motus_latest_rejected = False
+        self._motus_frame_degraded = False
 
     _MOTUS_ODOM_AXES = ("vx", "vy", "wz")
+    _MOTUS_ODOM_BODY_FRAME_LEAVES = ("base_link", "base_footprint", "body")
+
+    @classmethod
+    def _is_body_child_frame(cls, child_frame_id: str) -> bool:
+        leaf = child_frame_id.strip().strip("/").rsplit("/", 1)[-1].lower()
+        return leaf in cls._MOTUS_ODOM_BODY_FRAME_LEAVES
 
     def _odom_interface(self) -> dict:
         from common.odom import build_interface
 
         with self._lock:
             stamp_source = self._motus_stamp_source
+            frame_degraded = self._motus_frame_degraded
         # Report body-frame twist only (pose=None, pose_drift="none") so a
         # world-frame odometry pose is never mixed into a frame="body" sample.
+        # If incoming nav_msgs/Odometry reports a non-body child_frame_id,
+        # degrade the interface instead of falsely asserting frame="body".
         # Omit max_measurement_delay_ms per README_dev.md since Odin2->DDS
         # transport latency is not separately bounded.
         iface = build_interface(
-            provides=self._MOTUS_ODOM_AXES,
+            provides=() if frame_degraded else self._MOTUS_ODOM_AXES,
+            frame="world" if frame_degraded else "body",
             rate_hz=self._publish_rate_hz,
             pose_drift="none",
             timing={"stamp_source": stamp_source},
@@ -1915,9 +1926,12 @@ class OdometerPlugin:
                 "jump_rejected": jump_rejected,
                 "baseline_reset": baseline_reset,
             }
-            # A rejected jump must never reach the navigation stream.
-            self._motus_latest_rejected = jump_rejected
-            if jump_rejected:
+            # A rejected jump or non-body child_frame_id must never reach the
+            # body-frame navigation stream.
+            child_frame_ok = self._is_body_child_frame(child_frame_id)
+            self._motus_frame_degraded = not child_frame_ok
+            self._motus_latest_rejected = jump_rejected or not child_frame_ok
+            if self._motus_latest_rejected:
                 self._motus_burst.clear()
             else:
                 twist_sample = [
@@ -1929,7 +1943,6 @@ class OdometerPlugin:
                 self._motus_latest = {
                     "stamp_ms": motus_stamp_ms,
                     "stamp_provenance": dict(motus_stamp_provenance),
-                    "twist": twist_sample,
                     "stationary": bool(self._stationary),
                 }
             self._updated = received_at
@@ -6813,17 +6826,6 @@ class VisionPlugin:
         z_values *= -1
 
     @staticmethod
-    def _needs_host_realtime_stamp(header) -> bool:
-        """True when a ROS header carries a non-Unix boot-relative stamp (e.g. Odin2 uptime)."""
-        stamp = getattr(header, "stamp", None)
-        if stamp is None or not hasattr(stamp, "sec") or not hasattr(stamp, "nanosec"):
-            return False
-        try:
-            return int(getattr(stamp, "sec", 0)) < 1_500_000_000
-        except Exception:
-            return False
-
-    @staticmethod
     def _set_host_realtime_stamp(out_header, src_header) -> None:
         out_header.frame_id = getattr(src_header, "frame_id", "")
         now = time.time()
@@ -6838,16 +6840,14 @@ class VisionPlugin:
             out_header.stamp = _types.SimpleNamespace(sec=whole, nanosec=nsec)
 
     def _republish_camera(self, pub, msg, name: str) -> None:
-        header = getattr(msg, "header", None)
-        if self._needs_host_realtime_stamp(header):
-            # Build a fresh message rather than mutating the received ROS message in place.
-            out = self._image_type()
-            self._set_host_realtime_stamp(out.header, header)
-            out.format = getattr(msg, "format", "")
-            out.data = msg.data
-            pub.publish(out)
-        else:
-            pub.publish(msg)
+        # Always stamp at host receive time onto a fresh message so camera and
+        # depth share identical vendor.timestamp_source="driver_receive" semantics
+        # without mutating the incoming ROS message.
+        out = self._image_type()
+        self._set_host_realtime_stamp(out.header, getattr(msg, "header", None))
+        out.format = getattr(msg, "format", "")
+        out.data = msg.data
+        pub.publish(out)
         self._record_frame(name)
 
     def _on_camera_left(self, msg) -> None:

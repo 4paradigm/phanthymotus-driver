@@ -270,7 +270,10 @@ def _declare_image_port(
             format="image/jpeg",
             source="unknown",
             pipeline=[camera_id],
-            vendor={"frame_id": default_frame_id},
+            vendor={
+                "frame_id": default_frame_id,
+                "timestamp_source": "driver_receive",
+            },
         )
     return build(
         topic=topic,
@@ -286,7 +289,11 @@ def _declare_image_port(
         source="derived-from-K",
         measured_on=measured_on,
         pipeline=[camera_id],
-        vendor={"frame_id": intrinsics.frame_id, "serial": intrinsics.serial},
+        vendor={
+            "frame_id": intrinsics.frame_id,
+            "serial": intrinsics.serial,
+            "timestamp_source": "driver_receive",
+        },
     )
 
 
