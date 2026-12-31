@@ -1645,4 +1645,40 @@ def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
     assert plugin._hosted_orders_corrupt is True
     fs_corrupt = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_unknown_after_corrupt'})
     assert fs_corrupt['status'] == 'ambiguous'
+
+    # Even when grant ledger ALREADY has disk_rec with status='reserved' (no otd_uuids) because
+    # _start_make crashed right after verify_and_reserve(), fulfill_status MUST NOT return 'not_found'
+    # while _hosted_orders_corrupt is True OR while hosted_rec exists!
+    qhash_res_only = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+    grant_res_only = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_reserved_crash', jti='jti_reserved_crash',
+        tool='coffee_maker', quote_hash=qhash_res_only, paid_fen=1800,
+    )
+    plugin._grant_verifier.verify_and_reserve(
+        grant_res_only, tool_name='coffee_maker', expected_quote_hash=qhash_res_only,
+    )
+    fs_res_corrupt = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_reserved_crash'})
+    assert fs_res_corrupt['status'] == 'ambiguous'
+
+    # Now restore clean hosted_rec (without otd_uuids) -> still 'ambiguous', NEVER 'not_found'
+    plugin._hosted_orders_corrupt = False
+    with plugin._lock:
+        plugin._hosted_orders['ord_reserved_crash'] = {
+            'order_id': 'ord_reserved_crash', 'vendor_order_id': 'vend_rc_1', 'otd_uuids': [],
+        }
+    fs_res_hosted = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_reserved_crash'})
+    assert fs_res_hosted['status'] == 'ambiguous'
+
+    # hosted_create_order fails closed if priced_items is missing/empty while total_fen > 0
+    bad_empty_items = bundle.dispatch('coffee_maker', {
+        'action': 'hosted_create_order',
+        'order_id': 'ord_empty_priced',
+        'canonical_request': quote['canonical_request'],
+        'priced_items': [],
+        'total_fen': 1800,
+    })
+    assert bad_empty_items['error_code'] == 'PRE_DISPATCH_REJECTED'
     plugin.stop()

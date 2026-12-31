@@ -1443,6 +1443,16 @@ class CoffeePlugin:
         otd_uuids = list(rec.get("otd_uuids") or [])
         otd_states = dict(rec.get("otd_states") or {})
         item_keys = list(rec.get("item_keys") or [])
+        # If grant ledger only recorded 'reserved' before a crash, backfill cloud IDs from
+        # hosted_rec when available so fulfill_status polls real cups instead of reporting not_found.
+        if not otd_uuids and hosted_rec is not None:
+            otd_uuids = [str(u) for u in (hosted_rec.get("otd_uuids") or []) if u]
+            if not item_keys:
+                item_keys = [str(k) for k in (hosted_rec.get("item_keys") or [])]
+            if not rec.get("order_code") and hosted_rec.get("order_code"):
+                rec = {**rec, "order_code": hosted_rec.get("order_code")}
+            if not rec.get("order_uuid") and hosted_rec.get("vendor_order_id"):
+                rec = {**rec, "order_uuid": hosted_rec.get("vendor_order_id")}
         rec_corp_uuid = rec.get("corp_uuid") or (hosted_rec or {}).get("corp_uuid")
         rec_equipment_id = rec.get("equipment_id")
         if rec_equipment_id is None and hosted_rec is not None:
@@ -1493,14 +1503,18 @@ class CoffeePlugin:
             status = self._classify_outcomes_status(outcomes)
         else:
             raw_status = str(rec.get("status") or "").lower()
-            if not has_cloud_order and mem_rec is None:
-                # Load-bearing invariant: the `reserved -> not_found` branch below relies on
-                # `in_flight_same_order` being checked first so an active _start_make call
-                # (during is_busy / query_menu before create_order) reports 'running', never
-                # 'not_found' (which would trigger a blind auto-refund on Core restart).
-                if in_flight_same_order:
-                    status = "running"
-                elif raw_status == "reserved":
+            if in_flight_same_order:
+                status = "running"
+            elif mem_rec is None and (hosted_rec is not None or self._hosted_orders_corrupt):
+                # Hosted order without pollable otd_uuids (or corrupt hosted ledger) and no live
+                # worker thread: report 'ambiguous' so Core escalates to MANUAL_REVIEW immediately
+                # instead of returning 'not_found' (blind-refund risk) or hanging as 'running'.
+                status = "ambiguous"
+            elif not has_cloud_order and mem_rec is None:
+                # Load-bearing invariant: `in_flight_same_order` is checked first so an active
+                # _start_make call (during is_busy / query_menu before create_order) reports
+                # 'running', never 'not_found' (which would trigger a blind auto-refund).
+                if raw_status == "reserved":
                     status = "not_found"
                 elif raw_status in ("dispatching", "ambiguous"):
                     status = "ambiguous"
@@ -1700,12 +1714,19 @@ class CoffeePlugin:
                     locked_prices_fen[str(it["item_key"])] = up
                     expected_sum_fen += up * qty
 
-        # Fail-Closed: vendor hosted checkout prices each cup at unit_price_fen; refuse discounted
-        # total_fen != sum(unit_price_fen * qty) rather than silently charging undiscounted list price.
-        if args.get("total_fen") is not None and expected_sum_fen > 0 and int(args["total_fen"]) != expected_sum_fen:
+        # Fail-Closed: vendor hosted checkout prices each cup at unit_price_fen; require priced_items
+        # whenever total_fen > 0 and refuse discounted total_fen != sum(unit_price_fen * qty)
+        # rather than falling back to unverified vendor cloud prices.
+        req_total_fen = int(args["total_fen"]) if args.get("total_fen") is not None else None
+        if req_total_fen is not None and req_total_fen > 0 and expected_sum_fen <= 0:
+            return {
+                "error": "Hosted checkout requires non-empty priced_items matching total_fen",
+                "error_code": "PRE_DISPATCH_REJECTED",
+            }
+        if req_total_fen is not None and expected_sum_fen > 0 and req_total_fen != expected_sum_fen:
             return {
                 "error": (
-                    f"Hosted checkout total_fen ({int(args['total_fen'])}) does not match "
+                    f"Hosted checkout total_fen ({req_total_fen}) does not match "
                     f"sum of item subtotals ({expected_sum_fen}); discounted hosted checkout is unsupported"
                 ),
                 "error_code": "PRE_DISPATCH_REJECTED",

@@ -593,6 +593,25 @@ class ConversationTapTest(unittest.TestCase):
         self.assertEqual(ignored.get("reason"), "filtered_order_source")
         self.assertEqual(plug._order["status"], "AWAITING_PAYMENT")
 
+        # 3b. on_order_closed omitting mcp_id/tool_name falls back to current displayed order's source
+        plug._order = {"order_id": "ord_2", "status": "AWAITING_PAYMENT", "mcp_id": "armcafe", "tool_name": "coffee_maker"}
+        closed_ok = plug._order_overlay({
+            "_hook_token": plug._hook_token,
+            "hook_id": "on_order_closed",
+            "order_id": "ord_2",
+            "status": "CANCELLED",
+        })
+        self.assertEqual(closed_ok.get("status"), "CANCELLED")
+        plug._order = {"order_id": "ord_3", "status": "AWAITING_PAYMENT", "mcp_id": "other_room", "tool_name": "vending"}
+        closed_ignored = plug._order_overlay({
+            "_hook_token": plug._hook_token,
+            "hook_id": "on_order_closed",
+            "order_id": "ord_3",
+            "status": "CANCELLED",
+        })
+        self.assertTrue(closed_ignored.get("ignored"))
+        self.assertEqual(closed_ignored.get("reason"), "filtered_order_source")
+
         # 4. Restart rotates _hook_token: stale pre-restart token is rejected, refreshed token succeeds
         old_token = plug._hook_token
         restarted = avatar_screen.AvatarScreenPlugin({"order_tools": ["armcafe/coffee_maker"]}, hub)
