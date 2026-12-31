@@ -11,14 +11,15 @@ import stat
 from zipfile import BadZipFile, ZipFile
 
 
-RUNTIME = "/opt/dobot-camera"
 RGBD = "Mv3dRgbdSDK/lib/aarch64"
 MVS = "MVS/lib/aarch64"
 PACKAGE = "python/Mv3dRgbdImport"
 NOTICE = "Res/license/Mv3dRgbdSDK_OpenSourceSoftware_Licenses.txt"
 NOTICE_LIMIT = 2 * 1024 * 1024
-OLD_PATH = b"/opt/Mv3dRgbdSDK/lib/linux64/libMv3dRgbd.so"
-NEW_PATH = f"{RUNTIME}/{RGBD}/libMv3dRgbd.so".encode()
+# The original binding already imports os. The child supplies an absolute SDK
+# root, so this standalone host tool never needs the container mount path.
+OLD_PATH = b'"/opt/Mv3dRgbdSDK/lib/linux64/libMv3dRgbd.so"'
+NEW_PATH = b'os.path.join(os.environ["MV3D_RGBD_SDK_PATH"], "lib/aarch64/libMv3dRgbd.so")'
 LIBRARY = re.compile(r"lib[A-Za-z0-9_.+-]+\.so(?:\.\d+)*|[A-Za-z0-9_]+\.cti")
 
 

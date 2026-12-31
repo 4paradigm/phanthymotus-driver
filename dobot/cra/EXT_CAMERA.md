@@ -28,9 +28,9 @@
 2. 用 `lsusb -d 2bdf:0001` 确认 Bus 编号，`lsusb -t` 核对速率，旧版实测为 5000M。默认挂载 `002`，编号不符时在部署所用 Compose 环境里设置三位数 `DOBOT_CAMERA_USB_BUS`。服务的 `DOBOT_CAMERA_USB_DIR` 是总线目录的父目录，默认 `/dev/bus/usb`。自定义 SDK 源目录可设置 `DOBOT_CAMERA_SDK_DIR`。修改挂载源或总线后需重建服务。
 3. 停止项目，确认机械臂停稳，使用 GitHub 本次构建回执中的一条 `run-pr-image.sh` 命令。原有 PR 项目可原地更新，其他项目中的同名容器或占用 15746 的旧服务需先安排切换。刷新画布，选择设备和通道后开启智能控制。日常升级不再运行 SDK 准备脚本。
 
-[服务配置](deploy/service.yml)只读挂载 SDK 根目录和指定 USB 总线目录。**同一总线上所有可见 USB 字符设备均可读写**，`:ro` 只限制目录的文件系统写入。容器保留 `c 189:* rw`，不使用特权模式，移除 `MKNOD`。该范围允许同一总线内热插拔后设备号变化。可为纯机械臂指定空的受管 USB 目录，或为权限要求更严格的场景只提供含指定节点的受管目录，保留三位总线子目录。
+[服务配置](deploy/service.yml)只读挂载 SDK 根目录和指定 USB 总线目录。**同一总线上所有可见 USB 字符设备均可读写**，`:ro` 只限制目录的文件系统写入。容器保留 `c 189:* rw`，不使用特权模式，移除 `MKNOD`。该范围允许同一总线内热插拔后设备号变化。建议相机独占一条总线。同一总线有其他敏感设备时，应使用仅含相机节点的受管目录或下述单节点配置。可为纯机械臂指定空的受管 USB 目录，或为权限要求更严格的场景只提供含指定节点的受管目录，保留三位总线子目录。
 
-[相机子进程](camera_worker.py)独立加载绑定和动态库。主进程及机械臂不使用海康的 Python 路径或 `LD_LIBRARY_PATH`。枚举使用短时子进程，同一相机的所有订阅共用一个取流子进程。进程间只通过私有套接字传递有长度限制的元数据和原始帧，增加了一次跨进程传输。持续帧率和 CPU 占用需在 Jetson 上复测。
+[相机子进程](camera_worker.py)使用 `python -IB`，可加载镜像中已安装的 NumPy 等依赖，忽略用户安装目录和父进程的 Python 路径。[运行路径](camera_layout.py)由取流和临时覆盖配置共用。主进程及机械臂不使用海康的 Python 路径或 `LD_LIBRARY_PATH`。枚举使用短时子进程，同一相机的所有订阅共用一个取流子进程。进程间只通过私有套接字传递有长度限制的元数据和原始帧，增加了一次跨进程传输。持续帧率和 CPU 占用需在 Jetson 上复测。
 
 排查时先看 `info.discovery_error` 和 `info.discovery_message`。以下命令只查看映射和节点。主进程没有绑定搜索路径，在普通 `docker exec python3` 中直接导入厂商包无法反映相机进程的加载结果。
 
@@ -103,20 +103,22 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config dobot-cra
 
 与 RM75 一样，工具清单的 `image/jpeg` 是静态占位。画布（agent-core `79e5402`）在 `web/js/canvas.js` 的 `_openTopicDetailFor` 中用实例 ID 查询 `info.topic_out`，将实际话题和格式交给右栏。深度实例按 `image/depth-zlib` 选择 `web/js/renderers/camera.js` 的深度渲染器。若查询失败可能沿用旧端口。换路后重新打开右栏，确认帧计数持续增长，避免把初次缓存误认为新帧。
 
-按实例查询时，`info.camera_info` 中的一条[相机声明](../../common/camera_info.py)与 `topic_out` 的话题和格式一致。彩色尺寸在首帧发布后填写，深度始终声明 **640 × 480**。深度首帧发布后，`vendor.content_xywh` 给出有效区域的左上角坐标和宽高。停止或重连时清除上一轮测得的尺寸和区域。镜头未标定，`source="unknown"`，视场角、内参和畸变系数留空。预览不能直接推导机械臂坐标。
+按实例查询时，`info.camera_info` 中的一条[相机声明](../../common/camera_info.py)与 `topic_out` 的话题和格式一致。彩色尺寸在首帧发布后填写，深度始终声明 **640 × 480**。首帧后可从实例 `info.source_size` 核对采集尺寸，停止或重连时清除上轮测量值。镜头未标定，`source="unknown"`，视场角、内参和畸变系数留空。预览不能直接推导机械臂坐标。
 
 彩色只接收适配器输出的平面 RGB8、JPEG、已确认顺序的 YUV422。NV12、NV21 未经实测，返回 `COLOR_FORMAT_UNKNOWN`，不影响同批次深度。深度仅接收小端 C16，输出小端 uint16 毫米值，zlib 解压后 614400 字节。无效码、换算溢出和低于 1 mm 的读数置零。仅对同一通道连续重复的非零帧号去重，避免帧号一直为零时预览卡住。
 
-深度按最近邻等比适配，保留源尺寸及有效矩形。旧版实测 1536 × 1280 缩至 576 × 480，左右各补 32 列。今后填入 `K` 或视场角时须换算到 640 × 480 输出坐标系，计入缩放与补边。若使用原始标定参数，须先通过 `vendor.content_xywh` 把有效像素映射回源图。
+深度按最近邻等比缩放，居中补零。旧版实测 1536 × 1280 缩至 576 × 480，左右各补 32 列。今后填入 `K` 或视场角时须换算到 640 × 480 输出坐标系，计入缩放与补边。预览元数据不提供有效矩形，像素值 0 同时用于无效读数和补边。
 
 ### 海康字段依据
 
-对照 V1.4.0.3 原包的 `Res/demo/python/Mv3dRgbdImport/Mv3dRgbdDefine.py`。第 328 行的 `MV3D_RGBD_FRAME_DATA.nValidInfo` 为 0 表示有效，位 0 表示丢包，位 1 表示触发标识符无效。适配器拒绝非零标志的整组图像。第 50、51、53、54 行定义的错误码如下。
+对照 V1.4.0.3 原包的 `Res/demo/python/Mv3dRgbdImport/Mv3dRgbdDefine.py`。第 328 行的 `MV3D_RGBD_FRAME_DATA.nValidInfo` 为 0 表示有效，位 0 表示丢包，位 1 表示触发标识符无效。适配器拒绝非零标志的整组图像。适配器按当前绑定的具名常量识别错误码。只有相应常量缺失、且数值未被其他错误占用时才回退到下表所列的旧值。
 
 | SDK 常量 | 数值 | 驱动错误 |
 | --- | --- | --- |
+| `MV3D_RGBD_E_RESOURCE` | `0x80060005` | 启动阶段提示 USB 传输资源不足，返回 `START_FAILED` |
+| `MV3D_RGBD_E_NODATA` | `0x80060006` | 读取阶段继续等待新帧 |
 | `MV3D_RGBD_E_ABNORMAL_IMAGE` | `0x8006000A` | `FRAME_INVALID` |
-| `MV3D_RGBD_E_LOAD_LIBRARY` | `0x8006000B` | `SDK_MISSING` |
+| `MV3D_RGBD_E_LOAD_LIBRARY` | `0x8006000B` | `SDK_LOAD_FAILED` |
 | `MV3D_RGBD_E_DEVICE_OFFLINE` | `0x8006000D` | `DEVICE_OFFLINE` |
 | `MV3D_RGBD_E_ACCESS_DENIED` | `0x8006000E` | `ACCESS_DENIED` |
 
@@ -128,8 +130,11 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config dobot-cra
 
 | 状态 | 操作 |
 | --- | --- |
-| `SDK_MISSING`、`ENUM_FAILED`、`ENUM_TIMEOUT`、`NO_DEVICE` | 依次检查宿主机 SDK、枚举过程和所选总线。`SDK_MISSING` 时先核对只读挂载，`NO_DEVICE` 时核对总线和型号。其他工具可继续使用 |
-| `START_FAILED` 且返回 `0x80060005` | 检查 USB 传输资源，以及装载的 SDK 副本是否启用了 `[U3V] TransferWays=1` |
+| `SDK_MISSING` | 挂载目录内未找到绑定入口。核对只读挂载和 `Mv3dRgbdApi.py`。其他工具仍可注册 |
+| `SDK_IMPORT_FAILED` | 绑定或 Python 依赖无法导入。按提示核对模块名、绑定版本和镜像内依赖 |
+| `SDK_LOAD_FAILED` | 核对 ARM64 动态库、MVS 依赖及库搜索路径 |
+| `ENUM_FAILED`、`ENUM_TIMEOUT`、`NO_DEVICE` | 检查 USB 总线、设备型号和访问权限。枚举未结束时稍后重试 |
+| `START_FAILED` 且提示 `MV3D_RGBD_E_RESOURCE` | 检查 USB 传输资源，以及装载的 SDK 副本是否启用了 `[U3V] TransferWays=1` |
 | `DEVICE_BUSY`、`ACCESS_DENIED` | 退出独占程序，核对进程账号和设备规则，修复后停启。厂商只返回通用拒绝时不推断被占用 |
 | `COLOR_FORMAT_UNKNOWN`、`DEPTH_UNIT_UNKNOWN`、`FRAME_INVALID` | 核对采集模式、比例、无效码、字节顺序和缓冲长度。不用伪色或未经证实的比例替代数值深度 |
 | `MODE_CONFLICT` | 保留已开通道，核对当前模式。未知组合只按实际出帧判断，缺路可能报首帧超时 |

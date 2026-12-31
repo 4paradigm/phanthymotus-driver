@@ -136,7 +136,7 @@ def test_direct_dispatch_returns_plain_json_without_mcp_wrapping(rig):
     wait(lambda: len(rig.sdk.streams) == 1)
     rig.sdk.streams[0].send(depth=DEPTH)
     wait(lambda: invoke("info")["fresh"])
-    assert invoke("info")["camera_info"][0]["vendor"]["content_xywh"] == [0, 0, 640, 480]
+    assert_camera_contract(invoke("info"), "depth", (640, 480))
     assert invoke("stop")["state"] == "idle"
 
 
@@ -171,7 +171,7 @@ def test_card_fields_binding_replay_and_no_open_on_save(rig):
     assert r.call("start")["serial_number"] == "B 2"
 
 
-def assert_camera_contract(status, channel, size, rect=None):
+def assert_camera_contract(status, channel, size):
     output, = status["topic_out"]
     raw, = status["camera_info"]
     info = camera_info.parse(raw)
@@ -181,11 +181,20 @@ def assert_camera_contract(status, channel, size, rect=None):
     assert (info.width, info.height) == size
     assert info.pipeline and info.source == "unknown" and not info.known
     assert info.K is info.D is info.half_fov_rad is info.half_fov_v_rad is None
-    assert info.vendor.get("content_xywh") == rect
+    assert "content_xywh" not in raw["vendor"]
+    assert "preview_mapping" not in status
     expected = stream_semantics("arm_1", status["serial_number"], channel)
     assert {k: status[k] for k in expected} == expected
     if channel == "rgb":
         assert {"depth_unit", "invalid_depth_value", "depth_aligned_to_rgb"}.isdisjoint(status)
+
+
+def assert_depth_payload(payload, rect, pixel):
+    # Check the published little-endian buffer, including every zero border.
+    left, top, width, height = rect
+    row = bytes(2 * left) + pixel * width + bytes(2 * (640 - left - width))
+    expected = bytes(1280 * top) + row * height + bytes(1280 * (480 - top - height))
+    assert zlib.decompress(payload) == expected
 
 
 @pytest.mark.parametrize("channel,source_size,rect", [
@@ -211,12 +220,10 @@ def test_camera_info_follows_output_before_first_frame_and_after_stop(rig, chann
     status = rig.call()
     assert status["fps"] is None  # One frame already establishes the output geometry.
     assert status["topic_out"][0]["topic"] == f"/arm_1/ext_camera/cam_a/{channel}"
-    assert_camera_contract(status, channel, size, rect)
+    assert_camera_contract(status, channel, size)
+    assert status["source_size"] == list(source_size)
     if rect:
-        assert status["preview_mapping"]["content_xywh"] == rect
-        assert status["source_size"] == [frame.width, frame.height]
-        status["camera_info"][0]["vendor"]["content_xywh"][0] = -1
-        assert_camera_contract(rig.call(), channel, size, rect)
+        assert_depth_payload(rig.pubs[0].data[-1], rect, b"\x34\x12")
     assert_camera_contract(rig.call("stop"), channel, idle_size)
 
 
@@ -237,7 +244,7 @@ def test_camera_declarations_are_per_topic_and_model_not_per_serial(rig):
     assert rig.call("stop", "")["camera_info"] == []
 
 
-def test_unknown_depth_geometry_on_open_error_and_reconnect(rig):
+def test_depth_output_size_stays_fixed_across_open_error_and_reconnect(rig):
     rig.sdk.open_error = PermissionError()
     rig.call("start", channel="depth")
     wait(lambda: rig.call()["error_code"] == "ACCESS_DENIED")
@@ -248,13 +255,16 @@ def test_unknown_depth_geometry_on_open_error_and_reconnect(rig):
     wait(lambda: len(rig.sdk.streams) == 1)
     rig.sdk.streams[0].send(depth=DEPTH)
     wait(lambda: rig.call()["fresh"])
-    assert_camera_contract(rig.call(), "depth", (640, 480), [0, 0, 640, 480])
+    assert_camera_contract(rig.call(), "depth", (640, 480))
+    publisher = rig.pubs[-1]
+    assert_depth_payload(publisher.data[-1], (0, 0, 640, 480), b"\x34\x12")
     rig.sdk.streams[0].input.put(CameraError("DEVICE_OFFLINE", "unplug"))
     wait(lambda: len(rig.sdk.streams) == 2 and rig.call()["state"] == "starting")
     assert_camera_contract(rig.call(), "depth", (640, 480))
     rig.sdk.streams[1].send(depth=RawFrame(b"\x01\x00" * 30, 6, 5, "16UC1", depth_scale_m=.001))
     wait(lambda: rig.call()["fresh"])
-    assert_camera_contract(rig.call(), "depth", (640, 480), [32, 0, 576, 480])
+    assert_camera_contract(rig.call(), "depth", (640, 480))
+    assert_depth_payload(publisher.data[-1], (32, 0, 576, 480), b"\x01\x00")
 
 
 @pytest.mark.parametrize("key", ["", "23cam", "a/b", "相机", "x\n", "_"+128*"x", 1, None, False])

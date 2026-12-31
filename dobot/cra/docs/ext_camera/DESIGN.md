@@ -21,7 +21,7 @@
 ## SDK 和设备访问范围
 
 - **宿主机预置**　新版 CRA 镜像不内置海康 RGB-D SDK。先核实厂商授权和原始 ZIP 来源，再用[暂存脚本](../../deploy/stage_ext_camera_sdk.py)在 Jetson 上一次性生成 `/opt/dobot-camera`。[服务模板](../../deploy/service.yml)将该目录只读挂载到容器同一路径。脚本不覆盖已有目录，需换位置时用新目录并设置宿主端 `DOBOT_CAMERA_SDK_DIR`。
-- **进程隔离**　容器内由 `camera_worker.py` 子进程加载厂商绑定与动态库。主驱动的 `PYTHONPATH`、`LD_LIBRARY_PATH` 不加入海康目录。保留原有 ROS 和机械臂依赖的查找路径。进程隔离只限定库的加载范围，设备访问仍取决于容器配置。
+- **进程隔离**　容器内由 `camera_worker.py` 子进程加载厂商绑定、动态库和镜像中安装的依赖。禁用用户安装目录，忽略父进程的 Python 路径。主驱动的 `PYTHONPATH`、`LD_LIBRARY_PATH` 不加入海康目录。保留原有 ROS 和机械臂依赖的查找路径。进程隔离只限定库的加载范围，设备访问仍取决于容器配置。
 - **标准服务**　按 `DOBOT_CAMERA_USB_BUS` 只挂一条 USB 总线，默认 `002`。核对相机所在的三位总线号。目录虽为只读挂载，`c 189:* rw` 仍允许读写该总线上可见的设备节点。按序列号选相机不能限制容器访问其他节点。
 - **单机联调**　[临时覆盖配置](../../deploy/ext_camera_compose.py)用空目录遮住标准总线，只映射选中的相机节点，显式清空控制器地址并关闭自动重启。`--usb-only` 同时遮住 SDK 目录，仅检查 USB 映射。`--sdk-dir` 校验并只读挂载指定的运行目录。节点号改变后需重新生成、核对并应用覆盖配置。
 
@@ -47,7 +47,8 @@
 | 观察结果 | 处理 |
 | --- | --- |
 | `start` 返回 `state=running`、`readiness=starting`、`fresh=false` | 启动已受理。等待本轮首帧，按实例核对 `fresh=true`、`frames_published` 持续增长和实际解码结果 |
-| `SDK_MISSING`、`NO_DEVICE`、`ACCESS_DENIED`、`DEVICE_BUSY` | 分别检查运行库、USB 映射、账号权限和独占程序，修复后重新启动 |
+| `SDK_MISSING`、`SDK_IMPORT_FAILED`、`SDK_LOAD_FAILED` | 分别检查挂载及绑定入口、Python 模块、ARM64 动态库和 MVS 依赖 |
+| `NO_DEVICE`、`ACCESS_DENIED`、`DEVICE_BUSY` | 分别检查 USB 映射、账号权限和独占程序，修复后重新启动 |
 | `DEPTH_UNIT_UNKNOWN` | 暂停深度输出，保留有效彩色帧。按提示检查 ZUnit、`depth_scale_m` 或 `depth_invalid_values`。未验证的固件会提示版本，无法安全显示时标为“未知” |
 | `MODE_CONFLICT` | 驱动保留已有通道，拒绝冲突的新路。画布若同步启动失败，仍可能回滚整个项目 |
 | `FIRST_FRAME_TIMEOUT`、`STREAM_STALLED` | 默认首帧等待 10 秒，出图后 3 秒未更新即过期。核对带宽和实际输出模式，右栏旧图不能证明已恢复 |

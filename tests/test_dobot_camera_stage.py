@@ -10,6 +10,7 @@ from zipfile import ZipFile, ZipInfo
 
 import pytest
 
+from dobot.cra.camera_layout import RUNTIME, sdk_environment
 from dobot.cra.deploy import stage_ext_camera_sdk as sdk
 
 
@@ -57,7 +58,7 @@ def test_stage_private_copy_with_relative_aliases_and_only_usb_change(tmp_path, 
     assert (output / sdk.RGBD / "libMv3dRgbd.so").read_bytes() == ELF
     assert (output / sdk.RGBD / "Mv3dRgbdCfg.ini").read_bytes() == members["Libs/aarch64/Mv3dRgbdCfg.ini"]
     assert (output / sdk.PACKAGE / "Mv3dRgbdApi.py").read_bytes() == members[API].replace(
-        sdk.OLD_PATH, b"/opt/dobot-camera/Mv3dRgbdSDK/lib/aarch64/libMv3dRgbd.so")
+        sdk.OLD_PATH, sdk.NEW_PATH)
     mvs = output / sdk.MVS
     assert (mvs / "CommonParameters.ini").read_bytes() == members[INI].replace(
         b"[U3V]\r\n", b"[U3V]\r\nTransferWays=1\r\n")
@@ -142,3 +143,15 @@ def test_reject_non_regular_archive_entries(tmp_path, members, member, attribute
     with pytest.raises(ValueError, match="Invalid SDK member"):
         sdk.stage(make_zip(tmp_path, members), tmp_path / "runtime")
     assert not (tmp_path / "runtime").exists()
+
+
+def test_staged_binding_uses_the_workers_sdk_path(tmp_path, members):
+    # Exercise only this synthetic loader, never an extracted vendor module.
+    members[API] = b"import os\nprint(" + sdk.OLD_PATH + b")\n"
+    output = tmp_path / "runtime"
+    sdk.stage(make_zip(tmp_path, members), output)
+    binding = output / sdk.PACKAGE / "Mv3dRgbdApi.py"
+    for root in (RUNTIME, tmp_path / "other mount"):
+        result = subprocess.run([sys.executable, "-IB", str(binding)], env=sdk_environment(root),
+                                check=True, text=True, capture_output=True, timeout=10)
+        assert result.stdout.strip() == str(root / sdk.RGBD / "libMv3dRgbd.so")

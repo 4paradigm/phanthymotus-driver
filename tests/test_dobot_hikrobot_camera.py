@@ -3,6 +3,7 @@ from contextlib import closing
 import ctypes as ct
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -167,7 +168,24 @@ def test_unavailable_vendor_package_is_diagnostic(monkeypatch):
     monkeypatch.setitem(sys.modules, "Mv3dRgbdImport", None)
     with pytest.raises(CameraError) as error:
         HikrobotSDK({}).enumerate()
-    assert error.value.code == "SDK_MISSING"
+    assert error.value.code == "SDK_IMPORT_FAILED"
+
+
+@pytest.mark.parametrize("failure,code,hint", [
+    (ModuleNotFoundError("private", name="vendor.helpers"), "SDK_IMPORT_FAILED", "vendor.helpers"),
+    (ImportError("private", name="Mv3dRgbdImport.Mv3dRgbdApi"), "SDK_IMPORT_FAILED", "Mv3dRgbdImport.Mv3dRgbdApi"),
+    (ImportError("private", name="/private/path\nsecret"), "SDK_IMPORT_FAILED", "Python"),
+    (ImportError("private", name="private" * 100), "SDK_IMPORT_FAILED", "Python"),
+    (SyntaxError("private"), "SDK_IMPORT_FAILED", "Python"),
+    (OSError("/opt/dobot-camera/private.so"), "SDK_LOAD_FAILED", "libMv3dRgbd.so"),
+    (SystemExit("private"), "SDK_LOAD_FAILED", "ARM64"),
+])
+def test_binding_failures_only_expose_safe_module_names(failure, code, hint):
+    with pytest.raises(CameraError) as error, patch("builtins.__import__", side_effect=failure):
+        HikrobotSDK({}).enumerate()
+    message = str(error.value)
+    assert error.value.code == code and hint in message
+    assert "private" not in message and "/opt/" not in message and "\n" not in message
 
 
 def test_empty_scan_and_more_devices_than_sdk_capacity(vendor):
@@ -399,6 +417,61 @@ def test_no_data_then_disconnect_and_close(vendor):
             stream.read(50)
         assert error.value.code == "DEVICE_OFFLINE"
     assert vendor.calls[-2:] == ["stop", "close"]
+
+
+@pytest.mark.parametrize("symbol,legacy,expected", [
+    ("NODATA", NO_DATA, None),
+    ("ABNORMAL_IMAGE", 0x8006000A, "FRAME_INVALID"),
+    ("LOAD_LIBRARY", 0x8006000B, "SDK_LOAD_FAILED"),
+    ("DEVICE_OFFLINE", OFFLINE, "DEVICE_OFFLINE"),
+    ("ACCESS_DENIED", DENIED, "ACCESS_DENIED"),
+])
+@pytest.mark.parametrize("exported", [True, False], ids=["renumbered", "missing"])
+def test_sdk_symbols_override_legacy_numbers(vendor, symbol, legacy, expected, exported):
+    defs = sys.modules["Mv3dRgbdImport.Mv3dRgbdDefine"]
+    name = "MV3D_RGBD_E_" + symbol
+    if exported:
+        setattr(defs, name, ct.c_int32(0x8100ABCD).value)
+        vendor.fetch_rc = 0x8100ABCD
+    else:
+        vars(defs).pop(name, None)
+        vendor.fetch_rc = ct.c_int32(legacy).value
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        if expected is None:
+            assert stream.read(50) == {}
+        else:
+            with pytest.raises(CameraError, match=name) as error:
+                stream.read(50)
+            assert error.value.code == expected
+            if expected == "SDK_LOAD_FAILED":
+                assert "libMv3dRgbd.so" in str(error.value)
+
+
+def test_old_number_never_masks_a_different_vendor_error(vendor):
+    defs = sys.modules["Mv3dRgbdImport.Mv3dRgbdDefine"]
+    defs.MV3D_RGBD_E_NODATA = 0x81000001
+    defs.MV3D_RGBD_E_PARAMETER = 0x8006000A  # Old ABNORMAL_IMAGE, absent in these defs.
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        vendor.fetch_rc = NO_DATA
+        with pytest.raises(CameraError) as moved:
+            stream.read(50)
+        assert moved.value.code == "READ_FAILED"
+        vendor.fetch_rc = 0x8006000A
+        with pytest.raises(CameraError, match="MV3D_RGBD_E_PARAMETER") as reassigned:
+            stream.read(50)
+        assert reassigned.value.code == "READ_FAILED"
+
+
+def test_renumbered_resource_error_preserves_start_hint_and_cleanup_error(vendor):
+    defs = sys.modules["Mv3dRgbdImport.Mv3dRgbdDefine"]
+    defs.MV3D_RGBD_E_RESOURCE = 0x81000001
+    defs.MV3D_RGBD_E_ACCESS_DENIED = 0x81000002
+    vendor.start_rc = ct.c_int32(defs.MV3D_RGBD_E_RESOURCE).value
+    vendor.close_rc = defs.MV3D_RGBD_E_ACCESS_DENIED
+    with pytest.raises(CameraError, match="0x81000001.*TransferWays=1") as error:
+        HikrobotSDK(SETTINGS).open("A")
+    assert error.value.code == "START_FAILED"
+    assert error.value.close_error.code == "ACCESS_DENIED"
 
 
 def test_permission_error_does_not_start_stream(vendor):

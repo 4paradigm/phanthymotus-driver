@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from dobot.cra.camera_layout import RUNTIME
 from dobot.cra.deploy import ext_camera_compose as probe
 from dobot.cra.deploy import stage_ext_camera_sdk as stage
 
@@ -104,7 +105,7 @@ def test_standard_deployment_limits_usb_to_one_bus_and_keeps_sdk_env_local():
     assert [v for v in base["volumes"] if ":/dev" in v] == [
         "${DOBOT_CAMERA_USB_DIR:-/dev/bus/usb}/${DOBOT_CAMERA_USB_BUS:-002}"
         ":/dev/bus/usb/${DOBOT_CAMERA_USB_BUS:-002}:ro"]
-    assert "${DOBOT_CAMERA_SDK_DIR:-/opt/dobot-camera}:/opt/dobot-camera:ro" in base["volumes"]
+    assert f"${{DOBOT_CAMERA_SDK_DIR:-{RUNTIME}}}:{RUNTIME}:ro" in base["volumes"]
     assert not any(item.startswith(("DOBOT_CAMERA_", "MV3D_", "MVCAM_", "LD_LIBRARY_PATH=",
                                     "PYTHONPATH=")) for item in base["environment"])
 

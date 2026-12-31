@@ -30,18 +30,14 @@ PENDING_STOP = {"STOPPING", "STOP_TIMEOUT"}
 def _camera_info(topic, channel, status):
     if not topic:
         return []  # A bundle-level query has no instance output to describe.
-    width, height = status["width"], status["height"]
-    vendor = {}
     if channel == "depth":
-        # The buffer size is fixed. The valid rectangle depends on the input
-        # mode, which is only known once this subscription publishes a frame.
         width, height = DEPTH_WIDTH, DEPTH_HEIGHT
-        if "preview_mapping" in status:
-            vendor["content_xywh"] = list(status["preview_mapping"]["content_xywh"])
+    else:
+        width, height = status["width"], status["height"]
     return [build_camera_info(
         topic=topic, id=f"hikrobot/{MODEL}/{channel}", format=FORMATS[channel],
         width=width, height=height, half_fov_rad=None, source="unknown",
-        pipeline=("dobot/cra/camera.py",), vendor=vendor,
+        pipeline=("dobot/cra/camera.py",),
     )]
 
 

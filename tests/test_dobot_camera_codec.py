@@ -16,7 +16,7 @@ def decode_depth(frame):
     assert out.source_size == (frame.width, frame.height)
     raw = zlib.decompress(out.data)
     assert len(raw) == 614400
-    return np.frombuffer(raw, dtype="<u2").reshape(480, 640), out.content_xywh
+    return np.frombuffer(raw, dtype="<u2").reshape(480, 640)
 
 
 def test_device_jpeg_is_verified_without_a_second_lossy_encoding():
@@ -39,7 +39,6 @@ def test_planar_jpeg_matches_pillow_byte_for_byte(w, h, stride):
     planes = rgb.transpose(2, 0, 1).tobytes()
     out = encode_frame("rgb", RawFrame(planes, w, h, "rgb8_planar", stride=stride))
     assert (out.width, out.height) == out.source_size == (w, h)
-    assert out.content_xywh == (0, 0, w, h)
     assert out.data == expected.getvalue()
 
 
@@ -88,8 +87,7 @@ def test_reject_unverified_yuv420_even_with_correct_length(fmt):
 
 def test_native_depth_roundtrips_all_uint16_values_little_endian():
     raw = np.arange(640 * 480, dtype="<u2").reshape(480, 640)
-    pixels, rect = decode_depth(RawFrame(raw.tobytes(), 640, 480, "16UC1", depth_scale_m=.001))
-    assert rect == (0, 0, 640, 480)
+    pixels = decode_depth(RawFrame(raw.tobytes(), 640, 480, "16UC1", depth_scale_m=.001))
     assert pixels.tobytes() == raw.tobytes()
     assert pixels.ravel()[0x1234:0x1235].tobytes() == b"\x34\x12"
 
@@ -105,7 +103,8 @@ def test_millimetre_depth_matches_canvas_bytes(padding):
     y = ((np.arange(480) + .5) * h / 480).astype(int)
     expected[:, 32:-32] = rows[np.ix_(y, x)]
     packet = encode_frame("depth", frame)
-    assert packet.content_xywh == (32, 0, 576, 480)
+    assert (packet.width, packet.height) == (640, 480)
+    assert packet.source_size == (w, h)
     assert packet.data == zlib.compress(expected.tobytes(), 1)
     masked = replace(frame, invalid_values=(0, int(expected[0, 32])))
     expected[expected == expected[0, 32]] = 0
@@ -117,8 +116,7 @@ def test_padded_depth_rows_mask_device_codes_before_scaling():
     data = b"".join(row.tobytes() + b"pad" for row in rows)
     frame = RawFrame(data, 4, 3, "16UC1", stride=11, depth_scale_m=.0005,
                      invalid_values=(23, 65535))
-    pixels, rect = decode_depth(frame)
-    assert rect == (0, 0, 640, 480)
+    pixels = decode_depth(frame)
     expected = [[0, 2, 3, 4], [5, 6, 2330, 0], [11, 0, 12, 13]]
     np.testing.assert_array_equal(pixels[::160, ::160], expected)
     np.testing.assert_array_equal(pixels[159::160, 159::160], expected)
@@ -128,15 +126,14 @@ def test_scaled_c16_depth_rounds_to_mm_without_wrapping_on_overflow():
     raw = np.zeros((480, 640), dtype="<u2")
     raw[0, :7] = [0, 1, 2, 3, 43690, 43691, 65535]
     frame = RawFrame(raw.tobytes(), 640, 480, "16UC1", depth_scale_m=.0015)
-    pixels, _ = decode_depth(frame)
+    pixels = decode_depth(frame)
     assert pixels[0, :7].tolist() == [0, 2, 3, 5, 65535, 0, 0]
 
 
 def test_1280x1024_nearest_centres_and_invalid_side_borders():
     y, x = np.ogrid[:1024, :1280]
     raw = (1 + x + 31 * y).astype("<u2")
-    pixels, rect = decode_depth(RawFrame(raw.tobytes(), 1280, 1024, "16UC1", depth_scale_m=.001))
-    assert rect == (20, 0, 600, 480)
+    pixels = decode_depth(RawFrame(raw.tobytes(), 1280, 1024, "16UC1", depth_scale_m=.001))
     assert not pixels[:, :20].any() and not pixels[:, 620:].any()
     sy = np.floor((np.arange(480) + .5) * 1024 / 480).astype(int)
     sx = np.floor((np.arange(600) + .5) * 1280 / 600).astype(int)
@@ -145,8 +142,7 @@ def test_1280x1024_nearest_centres_and_invalid_side_borders():
 
 def test_wide_frame_adds_top_and_bottom_padding():
     frame = RawFrame(b"\xf4\1" * 8, 4, 2, "16UC1", depth_scale_m=.002)
-    pixels, rect = decode_depth(frame)
-    assert rect == (0, 80, 640, 320)
+    pixels = decode_depth(frame)
     assert not pixels[:80].any() and not pixels[-80:].any()
     assert (pixels[80:-80] == 1000).all()
 

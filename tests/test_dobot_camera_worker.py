@@ -42,7 +42,9 @@ import sys
 import time
 
 root = Path(__file__).parents[2]
-assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+assert sys.flags.isolated and not sys.flags.no_site and sys.dont_write_bytecode
+assert sys.flags.no_user_site
+assert "PYTHONPATH" not in os.environ
 assert "CAMERA_TEST_PARENT_ONLY" not in os.environ
 assert os.environ["MV3D_RGBD_SDK_PATH"] == str(root / "Mv3dRgbdSDK")
 assert os.environ["MV3D_RGBD_COMMON_RUNENV"] == str(root / "Mv3dRgbdSDK/lib")
@@ -93,6 +95,7 @@ class Mv3dRgbd:
 def sdk(tmp_path, monkeypatch):
     monkeypatch.setattr(camera_worker, "RUNTIME", tmp_path)
     monkeypatch.setenv("CAMERA_TEST_PARENT_ONLY", "marker")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "parent-only"))
     monkeypatch.setenv("LD_LIBRARY_PATH", "/parent-only")
     for key in _SDK_ENV:
         monkeypatch.delenv(key, raising=False)
@@ -166,3 +169,35 @@ def test_missing_runtime_is_diagnostic(tmp_path, monkeypatch):
     with pytest.raises(CameraError) as error:
         camera_worker.HikrobotSDK({}).enumerate()
     assert error.value.code == "SDK_MISSING"
+
+
+def test_installed_dependency_importable_in_isolated_child(sdk, tmp_path):
+    binding = tmp_path / "python/Mv3dRgbdImport/Mv3dRgbdApi.py"
+    binding.write_text("import numpy as np\nassert np.uint16(42) == 42\n" + _API)
+    assert sdk.enumerate() == [Device("A"), Device("B")]
+
+
+def test_missing_python_dependency_survives_child_protocol(sdk, tmp_path):
+    binding = tmp_path / "python/Mv3dRgbdImport/Mv3dRgbdApi.py"
+    binding.write_text("import absent_camera_binding_dependency\n")
+    with pytest.raises(CameraError) as error:
+        sdk.enumerate()
+    assert error.value.code == "SDK_IMPORT_FAILED"
+    assert "absent_camera_binding_dependency" in str(error.value)
+
+
+def test_native_load_error_survives_child_protocol(sdk, tmp_path):
+    binding = tmp_path / "python/Mv3dRgbdImport/Mv3dRgbdApi.py"
+    binding.write_text("raise OSError('private library path')\n")
+    with pytest.raises(CameraError) as error:
+        sdk.enumerate()
+    assert error.value.code == "SDK_LOAD_FAILED"
+    assert "private library path" not in str(error.value)
+
+
+def test_missing_definitions_identifies_binding(sdk, tmp_path):
+    (tmp_path / "python/Mv3dRgbdImport/Mv3dRgbdDefine.py").unlink()
+    with pytest.raises(CameraError) as error:
+        sdk.enumerate()
+    assert error.value.code == "SDK_IMPORT_FAILED"
+    assert "Mv3dRgbdImport.Mv3dRgbdDefine" in str(error.value)

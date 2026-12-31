@@ -5,7 +5,6 @@ bounded JSON headers followed by owned image bytes, never pickled objects or log
 """
 
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -13,15 +12,16 @@ import sys
 
 if __package__:
     from .camera_codec import RawFrame
+    from .camera_layout import RUNTIME, sdk_environment
     from .hikrobot_camera import CameraError, Device, HikrobotSDK as _Adapter
 else:
     if __name__ == "__main__":  # python -I excludes the driver directory.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
     from camera_codec import RawFrame
+    from camera_layout import RUNTIME, sdk_environment
     from hikrobot_camera import CameraError, Device, HikrobotSDK as _Adapter
 
 
-RUNTIME = Path("/opt/dobot-camera")
 _MAX_HEADER = 1024 * 1024
 _MAX_IMAGE = 64 * 1024**2
 _IO_TIMEOUT = 6.
@@ -86,7 +86,9 @@ def _serve(sock, reader):
 
 
 def _child():
-    sys.path.append(str(Path(sys.argv[2]) / "python"))
+    # -I excludes PYTHONPATH and user installs. Keep the image's installed
+    # dependencies available to the binding, with this SDK selected explicitly.
+    sys.path.insert(1, str(Path(sys.argv[2]) / "python"))
     with socket.socket(fileno=int(sys.argv[1])) as sock, sock.makefile("rb") as reader:
         try:
             _serve(sock, reader)
@@ -94,29 +96,17 @@ def _child():
             _send(sock, _error(exc))
 
 
-def _environment(root):
-    # No controller settings, ROS paths or credentials are needed in the SDK process.
-    return {
-        "PATH": os.defpath,
-        "HOME": "/tmp",
-        "LD_LIBRARY_PATH": f"{root}/Mv3dRgbdSDK/lib/aarch64:{root}/MVS/lib/aarch64",
-        "MV3D_RGBD_SDK_PATH": f"{root}/Mv3dRgbdSDK",
-        "MV3D_RGBD_COMMON_RUNENV": f"{root}/Mv3dRgbdSDK/lib",
-        "MVCAM_COMMON_RUNENV": f"{root}/MVS/lib",
-    }
-
-
 class _Worker:
     def __init__(self):
         if not (RUNTIME / "python/Mv3dRgbdImport/Mv3dRgbdApi.py").is_file():
-            raise CameraError("SDK_MISSING", "未找到海康 RGB-D SDK，请核对 Jetson 上的 /opt/dobot-camera 挂载")
+            raise CameraError("SDK_MISSING", f"未找到海康 RGB-D SDK，请核对 Jetson 上的 {RUNTIME} 挂载")
         self._sock, child = socket.socketpair()
         try:
             with child:
                 fd = child.fileno()
                 self._process = subprocess.Popen(
-                    [sys.executable, "-IBS", str(Path(__file__).resolve()), str(fd), str(RUNTIME)],
-                    pass_fds=(fd,), env=_environment(RUNTIME), cwd="/tmp", stdin=subprocess.DEVNULL,
+                    [sys.executable, "-IB", str(Path(__file__).resolve()), str(fd), str(RUNTIME)],
+                    pass_fds=(fd,), env=sdk_environment(RUNTIME), cwd="/tmp", stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
         except BaseException:

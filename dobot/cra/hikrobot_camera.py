@@ -16,6 +16,15 @@ else:
 
 MODEL = "MV-DB02SNU"
 _ZERO_INVALID_FIRMWARE = "V2.5.1 250228 1488529"
+_LOAD_HINT = "请核对 ARM64 版 libMv3dRgbd.so、MVS 依赖库及动态库搜索路径"
+_LEGACY_ERRORS = {
+    0x80060005: "MV3D_RGBD_E_RESOURCE",
+    0x80060006: "MV3D_RGBD_E_NODATA",
+    0x8006000A: "MV3D_RGBD_E_ABNORMAL_IMAGE",
+    0x8006000B: "MV3D_RGBD_E_LOAD_LIBRARY",
+    0x8006000D: "MV3D_RGBD_E_DEVICE_OFFLINE",
+    0x8006000E: "MV3D_RGBD_E_ACCESS_DENIED",
+}
 
 
 class CameraError(Exception):
@@ -42,19 +51,37 @@ class Device:
                 "usb_type": self.usb_type}
 
 
-def _check(rc, operation):
+def _error_name(defs, rc):
+    # A newer SDK may reassign an old number to an entirely different error.
+    for name, value in vars(defs).items():
+        if name.startswith("MV3D_RGBD_E_") and isinstance(value, int) and value & 0xffffffff == rc:
+            return name
+    legacy = _LEGACY_ERRORS.get(rc)
+    if legacy and not isinstance(getattr(defs, legacy, None), int):
+        return legacy
+
+
+def _check(defs, rc, operation):
+    """Return False only when a fetch completed without a new frame."""
     if not rc:
-        return
+        return True
     rc &= 0xffffffff
+    name = _error_name(defs, rc)
+    if operation == "READ" and name == "MV3D_RGBD_E_NODATA":
+        return False
     code = {
-        0x8006000A: "FRAME_INVALID",
-        0x8006000B: "SDK_MISSING",
-        0x8006000D: "DEVICE_OFFLINE",
-        0x8006000E: "ACCESS_DENIED",
-    }.get(rc, operation + "_FAILED")
+        "MV3D_RGBD_E_ABNORMAL_IMAGE": "FRAME_INVALID",
+        "MV3D_RGBD_E_LOAD_LIBRARY": "SDK_LOAD_FAILED",
+        "MV3D_RGBD_E_DEVICE_OFFLINE": "DEVICE_OFFLINE",
+        "MV3D_RGBD_E_ACCESS_DENIED": "ACCESS_DENIED",
+    }.get(name, operation + "_FAILED")
     message = f"海康 RGB-D SDK {operation} 失败 (0x{rc:08X})"
-    if operation == "START" and rc == 0x80060005:
+    if name:
+        message += f" [{name}]"
+    if operation == "START" and name == "MV3D_RGBD_E_RESOURCE":
         message += "，请检查 USB 传输资源，并核对 SDK 的 [U3V] TransferWays=1 设置"
+    if code == "SDK_LOAD_FAILED":
+        message += "，" + _LOAD_HINT
     raise CameraError(code, message)
 
 
@@ -71,23 +98,31 @@ class HikrobotSDK:
     @staticmethod
     def _bindings():
         try:
-            from Mv3dRgbdImport import Mv3dRgbdDefine as defs
+            import Mv3dRgbdImport.Mv3dRgbdDefine as defs
             from Mv3dRgbdImport.Mv3dRgbdApi import Mv3dRgbd
-        except (ImportError, OSError, SyntaxError, SystemExit) as exc:
-            raise CameraError("SDK_MISSING", "无法加载海康 RGB-D SDK，请核对 /opt/dobot-camera 中的 ARM64 库和 Python 绑定") from exc
+        except (ImportError, SyntaxError) as exc:
+            name = getattr(exc, "name", None)
+            if not (isinstance(name, str) and len(name) <= 96 and name.isascii()
+                    and all(part.isidentifier() for part in name.split("."))):
+                name = None
+            module = f" {name}" if name else ""
+            raise CameraError("SDK_IMPORT_FAILED",
+                              f"无法导入海康 RGB-D SDK 的 Python 模块{module}，请核对绑定文件和依赖模块") from exc
+        except (OSError, SystemExit) as exc:
+            raise CameraError("SDK_LOAD_FAILED", f"海康 RGB-D SDK 动态库加载失败，{_LOAD_HINT}") from exc
         return Mv3dRgbd, defs
 
     def _scan(self):
         api, defs = self._bindings()
         count = ct.c_uint()
-        _check(api.MV3D_RGBD_GetDeviceNumber(defs.DeviceType_USB, ct.byref(count)), "ENUM")
+        _check(defs, api.MV3D_RGBD_GetDeviceNumber(defs.DeviceType_USB, ct.byref(count)), "ENUM")
         if not count.value:
             return api, defs, {}
         entries = defs.MV3D_RGBD_DEVICE_INFO_LIST().DeviceInfo
         if count.value > len(entries):
             raise CameraError("ENUM_FAILED", "设备数超过 SDK 列表容量")
-        _check(api.MV3D_RGBD_GetDeviceList(defs.DeviceType_USB, ct.pointer(entries[0]),
-                                          len(entries), ct.byref(count)), "ENUM")
+        _check(defs, api.MV3D_RGBD_GetDeviceList(defs.DeviceType_USB, ct.pointer(entries[0]),
+                                                len(entries), ct.byref(count)), "ENUM")
         if count.value > len(entries):
             raise CameraError("ENUM_FAILED", "设备列表在枚举期间发生变化")
         found = []
@@ -110,14 +145,14 @@ class HikrobotSDK:
         if serial_number not in entries:
             raise CameraError("DEVICE_OFFLINE", "未找到唯一匹配的海康相机")
         camera = api()
-        _check(camera.MV3D_RGBD_OpenDevice(ct.pointer(entries[serial_number])), "OPEN")
+        _check(defs, camera.MV3D_RGBD_OpenDevice(ct.pointer(entries[serial_number])), "OPEN")
         try:
             stream = _Stream(camera, defs, self.settings, entries[serial_number])
-            _check(camera.MV3D_RGBD_Start(), "START")
+            _check(defs, camera.MV3D_RGBD_Start(), "START")
             return stream
         except Exception as startup:
             try:
-                _check(camera.MV3D_RGBD_CloseDevice(), "CLOSE")
+                _check(defs, camera.MV3D_RGBD_CloseDevice(), "CLOSE")
             except Exception as cleanup:
                 # Retain the start diagnostic and flag the unconfirmed close separately.
                 if not isinstance(cleanup, CameraError):
@@ -191,9 +226,9 @@ class _Stream:
         if camera is None:
             return
         try:
-            _check(camera.MV3D_RGBD_Stop(), "STOP")
+            _check(self.defs, camera.MV3D_RGBD_Stop(), "STOP")
         finally:
-            _check(camera.MV3D_RGBD_CloseDevice(), "CLOSE")
+            _check(self.defs, camera.MV3D_RGBD_CloseDevice(), "CLOSE")
 
     def _format(self, kind):
         for symbol, fmt in (
@@ -242,9 +277,8 @@ class _Stream:
     def read(self, timeout_ms):
         batch = self.defs.MV3D_RGBD_FRAME_DATA()
         rc = self.camera.MV3D_RGBD_FetchFrame(ct.pointer(batch), timeout_ms)
-        if rc & 0xffffffff == 0x80060006:  # E_NODATA
+        if not _check(self.defs, rc, "READ"):
             return {}
-        _check(rc, "READ")
         if getattr(batch, "nValidInfo", 0) or not 0 <= batch.nImageCount <= len(batch.stImageData):
             raise CameraError("FRAME_INVALID", "海康复合帧不完整")
         result, candidates = {}, {}

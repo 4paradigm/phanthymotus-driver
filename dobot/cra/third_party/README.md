@@ -43,7 +43,7 @@
 
 - `Mv3dRgbdSDK/lib/aarch64` 存放主库与配置。
 - `MVS/lib/aarch64` 存放 USB3 Vision 等传输库、相对链接和配置副本。脚本在副本的 `[U3V]` 段设 `TransferWays=1`，不改主机 USB 内存设置。
-- `python/Mv3dRgbdImport` 存放两个 Python 绑定。脚本把绑定副本中固定的 linux64 路径改为容器内的 ARM64 主库绝对路径。
+- `python/Mv3dRgbdImport` 存放两个 Python 绑定。脚本让绑定副本根据相机进程设置的 `MV3D_RGBD_SDK_PATH` 定位 ARM64 主库。宿主机准备时无需指定容器路径。旧版已按标准路径 `/opt/dobot-camera` 准备好的同版本目录可继续使用。
 - 原包有 `Mv3dRgbdSDK_OpenSourceSoftware_Licenses.txt` 时一并保留。脚本检查 ARM64 ELF 文件头、文件类型及目录结构，不运行厂商安装器。
 
 [标准部署](../EXT_CAMERA.md#github-标准部署)将整个目录只读挂载到 `/opt/dobot-camera`。源目录、总线与卡片操作见该页。

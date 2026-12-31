@@ -110,10 +110,6 @@ class Subscription:
                     self._profile = {
                         "width": packet.width, "height": packet.height,
                         "source_size": list(packet.source_size),
-                        "preview_mapping": {
-                            "method": "nearest" if self.channel == "depth" else "identity",
-                            "content_xywh": list(packet.content_xywh),
-                        },
                     }
         finally:
             self._publisher.close()

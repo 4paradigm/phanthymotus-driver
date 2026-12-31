@@ -14,15 +14,21 @@ import sys
 
 if __package__:
     from . import stage_ext_camera_sdk as sdk
+    from ..camera_layout import RUNTIME
 else:
     # The documented python3 -IB invocation excludes the script directory.
-    # Load this sibling directly without adding directories to sys.path.
+    # Load only the trusted repository files without extending sys.path.
     from importlib.util import module_from_spec, spec_from_file_location
 
-    _path = Path(__file__).resolve().with_name("stage_ext_camera_sdk.py")
-    _spec = spec_from_file_location("stage_ext_camera_sdk", _path)
-    sdk = module_from_spec(_spec)
-    _spec.loader.exec_module(sdk)
+    def _source_module(path):
+        spec = spec_from_file_location(path.stem, path)
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    _deploy = Path(__file__).resolve().parent
+    sdk = _source_module(_deploy / "stage_ext_camera_sdk.py")
+    RUNTIME = _source_module(_deploy.parent / "camera_layout.py").RUNTIME
 
 
 SYS_USB = Path("/sys/bus/usb/devices")
@@ -79,13 +85,13 @@ def override(port, sdk_dir):
     if platform.machine() not in ("aarch64", "arm64") or sys.platform != "linux":
         raise ValueError("Run this check on the Linux ARM64 Jetson host")
     if sdk_dir is None:
-        runtime = {"type": "tmpfs", "target": sdk.RUNTIME}
+        runtime = {"type": "tmpfs", "target": str(RUNTIME)}
     else:
         root = sdk_dir.resolve(strict=True)
         if "$" in str(root) or "\n" in str(root):
             raise ValueError("Unsupported Compose source path")
         sdk._staged_runtime(root)
-        runtime = _readonly_bind(root, sdk.RUNTIME)
+        runtime = _readonly_bind(root, str(RUNTIME))
     node = _camera(port)
     return {"services": {"dobot-cra": {
         # Compose merges by target. Mask the configured bus itself, even

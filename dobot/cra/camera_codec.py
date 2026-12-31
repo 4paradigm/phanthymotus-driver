@@ -31,7 +31,6 @@ class EncodedFrame:
     width: int
     height: int
     source_size: tuple[int, int]
-    content_xywh: tuple[int, int, int, int]
 
 
 def _yuv422_to_rgb(frame: RawFrame, fmt: str):
@@ -137,7 +136,7 @@ def _depth(frame: RawFrame) -> EncodedFrame:
         mm[invalid] = 0
         content[:] = np.floor(mm + 0.5)
     return EncodedFrame(zlib.compress(preview, 1), DEPTH_WIDTH, DEPTH_HEIGHT,
-                        (frame.width, frame.height), (left, top, w, h))
+                        (frame.width, frame.height))
 
 
 def encode_frame(channel: str, frame: RawFrame) -> EncodedFrame:
@@ -147,7 +146,7 @@ def encode_frame(channel: str, frame: RawFrame) -> EncodedFrame:
         raise ValueError("Invalid camera frame metadata or buffer")
     if channel == "rgb":
         size = (frame.width, frame.height)
-        return EncodedFrame(_jpeg_bytes(frame), *size, size, (0, 0, *size))
+        return EncodedFrame(_jpeg_bytes(frame), *size, size)
     if channel == "depth":
         return _depth(frame)
     raise ValueError("Unsupported camera channel")
