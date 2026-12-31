@@ -305,6 +305,31 @@ class HeadCompletionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HeadWireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_moveh_wire_order_and_ack_by_firmware(self):
+        reader = RobotReader(settings())
+        reader.accept_info(info())
+        fw = 'robot-tron2-r-2.7.16.20261030202447'
+        q = [math.radians(50), math.radians(-70)]
+
+        async def send(packet):
+            self.assertEqual(packet['title'], 'request_moveh')
+            self.assertEqual(packet['data'], {'joint': expected, 'time': 5})
+            reader.head_pending[1].set_result({'result': ack})
+
+        reader.ws = types.SimpleNamespace(closed=False, send_json=send)
+        for version, fallback, ack, expected in (
+            (fw, None, 'accepted', q[::-1]), (fw, None, 'success', q[::-1]),
+            (None, None, 'success', q), ('2.7.15', fw, 'success', q),
+            (None, fw, 'accepted', q[::-1]), ('2.8.0', None, 'accepted', q[::-1]),
+        ):
+            with self.subTest(version=version, fallback=fallback, ack=ack):
+                reader.info['sw_version'] = version
+                reader.head_control_status = AsyncMock(return_value={
+                    'vr_head_follow': False, 'software_version': fallback})
+                reply = await reader.send_moveh(q, 5)
+                self.assertEqual(reply['status'], 'accepted')
+                self.assertFalse(reply['arrival_verified'])
+
     async def test_real_mcp_websocket_and_acp_use_head_only_and_exact_correlation(self):
         requests=[];ack_mode=['success'];stamp=[100];head_q=[0.0,0.0];completions=[];vr_follow=[False]
         async def robot(request):
@@ -399,7 +424,10 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(before,len([p for p in requests if p['title']=='request_moveh']))
                 vr_follow[0]=False
                 ack_mode[0]='reject'
-                with self.assertRaisesRegex(MoveError,'rejected'):await reader.send_moveh([0,0],1)
+                with self.assertRaisesRegex(MoveError, 'Vendor rejected MoveH.*fail_motor') as rejected:
+                    await reader.send_moveh([0,0],1)
+                self.assertEqual(rejected.exception.code, 'vendor_rejected')
+                self.assertTrue(rejected.exception.motion_sent)
                 ack_mode[0]='timeout'
                 with self.assertRaisesRegex(MoveError,'unconfirmed'):await reader.send_moveh([0,0],1)
                 self.assertIsNone(reader.head_pending)
@@ -433,11 +461,13 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_head_mode_query_handles_chunked_body_and_rejects_redirects_or_oversize(self):
         variant=['chunked']
+        version = None
         async def status(request):
             if variant[0]=='redirect':raise web.HTTPFound('/unexpected')
             if variant[0]=='large':return web.Response(body=b' '*131073)
             response=web.StreamResponse();await response.prepare(request)
             raw=json.dumps({'enable_vr_follow_head':False,'enable_vr_follow_head_valid':True,
+                            'software_version': version,
                             'working_mode':'developer_mode','working_mode_valid':True}).encode()
             await response.write(raw[:20]);await asyncio.sleep(.01)
             await response.write(raw[20:]);await response.write_eof();return response
@@ -447,6 +477,8 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch('vendor.HEAD_API_PORT',site._server.sockets[0].getsockname()[1]):
                 self.assertEqual(await reader.head_control_status(),{'vr_head_follow':False,'source':'fresh_vendor_get_robot_info'})
+                version = '2.7.16'
+                self.assertEqual((await reader.head_control_status())['software_version'], version)
                 for value in ('redirect','large'):
                     variant[0]=value
                     with self.assertRaises(MoveError):await reader.head_control_status()

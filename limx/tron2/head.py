@@ -203,13 +203,15 @@ class HeadCompletion(ArmCompletion):
         if any(abs(value)>completion.VELOCITY_RAW_TOLERANCE for value in dq):
             raise MoveError('头部仍在运动，请静止后再执行；未发送转动指令',False,'head_not_stationary')
 
-    async def send(self, target, duration):
+    async def send(self, target, duration, *, guard=None):
         self.validate_admission_feedback()
         token = (self.active or {}).get('details',{}).get('head_follow_guard')
         if token is not None:
             if self.follow_guard is None:
                 raise MoveError('头部跟随保护未配置',False)
             return await self.reader.send_moveh(target, duration, guard=lambda:self.follow_guard(token))
+        if guard is not None:
+            return await self.reader.send_moveh(target, duration, guard=guard)
         return await self.reader.send_moveh(target, duration)
 
     async def wait_for_arrival(self, job):

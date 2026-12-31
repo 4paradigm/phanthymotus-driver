@@ -9,6 +9,7 @@ from reset import duration_for_change
 from vendor import MoveError, validate_movej, motion_readiness
 
 ACP_TIMEOUT = 120
+ARM_ACP_TIMEOUT = 200
 POSE_ACP_TIMEOUT = 480
 POSE_GRIPPER_TIMEOUT = 30
 POSE_GUARD_BUDGET = 5
@@ -65,6 +66,13 @@ class ArmCompletion:
         if 'sequence' in self.active:
             result.update({k:self.active[k] for k in ('stage','completed_stages','stage_label','stage_kind')})
             result.update({k:self.active['details'][k] for k in ('motion_tool','preset','stages_total')})
+        else:
+            for key in ('routed_via_intermediate', 'stage', 'completed_stages', 'stages_total',
+                        'target_pose', 'stage_target_pose', 'home_source'):
+                if key in self.active:
+                    result[key] = self.active[key]
+                elif key in self.active.get('details', {}):
+                    result[key] = self.active['details'][key]
         # Keep ownership visibly blocked while exposing this task's terminal
         # error. Never merge an earlier action's outcome into a current task.
         if self.last and self.last.get('action_id')==self.active['action_id']:
@@ -105,8 +113,88 @@ class ArmCompletion:
         self.active = job
         if sequence is not None:
             job.update(sequence=sequence,guard=guard,cancel_sequence=False,stage=0,completed_stages=0,stage_label=None,stage_kind=None)
+        elif 'stages_total' in details:
+            job.update(stage=1, completed_stages=0,
+                       stage_target_pose=details.get('stage_target_pose', details.get('target_pose')))
         self.task = asyncio.create_task(self._run_sequence(job) if sequence is not None else self._run(job))
         return await asyncio.shield(future)
+
+    async def dispatch_stages(self, action, stages, details):
+        """Dispatch a 1- or multi-stage MoveJ sequence under one parent arm_control ACP job."""
+        await self.ensure_available()
+        if isinstance(stages, list) and len(stages) == 3:
+            route = [('workbench_high_retract', 'workbench_high_retract'),
+                     ('workbench_intermediate', 'workbench_intermediate'),
+                     ('home', 'natural_home')]
+            if (action != 'reset' or not isinstance(details, dict)
+                    or details.get('routed_via_high_retract') is not True
+                    or any(not isinstance(stage, dict) or
+                           (stage.get('label'), stage.get('target_pose')) != expected
+                           for stage, expected in zip(stages, route))):
+                raise ValueError('Three arm stages require a high-retract reset via the workbench intermediate')
+        elif not isinstance(stages, list) or not 1 <= len(stages) <= 2:
+            raise ValueError('Arm stage sequence must contain 1 or 2 stages')
+        validated = []
+        for stage in stages:
+            target, duration = self.validate(stage['target_q'], stage['duration'])
+            validated.append({
+                'label': stage.get('label', stage.get('target_pose', 'stage')),
+                'target_pose': stage['target_pose'],
+                'target_q': list(target),
+                'duration': duration,
+            })
+        _, start_q, _ = self.feedback()
+        if action == 'reset_to_work':
+            if type(details.get('reset_head')) is not bool:
+                raise ValueError('reset_head must be a boolean')
+            if details['reset_head']:
+                from head import arguments
+                from workbench import RUA_WORK_HEAD_PITCH_DEG, RUA_WORK_HEAD_YAW_DEG
+
+                degrees = [RUA_WORK_HEAD_PITCH_DEG, RUA_WORK_HEAD_YAW_DEG]
+                if self.pose_head is None or details.get('head_target_deg') != degrees:
+                    raise ValueError('Work reset requires the configured head and fixed viewing angles')
+                self.pose_head.validate_admission_feedback()
+                target, duration = arguments({'pitch_deg': degrees[0], 'yaw_deg': degrees[1]})
+                validated.append({'head': True, 'target_pose': 'rua_work_head',
+                                  'target_q': target, 'duration': duration})
+        future = asyncio.get_running_loop().create_future()
+        future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        first = validated[0]
+        job = {
+            'action_id': self.action_prefix + uuid4().hex,
+            'action': action,
+            'state': 'awaiting_ack',
+            'target': list(first['target_q']),
+            'duration': first['duration'],
+            'details': dict(details),
+            'admission': future,
+            'ws': self.reader.ws,
+            'serial': self.reader.serial,
+            'motion_sent': None,
+            'vendor_acknowledged': False,
+            'stages': validated,
+            'start_q': start_q,
+            'stage': 1,
+            'completed_stages': 0,
+            'stages_total': len(validated),
+            'stage_target_pose': first['target_pose'],
+            'cancel_requested': False,
+        }
+        self.active = job
+        self.task = asyncio.create_task(self._run_arm_stages(job))
+        return await asyncio.shield(future)
+
+    def cancel_arm_stages(self):
+        """Prevent sending any subsequent stage of an active multi-stage arm_control job."""
+        job = self.active
+        if job and job.get('stages') and len(job['stages']) > 1 \
+                and (job.get('stage', 0) < len(job['stages']) or job.get('checking_head')) \
+                and self.task and not self.task.done() \
+                and job['state'] not in ('reporting', 'blocked_requires_operator_check'):
+            job['cancel_requested'] = True
+            return True
+        return False
 
     async def dispatch_sequence(self, plan, guard):
         import copy
@@ -381,6 +469,8 @@ class ArmCompletion:
         last_vendor = (self.reader.sample('joint_state').get('data') or {}).get('robot_timestamp')
         window = []
         while time.monotonic() < deadline:
+            if job.get('cancel_requested'):
+                raise ValueError('Arm control stopped during stage %d; remaining stages cancelled; motion may continue' % job.get('stage', 1))
             if not self.reader.connected or self.reader.ws is not job['ws'] \
                     or self.reader.serial != job['serial']:
                 raise ValueError('Robot disconnected or connection changed during motion')
@@ -436,10 +526,13 @@ class ArmCompletion:
                 'action_id': job['action_id'], 'state': 'moving', 'joint_count': self.joint_count,
                 'time': job['duration'], 'arrival_verified': False,
                 'completion_protocol': 'acp',
+                **({'stage': job['stage'], 'stage_target_pose': job['stage_target_pose']} if 'stage' in job else {}),
                 **({'reset_verified': False, 'at_home': None} if job['action'] == 'reset' else {})})
             if self.require_ack and reply.get('status') == 'ack_unverified':
                 raise ValueError('Head acknowledgement unknown; position alone cannot confirm this command')
             result = await self.wait_for_arrival(job)
+            if 'completed_stages' in job:
+                job['completed_stages'] = 1
             status = 'completed'
         except asyncio.CancelledError:
             result = {'arrival_verified': False, 'error': 'Driver stopping; motion may continue'}
@@ -453,6 +546,9 @@ class ArmCompletion:
             result.update(job['details'])
             result.update(action=job['action'], joint_count=self.joint_count, completion_protocol='acp')
             result.update(motion_sent=job['motion_sent'],vendor_acknowledged=job['vendor_acknowledged'])
+            if 'stage' in job:
+                result.update(stage=job['stage'], completed_stages=job['completed_stages'],
+                              stage_target_pose=job['stage_target_pose'])
             if job['action'] == 'reset':
                 # The dispatched reset target came from the validated home file.
                 # Verify it using the same multi-frame, post-duration feedback;
@@ -475,6 +571,187 @@ class ArmCompletion:
             else:
                 # Core may release its barrier after an error/timeout. Retain
                 # the local owner because that does not physically stop arms.
+                job['state'] = 'blocked_requires_operator_check'
+
+    def _check_arm_waypoint(self, job, index):
+        """Check the preceding arm pose, including across an awaited MoveH mode probe."""
+        work = job['action'] == 'reset_to_work'
+        if work and (job['cancel_requested'] or self.closed or self.active is not job or not self.reader.connected
+                     or self.reader.ws is not job['ws'] or self.reader.serial != job['serial']
+                     or self.reader.configuration.get('state') != 'identified'):
+            raise MoveError('Work reset stopped or robot configuration changed', False)
+        if self.reader.configuration.get('mode') != 'upper_limb':
+            raise ValueError('Robot configuration is no longer DACH upper_limb before stage %d' % (index + 1))
+        robot_status = self.reader.sample('robot_status')
+        if not robot_status['available'] or not motion_readiness(robot_status['data'])['ready']:
+            raise ValueError('Robot motion readiness no longer valid before stage %d; remaining stages cancelled' % (index + 1))
+        _, q, dq = self.feedback()
+        expected = job['stages'][index - 1]['target_q'] if index else job['start_q']
+        if (max(abs(math.degrees(a - b)) for a, b in zip(q, expected)) > TOLERANCE_DEG
+                or not all(v is None or abs(v) <= VELOCITY_RAW_TOLERANCE for v in dq)):
+            raise ValueError('Stage %d posture drifted before stage %d; remaining stages cancelled' % (index, index + 1))
+        if work and job['details']['reset_head']:
+            if self.pose_head.closed or self.pose_head.active or self.pose_head.recovering:
+                raise MoveError('Head owner unavailable during work reset', False)
+            self.pose_head.validate_admission_feedback()
+
+    async def _run_arm_stages(self, job):
+        admitted = False
+        result = {'arrival_verified': False}
+        status = 'error'
+        any_sent = False
+        try:
+            work = job['action'] == 'reset_to_work'
+            if work and job['details']['reset_head']:
+                # Refuse a known VR conflict before moving either arm. MoveH probes again at send time.
+                await self.reader.head_control_status()
+            for index, stage_spec in enumerate(job['stages']):
+                head_stage = stage_spec.get('head', False)
+                stage_num = index + 1
+                if job['cancel_requested']:
+                    if not admitted:
+                        raise MoveError('Arm control stopped before dispatch; no motion sent', False)
+                    raise ValueError('Arm control stopped before stage %d; remaining stages cancelled' % stage_num)
+                if self.closed or self.active is not job or not self.reader.connected \
+                        or self.reader.ws is not job['ws'] or self.reader.serial != job['serial']:
+                    if not admitted:
+                        raise MoveError('Robot connection changed before dispatch; no motion sent', False)
+                    raise ValueError('Robot disconnected or connection changed before stage %d' % stage_num)
+                if index or work:
+                    self._check_arm_waypoint(job, index)
+                job.update(
+                    stage=stage_num,
+                    stage_target_pose=stage_spec['target_pose'],
+                    target=list(stage_spec['target_q']),
+                    duration=stage_spec['duration'],
+                    state='awaiting_ack',
+                    vendor_acknowledged=False,
+                )
+                previous_sent = any_sent
+                any_sent = True if previous_sent is True else None
+                try:
+                    if head_stage:
+                        def before_moveh():
+                            self._check_arm_waypoint(job, index)
+                            job['checking_head'] = False
+
+                        job['checking_head'] = True
+                        reply = await self.pose_head.send(job['target'], job['duration'], guard=before_moveh)
+                    else:
+                        reply = await self.send(job['target'], job['duration'])
+                except MoveError as exc:
+                    if not admitted and (exc.motion_sent is False or exc.code == 'vendor_rejected'):
+                        self.active = None
+                        job['admission'].set_exception(exc)
+                        return
+                    if exc.motion_sent is False:
+                        any_sent = previous_sent
+                    elif exc.motion_sent is True:
+                        any_sent = True
+                    job['motion_sent'] = any_sent
+                    if not admitted:
+                        admitted = True
+                        job['admission'].set_result({
+                            'status': 'ack_unverified', 'motion_sent': any_sent,
+                            'arrival_verified': False, 'message': str(exc),
+                            **job['details'], 'action': job['action'],
+                            'action_id': job['action_id'], 'state': 'blocked_requires_operator_check',
+                            'joint_count': self.joint_count,
+                            'time': sum(s['duration'] for s in job['stages']),
+                            'stage': stage_num, 'stages_total': job['stages_total'],
+                            'stage_target_pose': stage_spec['target_pose'],
+                            'completion_protocol': 'acp',
+                            **({'reset_verified': False, 'at_home': None} if job['action'] == 'reset' else {}),
+                        })
+                    if head_stage:
+                        raise
+                    raise ValueError('Stage %d acknowledgement failed; remaining stages cancelled: %s' % (stage_num, exc)) from exc
+                any_sent = True if (isinstance(reply, dict) and reply.get('motion_sent') is True) or previous_sent is True else None
+                job['motion_sent'] = any_sent
+                job['vendor_acknowledged'] = isinstance(reply, dict) and reply.get('status') == 'accepted'
+                if not job['vendor_acknowledged']:
+                    if not admitted:
+                        admitted = True
+                        job['admission'].set_result({
+                            'status': 'ack_unverified', 'motion_sent': any_sent,
+                            'arrival_verified': False,
+                            **job['details'], 'action': job['action'],
+                            'action_id': job['action_id'], 'state': 'blocked_requires_operator_check',
+                            'joint_count': self.joint_count,
+                            'time': sum(s['duration'] for s in job['stages']),
+                            'stage': stage_num, 'stages_total': job['stages_total'],
+                            'stage_target_pose': stage_spec['target_pose'],
+                            'completion_protocol': 'acp',
+                            **({'reset_verified': False, 'at_home': None} if job['action'] == 'reset' else {}),
+                        })
+                    command = 'MoveH' if head_stage else 'MoveJ'
+                    raise ValueError('Stage %d requires an explicit positive %s acknowledgement; remaining stages cancelled' % (stage_num, command))
+                job['state'] = 'moving'
+                if not admitted:
+                    admitted = True
+                    job['admission'].set_result({
+                        **reply, **job['details'], 'action': job['action'],
+                        'action_id': job['action_id'], 'state': 'moving',
+                        'joint_count': self.joint_count,
+                        'time': sum(s['duration'] for s in job['stages']),
+                        'stage': stage_num, 'stages_total': job['stages_total'],
+                        'stage_target_pose': stage_spec['target_pose'],
+                        'arrival_verified': False, 'completion_protocol': 'acp',
+                        **({'reset_verified': False, 'at_home': None} if job['action'] == 'reset' else {}),
+                    })
+                if head_stage:
+                    stage_result = await self.pose_head.wait_for_arrival(job)
+                else:
+                    stage_result = await self.wait_for_arrival(job)
+                if work and stage_num == job['stages_total']:
+                    self._check_arm_waypoint(job, index if head_stage else stage_num)
+                job['completed_stages'] = stage_num
+            result = dict(stage_result)
+            status = 'completed'
+        except asyncio.CancelledError:
+            result = {'arrival_verified': False, 'error': 'Driver stopping; motion may continue'}
+        except (ValueError, OSError) as exc:
+            if not admitted and work and any_sent is False and not isinstance(exc, MoveError):
+                exc = MoveError(str(exc), False)
+            if not admitted and getattr(exc, 'motion_sent', None) is False:
+                self.active = None
+                if not job['admission'].done():
+                    job['admission'].set_exception(exc)
+                return
+            result = {'arrival_verified': False, 'error': str(exc), 'error_code': getattr(exc, 'code', None)}
+        finally:
+            if self.active is not job:
+                return
+            if not admitted and not job['admission'].done():
+                job['admission'].set_exception(MoveError('Motion result unknown; driver stopping', None))
+            result.update(job['details'])
+            result.update(
+                action=job['action'],
+                joint_count=self.joint_count,
+                completion_protocol='acp',
+                motion_sent=job['motion_sent'],
+                vendor_acknowledged=job['vendor_acknowledged'],
+                stage=job['stage'],
+                completed_stages=job['completed_stages'],
+                stages_total=job['stages_total'],
+                stage_target_pose=job['stage_target_pose'],
+            )
+            if job['action'] == 'reset':
+                result['reset_verified'] = status == 'completed' and result['arrival_verified'] is True
+                result['at_home'] = True if result['reset_verified'] else None
+            result['motion_may_continue'] = status != 'completed'
+            job['arrival_verified'] = result['arrival_verified']
+            job['state'] = 'reporting'
+            delivered = False
+            try:
+                delivered = await self.report(job['action_id'], status, result)
+            except Exception:
+                pass
+            self.last = {'action_id': job['action_id'], 'action': job['action'],
+                         'status': status, 'callback_delivered': delivered, **result}
+            if status == 'completed' and delivered:
+                self.active = None
+            else:
                 job['state'] = 'blocked_requires_operator_check'
 
     async def close(self):

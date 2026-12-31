@@ -15,16 +15,25 @@ from stand import Stand
 from reset import ResetPose
 from skeleton import skeleton_stream, joints_stream, model
 from state import battery_stream
-from completion import ArmCompletion, MotionPeers, ACP_TIMEOUT
+from completion import ArmCompletion, MotionPeers, ACP_TIMEOUT, ARM_ACP_TIMEOUT, arm_feedback
+from workbench import (
+    RAISE_TO_WORKBENCH_DEFAULT_TIME,
+    plan_raise_to_workbench,
+    plan_reset_stages,
+    plan_reset_to_work,
+    validate_raise_time,
+)
 from pose import Pose, tool as pose_tool, arguments as pose_arguments
 from head import HeadCompletion, tool as head_tool, arguments as head_arguments, card_degrees, COORDINATE_CONVENTION
 from camera import CameraStream, CAMERA_SOURCES
+from gripper import ACP_TIMEOUT as GRIPPER_ACP_TIMEOUT, state_data as gripper_state_data
 from gripper import Gripper, tool as gripper_tool, command as gripper_command, MOTION_ACTIONS, recovery_arguments, normalize_arguments, GRIPPER_SIDES, combined_tool, combined_arguments
 
 LOG = logging.getLogger('tron2')
 VERSION = '0.25.0'
 PORT = 15791
 SERVER_NAME = 'LimX TRON2 Sensors and Arm Control'
+ARM_ACTIONS = ('move', 'raise_to_workbench', 'reset', 'reset_to_work')
 TOPICS = {name: '/limx_tron2/' + name for name in
           ('joint_state',)}
 # Existing skeleton topics remain public; all JSON sensors use this map.
@@ -36,7 +45,7 @@ DESCRIPTIONS = {
     'camera_left': 'Read-only corrected TRON2 left wrist RGB stream, up to 10 fps, with independent start, stop and info. Reception time is not measurement time.',
     'camera_right': 'Read-only corrected TRON2 right wrist RGB stream, up to 10 fps, with independent start, stop and info. Reception time is not measurement time.',
     'joint_state': 'Legacy skeleton stream using the current configuration and vendor URDF. Prefer the joints card.',
-    'arm_control': 'TRON2 dual-arm control. Move accepts 14 joint targets in radians. Reset returns the arms to their neutral hanging pose. Both actions return an action ID and report completion through ACP after feedback confirms the target.',
+    'arm_control': 'TRON2 dual-arm control. Move accepts 14 joint targets in radians. raise_to_workbench lifts arms safely to the workbench-ready pose, routing via a sideways intermediate pose when arms are low. Reset returns arms to their neutral hanging pose, clearing the workbench sideways first when raised. reset_to_work returns both arms to the RUA work pose, then by default aims the head at the workbench. Both reset actions check for a possible grasp before moving. All actions return an action ID and report completion through ACP after feedback confirms arrival.',
 }
 
 
@@ -71,6 +80,7 @@ class Adapter:
         self.core_ssl = True
         self.session = session
         self.reset = ResetPose(settings.get('home_file', '/config/tron2/home.json'), self.reader)
+        self._reset_cancel = None
         self.motion = ArmCompletion(self.reader, self.report_completion)
         self.pose = Pose(self.reader,self.motion,self.reset)
         self.head = HeadCompletion(self.reader, self.report_head_completion)
@@ -142,7 +152,7 @@ class Adapter:
                 'type': 'object',
                 'additionalProperties': False,
                 'properties': {
-                    'action': {'type': 'string', 'enum': ['move', 'reset']},
+                    'action': {'type': 'string', 'enum': list(ARM_ACTIONS)},
                     'joint': {
                         'type': ['array', 'string'],
                         'maxLength': 4096,
@@ -156,16 +166,30 @@ class Adapter:
                         'minimum': 0.1,
                         'maximum': 60,
                         'default': 8.0,
-                        'description': 'Movement duration in seconds for move; reset computes its duration from the saved home',
+                        'description': 'Movement duration in seconds: move accepts 0.1–60 (default 8.0); raise_to_workbench accepts 2.0–60 per stage (default 4.0); both reset actions compute duration per stage automatically.',
                     },
+                    'high_retract': {'type': 'boolean', 'default': False,
+                        'description': 'reset or reset_to_work only. Request a high retreat when routing allows it.'},
+                    'release_gripper': {'type': 'boolean', 'default': False,
+                        'description': 'reset or reset_to_work only. Open any gripper that may hold an object. Set true only after placing the object securely.'},
+                    'reset_head': {'type': 'boolean', 'default': True,
+                        'description': 'reset_to_work only. Also move head to the workbench viewing angle (-50 deg pitch, 0 deg yaw).'},
                     **metadata_properties(),
                 },
                 'required': ['action'],
-                'x-completion': {'actions': ['move', 'reset'], 'timeout': ACP_TIMEOUT},
+                'allOf': [
+                    {
+                        'if': {'properties': {'action': {'const': 'raise_to_workbench'}}, 'required': ['action']},
+                        'then': {'properties': {'time': {'minimum': 2.0, 'default': 4.0}}},
+                    },
+                ],
+                'x-completion': {'actions': list(ARM_ACTIONS), 'timeout': ARM_ACP_TIMEOUT},
                 'x-resource': ['arm_l', 'arm_r'],
                 'x-action-params': {
                     'move': {'params': ['joint', 'time'], 'description': 'Set 14 absolute joint targets for both arms.'},
-                    'reset': {'params': [], 'description': 'Return to the neutral hanging pose and report completion through ACP after fresh feedback confirms it.'},
+                    'raise_to_workbench': {'params': ['time'], 'description': 'Raise both arms safely to the workbench-ready pose via the sideways intermediate waypoint when low. Optional time per stage (2.0–60.0s, default 4.0s).'},
+                    'reset': {'params': ['high_retract', 'release_gripper'], 'description': 'Return to the neutral hanging pose. Suspected grasp blocks reset. Set release_gripper=true only after placing the object securely.'},
+                    'reset_to_work': {'params': ['high_retract', 'release_gripper', 'reset_head'], 'description': 'Return to the RUA work pose, optionally followed by the head. Set release_gripper=true only after placing the object securely.'},
                 },
             },
         }
@@ -207,12 +231,14 @@ class Adapter:
         for name in CAMERA_SOURCES:
             if name not in self.enabled:
                 continue
+            stream = self.cameras[name]
+            config = stream.config_schema()
             tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
                 'description': DESCRIPTIONS[name],
                 'inputSchema': {'type': 'object', 'additionalProperties': False,
-                    'properties': {'action': {'type': 'string', 'enum': ['info', 'start', 'stop']},
-                                   **metadata_properties()}},
-                'topic_out': [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}]})
+                    'properties': {'action': {'type': 'string', 'enum': ['info', 'start', 'stop', 'config']},
+                                   **config['properties'], **metadata_properties()}},
+                'configSchema': config, 'topic_out': stream.info()['topic_out']})
         for name in self.enabled:
             if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
                 continue
@@ -281,12 +307,14 @@ class Adapter:
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}
         if name == 'loco_servo_arm':
-            allowed |= {'input_topic', 'input_topics', 'dry_run'}
+            allowed |= {'input_topic', 'input_topics', 'dry_run', 'max_obs_age_ms', 'gripper_force', 'expected_hz'}
         if name == 'head_visual_follow':
             allowed |= {'input_topic','input_topics','non_follow_action','speed'}
         if name == 'loco_leg':allowed |= {'vx','vy','vyaw','duration'}
         if name == 'arm_control':
-            allowed |= {'joint', 'time'}
+            allowed |= {'joint', 'time', 'high_retract', 'release_gripper', 'reset_head'}
+        if name in CAMERA_SOURCES:
+            allowed |= {'camera_role', 'camera_id'}
         if name == 'pose':
             allowed |= {'pose'}
         if name == 'move_head':
@@ -407,22 +435,60 @@ class Adapter:
             gripper_command(action, args, GRIPPER_SIDES[name])
             return {'action': action, 'motion_sent': False, 'status': 'validated'}
         if name in CAMERA_SOURCES:
+            if action == 'config':
+                return self.cameras[name].configure(args)
+            if 'camera_role' in args or 'camera_id' in args:
+                raise ValueError('camera_role and camera_id require the config action')
             if action not in ('info', 'start', 'stop'):
                 raise ValueError('Unsupported camera action')
             return self.cameras[name].info()  # Lifecycle I/O is awaited in the RPC path.
         if name == 'arm_control':
+            for option in ('high_retract', 'release_gripper'):
+                if option in args and (action not in ('reset', 'reset_to_work') or type(args[option]) is not bool):
+                    raise ValueError(f'{option} is a boolean for reset or reset_to_work only')
+            if 'reset_head' in args and (action != 'reset_to_work' or type(args['reset_head']) is not bool):
+                raise ValueError('reset_head is a boolean for reset_to_work only')
             if action in ('start', 'stop'):
-                return {'state': 'ready' if action == 'start' else 'idle',
-                        'motion_sent': False, 'lifecycle_only': True}
+                cancel_requested = self.motion.cancel_arm_stages() if action == 'stop' else False
+                if action == 'stop' and self._reset_cancel is not None:
+                    self._reset_cancel.set()
+                    cancel_requested = True
+                result = {'state': 'ready' if action == 'start' else 'idle',
+                          'motion_sent': False, 'lifecycle_only': True}
+                if cancel_requested:
+                    result['cancel_requested'] = True
+                return result
             if action == 'info':
                 return {'state': self.motion.active['state'] if self.motion.active else
                         'ready' if self.reader.connected else 'offline',
                         'joint_count': 14, 'position_unit': 'rad', 'motion_sent': False,
                         'motion': self.motion.summary(),
                         'motion_readiness': motion_readiness(self.reader.sample('robot_status')['data'] or {}),
-                        'home': self.reset.call('info')}
+                        'home': self.reset.call('info', allow_builtin_fallback=True)}
+            if action in ('raise_to_workbench', 'reset_to_work'):
+                if action == 'raise_to_workbench':
+                    stage_time = validate_raise_time(args.get('time', RAISE_TO_WORKBENCH_DEFAULT_TIME))
+                profile = self.reader.configuration
+                if profile.get('mode') != 'upper_limb' or (action == 'reset_to_work' and profile.get('state') != 'identified'):
+                    raise ValueError(f'{action} requires an identified DACH upper_limb robot; no motion sent')
+                status = self.reader.sample('robot_status')
+                if not status['available']:
+                    raise ValueError('Fresh robot status is required; no motion sent')
+                readiness = motion_readiness(status['data'])
+                if not readiness['ready']:
+                    raise MoveError(readiness['reason'] + '; no motion sent', False, 'vendor_not_ready')
+                _, current_q, _ = arm_feedback(self.reader)
+                if action == 'reset_to_work':
+                    return plan_reset_to_work(current_q, high_retract=args.get('high_retract', False),
+                                              reset_head=args.get('reset_head', True))
+                return plan_raise_to_workbench(current_q, stage_time)
             if action == 'reset':
-                return {**self.reset.call('execute'), 'action': 'reset'}
+                reset_data = self.reset.call('execute', allow_builtin_fallback=True)
+                return plan_reset_stages(
+                    reset_data,
+                    enable_workbench_routing=self.reader.configuration.get('mode') == 'upper_limb',
+                    high_retract=args.get('high_retract', False),
+                )
             if action != 'move':
                 raise ValueError('Unsupported actuator action')
             joint = args.get('joint')
@@ -505,6 +571,75 @@ class Adapter:
             self._lower_stop_task = asyncio.create_task(self._finish_lower_tasks())
         return await asyncio.shield(self._lower_stop_task)
 
+    async def _prepare_reset(self, args):
+        reader = self.reader
+        ws, serial = reader.ws, reader.serial
+        release = args.get('release_gripper', False)
+        cancelled = self._reset_cancel = asyncio.Event()
+
+        def checkpoint():
+            if cancelled.is_set():
+                raise MoveError('已停止复位，不再发送后续动作；已发松爪指令不构成急停', None)
+            if (not reader.connected or reader.ws is not ws or reader.serial != serial or not serial
+                    or ws is None or ws.closed or reader.configuration.get('state') != 'identified'
+                    or reader.configuration.get('mode') != 'upper_limb'):
+                raise MoveError('机器人连接或上肢配置已改变，复位中止', None)
+
+        try:
+            servo_paused = False
+            if getattr(self, 'arm_servo', None) is not None:
+                servo_paused = await self.arm_servo.preempt()
+            await self.motion.ensure_available()
+            checkpoint()
+            read = getattr(reader, 'read_gripper', None)
+            # An arm-only transport may have no gripper RPC. Never ignore a vendor rejection.
+            has_rpc = callable(getattr(ws, 'send_json', None))
+            if not has_rpc and getattr(read, '__func__', None) is RobotReader.read_gripper:
+                read = None
+            raw = await read() if callable(read) else None
+            checkpoint()
+            # Arm-only readers can return a success envelope without any measurements.
+            if (not has_rpc and not release and isinstance(raw, dict) and raw.get('result', 'success') == 'success'
+                    and not {'left_opening', 'right_opening'}.intersection(raw)
+                    and all(v is None for k, v in raw.items() if k != 'result')):
+                return servo_paused
+            if raw is None or raw == {}:
+                if release:
+                    raise MoveError('无有效夹爪状态，不能松爪或复位', False)
+                return servo_paused
+            state = gripper_state_data(raw)
+            held = [side for side in ('left', 'right') if 10 <= state[side]['opening'] <= 75]
+            if held and not release:
+                raise MoveError('夹爪疑似持物，请接住物品后手动松爪，或确认物品已放稳后传 release_gripper=true',
+                                False, 'gripper_holding_object')
+            for side in held:
+                try:
+                    await asyncio.wait_for(self._release_for_reset(side, checkpoint), GRIPPER_ACP_TIMEOUT)
+                except asyncio.TimeoutError as exc:
+                    raise MoveError('松爪完成确认超时，机械臂未复位，请检查夹爪', None) from exc
+                checkpoint()
+            return servo_paused
+        finally:
+            self._reset_cancel = None
+
+    async def _release_for_reset(self, side, checkpoint):
+        await self.motion.ensure_available()
+        checkpoint()
+        owner = self.grippers['gripper_' + side]
+        previous = owner.task
+        admission = await owner.dispatch('open', {'opening_mm': 75, 'speed': 50, 'force': 30})
+        task = owner.task
+        action_id = admission.get('action_id')
+        if not action_id or task is None or task is previous:
+            raise MoveError('无法核对松爪任务，机械臂未复位', None)
+        # Admission is only ACK. A timeout must not cancel a physical action in progress.
+        await asyncio.shield(task)
+        result = owner.last or {}
+        if (owner.task is not task or owner.active is not None
+                or result.get('action_id') != action_id or result.get('status') != 'completed'
+                or result.get('target_opening_verified') is not True):
+            raise MoveError('松爪未确认完成，机械臂未复位，请检查夹爪', admission.get('motion_sent'))
+
     async def execute_tool(self, name, args, *, follow_guard=None):
         if name == 'model':
             deadline = time.monotonic() + self.settings['response_timeout_seconds']
@@ -523,17 +658,29 @@ class Adapter:
             if self._lower_stopping and args.get('action') != 'info':
                 raise ValueError('下肢任务正在停止，暂不接受新动作')
         if name == 'loco_servo_arm' and name in self.enabled:
+            if self._reset_cancel is not None and args.get('action') in ('start', 'resume'):
+                raise MoveError('机械臂正在准备复位，不能启动伺服', False)
             return await self.arm_servo.call(args)
+        servo_paused = False
         # Explicit commands outrank the stream. Await its in-flight send and
         # release writer ownership before admitting another motor owner.
-        if getattr(self, 'arm_servo', None) is not None and (
-                name == 'pose' and data.get('status') == 'validated' or
-                name == 'arm_control' and data.get('action') in ('move', 'reset') or
+        if (name == 'pose' and data.get('status') == 'validated' or
+                name == 'arm_control' and data.get('action') in ARM_ACTIONS or
                 name == 'move_head' and data.get('action') == 'move' or
                 (name == 'gripper' or name in GRIPPER_SIDES) and data.get('action') in ('open', 'close', 'recover') or
                 name == 'head_visual_follow' and (args.get('action', 'follow') == 'follow' or
                     args.get('action') == 'not_follow' and args.get('non_follow_action') == 'reset')):
-            await self.arm_servo.preempt()
+            if self._reset_cancel is not None:
+                raise MoveError('机械臂正在准备复位，暂不接受其他动作', False)
+            if name == 'arm_control' and data.get('action') in ('reset', 'reset_to_work') and (
+                    self.reader.configuration.get('mode') == 'upper_limb' or args.get('release_gripper')):
+                servo_paused = await self._prepare_reset(args)
+                # Re-plan from fresh joint feedback after any gripper movement.
+                data = self.call(name, args)
+            elif getattr(self, 'arm_servo', None) is not None:
+                servo_paused = await self.arm_servo.preempt()
+                if self._reset_cancel is not None:
+                    raise MoveError('机械臂正在准备复位，暂不接受其他动作', False)
         if name=='loco_leg':
             action=args.get('action','info')
             if action=='stand_down':action='sit_down'
@@ -545,14 +692,28 @@ class Adapter:
             if self.follow_runtime is None:
                 raise ValueError('头部跟随尚未初始化')
             return await self.follow_runtime.call(args)
-        if name in CAMERA_SOURCES:
+        if name in CAMERA_SOURCES and args.get('action') != 'config':
             data = await self.cameras[name].call(args.get('action', 'info'))
-        if name == 'arm_control' and data.get('action') in ('move', 'reset'):
+        if name == 'arm_control' and data.get('action') in ARM_ACTIONS:
             action = data['action']
-            target = data['joint'] if action == 'move' else data['target_q']
-            duration = data['time'] if action == 'move' else data['duration_seconds']
-            details = {key: data[key] for key in ('pose_sha256',) if key in data}
-            data = await self.motion.dispatch(action, target, duration, details)
+            details = {key: data[key] for key in (
+                'pose_sha256', 'home_source', 'routed_via_intermediate', 'routed_via_high_retract',
+                'stages_total', 'target_pose', 'reset_head', 'head_target_deg') if key in data}
+            if servo_paused is True:
+                details['servo_paused'] = True
+                details['servo_pause_hint'] = (
+                    "loco_servo_arm was paused by arm_control; call loco_servo_arm(action='resume') "
+                    'before resuming VLA streaming')
+            if action == 'move':
+                data = await self.motion.dispatch(action, data['joint'], data['time'], details)
+            else:
+                stages = data['stages']
+                if action in ('raise_to_workbench', 'reset_to_work') or len(stages) > 1:
+                    data = await self.motion.dispatch_stages(action, stages, details)
+                else:
+                    stage = stages[0]
+                    details['stage_target_pose'] = stage['target_pose']
+                    data = await self.motion.dispatch(action, stage['target_q'], stage['duration'], details)
         if name == 'pose' and data.get('status')=='validated':
             data=await self.pose.execute(args)
         if name == 'move_head' and data.get('action') == 'move':
@@ -621,6 +782,8 @@ class Adapter:
                         data['gripper'] = self.grippers[params['name']].info()
                     if params.get('name')=='pose' and 'pose' in self.enabled:
                         data['motion']=self.motion.summary()
+                    if params.get('name') == 'arm_control' and isinstance(exc, MoveError):
+                        data['error_code'] = exc.code
                     if params.get('name') == 'move_head' and 'move_head' in self.enabled:
                         data['error_code'] = getattr(exc,'code',None)
                         data['head_motion'] = self.head.summary()

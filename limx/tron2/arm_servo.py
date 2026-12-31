@@ -6,6 +6,7 @@ on the existing asyncio loop. 30 Hz input and target 300 Hz vendor output are
 separate rates. No catch-up bursts, automatic home or success ACK fabrication.
 """
 import asyncio
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -14,17 +15,33 @@ import threading
 import time
 
 from common.control import ControlSink, parse_descriptor
+from gripper import state_data as gripper_state_data
 from skeleton import skeleton_stream, JOINT_NAMES
 from vendor import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS, motion_readiness, reject_constant
 
 SERVO_LOWER = tuple(ARM_LOWER) + tuple(low for low, _ in HEAD_RAD_LIMITS)
 SERVO_UPPER = tuple(ARM_UPPER) + tuple(high for _, high in HEAD_RAD_LIMITS)
 
+STATE_TOPIC = '/limx_tron2/servo/state'
+# Cap both state publication and its read-only joint poll; retain receipt stamps.
+STATE_ACTIVE_HZ = 10.0
+STATE_ACTIVE_PERIOD = 1 / STATE_ACTIVE_HZ
+STATE_IDLE_PERIOD = .25
+
 DEFAULT_EXPECTED_HZ = 30.0
+DEFAULT_GRIPPER_FORCE = 50
+MIN_GRIPPER_FORCE = 1
+MAX_GRIPPER_FORCE = 100
 MAX_HZ = 50.0
 OUTPUT_HZ = 300
 WATCHDOG_MS = 200
-MAX_OBS_AGE_MS = 300
+DEFAULT_MAX_OBS_AGE_MS = 300
+# sh-tron2/orin-wifi -> wlcb-23: measured uplink 0.55 MiB/s. Three full-resolution
+# JPEGs (~250 KB) take ~450 ms to upload, remote VLA inference 200–400 ms,
+# and 15 steps at 15 Hz ~1000 ms: ~1.85 s nominal. 5 s allows for Wi-Fi jitter.
+MAX_CONFIGURABLE_OBS_AGE_MS = 5000
+# Local robot LAN only (10.192.1.2, WS RTT <5 ms), independent of remote VLA:
+# 250 ms idle poll + 100 ms WS/scheduling margin = 350 ms.
 MAX_FEEDBACK_AGE = .35
 MAX_OUTPUT_GAP = .05
 MAX_VELOCITY = .5  # rad/s, initial application envelope, not motor maximum
@@ -37,7 +54,30 @@ GRIPPER_INDICES = (7, 15)
 GRIPPER_MAX_VELOCITY = 2.0  # normalized opening/s, application envelope
 
 
-def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ):
+def _validate_gripper_force(value):
+    if type(value) is not int or not MIN_GRIPPER_FORCE <= value <= MAX_GRIPPER_FORCE:
+        raise ValueError(f'gripper_force must be an integer in [{MIN_GRIPPER_FORCE}, {MAX_GRIPPER_FORCE}]')
+    return value
+
+
+def _validate_expected_hz(value):
+    if (isinstance(value, bool) or not isinstance(value, (float, int))
+            or not 0 < value <= MAX_HZ or not math.isfinite(GRIPPER_MAX_VELOCITY / value)):
+        raise ValueError(f'expected_hz must be in (0, {MAX_HZ}]')
+    return value
+
+
+def _validate_max_obs_age_ms(value, name='loco_servo_arm.max_obs_age_ms'):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or (isinstance(value, float) and not value.is_integer())
+            or not 1 <= value <= MAX_CONFIGURABLE_OBS_AGE_MS):
+        raise ValueError(f'{name} must be an integer in [1, {MAX_CONFIGURABLE_OBS_AGE_MS}]')
+    return int(value)
+
+
+def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ, max_obs_age_ms=DEFAULT_MAX_OBS_AGE_MS):
+    max_obs_age_ms = _validate_max_obs_age_ms(max_obs_age_ms, 'max_obs_age_ms')
     lower = list(SERVO_LOWER[:7]) + [0.] + list(SERVO_LOWER[7:14]) + [0.] + list(SERVO_LOWER[14:])
     upper = list(SERVO_UPPER[:7]) + [1.] + list(SERVO_UPPER[7:14]) + [1.] + list(SERVO_UPPER[14:])
     velocity = [MAX_VELOCITY] * 7 + [GRIPPER_MAX_VELOCITY] + [MAX_VELOCITY] * 7 + [GRIPPER_MAX_VELOCITY] + [MAX_VELOCITY] * 2
@@ -52,7 +92,7 @@ def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ):
         'limits': {'lower': lower, 'upper': upper, 'max_velocity': velocity,
             'max_delta_per_step': [v / expected_hz for v in velocity]},
         'rate': {'expected_hz': expected_hz, 'max_hz': MAX_HZ,
-            'watchdog_ms': WATCHDOG_MS, 'max_obs_age_ms': MAX_OBS_AGE_MS},
+            'watchdog_ms': WATCHDOG_MS, 'max_obs_age_ms': max_obs_age_ms},
         'force_torque': None, 'urdf_ref': 'model'}
 
 
@@ -80,20 +120,28 @@ class Limiter:
         return list(self.q)
 
 
+def _start_task(coro):
+    try:
+        return asyncio.create_task(coro)
+    except Exception:
+        coro.close()  # A failed create_task did not take ownership.
+        raise
+
+
 class ArmServoPlugin:
     PREFIX = 'loco_servo_arm'
 
     def __init__(self, adapter, config=None):
         self.adapter, self.reader = adapter, adapter.reader
         config = config or {}
-        hz = config.get('expected_hz', DEFAULT_EXPECTED_HZ)
-        if isinstance(hz, bool) or not isinstance(hz, (float, int)) or not math.isfinite(hz) or not 0 < hz <= MAX_HZ:
-            raise ValueError('loco_servo_arm.expected_hz must be in (0, 50]')
+        self.expected_hz = _validate_expected_hz(config.get('expected_hz', DEFAULT_EXPECTED_HZ))
+        self.gripper_force = _validate_gripper_force(config.get('gripper_force', DEFAULT_GRIPPER_FORCE))
         dry = config.get('dry_run', False)
         if type(dry) is not bool:
             raise ValueError('loco_servo_arm.dry_run must be boolean')
         self.dry_run = dry
-        self.descriptor_raw = build_descriptor(hz)
+        self.max_obs_age_ms = _validate_max_obs_age_ms(config.get('max_obs_age_ms', DEFAULT_MAX_OBS_AGE_MS))
+        self.descriptor_raw = build_descriptor(self.expected_hz, self.max_obs_age_ms)
         self.descriptor = parse_descriptor(self.descriptor_raw)
         self.publisher = None
         self.loop = None
@@ -106,8 +154,10 @@ class ArmServoPlugin:
         self.gripper_task = None
         self.gripper_commands = 0
         self.deadline = 0.
-        self.output_task = self.watchdog_task = None
+        self.output_task = self.watchdog_task = self.state_task = None
         self.commands = self.applied = self.overwritten = 0
+        self.state_published = self.state_skipped = 0
+        self.state_last_error = self.state_last_stamp_ms = None
         self.last_outcome = self.error = None
         self.max_output_gap = 0.
         self._pending_deadline = 0.
@@ -118,27 +168,48 @@ class ArmServoPlugin:
         self._subscription_generation = 0
 
     def get_tool(self):
+        stream_options = {
+            'gripper_force': {'type': 'integer', 'minimum': MIN_GRIPPER_FORCE, 'maximum': MAX_GRIPPER_FORCE,
+                'default': DEFAULT_GRIPPER_FORCE, 'description': 'Force for both grippers (1–100). Resume after changing.'},
+            'expected_hz': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': MAX_HZ, 'default': DEFAULT_EXPECTED_HZ,
+                'description': 'Nominal target rate in Hz for per-step limits, not the ServoJ output rate. Resume after changing.'},
+        }
         return {'name': self.PREFIX, 'type': 'actuator', 'multiInstance': False,
-            'description': 'Stream motus.control/1 targets in official 18-value order: left arm (7), left gripper (1), right arm (7), right gripper (1), head pitch and yaw (2). Joint angles are in radians and gripper opening is 0–1. Recommended input rate is 30 Hz, maximum 50 Hz. The driver interpolates with speed limits and targets 300 Hz ServoJ. Gripper opening maps to 0–100 with default speed 100 and force 50. Stale targets or 200 ms without input halt new output without homing. Use arm_control or pose for discrete motion.',
+            'description': 'Stream motus.control/1 targets in official 18-value order: left arm (7), left gripper (1), right arm (7), right gripper (1), head pitch and yaw (2). Joint angles are in radians and gripper opening is 0–1. Set expected_hz to the target stream rate (default 30 Hz, maximum 50 Hz). The driver interpolates with speed limits and targets 300 Hz ServoJ. Gripper opening maps to 0–100 with speed 100 and shared gripper_force (1–100, default 50). Publishes 18D state/joint feedback in the same order and units while started. stamp_ms is the earlier of the local joint and gripper receipt times. Stale targets or 200 ms without input halt new output without homing. Use arm_control or pose for discrete motion.',
             'inputSchema': {'type': 'object', 'properties': {
                 'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'info', 'config']},
                 'input_topic': {'type': 'string', 'description': 'Topic carrying the control/joint command stream.'},
-                'dry_run': {'type': 'boolean', 'description': 'Required for config. True validates only, false enables output. Resume after changing this option.'}},
+                'dry_run': {'type': 'boolean', 'description': 'Optional for config. True validates only, false enables output. Resume after changing this option.'},
+                'max_obs_age_ms': {'type': 'integer', 'minimum': 1, 'maximum': MAX_CONFIGURABLE_OBS_AGE_MS, 'default': DEFAULT_MAX_OBS_AGE_MS,
+                    'description': f'Optional for config. Maximum accepted observation age in milliseconds (1–{MAX_CONFIGURABLE_OBS_AGE_MS}, default {DEFAULT_MAX_OBS_AGE_MS}). Raise for remote chunked VLA policies. Resume after changing this option.'},
+                **stream_options},
                 'required': ['action'],
                 'x-action-params': {
-                    'config': {'params': ['dry_run'], 'description': 'Configure dry run using a boolean. Changing the option pauses output.'},
+                    'config': {'params': ['dry_run', 'max_obs_age_ms', *stream_options], 'description': 'Configure dry_run, max_obs_age_ms, gripper_force or expected_hz. Changing an option pauses output.'},
                     'pause': {'params': [], 'description': 'Pause joint and gripper output and clear old targets while keeping the subscription.'},
                     'resume': {'params': [], 'description': 'Resume with fresh targets and interpolate from measured joint angles.'}},
                 'x-hooks': {'on_interrupt_motion': {'action': 'pause'}, 'on_interrupt_all': {'action': 'pause'}},
                 'x-is-dangerous': True, 'x-resource': ['arm_l', 'arm_r', 'head', 'gripper_l', 'gripper_r']},
             'topic_in': [{'format': 'control/joint', 'desc': 'motus.control/1 joint_position: left arm (7 rad values), left gripper (1 normalized value), right arm (7 rad values), right gripper (1 normalized value), and head pitch/yaw (2 rad values).'}],
+            'topic_out': [{'topic': STATE_TOPIC, 'format': 'state/joint', 'desc': '18 维本体状态（左臂7+左夹爪1+右臂7+右夹爪1+头部2），与控制指令同序同单位'}],
             'configSchema': {'type': 'object', 'properties': {
-                'dry_run': {'type': 'boolean', 'default': False, 'description': 'Validate targets without sending motor commands. Resume after changing this option.'}}}}
+                'dry_run': {'type': 'boolean', 'default': False, 'description': 'Validate targets without sending motor commands. Resume after changing this option.'},
+                'max_obs_age_ms': {'type': 'integer', 'minimum': 1, 'maximum': MAX_CONFIGURABLE_OBS_AGE_MS, 'default': DEFAULT_MAX_OBS_AGE_MS,
+                    'description': f'Maximum accepted observation age in milliseconds (1–{MAX_CONFIGURABLE_OBS_AGE_MS}, default {DEFAULT_MAX_OBS_AGE_MS}). Resume after changing this option.'},
+                **stream_options}}}
 
     def info(self):
         return {'state': 'ready' if self.running else 'idle',
             'paused': self.running and self.paused,
             'input': self.input_topic, 'dry_run': self.dry_run,
+            'max_obs_age_ms': self.max_obs_age_ms,
+            'gripper_force': self.gripper_force, 'expected_hz': self.expected_hz,
+            'state_topic': STATE_TOPIC,
+            'topic_out': [{'topic': STATE_TOPIC, 'format': 'state/joint'}],
+            'state_published': self.state_published,
+            'state_skipped': self.state_skipped,
+            'state_last_error': self.state_last_error,
+            'state_last_stamp_ms': self.state_last_stamp_ms,
             'control_interface': self.descriptor_raw, 'output_target_hz': OUTPUT_HZ,
             'commands_submitted': self.commands, 'gripper_commands_acknowledged': self.gripper_commands, 'targets_applied': self.applied,
             'mailbox_overwritten': self.overwritten, 'last_outcome': self.last_outcome,
@@ -251,7 +322,7 @@ class ArmServoPlugin:
             last = time.monotonic()
             changed_at = last
             # Use the reader's existing exclusive writer and faster feedback lease.
-            with self.reader.pose_feedback(), self.reader.pose_servo({'motion_tool': self.PREFIX}) as token:
+            with self.reader.pose_feedback(STATE_ACTIVE_PERIOD), self.reader.pose_servo({'motion_tool': self.PREFIX}) as token:
                 self.gripper_task = asyncio.create_task(self._gripper_output(token))
                 while self.running and not self.paused and self.target is not None:
                     now = time.monotonic()
@@ -303,7 +374,7 @@ class ArmServoPlugin:
                     self._conflict(token)
                     self._feedback()
                     if not self.dry_run:
-                        await self.reader.send_arm_grippers(target, token)
+                        await self.reader.send_arm_grippers(target, token, force=self.gripper_force)
                         self.gripper_commands += 1
                     previous = target
                 await asyncio.sleep(1 / self.descriptor.expected_hz)
@@ -311,6 +382,101 @@ class ArmServoPlugin:
             self.error = '夹爪控制失败: ' + str(exc)
             self.paused = True
             self._clear()
+
+    def _can_publish_state(self):
+        pub = self.publisher
+        if pub is None or not callable(getattr(pub, 'publish', None)):
+            return False
+        has_topic = getattr(pub, 'has_topic', None)
+        return callable(has_topic) and bool(has_topic(STATE_TOPIC))
+
+    def _state_profile(self):
+        profile = self.reader.configuration
+        if profile.get('mode') != 'upper_limb' or profile.get('state') != 'identified':
+            raise ValueError('loco_servo_arm仅支持已识别的DACH上肢构型')
+        if not getattr(self.reader, 'connected', False):
+            raise ValueError('机器人未连接')
+        return profile
+
+    def _joint_state_feedback(self):
+        profile = self._state_profile()
+        sample = self.reader.sample('joint_state')
+        data = skeleton_stream(sample, profile)
+        age = sample.get('reception_age_seconds')
+        if (not data['status']['available']
+                or isinstance(age, bool) or not isinstance(age, (int, float))
+                or not math.isfinite(age) or age < 0 or age > MAX_FEEDBACK_AGE):
+            raise ValueError('需要新鲜的16关节反馈')
+        received_at = sample.get('received_at')
+        if isinstance(received_at, bool) or not isinstance(received_at, (int, float)) or not math.isfinite(received_at) or received_at <= 0:
+            raise ValueError('需要有效的关节接收时间戳')
+        joints = {j['idx']: j['q'] for j in data['joints']}
+        if len(joints) != 16 or any(i not in joints for i in range(16)):
+            raise ValueError('需要完整的16关节反馈')
+        q16 = []
+        for i in range(16):
+            v = joints[i]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValueError('关节反馈包含非有限数值')
+            q16.append(float(v))
+        return q16, int(received_at * 1000)
+
+    async def _collect_state_payload(self):
+        self._state_profile()
+        read_gripper = getattr(self.reader, 'read_gripper', None)
+        if not callable(read_gripper):
+            raise ValueError('夹爪状态读取接口不可用')
+        raw_gripper = await read_gripper()
+        gripper_info = gripper_state_data(raw_gripper)
+        gripper_rx = gripper_info.get('received_at')
+        if isinstance(gripper_rx, bool) or not isinstance(gripper_rx, (int, float)) or not math.isfinite(gripper_rx) or gripper_rx <= 0:
+            raise ValueError('需要有效的夹爪接收时间戳')
+        left_gripper = gripper_info['left']['opening'] / 100.0
+        right_gripper = gripper_info['right']['opening'] / 100.0
+        # The gripper RPC may outlast MAX_FEEDBACK_AGE; sample and validate joints only after it returns.
+        q16, joint_rx_ms = self._joint_state_feedback()
+        gripper_rx_ms = int(gripper_rx * 1000)
+        return {
+            'schema': 'motus.control/1',
+            'kind': 'joint_state',
+            'dof': 18,
+            'joint_names': list(CONTROL_JOINT_NAMES),
+            'values': q16[:7] + [left_gripper] + q16[7:14] + [right_gripper] + q16[14:],
+            'stamp_ms': min(joint_rx_ms, gripper_rx_ms),
+        }
+
+    async def _state_loop(self):
+        # The output writer holds the shorter lease only while following a target.
+        with self.reader.pose_feedback(STATE_IDLE_PERIOD) if self._can_publish_state() else nullcontext():
+            await self._publish_states()
+
+    async def _publish_states(self):
+        while self.running:
+            started = time.monotonic()
+            try:
+                if not self._can_publish_state():
+                    self.state_skipped += 1
+                    self.state_last_error = '状态发布通道未初始化'
+                else:
+                    payload = await self._collect_state_payload()
+                    if not self.running:
+                        break
+                    self.publisher.publish(STATE_TOPIC, payload)
+                    self.state_published += 1
+                    self.state_last_stamp_ms = payload['stamp_ms']
+                    self.state_last_error = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.state_skipped += 1
+                self.state_last_error = str(exc) or type(exc).__name__
+            # Notice the first target within one active tick without renewing the lease.
+            while self.running:
+                period = STATE_ACTIVE_PERIOD if self.target is not None else STATE_IDLE_PERIOD
+                remaining = started + period - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(remaining, STATE_ACTIVE_PERIOD))
 
     async def _watchdog(self):
         while self.running:
@@ -335,11 +501,26 @@ class ArmServoPlugin:
         if action == 'info':
             return self.info()
         if action == 'config':
-            if type(args.get('dry_run')) is not bool:
+            if not {'dry_run', 'max_obs_age_ms', 'gripper_force', 'expected_hz'}.intersection(args):
+                raise ValueError('config需要提供dry_run、max_obs_age_ms、gripper_force或expected_hz')
+            dry = args.get('dry_run', self.dry_run)
+            if type(dry) is not bool:
                 raise ValueError('dry_run必须为布尔值')
-            if args['dry_run'] != self.dry_run:
+            force = _validate_gripper_force(args.get('gripper_force', self.gripper_force))
+            hz = _validate_expected_hz(args.get('expected_hz', self.expected_hz))
+            obs = _validate_max_obs_age_ms(args.get('max_obs_age_ms', self.max_obs_age_ms), 'max_obs_age_ms')
+            rate_changed = hz != self.expected_hz or obs != self.max_obs_age_ms
+            if rate_changed:
+                raw = build_descriptor(hz, obs)
+                descriptor = parse_descriptor(raw)
+            if rate_changed or dry != self.dry_run or force != self.gripper_force:
                 await self.preempt()
-                self.dry_run = args['dry_run']
+                if rate_changed:
+                    if self.running:
+                        self.sink.reconfigure(descriptor)
+                    self.descriptor_raw, self.descriptor = raw, descriptor
+                    self.expected_hz, self.max_obs_age_ms = hz, obs
+                self.dry_run, self.gripper_force = dry, force
             return self.info()
         if action == 'start':
             if self.running:
@@ -359,9 +540,10 @@ class ArmServoPlugin:
                 sid = self._subscription_generation
                 self.subscription = self.publisher.subscribe_json(topic, lambda raw: self._receive(raw, self._generation)
                     if sid == self._subscription_generation else None)
-                self.watchdog_task = asyncio.create_task(self._watchdog())
+                self.watchdog_task = _start_task(self._watchdog())
+                self.state_task = _start_task(self._state_loop())
             except Exception:
-                self.running = False
+                await self.close()
                 raise
             return self.info()
         if action in ('stop', 'pause'):
@@ -373,10 +555,12 @@ class ArmServoPlugin:
                 if self.subscription is not None:
                     self.publisher.unsubscribe(self.subscription)
                     self.subscription = None
-                if self.watchdog_task is not None:
-                    self.watchdog_task.cancel()
-                    await asyncio.gather(self.watchdog_task, return_exceptions=True)
-                    self.watchdog_task = None
+                for attr in ('watchdog_task', 'state_task'):
+                    task = getattr(self, attr)
+                    if task is not None:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        setattr(self, attr, None)
             return self.info()
         if action == 'resume':
             if not self.running:
@@ -388,9 +572,12 @@ class ArmServoPlugin:
             return self.info()
         raise ValueError('不支持的loco_servo_arm动作')
 
-    async def preempt(self):
-        if self.running:
-            await self.call({'action': 'pause'})
+    async def preempt(self) -> bool:
+        if not self.running:
+            return False
+        newly_paused = not self.paused
+        await self.call({'action': 'pause'})
+        return newly_paused
 
     async def close(self):
         await self.call({'action': 'stop'})

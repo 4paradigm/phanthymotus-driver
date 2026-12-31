@@ -7,7 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 from aiohttp import web
@@ -15,6 +15,7 @@ from aiohttp import web
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import camera
 from camera import CameraStream, TOPIC, CAMERA_SOURCES, jpeg_size
+from common import camera_info
 from device import Adapter
 import ros2
 
@@ -31,6 +32,100 @@ class JPEGTests(unittest.TestCase):
                      b'\xff\xd8\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9'):
             with self.subTest(data=data), self.assertRaises(ValueError): jpeg_size(data)
         with patch.object(camera,'MAX_FRAME',len(JPEG)-1), self.assertRaises(ValueError): jpeg_size(JPEG)
+
+
+class CameraConfigTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.urls = {name: 'mock://' + name for name in CAMERA_SOURCES}
+        settings = {'enabled_cards': list(CAMERA_SOURCES), 'serial': '', 'camera_urls': self.urls}
+        self.session = MagicMock()
+        self.adapter = Adapter(MagicMock(), settings, session=self.session)
+        for stream in self.adapter.cameras.values():
+            self.addAsyncCleanup(stream.close)
+
+    def check_view(self, name, info, role, view_id, running=False):
+        self.assertIs(info['read_only'], True)
+        self.assertEqual(info['state'], 'running' if running else 'idle')
+        self.assertEqual((info['camera_role'], info['camera_id']), (role, view_id))
+        topic = CAMERA_SOURCES[name][0]
+        optical, = info['camera_info']
+        parsed = camera_info.parse(optical)
+        self.assertEqual((parsed.topic, parsed.format, parsed.source), (topic, 'image/jpeg', 'unknown'))
+        self.assertEqual(parsed.id, 'limx/tron2/' + name)
+        self.assertEqual(parsed.pipeline, (parsed.id,))
+        self.assertEqual(parsed.vendor, {'role': role, 'view_id': view_id})
+        self.assertEqual((parsed.width, parsed.height), (640, 480) if running else (None, None))
+        view = {'schema': 'motus.camera/1', 'topic': topic, 'format': 'image/jpeg',
+                'id': view_id, 'vendor': {'role': role}}
+        self.assertEqual(info['topic_out'], [{'topic': topic, 'format': 'image/jpeg', 'camera_info': view}])
+        tool = next(t for t in self.adapter.tools() if t['name'] == name)
+        self.assertEqual(tool['topic_out'], info['topic_out'])
+
+    def test_three_idle_views_and_instance_defaults(self):
+        roles = {'camera': 'head', 'camera_left': 'left_wrist', 'camera_right': 'right_wrist'}
+        tools = self.adapter.tools()
+        self.assertEqual({tool['name'] for tool in tools}, set(roles))
+        for tool in tools:
+            name = tool['name']
+            self.check_view(name, self.adapter.call(name, {}), roles[name], name)
+            config = tool['configSchema']
+            self.assertEqual((config['type'], config['scope']), ('object', 'instance'))
+            props = config['properties']
+            for key, default in (('camera_role', roles[name]), ('camera_id', name)):
+                self.assertEqual((props[key]['scope'], props[key]['default']), ('instance', default))
+            self.assertEqual([x['const'] for x in props['camera_role']['oneOf']], [*roles.values(), 'external'])
+            self.assertEqual([x['title'] for x in props['camera_role']['oneOf']], [
+                '头部 (head)', '左手腕 (left_wrist)', '右手腕 (right_wrist)', '外装/第三视角 (external)'])
+            self.assertIn('config', tool['inputSchema']['properties']['action']['enum'])
+            self.adapter.call(name, dict(action='config', camera_id='alt'))
+            self.check_view(name, self.adapter.call(name, dict(action='config', camera_role='external')), 'external', 'alt')
+            for blank in ('', ' \t '):
+                self.adapter.call(name, dict(action='config', camera_id='9' * 128))
+                self.check_view(name, self.adapter.call(name, dict(action='config', camera_id=blank)), 'external', name)
+            self.assertEqual(next(t for t in self.adapter.tools() if t['name'] == name)['configSchema'], config)
+        self.session.get.assert_not_called()
+
+    def test_invalid_or_misplaced_fields_do_not_partially_configure(self):
+        before = self.adapter.call('camera', dict(action='config', camera_id='abc'))
+        for bad in (None, False, 1, [], 'a' * 129, '/a', 'a.b', 'ä', ' a', 'a ', 'a\n'):
+            with self.subTest(camera_id=bad), self.assertRaises(ValueError):
+                self.adapter.call('camera', dict(action='config', camera_role='external', camera_id=bad))
+        for bad in (None, [], 'HEAD', 'wrist', ''):
+            with self.subTest(camera_role=bad), self.assertRaises(ValueError):
+                self.adapter.call('camera', dict(action='config', camera_role=bad, camera_id='valid'))
+        for action in ('start', 'stop', 'info'):
+            for key in ('camera_role', 'camera_id'):
+                with self.subTest(action=action, field=key), self.assertRaises(ValueError):
+                    self.adapter.call('camera', {'action': action, key: 'head'})
+        self.assertEqual(self.adapter.camera.info(), before)
+        self.session.get.assert_not_called()
+
+    async def test_config_via_mcp_does_not_reconnect_live_streams(self):
+        frames = asyncio.Queue()
+        response = self.session.get.return_value.__aenter__.return_value
+        response.status = 200
+        response.headers = {'Content-Type': 'multipart/x-mixed-replace'}
+
+        async def read_frame(reader):
+            return await frames.get()
+
+        with patch.object(aiohttp.MultipartReader, 'from_response'), patch.object(camera, 'next_frame', read_frame):
+            for name, stream in self.adapter.cameras.items():
+                frames.put_nowait((JPEG, jpeg_size(JPEG)))
+                await self.adapter.execute_tool(name, {'action': 'start'})
+                task = stream.task
+                view_id = 'rig-1/' + name
+                args = dict(action='config', camera_id=view_id, camera_role='external', instance_id='test')
+                body = dict(jsonrpc='2.0', method='tools/call', id=1, params=dict(name=name, arguments=args))
+                reply = await self.adapter.rpc(types.SimpleNamespace(json=AsyncMock(return_value=body)))
+                result = json.loads(reply.body)['result']
+                self.assertFalse(result['isError'])
+                self.check_view(name, json.loads(result['content'][0]['text']), 'external', view_id, running=True)
+                self.assertIs(stream.task, task)
+                self.assertEqual(stream.url, self.urls[name])
+                await stream.call('stop')
+                self.check_view(name, stream.info(), 'external', view_id)
+        self.assertEqual(self.session.get.call_count, 3)
 
 
 class CameraTests(unittest.IsolatedAsyncioTestCase):
@@ -220,7 +315,9 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.snapshot(),{})
         tool=adapter.tools()[0]
         self.assertEqual(tool['type'],'sensor')
-        self.assertEqual(tool['topic_out'],[{'topic':TOPIC,'format':'image/jpeg'}])
+        self.assertEqual(tool['topic_out'], [{'topic': TOPIC, 'format': 'image/jpeg', 'camera_info': {
+            'schema': 'motus.camera/1', 'topic': TOPIC, 'format': 'image/jpeg',
+            'id': 'camera', 'vendor': {'role': 'head'}}}])
         self.assertFalse(adapter.call('camera',{})['active'])
         self.assertEqual(self.requests,0)
         for args in ({'url':self.url}, {'topic':'control'}, {'action':'move'}, {'_trace_id':'x\n'}):

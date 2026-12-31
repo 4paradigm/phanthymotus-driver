@@ -550,14 +550,16 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         arm = next(t for t in tools if t['name'] == 'arm_control')
         self.assertEqual(arm['type'], 'actuator')
         props = arm['inputSchema']['properties']
-        self.assertEqual(props['action']['enum'], ['move', 'reset'])
+        self.assertEqual(props['action']['enum'], ['move', 'raise_to_workbench', 'reset', 'reset_to_work'])
         self.assertEqual(props['joint']['minItems'], 14)
         self.assertEqual(props['joint']['maxItems'], 14)
         self.assertEqual(props['joint']['type'], ['array', 'string'])
         self.assertEqual(props['joint']['maxLength'], 4096)
-        self.assertEqual(arm['inputSchema']['x-action-params']['reset']['params'], [])
+        self.assertEqual(arm['inputSchema']['x-action-params']['raise_to_workbench']['params'], ['time'])
+        self.assertEqual(arm['inputSchema']['x-action-params']['reset']['params'],
+                         ['high_retract', 'release_gripper'])
         self.assertNotIn('pose_name', props)
-        self.assertEqual(set(arm['inputSchema']['x-action-params']), {'move', 'reset'})
+        self.assertEqual(set(arm['inputSchema']['x-action-params']), {'move', 'raise_to_workbench', 'reset', 'reset_to_work'})
 
     async def test_removed_cards_are_not_discovered_or_callable(self):
         self.adapter.enabled.append('arm_control')
@@ -713,8 +715,15 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.reset.path = path
         self.adapter.reader.info['sw_version'] = 'TEST_FW'
 
-    async def test_reset_missing_pose_does_not_block_start_but_execute_rejects(self):
+    async def test_reset_missing_pose_uses_dach_builtin_fallback_and_still_rejects_corrupt_or_non_dach(self):
+        # arm_control.reset now supports a built-in DACH natural-hanging fallback
+        # ONLY when home.json is absent on an identified DACH (upper_limb) robot;
+        # corrupt/invalid files and non-DACH robots still strictly reject.
+        from reset import DEFAULT_NATURAL_HOME_Q
         self.adapter.enabled.append('arm_control')
+        reader = self.adapter.reader
+        reader.ws = types.SimpleNamespace(closed=False)
+        reader.send_movej = AsyncMock(return_value={'status': 'accepted', 'motion_sent': True})
         with tempfile.TemporaryDirectory() as temp:
             self.adapter.reset.path = Path(temp)/'missing.json'
             error, result = await self.call('arm_control', action='start')
@@ -723,6 +732,22 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             error, result = await self.call('arm_control', action='info')
             self.assertFalse(error)
             self.assertFalse(result['home']['configured'])
+            self.assertTrue(result['home']['fallback_available'])
+            self.assertEqual(result['home']['home_source'], 'builtin_dach_default')
+            error, result = await self.call('arm_control', action='reset')
+            self.assertFalse(error)
+            self.assertEqual(result['home_source'], 'builtin_dach_default')
+            self.assertNotIn('pose_sha256', result)
+            await self.adapter.motion.task
+            self.assertEqual(reader.send_movej.await_args.args[0], list(DEFAULT_NATURAL_HOME_Q))
+            # Corrupt home.json must never fall back.
+            corrupt = Path(temp)/'corrupt.json'
+            corrupt.write_text('{not-json')
+            self.adapter.reset.path = corrupt
+            error, result = await self.call('arm_control', action='info')
+            self.assertFalse(error)
+            self.assertFalse(result['home']['configured'])
+            self.assertFalse(result['home']['fallback_available'])
             error, result = await self.call('arm_control', action='reset')
             self.assertTrue(error)
             self.assertFalse(result['motion_sent'])
@@ -754,8 +779,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         sent = []
         async def send(body):
             sent.append(body)
-            packet = {'title': 'response_movej', 'guid': body['guid'],
-                      'accid': reader.serial, 'data': {'result': 'success'}}
+            data = {'result': 'success'}
+            if body['title'] == 'request_get_limx_2fclaw_state':
+                data.update(timestamp=1234, left_opening=1, right_opening=93,
+                            left_speed=0, right_speed=0, left_force=0, right_force=0)
+            packet = {'title': body['title'].replace('request_', 'response_', 1),
+                      'guid': body['guid'], 'accid': reader.serial, 'data': data}
             ws = types.SimpleNamespace(receive=AsyncMock(return_value=types.SimpleNamespace(
                 type=aiohttp.WSMsgType.TEXT, data=json.dumps(packet))))
             await reader.receive(ws, time.monotonic()+1)
@@ -770,9 +799,10 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result['action'], 'reset')
             self.assertEqual(result['status'], 'accepted')
             self.assertFalse(result['arrival_verified'])
-            self.assertEqual(len(sent), 1)
-            self.assertEqual(sent[0]['data'], {'joint': [.1]*14, 'time': 8/1.2})
             await self.adapter.motion.task
+            self.assertEqual([p['title'] for p in sent], ['request_get_limx_2fclaw_state', 'request_movej'])
+            self.assertEqual(sent[0]['data'], {})
+            self.assertEqual(sent[1]['data'], {'joint': [.1]*14, 'time': 8/1.2})
             self.assertEqual(self.adapter.motion.report.await_args.args[:2],
                              (result['action_id'], 'completed'))
 
@@ -853,12 +883,12 @@ class PackagingTests(unittest.TestCase):
         from device import VERSION
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
+            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','workbench.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
                 shutil.copyfile(DRIVER/name, root/name)
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
             shutil.copytree(DRIVER.parents[1]/'common', root/'common')
-            script = ('from pathlib import Path; import main, device, vendor, state, ros2, common, skeleton; '
+            script = ('from pathlib import Path; import main, device, vendor, state, workbench, ros2, common, skeleton; '
                 'assert "<robot" in skeleton.model()["urdf"]; '
                 'assert device.VERSION == '+repr(VERSION)+'; assert Path(common.__file__).parent.resolve() == Path('+
                 repr(str(root/'common'))+').resolve()')

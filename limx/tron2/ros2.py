@@ -52,6 +52,9 @@ class JsonPublisher:
             self.close()
             raise
 
+    def has_topic(self, topic):
+        return topic in self.publishers
+
     def publish(self, topic, data):
         if topic in self.image_topics:
             message = self.image_type()
