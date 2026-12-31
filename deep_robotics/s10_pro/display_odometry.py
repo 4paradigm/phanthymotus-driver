@@ -445,11 +445,13 @@ class DisplayOdometry:
                 return True
         return False
 
-    def control_sample(self):
-        """Borrow one continuous pose pair without changing the mileage/display origin."""
+    def control_sample(self, *, source=None):
+        """Select at start; never switch a running controller to another origin."""
         with self._lock:
             now = time.monotonic()
             for key in LIO_TOPICS:
+                if source is not None and key != source:
+                    continue
                 sample, first = self._latest.get(key, (None, None))
                 if first is None or key not in self._publishers:
                     continue

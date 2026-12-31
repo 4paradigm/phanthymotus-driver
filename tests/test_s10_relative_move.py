@@ -70,6 +70,7 @@ def test_closed_loop_nonzero_heading_and_angle_wrap(rm, action, args, speed):
         assert b == 0.
         if action == 'rotate':
             assert a == 0.
+            assert w == (math.copysign(max_w, goal[2]) if ctrl.zero_since is None else 0.)
         x += .1 * (a*math.cos(yaw) - b*math.sin(yaw))
         y += .1 * (a*math.sin(yaw) + b*math.cos(yaw))
         yaw += .1 * w
@@ -97,6 +98,21 @@ def test_discontinuities(rm, kwargs, code):
         ctrl.step(sample(rm, .2, **kwargs), .2)
 
 
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('trial,limit', [(False, 1.0), (True, .70)])
+def test_yaw_feedback_guard_inclusive_boundary(rm, direction, trial, limit):
+    c = rm.RelativeController((0., 0., direction*math.radians(15)), sample(rm, 0), 0,
+                              rotation_test_only=trial, speed='fast')
+    c.step(sample(rm, .1), .1)
+    cmd = c.step(sample(rm, .2, yaw=direction*.05, velocity=(0., 0., direction*limit)), .2)
+    assert 0 < direction*cmd[2] <= (.20 if trial else .40)
+    assert c.motion_guard is None
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(sample(rm, .3, yaw=direction*.10, velocity=(0., 0., direction*(limit+.0001))), .3)
+    assert c.motion_guard['yaw_rate_exceeded'] and not c.motion_guard['speed_exceeded']
+    assert c.motion_guard['max_abs_wz_rad_s'] == limit
+
+
 @pytest.mark.parametrize('velocity,linear,angular', [
     ((.08, -.08, .2), True, False), ((0., 0., -.71), False, True), ((.11, 0., .8), True, True),
 ])
@@ -117,7 +133,7 @@ def test_rotation_guard_reports_rejected_velocity_not_unverified_yaw(rm, velocit
 @pytest.mark.parametrize('turning', [False, True])
 def test_zone_caps_apply_to_primary_axis_only(rm, direction, turning):
     zone = math.radians(12) if turning else .2
-    limit = .18 if turning else .1
+    limit = .25 if turning else .1
     goal = (0., 0., direction*zone) if turning else (direction*zone, 0., 0.)
     c = rm.RelativeController(goal, sample(rm, 0.), 0., speed='slow')
     assert rm._zone_cap(zone*2, zone, limit) == limit
@@ -127,13 +143,17 @@ def test_zone_caps_apply_to_primary_axis_only(rm, direction, turning):
         obs = sample(rm, i/10, yaw=position) if turning else sample(rm, i/10, x=position)
         cmd = c.step(obs, i/10)
         assert cmd[1] == cmd[0 if turning else 2] == 0.
-    # A fast approach may lower the cap further. At the midpoint even a
-    # pause cannot lift the zone cap or the turn weight-transfer cap.
-    assert 0 < direction*cmd[2 if turning else 0] < limit/2
+    if turning:
+        assert cmd[2] == direction*limit
+    else:
+        assert 0 < direction*cmd[0] < limit/2
     for i in range(7, 12):
         obs = sample(rm, i/10, yaw=position) if turning else sample(rm, i/10, x=position)
         cmd = c.step(obs, i/10)
-    assert cmd[2 if turning else 0] == pytest.approx(direction*(rm.TURN_START_CAP if turning else limit/2))
+    if turning:
+        assert c.yaw_plan.phase == 'launch' and cmd[2] == direction*limit
+    else:
+        assert cmd[0] == pytest.approx(direction*limit/2)
     assert rm.POSITION_TOLERANCE == .05 and rm.ANGLE_TOLERANCE == math.radians(3)
 
 
@@ -202,6 +222,59 @@ def test_short_slow_approach_with_delayed_pose_and_coasting(rm, lag_ticks, inert
     assert abs(x-.2) <= .021 and abs(vx) < .03
 
 
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('degrees,tier,lag,inertia', [
+    (5, 'slow', 2, .9), (5, 'normal', 1, .85), (5, 'fast', 0, .9),
+    (5, 'fast', 2, 0.), (5, 'fast', 2, .9), (10, 'fast', 2, .9),
+])
+def test_short_turn_late_response_only_observes_after_zero(rm, direction, degrees, tier, lag, inertia):
+    start = sample(rm, 0)
+    c = rm.RelativeController((0., 0., direction*math.radians(degrees)), start, 0., speed=tier)
+    pending = deque([start]*lag)
+    rate = yaw = 0.
+    stopped = None
+    for i in range(1, 60):
+        t = i/10
+        pending.append(sample(rm, t, yaw=yaw, velocity=(0., 0., rate)))
+        cmd = c.step(pending.popleft(), t)
+        if cmd is None:
+            break
+        if c.zero_since is not None:
+            if stopped is None:
+                stopped = (c.zero_since, c.turn_drift_limit, c.deadline)
+                assert not c.response.observed
+            assert cmd == rm.ZERO
+            assert stopped == (c.zero_since, c.turn_drift_limit, c.deadline)
+        rate = inertia*rate + (1-inertia)*cmd[2]
+        yaw += .1*rate
+    result = c.result()
+    assert cmd is None and result['settled'] and result['heading_target_met']
+    assert result['turn_confirmed_after_zero'] and result['motion_response']['observed']
+    assert 0 < result['turn_confirmed_ms']/1000-c.zero_since <= .35
+    assert abs(math.degrees(yaw)-direction*degrees) <= 3
+    if tier == 'fast' and lag == 2 and degrees == 5:
+        assert result['turn_command_s'] == pytest.approx(.2)
+
+
+@pytest.mark.parametrize('case', ['post_zero_only', 'one_frame', 'expired', 'no_angular_rate'])
+def test_short_turn_never_confirms_unrelated_motion(rm, case):
+    c = rm.RelativeController((0., 0., math.radians(5)), sample(rm, 0), 0, speed='fast')
+    # Two delayed control frames exhaust the short travel budget before
+    # a velocity report newer than the launch has arrived.
+    for i in (3, 4, 5):
+        cmd = c.step(sample(rm, i/10, age=.2), i/10)
+    assert cmd == rm.ZERO and c.zero_since == .5
+    with pytest.raises(ValueError, match='NO_MOTION_RESPONSE'):
+        for i in range(6, 25):
+            at = (i-2)/10
+            active = {'post_zero_only': i in (8, 9), 'one_frame': i == 6,
+                      'expired': i in (6, 9, 10), 'no_angular_rate': False}[case]
+            yaw = 0. if case == 'post_zero_only' and i < 8 else math.radians(4.)
+            obs = sample(rm, at, yaw=yaw, velocity=(0., 0., .2 if active else 0.))
+            assert c.step(obs, i/10) == rm.ZERO
+    assert not c.settled and not c.result()['turn_confirmed_after_zero']
+
+
 @pytest.mark.parametrize('angle', [5, -5, 15, -15, 90, -90])
 @pytest.mark.parametrize('lag', [0, 2])
 def test_turn_buffers_delayed_imu_and_checks_real_yaw_response(rm, angle, lag):
@@ -260,17 +333,340 @@ def test_turn_pulses_require_two_sensors_and_no_intervening_reversal(rm, case):
     assert not c.response.observed
 
 
-def test_weight_transfer_caps_yaw_without_bypassing_horizontal_speed_guard(rm):
+def test_turn_coast_is_vector_from_first_zero_not_difference_of_radii(rm):
+    c = rm.RelativeController((0., 0., .15), sample(rm, 0), 0)
+    c.step(sample(rm, .1), .1)
+    assert c.step(sample(rm, .2, x=.02, yaw=.14, age=.03), .2) == rm.ZERO
+    assert c.step(sample(rm, .3, y=.02, yaw=.15), .3) == rm.ZERO
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(sample(rm, .4, y=.03, yaw=.15, velocity=(.19, 0., 0.)), .4)
+    c.guard_stopped(.4)
+    c.observe_guard_stop(sample(rm, .5, x=.01, yaw=.15), .5)
+    result = c.result()
+    assert result['turn_stop_xy_m'] == pytest.approx([.02, 0.])
+    assert result['turn_stop_pose_age_ms'] == 30.
+    assert result['turn_coast_xy_m'] == pytest.approx([-.01, 0.])
+    assert result['turn_coast_peak_m'] == pytest.approx(math.hypot(.02,.02))
+    assert c.command == rm.ZERO and not c.settled
+
+
+def test_guard_stop_keeps_observing_past_drift_threshold_without_resuming(rm):
+    c = rm.RelativeController((0., 0., -math.pi/2), sample(rm, 0), 0)
+    c.step(sample(rm, .1), .1)
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(sample(rm, .2, velocity=(.125, -.021, -.145)), .2)
+    c.guard_stopped(.2)
+    for i in range(3, 16):
+        t = i/10
+        obs = sample(rm, t, x=min(.07, .02*i), yaw=-.05)
+        done = c.observe_guard_stop(obs, t)
+        assert c.command == rm.ZERO and not c.settled
+    assert done and c.result()['motion_guard']['drift_exceeded_after_zero']
+    assert c.result()['actual_x_m'] == pytest.approx(.07)
+    assert c.result()['turn_stop_pose_age_ms'] == 100.
+    assert c.result()['turn_coast_peak_m'] == pytest.approx(.07)
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(obs, t)
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('speed', ['slow', 'normal', 'fast'])
+def test_yaw_velocity_stream_with_stiction_brakes_without_reversing(rm, direction, speed):
+    # Synthetic gait: no initial response below .12 rad/s. This is not a
+    # calibrated robot threshold. Allow smaller rates once the turn starts.
+    c = rm.RelativeController((0., 0., direction*math.radians(50)), sample(rm, 0), 0, speed=speed)
+    yaw = rate = 0.
+    phases = set()
+    for i in range(1, 160):
+        t = i/10
+        cmd = c.step(sample(rm, t, yaw=yaw, velocity=(0., 0., rate)), t)
+        phases.add(c.yaw_plan.phase)
+        if cmd is None:
+            break
+        assert cmd[:2] == (0., 0.) and 0 <= direction*cmd[2] <= rm.SPEEDS[speed][1]
+        if c.zero_since is not None:
+            assert cmd == rm.ZERO
+        rate = cmd[2] if yaw or abs(cmd[2]) >= .12 else 0.
+        yaw += rate*.1
+    assert c.settled and abs(c.result()['error_deg']) <= 3
+    assert phases == {'launch', 'cruise', 'settle'}
+    assert c.result()['nominal_turn_s'] == pytest.approx(math.radians(50)/rm.SPEEDS[speed][1])
+    assert 2 <= c.result()['stop_aim_deg'] <= 3.001
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('actual_rate', [.18, .45])
+def test_fixed_turn_uses_measured_angle_not_nominal_duration(rm, direction, actual_rate):
+    c = rm.RelativeController((0., 0., direction*math.pi/2), sample(rm, 0), 0, speed='normal')
+    nominal = math.pi/2/.30
+    yaw = rate = 0.
+    for tick in range(1, 150):
+        t = tick/10
+        cmd = c.step(sample(rm, t, yaw=yaw, velocity=(0., 0., rate)), t)
+        if cmd is None:
+            break
+        if c.zero_since is not None:
+            assert cmd == rm.ZERO
+            rate = 0.
+        else:
+            assert cmd == (0., 0., direction*.30)
+            rate = direction*actual_rate
+        yaw += .1*rate
+    result = c.result()
+    assert c.settled and result['heading_target_met']
+    assert result['nominal_turn_s'] == pytest.approx(nominal)
+    assert result['turn_command_s'] == pytest.approx(c.zero_since-.1)
+    assert (result['turn_command_s'] > nominal) == (actual_rate < .30)
+    assert abs(result['error_deg']) <= 3.
+
+
+def test_turn_drive_budget_never_renews_on_slow_progress(rm):
+    c = rm.RelativeController((0., 0., .8), sample(rm, 0), 0, speed='fast')
+    assert c.result()['turn_drive_budget_s'] == 6.5
+    with pytest.raises(ValueError, match='^TIMEOUT$'):
+        for tick in range(1, 70):
+            t = tick/10
+            cmd = c.step(sample(rm, t, yaw=.007*(tick-1), velocity=(0.,0.,.07 if tick > 1 else 0.)), t)
+            assert cmd == (0., 0., .4)
+    assert t == pytest.approx(6.6) and not c.settled
+
+
+def test_fixed_launch_without_rate_confirmation_still_aborts(rm):
+    c = rm.RelativeController((0., 0., 1.), sample(rm, 0), 0, speed='fast')
+    with pytest.raises(ValueError, match='NO_MOTION_RESPONSE'):
+        for i in range(1, 18):
+            cmd = c.step(sample(rm, i/10, yaw=.003*i), i/10)
+            assert cmd == (0., 0., .40)
+    assert i == 16 and not c.response.observed
+
+
+def test_structured_result_distinguishes_rotation_drift_from_position_error(rm):
+    turn = rm.RelativeController((0., 0., -math.pi/2), sample(rm, 0.), 0.)
+    result = turn.result()
+    assert result['requested']['x_m'] is None and result['requested']['angle_deg'] == -90
+    assert result['target_error']['position_m'] is None and 'error' not in result
+    assert result['target_error']['lio_angle_deg'] == result['error_deg'] == -90
+
+
+def test_small_displacement_does_not_modulate_full_turn_rate(rm):
+    c = rm.RelativeController((0., 0., 1.), sample(rm, 0), 0, speed='normal')
+    c.step(sample(rm, .1), .1)
+    for i in range(2, 7):
+        cmd = c.step(sample(rm, i/10, x=.03 if i == 3 else .005,
+                            yaw=.02*i, velocity=(0., 0., .2)), i/10)
+        if i >= 3:
+            assert c.yaw_plan.phase == 'cruise' and cmd[2] == .30
+    assert c.response.observed
+
+
+@pytest.mark.parametrize('angle,rows', [
+    (10, [(101,-.0113,-.0391,.0049,0.,.009), (201,-.0157,-.039,.0144,.025,.009),
+          (305,.0329,-.0415,.0003,.072,-.016)]),
+    (30, [(103,-.0079,-.038,-.0015,0.,-.025), (203,-.0105,-.038,.0261,.036,.025),
+          (304,.0326,-.0413,.0209,.058,.025)]),
+])
+def test_020_launch_veto_before_horizontal_surge(rm, angle, rows):
+    # Replay the recorded feedback prefix, not a prediction of new dynamics.
+    # The launch baseline must be the first quiet tick, not the admission frame.
+    def frame(row):
+        ms, vx, vy, wz, imu, lio = row
+        return replace(sample(rm, ms/1000, yaw=math.radians(lio), velocity=(vx, vy, wz)),
+                       yaw=math.radians(imu), trial_stationary=True)
+    initial = replace(sample(rm, 0), trial_stationary=True)
+    c = rm.RelativeController((0.,0.,math.radians(angle)), initial, 0., speed='slow',
+                              trial_bias=(-.011895,-.038023))
+    for row in rows[:2]:
+        assert c.step(frame(row), row[0]/1000)[2] > 0
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(frame(rows[2]), rows[2][0]/1000)
+    guard = c.result()['motion_guard']
+    assert guard['translation_without_yaw'] and not guard['speed_exceeded']
+    assert guard['elapsed_ms'] == rows[2][0]
+    c.guard_stopped(.31)
+    assert c.command == rm.ZERO and not c.settled
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('speed,limit', [('slow', .25), ('normal', .30), ('fast', .40)])
+def test_fixed_turn_rate_across_launch_confirmation_and_pause(rm, direction, speed, limit):
+    c = rm.RelativeController((0., 0., direction*1.5), sample(rm, 0), 0, speed=speed)
+    for i in range(1, 5):
+        obs = sample(rm, i/10, velocity=(0., 0., direction*.2 if i > 1 else 0.))
+        obs = replace(obs, yaw=direction*.012*(i-1))  # LIO still at start
+        assert c.step(obs, i/10) == pytest.approx((0., 0., direction*limit))
+    assert c.result()['turn_evidence'] == 'rate_only'
+    assert c.result()['turn_confirmed_ms'] is None
+    assert c.result()['launch_yaw_rate_rad_s'] == pytest.approx(direction*limit)
+    c.step(sample(rm, .5, yaw=direction*.04, velocity=(0., 0., direction*.2)), .5)
+    assert c.result()['turn_confirmed_ms'] == 500
+    assert c.result()['turn_evidence'] == 'turning'
+    for i in range(6, 11):
+        cmd = c.step(sample(rm, i/10, yaw=direction*.04, velocity=(0., 0., direction*.2)), i/10)
+    assert c.result()['turn_evidence'] == 'paused' and cmd[2] == direction*limit
+    assert c.last_progress == .5
+
+
+def test_020_weak_counter_pulse_holds_but_surge_still_stops(rm):
+    bias = (-.011895, -.038023)
+    c = rm.RelativeController((0., 0., math.pi/6), sample(rm, 0), 0, trial_bias=bias, speed='slow')
+    first = replace(sample(rm, .102, velocity=(-.0069,-.0382,.0038)), trial_stationary=True)
+    assert c.step(first, .102)[2] == pytest.approx(.25)
+    obs = sample(rm, .202, yaw=math.radians(-.029), velocity=(.0326,-.032,-.0325))
+    assert c.step(replace(obs, yaw=math.radians(.128)), .202)[2] == pytest.approx(.25)
+    assert c.result()['turn_evidence'] == 'opposite_pulse'
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(sample(rm, .303, velocity=(.12198,-.02105,.097)), .303)
+    assert c.result()['motion_guard']['speed_exceeded']
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_020_launch_surge_requires_displacement(rm, direction):
+    # A single rate pulse with real travel while both headings lag is a surge.
+    c = rm.RelativeController((0., 0., direction*math.radians(10)), sample(rm, 0), 0,
+                              trial_bias=(-.011895, -.038023), speed='slow')
+    first = replace(sample(rm, .102, velocity=(-.0063, -.0376, -.0026)), trial_stationary=True)
+    c.step(first, .102)
+    obs = sample(rm, .204, yaw=direction*math.radians(.03), velocity=(.031, -.0314, -.0162))
+    prior = c.step(replace(obs, yaw=direction*math.radians(.066)), .204)
+    obs = sample(rm, .304, x=direction*.04, yaw=direction*math.radians(.136),
+                 velocity=(.0969, -.021, direction*.1665))
+    obs = replace(obs, yaw=direction*math.radians(.554))
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(obs, .304)
+    guard = c.result()['motion_guard']
+    assert guard['launch_surge'] and not guard['speed_exceeded']
+    assert guard['elapsed_ms'] == 304 and guard['prior_yaw_command_rad_s'] == prior[2]
+    assert guard['frame_imu_deg'] == pytest.approx(direction*.554)
+    assert guard['frame_lio_deg'] == pytest.approx(direction*.136)
+    c.guard_stopped(.304)
+    assert c.command == rm.ZERO
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_020_single_pulse_without_displacement_is_not_a_surge(rm, direction):
+    # The identical pulse at <3 cm displacement must not abort a normal launch.
+    c = rm.RelativeController((0., 0., direction*math.radians(10)), sample(rm, 0), 0,
+                              trial_bias=(-.011895, -.038023), speed='slow')
+    first = replace(sample(rm, .102, velocity=(-.0063, -.0376, -.0026)), trial_stationary=True)
+    c.step(first, .102)
+    obs = sample(rm, .204, yaw=direction*math.radians(.03), velocity=(.031, -.0314, -.0162))
+    c.step(replace(obs, yaw=direction*math.radians(.066)), .204)
+    obs = sample(rm, .304, x=direction*.01, yaw=direction*math.radians(.136),
+                 velocity=(.0969, -.021, direction*.1665))
+    obs = replace(obs, yaw=direction*math.radians(.554))
+    assert c.step(obs, .304)[2] == direction*.25
+    assert 'motion_guard' not in c.result()
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_progressing_turn_horizontal_speed_is_advisory_but_bounded(rm, direction):
+    c = rm.RelativeController((0., 0., direction*1.), sample(rm, 0), 0)
+    c.step(sample(rm, .1), .1)
+    for i in (2, 3):
+        c.step(sample(rm, i/10, yaw=direction*.02*(i-1), velocity=(0.,0.,direction*.2)), i/10)
+    assert c.yaw_plan.evidence.state == 'turning'
+    cmd = c.step(sample(rm, .4, yaw=direction*.06, velocity=(.12,0.,direction*.2)), .4)
+    assert cmd[:2] == (0., 0.) and direction*cmd[2] > 0
+    assert c.result()['turn_speed_warnings'] == 1
+    assert c.result()['peak_horizontal_speed_m_s'] == .12
+    assert c.motion_guard is None
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(sample(rm, .5, yaw=direction*.08, velocity=(.251,0.,direction*.2)), .5)
+    assert c.motion_guard['max_speed_m_s'] == .25
+
+
+@pytest.mark.parametrize('goal,rows', [
+    (-30, [(102,-.0122,-.0377,-.0016,0.,.006), (203,-.0065,-.0366,-.2745,-.964,.004),
+           (303,.0657,-.0213,-.1493,-2.102,-1.109), (403,.12105,-.02079,-.2072,-3.421,-2.232)]),
+    (-10, [(101,-.0103,-.0358,-.0058,0.,.008), (201,.0176,-.0295,-.2773,-1.09,.025),
+           (302,.0794,-.0203,-.1199,-1.721,-1.436), (404,.0916,-.0237,-.1309,-2.421,-2.027),
+           (505,.0762,-.0044,.0072,-2.56,-2.659), (606,.0988,-.0124,-.2015,-2.96,-2.412),
+           (707,.0922,-.015,-.038,-3.359,-3.124), (807,.0957,-.0223,-.0763,-3.571,-3.35),
+           (908,.09533,-.04878,-.06365,-4.721,-3.895)]),
+    (-40, [(101,-.0096,-.0395,-.0026,-.004,-.009), (202,-.0037,-.0381,-.3194,-1.216,-.007),
+           (306,.0663,-.0203,-.1627,-2.316,-1.234), (406,.11154,-.02693,-.25131,-3.635,-2.366)]),
+])
+def test_020_v17_right_turn_original_speed_guard_is_advisory(rm, goal, rows):
+    # Rounded velocity and heading prefixes; synthetic XY and clocks. The old
+    # rejected frame had no XY. Test the speed decision, not a completed turn.
+    c = rm.RelativeController((0., 0., math.radians(goal)), sample(rm, 0), 0,
+                              trial_bias=(-.011895, -.038023), speed='slow')
+    for ms, vx, vy, wz, imu, lio in rows:
+        t = ms/1000
+        obs = sample(rm, t, yaw=math.radians(lio), velocity=(vx, vy, wz), x=.003)
+        cmd = c.step(replace(obs, yaw=math.radians(imu), trial_stationary=True), t)
+    assert cmd[2] < 0 and c.motion_guard is None and not c.settled
+    assert c.result()['turn_speed_warnings'] == 1
+    event = c.result()['first_turn_speed_warning']
+    assert event['elapsed_ms'] == pytest.approx(ms)
+    assert event['age_ms'] == (0., 0., 0.)
+    assert event['source_elapsed_ms'] == pytest.approx([ms]*3)
+    assert event['xy_m'] == pytest.approx((.003, 0.))
+    with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+        c.step(sample(rm, t+.1, x=.02, yaw=math.radians(lio), velocity=(.26, 0., -.1)), t+.1)
+    assert c.motion_guard['frame']['xy_m'] == pytest.approx((.02, 0.))
+    assert c.result()['first_turn_speed_warning'] == event
+    assert c.dx == pytest.approx(.003)
+
+
+def test_repeated_lio_cannot_refresh_dual_progress(rm):
+    c = rm.RelativeController((0., 0., 1.), sample(rm, 0), 0)
+    c.step(sample(rm, .1), .1)
+    for i in (2, 3):
+        obs = replace(sample(rm, i/10, yaw=.05, velocity=(0.,0.,.15)), yaw=.015)
+        c.step(obs, i/10)
+    new = sample(rm, .4, yaw=.05, velocity=(0.,0.,.15))
+    c.step(replace(new, clocks=(*new.clocks[:2], obs.clocks[2])), .4)
+    assert c.last_progress == .3 and c.turn_drift_limit == .05
+    c.step(sample(rm, .5, yaw=.055, velocity=(0.,0.,.15)), .5)
+    assert c.last_progress == .5 and c.turn_drift_limit == pytest.approx(.693, abs=1e-3)
+
+
+@pytest.mark.parametrize('sign', [-1, 1])
+@pytest.mark.parametrize('limit,tau,elapsed,imu,lio,rate', [
+    (.25, .9, .615, 7.678, 5.801, .2616),  # 020 fb42ae5 at first zero
+    (.40, .343, .611, 12.725, 10., .40),  # 0c584bc with synthetic lagging LIO/rate
+])
+def test_pulsed_launch_does_not_freeze_excessive_coast(rm, sign, limit, tau, elapsed, imu, lio, rate):
+    plan = rm.YawRatePlan(sign*math.radians(20), limit, False)
+    plan.fixed_rate(0.)
+    plan.evidence.state = 'turning'
+    plan.coast_s = tau
+    obs = sample(rm, elapsed, velocity=(0., 0., sign*rate))
+    prev = sample(rm, elapsed-.1)
+    a, b = sign*math.radians(imu), sign*math.radians(lio)
+    remaining = math.radians(20-imu)
+    assert plan.stop_margin(obs, prev, elapsed, a, 0.) > remaining
+    stale = replace(obs, clocks=(*obs.clocks[:2], prev.clocks[2]))
+    assert plan.stop_margin(stale, prev, elapsed, a, b) > remaining
+    assert not plan.coast_rejected
+    assert plan.stop_margin(obs, prev, elapsed, a, b) < remaining
+    assert plan.coast_rejected and plan.coast_s == tau
+
+
+def test_terminal_yaw_rate_does_not_reaccelerate_on_pause(rm):
+    plan = rm.YawRatePlan(-1., .3, True)
+    def step(remaining, closing):
+        return plan.trial_rate(remaining=remaining, dt=.1, latency=.45, closing=closing,
+                         confirmed=True, caution=False)
+    assert step(.6, .05) < 0
+    rates = [abs(step(space, rate)) for space, rate in [(.17,.25), (.12,.22), (.13,0.), (.08,0.)]]
+    assert rates == sorted(rates, reverse=True) and plan.braking
+
+
+def test_weight_transfer_preserves_fixed_yaw_and_horizontal_speed_guard(rm):
     c = rm.RelativeController((0., 0., 1.), sample(rm, 0), 0, speed='fast')
     for i in range(1, 9):
         cmd = c.step(sample(rm, i/10), i/10)
-        assert 0 < cmd[2] <= .08
+        assert cmd[2] == .40
     for i in range(9, 13):
         cmd = c.step(sample(rm, i/10, yaw=.02*(i-8), velocity=(0., 0., .2)), i/10)
-    assert cmd[2] > .08
-    assert c.step(sample(rm, 1.3, yaw=.1, velocity=(.08, 0., .15)), 1.3)[2] <= .08
+        assert cmd[2] == .40
+    assert c.step(sample(rm, 1.3, yaw=.1, velocity=(.08, 0., .15)), 1.3)[2] == .40
+    assert c.step(sample(rm, 1.4, yaw=.11, velocity=(.103, 0., .15)), 1.4)[2] == .40
+    assert c.result()['turn_speed_warnings'] == 1
     with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
-        c.step(sample(rm, 1.4, yaw=.11, velocity=(.103, 0., .15)), 1.4)
+        c.step(sample(rm, 1.5, yaw=.12, velocity=(.251, 0., .15)), 1.5)
 
 
 def test_stale_pose_never_expands_success_tolerance(rm):
@@ -284,7 +680,8 @@ def test_stale_pose_never_expands_success_tolerance(rm):
 @pytest.mark.parametrize('on_stop', [False, True])
 def test_turn_stops_for_position_drift_even_below_speed_guard(rm, on_stop):
     c = rm.RelativeController((0., 0., .15), sample(rm, 0), 0, allow_trim=True)
-    assert c.step(sample(rm, .1), .1) == pytest.approx((0., 0., .025))
+    cmd = c.step(sample(rm, .1), .1)
+    assert cmd == (0., 0., .30)
     yaw = .14 if on_stop else .05
     cmd = c.step(sample(rm, .2, x=.028, yaw=yaw), .2)
     assert (cmd == rm.ZERO) is on_stop
@@ -292,6 +689,7 @@ def test_turn_stops_for_position_drift_even_below_speed_guard(rm, on_stop):
         c.step(sample(rm, .3, x=.051, yaw=yaw), .3)
     result = c.result()
     assert result['error_m'] == result['peak_turn_drift_m'] == .051
+    assert result['heading_target_met'] is None
     assert not result['settled'] and not result['corrections']
 
 
@@ -316,6 +714,283 @@ def test_x_trim_never_chases_sideways_error(rm):
         for i in range(4, 13):
             assert c.step(sample(rm, i/10, x=.081, y=.048), i/10) == rm.ZERO
     assert c.corrections == 0
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_confirmed_turn_radius_scales_with_target_from_start(rm, direction):
+    # 0.5 rad (28.6°) > 20° → 0.40 + 0.45*(0.5-π/9) ≈ 0.468 m.
+    c = rm.RelativeController((0., 0., direction*.5), sample(rm, 0), 0)
+    limit = c._confirmed_drift_limit()
+    assert limit == pytest.approx(.46795, abs=1e-3)
+    for i, x in enumerate((0., .01, .02, .08, .14, .20, .26, .32, .38, .44), 1):
+        obs = sample(rm, i/10, x=x, yaw=direction*.03*(i-1),
+                     velocity=(0., 0., direction*.3 if i > 1 else 0.))
+        cmd = c.step(obs, i/10)
+        assert cmd[:2] == (0., 0.)
+        assert c.result()['turn_drift_limit_m'] == (.05 if i < 3 else limit)
+    assert c.peak_drift == pytest.approx(.44)
+    with pytest.raises(ValueError, match='ROTATION_DRIFT'):
+        c.step(sample(rm, 1.2, x=.47, y=.01, yaw=direction*.33), 1.2)
+    assert c.observed_pose.position == (.47, .01, direction*.33)
+    assert not c.settled
+
+
+def test_confirmed_drift_limit_scales_with_target_angle(rm):
+    c = rm.RelativeController((0., 0., .2), sample(rm, 0), 0)  # below the 20° switch
+    assert c._confirmed_drift_limit() == .40
+    c = rm.RelativeController((0., 0., math.radians(20)), sample(rm, 0), 0)
+    assert c._confirmed_drift_limit() == .40  # exactly at the switch
+    for angle, limit in [(math.pi/2, .9498), (math.pi, 1.6566), (2*math.pi, 3.0704)]:
+        c = rm.RelativeController((0., 0., angle), sample(rm, 0), 0)
+        assert c._confirmed_drift_limit() == pytest.approx(limit, abs=1e-3)
+
+
+@pytest.mark.parametrize('case', ['trial', 'no_rate', 'no_lio_yaw', 'no_imu_yaw', 'cross_on_confirmation'])
+def test_unverified_turn_retains_launch_guard(rm, case):
+    c = rm.RelativeController((0., 0., .2), sample(rm, 0), 0, rotation_test_only=case=='trial')
+    c.step(sample(rm, .1), .1)
+    with pytest.raises(ValueError, match='ROTATION_DRIFT'):
+        for i in range(2, 5):
+            yaw = .025*(i-1)
+            x = .051 if i == 4 or (case == 'cross_on_confirmation' and i == 3) else .01
+            obs = sample(rm, i/10, x=x, yaw=0. if case=='no_lio_yaw' else yaw,
+                         velocity=(0., 0., 0. if case=='no_rate' else .25))
+            c.step(replace(obs, yaw=0. if case=='no_imu_yaw' else yaw), i/10)
+    assert c.result()['turn_drift_limit_m'] == .05
+
+
+@pytest.mark.parametrize('case', ['pair', 'single', 'surge', 'fast', 'drift', 'repeated'])
+def test_020_second_rate_on_confirmation_frame(rm, case):
+    # 18:32:38: current signed rate completes a pair. The second attempt
+    # at 18:32:55 lacked the first pulse AND sufficient LIO: still refuse it.
+    c = rm.RelativeController((0., 0., math.radians(20)), sample(rm,0), 0,
+                              speed='slow', trial_bias=(-.011895,-.038023))
+    c.step(sample(rm,.206),.206)
+    pulse = -.0098 if case in ('single','surge') else .0371
+    obs = sample(rm,.308,x=-.0044,yaw=math.radians(.144),velocity=(.0354,-.0262,pulse))
+    c.step(replace(obs,yaw=math.radians(.343)),.308)
+    obs = sample(rm,.410,x=.02 if case=='drift' else .006,
+                 yaw=math.radians(.364 if case=='surge' else .678),
+                 velocity=(.111 if case=='fast' else .10218,-.02115,.23234))
+    obs = replace(obs,yaw=math.radians(1.282))
+    if case=='repeated':
+        obs = replace(obs,clocks=obs.clocks[:2]+(c.previous.clocks[2],))
+    if case != 'pair':
+        with pytest.raises(ValueError,match='UNEXPECTED_MOTION'):
+            c.step(obs,.410)
+        return
+    assert c.step(obs,.410)==(0.,0.,.25)
+    assert c.response.observed and c.result()['turn_confirmed_ms']==410
+    assert c.turn_drift_limit==.05 and c.turn_speed_warnings==1
+
+
+def _large_turn_to_zero(rm, direction):
+    # 90° turn with displacement growing toward the dynamic limit, so the
+    # drive stays inside it and stops on the angle approach, not on radius.
+    c = rm.RelativeController((0.,0.,direction*math.pi/2),sample(rm,0),0)
+    for i in range(51):
+        t = (i+1)/10
+        cmd = c.step(sample(rm,t,x=.0178*i,yaw=direction*.0308*i,
+                            velocity=(0.,0.,direction*.30 if i else 0.)),t)
+        if cmd==rm.ZERO:
+            break
+    assert c.coast_verified and c.zero_since==t and c.stop_turn*direction > math.radians(85.)
+    return c,t
+
+
+@pytest.mark.parametrize('direction', [-1,1])
+@pytest.mark.parametrize('case', ['quiet','radius','coast_vector','off_heading','late','speed'])
+def test_large_turn_overshoots_radius_only_at_zero(rm,direction,case):
+    c,t = _large_turn_to_zero(rm,direction)
+    yaw = direction*math.pi/2
+    limit = c.turn_drift_limit
+    if case=='late':
+        for i in range(1,11):
+            assert c.step(sample(rm,t+i/10,x=limit-.02,yaw=yaw,velocity=(.06,0.,0.)),t+i/10)==rm.ZERO
+        t += 1.
+    if case=='quiet':
+        obs = sample(rm,t+.1,x=limit+.01,yaw=yaw,velocity=(.12,0.,0.))
+    elif case=='radius':
+        obs = sample(rm,t+.1,x=limit+.05,yaw=yaw,velocity=(0.,0.,0.))
+    elif case=='coast_vector':
+        obs = sample(rm,t+.1,x=limit-.001,y=.09,yaw=yaw,velocity=(0.,0.,0.))
+    elif case=='off_heading':
+        obs = sample(rm,t+.1,x=limit+.01,yaw=yaw+.07,velocity=(0.,0.,0.))
+        obs = replace(obs, yaw=yaw)  # LIO drifts off while IMU stays at target
+    elif case=='late':
+        obs = sample(rm,t+.1,x=limit+.01,yaw=yaw,velocity=(0.,0.,0.))
+    else:  # speed
+        obs = sample(rm,t+.1,x=limit-.001,yaw=yaw,velocity=(.19,0.,0.))
+    if case!='quiet':
+        with pytest.raises(ValueError, match='UNEXPECTED_MOTION' if case=='speed' else 'ROTATION_DRIFT'):
+            c.step(obs,t+.1)
+        assert c.command==rm.ZERO and not c.settled
+        return
+    assert c.step(obs,t+.1)==rm.ZERO
+    assert c.result()['coast_radius_used'] and not c.settled and c.turn_drift_limit==pytest.approx(limit)
+    for i in range(2,10):
+        cmd = c.step(sample(rm,t+i/10,x=limit+.01,yaw=yaw),t+i/10)
+        if cmd is None:
+            break
+        assert cmd==rm.ZERO
+    assert c.settled and c.result()['heading_target_met']
+
+
+@pytest.mark.parametrize('case', ['quiet','settle','fast','heading','radius','travel','late','limit'])
+def test_post_zero_weight_transfer_020(rm,case):
+    # 20° turn, post-zero weight transfer. With the target already met, bounded
+    # foothold adjustment (≤0.18 m/s) is tolerated while the radius holds.
+    c = rm.RelativeController((0.,0.,math.radians(20)),sample(rm,0),0,speed='slow')
+    for i in range(15):
+        t = (i+1)/10
+        cmd = c.step(sample(rm,t,x=.009*i,yaw=.026*i,velocity=(0.,0.,.25 if i else 0.)),t)
+        if cmd==rm.ZERO:
+            break
+    assert c.coast_verified and c.turn_stop_xy is not None
+    yaw=math.radians(19.87)
+    def pulse(dt, vx=.13355, dx=.015, yaw_off=0.):
+        return c.step(sample(rm,t+dt,x=c.turn_stop_xy[0]+dx,
+                             yaw=yaw+yaw_off,velocity=(vx,-.03436,.08465)),t+dt)
+    if case in ('fast', 'travel'):
+        with pytest.raises(ValueError,match='UNEXPECTED_MOTION'):
+            pulse(.1, vx=.19 if case=='fast' else .13, dx=.081 if case=='travel' else .015)
+        return
+    if case=='late':
+        for dt in (.2, .4, .6, .79):
+            assert pulse(dt, vx=.11)==rm.ZERO
+        with pytest.raises(ValueError,match='UNEXPECTED_MOTION'):
+            pulse(.81, vx=.11)
+        return
+    if case=='limit':
+        assert c.step(sample(rm,t+.1,x=c.turn_stop_xy[0],yaw=yaw,velocity=(.18,0.,0.)),t+.1)==rm.ZERO
+        assert c.result()['coast_spike_observed'] and c.settling is None
+        return
+    if case=='heading':
+        obs = sample(rm, t+.1, x=c.turn_stop_xy[0]+.015, yaw=yaw,
+                     velocity=(.09,-.03436,.08465))
+        with pytest.raises(ValueError, match='HEADING_DRIFT'):
+            c.step(replace(obs, position=(obs.position[0], obs.position[1], yaw+.16)), t+.1)
+        return
+    assert pulse(.1)==rm.ZERO and c.result()['coast_spike_observed'] and not c.settled
+    if case=='quiet':
+        assert c.turn_speed_warnings >= 1
+    elif case=='settle':
+        assert pulse(.19, vx=.17)==rm.ZERO  # still within settling tolerance
+    else:  # radius: repeated small foothold steps cross the active radius
+        for j in range(1, 12):
+            dx = c.turn_stop_xy[0] + .04*j
+            if dx > c.turn_drift_limit:
+                with pytest.raises(ValueError, match='ROTATION_DRIFT'):
+                    c.step(sample(rm, t+.1+j/10, x=dx, yaw=yaw,
+                                  velocity=(.08,-.034,.08)), t+.1+j/10)
+                return
+            assert c.step(sample(rm, t+.1+j/10, x=dx, yaw=yaw,
+                                 velocity=(.08,-.034,.08)), t+.1+j/10)==rm.ZERO
+        raise AssertionError('radius never crossed')
+
+
+def _short_coast_020(rm):
+    # -5 degree prefix from 020. LIO trails IMU at the first zero command.
+    c = rm.RelativeController((0., 0., math.radians(-5)), sample(rm, 0), 0)
+    c.step(sample(rm, .102), .102)
+    for t, imu, lio, vx, wz in [(.202, -1.521, -.001, .0193, -.3783),
+                                (.303, -3.065, -.793, .0738, -.3155)]:
+        obs = sample(rm, t, yaw=math.radians(lio), velocity=(vx, -.0207, wz))
+        cmd = c.step(replace(obs, yaw=math.radians(imu)), t)
+    assert cmd == rm.ZERO and c.turn_drift_limit == .05
+    return c
+
+
+def test_020_short_coast_waits_for_quiet_window_after_one_pulse(rm):
+    c = _short_coast_020(rm)
+    for t, x, yaw, vx, vy, wz in [(.403, .0201, -3.839, .0868, -.0278, .0085),
+                                 (.504, .0201, -3.839, .0903, -.0058, .1485),
+                                 (.604, .0334, -3.519, .1176, -.013, -.1099),
+                                 (.705, .0516, -2.931, .0734, -.0158, .0365),
+                                 (.805, .0668, -2.923, .0601, -.0238, .0063),
+                                 (.905, .0698, -3.817, .0663, -.0509, -.1983)]:
+        assert c.step(sample(rm, t, x=x, yaw=math.radians(yaw), velocity=(vx,vy,wz)), t) == rm.ZERO
+    assert c.turn_drift_limit == .10 and c.result()['coast_spike_observed']
+    assert not c.settled and c.settling is None
+    for i in range(10, 17):
+        cmd = c.step(sample(rm, i/10, x=.082, yaw=math.radians(-3.365)), i/10)
+        if cmd is None:
+            break
+        assert cmd == rm.ZERO
+    assert i >= 14 and c.settled and c.result()['heading_target_met']
+    assert c.turn_command_s == pytest.approx(.201)
+
+
+@pytest.mark.parametrize('case', ['second', 'late', 'fast', 'heading', 'radius', 'cross_before_confirm', 'unverified'])
+def test_coast_exception_is_bounded_and_cannot_resume(rm, case):
+    c = _short_coast_020(rm)
+    yaw = math.radians(-3.5)
+    if case == 'unverified':
+        assert not c.coast_verified
+        with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+            c.step(sample(rm, .4, x=.02, yaw=yaw, velocity=(.11,0.,0.)), .4)
+        return
+    if case == 'cross_before_confirm':
+        with pytest.raises(ValueError, match='ROTATION_DRIFT'):
+            c.step(sample(rm, .4, x=.051, yaw=yaw), .4)
+        return
+    assert c.step(sample(rm, .4, x=.02, yaw=yaw), .4) == rm.ZERO
+    if case == 'second':
+        # A second small foothold pulse inside the settling tolerance is advisory.
+        assert c.step(sample(rm, .5, x=.03, yaw=yaw, velocity=(.11,0.,0.)), .5) == rm.ZERO
+        assert c.step(sample(rm, .6, x=.04, yaw=yaw, velocity=(.12,0.,0.)), .6) == rm.ZERO
+        assert c.turn_speed_warnings >= 2 and not c.settled
+        return
+    if case == 'late':
+        assert c.step(sample(rm, .7, x=.04, yaw=yaw, velocity=(.11,0.,0.)), .7) == rm.ZERO
+        return
+    obs = sample(rm, .6, x=.101 if case == 'radius' else .04,
+                 yaw=yaw, velocity=(.19 if case == 'fast' else .08 if case == 'radius' else .11,0.,0.))
+    if case == 'heading':
+        obs = replace(obs, position=(obs.position[0], obs.position[1], yaw+.1))
+    with pytest.raises(ValueError, match='ROTATION_DRIFT' if case == 'radius' else 'UNEXPECTED_MOTION'):
+        c.step(obs, .6)
+    assert c.command == rm.ZERO and not c.settled
+
+
+@pytest.mark.parametrize('final_x', [.39, .401])
+def test_confirmed_turn_coast_respects_latched_radius(rm, final_x):
+    c = rm.RelativeController((0.,0.,.16), sample(rm, 0), 0)
+    c.step(sample(rm, .1), .1)
+    c.step(sample(rm, .2, x=.01, yaw=.05, velocity=(0.,0.,.2)), .2)
+    assert c.step(sample(rm, .3, x=.02, yaw=.14, velocity=(0.,0.,.2)), .3) == rm.ZERO
+    for i,x in enumerate((.07,.12,.17,.22,.27,.32,.37), 4):
+        assert c.step(sample(rm, i/10, x=x, yaw=.16), i/10) == rm.ZERO
+    if final_x > .40:
+        with pytest.raises(ValueError, match='ROTATION_DRIFT'):
+            c.step(sample(rm, 1.1, x=final_x, yaw=.16), 1.1)
+        return
+    for i in range(11, 20):
+        cmd = c.step(sample(rm, i/10, x=final_x, yaw=.16), i/10)
+        if cmd is None:
+            break
+        assert cmd == rm.ZERO
+    assert c.settled and c.result()['heading_target_met'] and not c.corrections
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_turn_has_no_translation_objective_or_trim(rm, monkeypatch, direction):
+    # Tighten only translation accuracy, not the independent drift guard.
+    monkeypatch.setattr(rm, 'POSITION_TOLERANCE', .001)
+    c = rm.RelativeController((0., 0., direction*.16), sample(rm, 0), 0, allow_trim=True)
+    assert c.result()['heading_target_met'] is None
+    for i in range(1, 14):
+        yaw = direction*(0. if i == 1 else .05 if i == 2 else .15)
+        rate = direction*.2 if i in (2, 3) else 0.
+        cmd = c.step(sample(rm, i/10, x=.018 if i>=3 else 0., yaw=yaw,
+                            velocity=(0., 0., rate)), i/10)
+        if cmd is None:
+            break
+        assert cmd[:2] == (0., 0.)
+    result = c.result()
+    assert cmd is None and result['heading_target_met'] and result['settled']
+    assert result['turn_displacement_m'] == pytest.approx(.018)
+    assert not result['corrections']
 
 
 def test_stop_reports_post_coast_pose_in_initial_frame(rm):
@@ -344,6 +1019,250 @@ def test_imu_at_target_but_lio_not_aligned_fails_stopped(rm):
             obs = replace(sample(rm, i/10, yaw=.09), yaw=.16)
             assert c.step(obs, i/10) == rm.ZERO
     assert not c.result()['settled']
+
+
+@pytest.mark.parametrize('vx,age,continue_crawl', [(-.08644,.065,True), (-.105,.065,False),
+                                                  (-.08644,.15,False), (-.095,.065,True), (-.099,.065,False)])
+def test_reverse_020_downshift_adjusts_only_verified_deceleration(rm, vx, age, continue_crawl):
+    c = rm.RelativeController((-.30, 0., 0.), sample(rm, 0), 0)
+    c.reverse_braking = c.response.observed = True
+    c.command = (-.03,0.,0.)
+    c.approach_speed = .0911873
+    c.approach_anchor = (1000.05, -.25)
+    prior = sample(rm, .1, x=-.24716, velocity=(-.10235,0.,0.))
+    obs = sample(rm, .25, x=-.25532, velocity=(vx,0.,0.), age=age)
+    aim = c._approach_aim(obs, .25, prior)
+    assert (aim < .30-.25532) == continue_crawl
+    assert .02 <= aim <= .05 and 0 <= c.reverse_lead_credit <= .02
+    if continue_crawl:
+        assert aim == pytest.approx(.02696, abs=.0001)
+
+
+@pytest.mark.parametrize('case', ['020', 'no_bias', 'stale', 'accelerating', 'no_travel', 'trim'])
+def test_reverse_50cm_downshift_on_020(rm, case):
+    bias = None if case == 'no_bias' else (-.011895, -.038023)
+    c = rm.RelativeController((-.50, 0., 0.), sample(rm, 0), 0, trial_bias=bias)
+    c.reverse_braking = c.response.observed = True
+    c.command = (-.03, 0., 0.)
+    c.corrections = int(case == 'trim')
+    c.dx = -.45892
+    c.approach_anchor = (1003.70, -.45)
+    c.approach_speed = .0924663
+    prev = sample(rm, 3.674, x=c.dx if case=='no_travel' else -.44042,
+                  velocity=(-.09 if case=='accelerating' else -.10429,0.,0.), age=.09)
+    obs = sample(rm, 3.780, x=c.dx, velocity=(-.10032,0.,0.), age=.11 if case=='stale' else .0079)
+    aim = c._approach_aim(obs, 3.780, prev)
+    assert (aim < abs(c.x-c.dx)) == (case == '020')
+    assert c.reverse_credit_now == pytest.approx(.01 if case == '020' else 0.)
+
+
+def test_v22_reverse_30cm_does_not_stop_at_25_355cm(rm):
+    c = rm.RelativeController((-.30, 0., 0.), sample(rm, 0), 0)
+    c.reverse_braking = c.response.observed = True
+    c.command = (-.03, 0., 0.)
+    c.approach_speed = .09925816
+    c.approach_anchor = (1002.65, -.24954)
+    prior = sample(rm, 2.659, x=-.24954, velocity=(-.10017, 0., 0.))
+    obs = sample(rm, 2.763, x=-.25355, velocity=(-.07705, 0., 0.), age=.0445)
+    aim = c._approach_aim(obs, 2.763, prior)
+    assert aim == pytest.approx(.029083, abs=.00001) and aim < .30-.25355
+    assert c.reverse_lead_credit == pytest.approx(.02) and c.x == -.30
+
+
+@pytest.mark.parametrize('case', ['confirmed', 'no_rate', 'lio_lags', 'too_fast', 'too_far', 'stale'])
+def test_020_slow_launch_confirmation_frame(rm, case):
+    # 18:09:47 +20° guard prefix. Replaying observations tests decisions only.
+    c = rm.RelativeController((0., 0., math.radians(20)), sample(rm, 0.), 0.,
+                              speed='slow', trial_bias=(-.011895, -.038023))
+    for t, vx, vy, wz, imu, lio, x in [(.101,-.0139,-.0382,.0027,0.,-.022,.0016),
+                                       (.201,.0204,-.0316,.0396,.14,-.013,.0021),
+                                       (.302,.0813,-.0206,.1682,.81,.211,.0036)]:
+        obs = sample(rm, t, x=x, yaw=math.radians(lio), velocity=(vx,vy,0. if case=='no_rate' else wz))
+        assert c.step(replace(obs, yaw=math.radians(imu), trial_stationary=t==.101), t) == (0.,0.,.25)
+    obs = sample(rm, .404, x=.036 if case=='too_far' else .029815, y=.002324,
+                 yaw=math.radians(.3 if case=='lio_lags' else 1.297),
+                 velocity=(.151 if case=='too_fast' else .13433,-.02375,.12689))
+    obs = replace(obs, yaw=math.radians(1.51))
+    if case == 'stale':
+        obs = replace(obs, clocks=obs.clocks[:2]+(c.previous.clocks[2],))
+    if case != 'confirmed':
+        with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+            c.step(obs, .404)
+        return
+    assert c.step(obs, .404) == (0.,0.,.25)
+    assert c.result()['turn_confirmed_ms']==404 and c.turn_drift_limit==.05
+    assert c.turn_speed_warnings==1
+
+
+@pytest.mark.parametrize('tier', ['slow','normal','fast'])
+def test_020_fast_reverse_brakes_on_actual_target_not_virtual_offset(rm, tier):
+    c = rm.RelativeController((-.4,0.,0.), sample(rm,0), 0, speed=tier)
+    c.reverse_braking = c.response.observed = True
+    c.command = (-.02785,0.,0.)
+    c.approach_speed = .090475
+    c.approach_anchor = (1003.19,-.35358)
+    prior = sample(rm,3.206,x=-.35358,velocity=(-.09193,0.,0.))
+    obs = sample(rm,3.308,x=-.35945,velocity=(-.08207,0.,0.),age=.022)
+    assert c._approach_aim(obs,3.308,prior) == pytest.approx(.022704,abs=.00001)
+    assert c.reverse_credit_now == .02
+    c.remaining = .031
+    c.last_progress = 3.2
+    assert -.028 <= c._track(.1,3.308)[0] <= -.025
+    assert c.result()['reverse_plan_offset_m'] == .02 and c.result()['requested']['x_m']==-.4
+
+
+@pytest.mark.parametrize('case', ['recover','still_reverse','stale','neutral','backwards','strong'])
+def test_forward_weak_pair_needs_positive_lio_then_immediate_recovery(rm, case):
+    c = rm.RelativeController((.4,0.,0.),sample(rm,0.),0.,speed='slow')
+    for i,v in enumerate((0.,.08,.08,-.035),1):
+        c.step(sample(rm,i/10,x=.009*(i-1),velocity=(v,0.,0.)),i/10)
+    obs = sample(rm,.5,x=.021 if case=='backwards' else .036,
+                 velocity=(-.05 if case=='strong' else -.034,0.,0.))
+    if case in ('backwards','strong'):
+        with pytest.raises(ValueError,match='MOTION_REVERSED'):
+            c.step(obs,.5)
+        return
+    assert 0 < c.step(obs,.5)[0] <= .03
+    assert c.result()['motion_response']['reverse_disagreements']==1
+    if case=='recover':
+        assert c.step(sample(rm,.6,x=.045,velocity=(.08,0.,0.)),.6)[0]>0
+    else:
+        with pytest.raises(ValueError,match='MOTION_REVERSED'):
+            c.step(obs if case=='stale' else sample(rm,.6,x=.045,velocity=(0. if case=='neutral' else -.034,0.,0.)),.6)
+
+
+@pytest.mark.parametrize('goal', [(.3,0.,0.),(0.,0.,.4)])
+def test_post_admission_jitter_waits_with_zero_until_quiet(rm, goal):
+    c = rm.RelativeController(goal,sample(rm,0.),0.)
+    for i in range(1,5):
+        v = .035 if i<=2 else 0.
+        assert c.step(sample(rm,i/10,velocity=(v,0.,0.)),i/10)==rm.ZERO
+        assert not c.started and c.response.since is None
+    assert c.step(sample(rm,.51),.51)!=rm.ZERO
+    assert c.result()['launch_waited'] and c.deadline==rm.TIMEOUT
+
+
+@pytest.mark.parametrize('case', ['timeout','motion','yaw','drift'])
+def test_launch_wait_does_not_admit_motion(rm,case):
+    c = rm.RelativeController((.4,0.,0.), sample(rm,0.),0.)
+    with pytest.raises(ValueError,match='NOT_STATIONARY'):
+        for i in range(1,12):
+            obs = sample(rm,i/10,x=.006 if case=='drift' else 0.,yaw=.01 if case=='yaw' else 0.,
+                         velocity=(.06 if case=='motion' else .035,0.,0.))
+            assert c.step(obs,i/10)==rm.ZERO
+    assert not c.started
+
+
+@pytest.mark.parametrize('tier', ['slow', 'normal', 'fast'])
+def test_short_reverse_with_two_delayed_ticks_still_confirms_response(rm, tier):
+    initial = sample(rm, 0.)
+    c = rm.RelativeController((-.1, 0., 0.), initial, 0., speed=tier)
+    queue = deque([initial]*2)
+    x = vx = 0.
+    for i in range(1, 151):
+        queue.append(sample(rm, i/10, x=x, velocity=(vx, 0., 0.)))
+        cmd = c.step(queue.popleft(), i/10)
+        if cmd is None:
+            break
+        vx = .9*vx + .1*cmd[0]
+        x += vx*.1
+    assert c.response.observed and c.settled and c.result()['error_m'] <= .05
+
+
+@pytest.mark.parametrize('tier',['slow','normal','fast'])
+def test_short_reverse_no_last_burst_020(rm,tier):
+    c=rm.RelativeController((-.20,0.,0.),sample(rm,0.),0.,speed=tier)
+    c.remaining=.20-.12395
+    c.command=(-.03734,0.,0.)
+    c.response.observed=True
+    assert -.037 <= c._track(.10,1.85)[0] < 0.
+    assert c.x==-.20 and not c.corrections
+
+
+def test_reverse_boundary_does_not_freeze_at_021_before_final_crawl(rm):
+    # Replay the longitudinal samples leading to the 020 20 cm stall, at
+    # nominal cadence. This tests the commands, not the new physical outcome.
+    history = [.00091, .00171, .00239, .00567, .01214, .02443, .04017, .05818,
+               .07329, .08536, .09366, .09985, .10462, .10876, .11622, .12567,
+               .13477, .14046, .14086]
+    c = rm.RelativeController((-.2, 0., 0.), sample(rm, 0), 0., speed='slow')
+    for i, x in enumerate(history, 1):
+        obs = sample(rm, i/10, x=-x, velocity=(-.08 if i>1 else 0., 0., 0.), age=.07)
+        cmd = c.step(obs, i/10)
+        assert -.1 <= cmd[0] < 0 and cmd[1:] == (0., 0.)
+    assert c.reverse_braking and -.030001 <= cmd[0] < -.025
+
+
+def test_quiet_reverse_crawl_fades_before_original_stall_deadline(rm):
+    c = rm.RelativeController((-.1, 0., 0.), sample(rm, 0), 0.)
+    tail = []
+    for i in range(1, 40):
+        t = i/10
+        x = -min(.005*(i-1), .067)
+        obs = sample(rm, t, x=x, velocity=(-.04 if i>1 else 0., 0., 0.))
+        cmd = c.step(obs, t)
+        if t-c.last_progress >= .49:
+            tail.append(-cmd[0])
+        if c.zero_since is not None:
+            break
+    assert c.stop_trigger == 'crawl_stall' and .8 <= c.zero_since-c.last_progress < .91
+    assert tail[-1] == 0 and len(tail) >= 4
+    assert all(a > b for a, b in zip(tail, tail[1:]))
+
+
+@pytest.mark.parametrize('speed', ['slow', 'normal', 'fast'])
+def test_reverse_braking_never_accelerates_through_weight_transfer(rm, speed):
+    c = rm.RelativeController((-.1, 0., 0.), sample(rm, 0), 0., speed=speed)
+    braking = []
+    # Deliberately back across the 6 cm boundary and oscillate near zero.
+    for i, x in enumerate((0., .008, .02, .033, .042, .039, .048, .054, .059,
+                           .064, .063, .069, .073, .074, .078, .076, .081, .085, .091), 1):
+        t = i/10
+        v = -.04 if i > 1 else 0.
+        cmd = c.step(sample(rm, t, x=-x, velocity=(v, 0., 0.)), t)
+        if c.reverse_braking:
+            assert cmd[0] <= 0 and cmd[1:] == (0., 0.)
+            braking.append(-cmd[0])
+    assert len(braking) >= 8 and braking == sorted(braking, reverse=True)
+    assert 0 < braking[-2] <= .03 and braking[-1] == 0
+    assert c.zero_since == t
+    # A late rebound must not be mistaken for an already settled chassis.
+    for j, x in enumerate([-.091]*6 + [-.095, -.07, -.073] + [-.072]*9, 1):
+        obs = replace(sample(rm, t+j/10, x=x), pitch_rad=.01)
+        cmd = c.step(obs, t+j/10)
+        if cmd is None:
+            break
+        assert cmd == rm.ZERO
+    data = c.result()
+    assert c.settled and j >= 12 and not c.corrections
+    assert data['peak_reverse_x_m'] == pytest.approx(-.095)
+    assert data['rebound_m'] == pytest.approx(.023)
+    assert data['reverse_trace'][-1][4] == pytest.approx(.573)
+    assert all(row[1] == 0 for row in data['reverse_trace'] if row[0] > t*1000)
+
+
+@pytest.mark.parametrize('distance,rebound', [(.30, .025746), (.50, .024787), (.40, .026224)])
+@pytest.mark.parametrize('speed', ['slow', 'normal', 'fast'])
+def test_reverse_hold_then_rebound(rm, distance, rebound, speed):
+    # Synthetic 5 cm/s close with the two measured post-zero offsets.
+    c = rm.RelativeController((-distance, 0., 0.), sample(rm, 0), 0., speed=speed)
+    for i in range(1, 120):
+        t = i/10
+        if c.zero_since is None:
+            x = -.005*(i-1)
+            v = -.05 if i > 1 else 0.
+        else:
+            x, v = c.stop_x+rebound, 0.
+        cmd = c.step(sample(rm, t, x=x, velocity=(v, 0., 0.), age=.067), t)
+        if cmd is None:
+            break
+        if c.zero_since is not None:
+            assert cmd == rm.ZERO
+        elif .04 < distance+x < .05:
+            assert -.030001 <= cmd[0] < -.02
+    assert c.settled and c.result()['error_m'] <= .05 and not c.corrections
+    assert c.result()['stop_trigger'] == 'approach'
+    assert c.result()['stop_aim_m'] == pytest.approx(.01)
 
 
 @pytest.mark.parametrize('goal,short', [(-.2, .0332), (-.2, .0322), (-.4, .0312), (.2, .033)])
@@ -376,6 +1295,51 @@ def test_only_finish_existing_stationary_window_in_zero_grace(rm, unstable):
     else:
         assert c.step(sample(rm, 2.6, x=.2), 2.6) == rm.ZERO
         assert c.step(sample(rm, 2.8, x=.2), 2.8) is None and c.settled
+
+
+@pytest.mark.parametrize('case', ['quiet','moving','missing','off_target'])
+def test_zero_only_calibration_history_recovery(rm, case):
+    bias = (-.011895,-.038023)
+    c = rm.RelativeController((.2,0.,0.),sample(rm,0),0,trial_bias=bias,allow_trim=True)
+    for i,x in enumerate((0.,.04,.09,.14,.19),1):
+        cmd=c.step(sample(rm,i/10,x=x,velocity=(.1 if i>1 else 0.,0.,0.)),i/10)
+    assert cmd==rm.ZERO
+    def tick(i):
+        v = (.08,0.,0.) if case=='moving' and i>25 else (*bias,0.)
+        obs=sample(rm,i/10,x=.14 if case=='off_target' else .19,velocity=v)
+        return c.step(replace(obs,trial_stationary=case=='quiet' and i>=28),i/10)
+    if case!='quiet':
+        with pytest.raises(ValueError,match='SETTLE_TIMEOUT'):
+            for i in range(6,38):
+                assert tick(i)==rm.ZERO
+        assert not c.corrections and not c.settled
+        return
+    for i in range(6,36):
+        cmd=tick(i)
+        if cmd is None:
+            break
+        assert cmd==rm.ZERO
+    assert c.quiet_recovery and c.settled and i>=32 and not c.corrections
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_move_at_distance_with_minor_yaw_and_calibrated_settling(rm, direction):
+    bias = (-.011895, -.038023)
+    c = rm.RelativeController((direction*.2, 0., 0.), sample(rm, 0), 0, trial_bias=bias)
+    for i, x in enumerate((0., .04, .09, .14, .19), 1):
+        cmd = c.step(sample(rm, i/10, x=direction*x, velocity=(direction*.1 if i>1 else 0.,0.,0.)), i/10)
+    assert cmd == rm.ZERO and c.target_met() and not c.settled
+    v = (-.003929, -.041732, -.001567)
+    history = [(1000+i*50, 1+i*.05, v) for i in range(11)]
+    assert not rm._trial_stationary(history, bias)
+    assert rm._trial_stationary(history, bias, tol=rm.SETTLE_BIAS_TOLERANCE)
+    for i in range(6, 20):
+        obs = sample(rm, i/10, x=direction*.19, yaw=math.radians(4), velocity=v)
+        cmd = c.step(replace(obs, trial_stationary=False, settle_stationary=True), i/10)
+        if cmd is None:
+            break
+        assert cmd == rm.ZERO
+    assert c.result()['target_met'] and c.settled and not c.corrections
 
 
 def test_moving_pose_with_zero_speed_cannot_settle(rm):
@@ -526,7 +1490,7 @@ def refresh(nodes, yaw=0., x=0., velocity=(0., 0., 0.)):
         nodes.relative_speed = (int(t*1000), t, velocity)
     pose = SimpleNamespace(xyz=(x, 0., 0.), rpy=(0., 0., yaw), frame='map', child='',
                            stamp_ns=int(t*1e9), arrival=t)
-    nodes._display_pose.control_sample = lambda: ('/LIO_ODOM', pose, SimpleNamespace(stamp_ns=1))
+    nodes._display_pose.control_sample = lambda source=None: ('/LIO_ODOM', pose, SimpleNamespace(stamp_ns=1))
 
 
 @pytest.fixture
@@ -543,16 +1507,51 @@ def rig(device, monkeypatch):
     servo.attach_navigation(nav)
     card = device.S10RelativeMovePlugin(motion, servo, {'allow_live': True, 'rotation_test_only': False})
     events, done = [], threading.Event()
+    notify = device._notify_acp_async
     def finished(*args):
-        events.append(args)
+        if len(args) == 5:
+            args[4].close(args[0])
+        events.append(args[:4])
         done.set()
     monkeypatch.setattr(device, '_notify_acp_async', finished)
     motion.start()
     refresh(nodes)
     yield SimpleNamespace(native=native, nodes=nodes, motion=motion, servo=servo,
-                          nav=nav, card=card, events=events, done=done)
+                          nav=nav, card=card, events=events, done=done, notify=notify)
     native.fail_zero = False
     motion.stop()
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_loco_and_relative_use_same_yaw_wire_command(rig, device, monkeypatch, direction):
+    import basic_server as protocol
+    frames = []
+    def capture(kind, command, items, *, valid_until=None):
+        _, packet = protocol.decode_frame(protocol.encode_frame(1, kind, command, items))
+        data = packet['PatrolDevice']
+        frames.append((data['Type'], data['Command'], data['Items'], valid_until))
+        return {'state': 'sent'}
+    monkeypatch.setattr(rig.native, 'send', capture)
+    with rig.motion._condition:
+        assert rig.card.dispatch('rotate', {'angle_deg': 30*direction, 'speed': 'slow',
+                                            'confirm': True})['state'] == 'accepted'
+        time.sleep(.005)
+        refresh(rig.nodes)
+        rig.motion._relative_tick(rig.motion._active)
+        assert len(frames) == 1
+        relative = frames[0]
+        assert relative[3] is not None
+        rig.card.dispatch('stop_move', {})
+        frames.clear()
+        rig.motion.dispatch('move', {'yaw_rate_deg_s': math.degrees(.25*direction), 'confirm': True})
+        loco = frames[-1]
+        rig.motion.dispatch('stop_move', {})
+    assert loco[:2] == relative[:2] == (0x00100001, 0x00110002)
+    assert relative[2] == pytest.approx(loco[2])
+    assert relative[2]['Yaw'] == pytest.approx(direction*.25)
+    assert all(relative[2][key] == 0. for key in ('X','Y','Z','Roll','Pitch'))
+    with pytest.raises(ValueError):
+        device._velocity_frame(0., 0., float('nan'))
 
 
 def test_registration_and_default_locked(device, rm):
@@ -677,21 +1676,101 @@ def advance_preparation(rig, count, timeout=1.6):
     assert len(rig.native.writes) == count
 
 
-def test_prepare_single_action_in_order_then_no_velocity(prep):
-    args = {'confirm': True}
-    accepted = prep.card.dispatch('prepare', args)
+@pytest.mark.parametrize('level,age', [(60, 0), (0, 0), (4, 0), (5, 0), (15, 0), (60, 6), (None, 0)])
+def test_explicit_stand_down_sends_once_and_confirms_low_posture(prep, level, age):
+    prep.nodes.relative_battery = None if level is None else (level, time.monotonic()-age)
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 12290
+    prep.nodes.body_height_m = .38
+    prep.native.basic['ControlUsageMode'] = 1
+    args = {'confirm': True, 'speed': 'slow', 'angle_deg': 90, 'x_m': .2}
+    assert prep.card.dispatch('stand_down', {})['code'] == 'INVALID_ARGUMENT'
+    accepted = prep.card.dispatch('stand_down', args)
     assert accepted['state'] == 'accepted'
-    repeat = prep.card.dispatch('prepare', args)
+    assert prep.card.dispatch('prepare', args)['code'] == 'BASE_BUSY'
+    assert prep.card.dispatch('stand_down', args)['current_action_id'] == accepted['action_id']
+    advance_preparation(prep, 1)
+    assert prep.native.writes == [(0x00100001, 0x00200002, {'MotionParam': 4})]
+    prep.nodes.relative_battery = None  # loss after write must not interrupt posture verification
+    prep.nodes.motion_state, prep.nodes.gait_state = 0, 0
+    for _ in range(7):
+        refresh(prep.nodes)
+        assert not prep.done.wait(.04)
+    prep.nodes.body_height_m = .08
+    end = time.monotonic()+1.5
+    while not prep.done.wait(.025) and time.monotonic()<end:
+        refresh(prep.nodes)
+        prep.nodes.body_height_received_at = time.monotonic()
+    assert len(prep.native.writes) == len(prep.events) == 1
+    assert prep.events[0][1] == 'completed' and prep.events[0][2]['reason'] == 'resting_confirmed'
+    assert prep.events[0][2]['action'] == 'stand_down'
+
+
+def test_stand_down_cancel_never_replays_or_stands_up(prep):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 12290
+    prep.native.basic['ControlUsageMode'] = 1
+    args = {'confirm': True}
+    assert prep.card.dispatch('stand_down', args)['state'] == 'accepted'
+    advance_preparation(prep, 1)
+    prep.card.dispatch('stop_move', {})
+    assert prep.events[0][1] == 'cancelled'
+    for action in ('prepare', 'stand_down'):
+        assert prep.card.dispatch(action, args)['code'] == 'STAND_DOWN_PENDING'
+    assert len(prep.native.writes) == 1
+
+
+def test_stand_down_requires_live_and_stationary_even_when_depleted(prep):
+    prep.nodes.relative_battery = (0, time.monotonic())
+    args = {'confirm': True}
+    prep.card.allow_live = False
+    assert prep.card.dispatch('stand_down', args)['code'] == 'LIVE_DISABLED'
+    prep.card.allow_live = True
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 12290
+    prep.native.basic['ControlUsageMode'] = 1
+    refresh(prep.nodes, velocity=(.1, 0., 0.))
+    assert prep.card.dispatch('stand_down', args)['error'] == 'NOT_STATIONARY'
+    prep.nodes.relative_battery = None
+    assert prep.card.dispatch('stand_down', args)['error'] == 'NOT_STATIONARY'
+    assert not prep.native.writes
+
+
+def test_stand_down_if_already_low_never_writes(prep):
+    assert prep.card.dispatch('stand_down', {'confirm': True})['state'] == 'accepted'
+    end = time.monotonic()+1.5
+    while not prep.done.wait(.025) and time.monotonic()<end:
+        refresh(prep.nodes)
+        prep.nodes.body_height_received_at = time.monotonic()
+    assert prep.events[0][1] == 'completed' and not prep.native.writes
+
+
+def test_stand_up_then_explicit_prepare_two_completions_no_velocity(prep):
+    args = {'confirm': True}
+    assert prep.card.dispatch('prepare', args)['error'] == 'STAND_UP_REQUIRED'
+    assert not prep.native.writes
+    accepted = prep.card.dispatch('stand_up', args)
+    assert accepted['state'] == 'accepted'
+    assert prep.card.dispatch('prepare', args)['code'] == 'BASE_BUSY'
+    repeat = prep.card.dispatch('stand_up', args)
     assert repeat['state'] == 'running' and repeat['duplicate']
     assert repeat['current_action_id'] == accepted['action_id'] and 'action_id' not in repeat
     assert prep.card.dispatch('rotate', dict(args, angle_deg=10))['code'] == 'BASE_BUSY'
     advance_preparation(prep, 1)
     assert prep.card.dispatch('status', {})['stage'] == 'stand_up'
     for _ in range(4):
-        repeat = prep.card.dispatch('prepare', dict(args, speed='slow', x_m=.2, angle_deg=10))
+        repeat = prep.card.dispatch('stand_up', dict(args, speed='slow', x_m=.2, angle_deg=10))
         assert repeat['stage'] == 'stand_up' and repeat['sent'] == ['stand_up']
         assert repeat['current_action_id'] == accepted['action_id']
     prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+    end = time.monotonic()+2
+    while not prep.done.wait(.025) and time.monotonic() < end:
+        prep.native.basic['ControlUsageMode'] = int(time.monotonic() < end-1.7)
+        refresh(prep.nodes)
+    assert len(prep.native.writes) == 1 and len(prep.events) == 1
+    assert prep.events[0][0] == accepted['action_id'] and prep.events[0][1] == 'completed'
+    assert prep.events[0][2]['next_action'] == 'prepare'
+    assert prep.card.dispatch('stand_up', args)['state'] == 'debounced'
+    prep.done.clear()
+    accepted = prep.card.dispatch('prepare', args)
+    assert accepted['state'] == 'accepted'
     advance_preparation(prep, 2)
     prep.native.basic['ControlUsageMode'] = 1
     advance_preparation(prep, 3)
@@ -702,17 +1781,18 @@ def test_prepare_single_action_in_order_then_no_velocity(prep):
     assert prep.native.writes == [(0x00100001, 0x00200002, {'MotionParam': 1}),
                                   (0x00100002, 0x00500002, {'Mode': 1}),
                                   (0x00100001, 0x00300002, {'GaitParam': 12290})]
-    assert len(prep.events) == 1
-    aid, state, result, name = prep.events[0]
+    assert len(prep.events) == 2
+    aid, state, result, name = prep.events[1]
     assert (aid, state, name) == (accepted['action_id'], 'completed', 'loco_relative_move')
-    assert result['stage'] == 'ready' and result['sent'] == ['stand_up', 'mode', 'gait']
+    assert result['stage'] == 'ready' and result['sent'] == ['mode', 'gait']
     duplicate = prep.card.dispatch('prepare', args)
     assert duplicate['state'] == 'debounced' and duplicate['last_state'] == 'completed'
-    assert 'action_id' not in duplicate and len(prep.events) == 1 and not prep.motion.is_moving()
+    assert 'action_id' not in duplicate and len(prep.events) == 2 and not prep.motion.is_moving()
 
 
 @pytest.mark.parametrize('speed', ['slow', 'normal', 'fast'])
 def test_canvas_hidden_speed_does_not_block_prepare(prep, speed):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
     bundle = DriverBundle([prep.card])
     # The Canvas select has a value even when hidden by x-action-params.
     assert 'speed' not in prep.card.get_tool()['inputSchema']['x-action-params']['prepare']['params']
@@ -723,7 +1803,7 @@ def test_canvas_hidden_speed_does_not_block_prepare(prep, speed):
     assert not prep.native.writes
 
 
-@pytest.mark.parametrize('action', ['prepare', 'enable_lio'])
+@pytest.mark.parametrize('action', ['stand_up', 'prepare', 'enable_lio'])
 def test_canvas_hidden_speed_never_substitutes_for_consent_or_permits_other_fields(prep, action):
     bundle = DriverBundle([prep.card])
     for extras in ({'confirm': False}, {'confirm': 'true'}, {'command': 0}, {'unknown': True}):
@@ -752,6 +1832,7 @@ def test_canvas_motion_switch_ignores_only_inactive_targets(rig):
 
 def test_prepare_concurrent_clicks_create_one_worker_and_cancel_once(prep):
     from concurrent.futures import ThreadPoolExecutor
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
     with ThreadPoolExecutor(max_workers=6) as pool:
         replies = list(pool.map(lambda _: prep.card.dispatch('prepare', {'confirm': True}), range(12)))
     ids = [r['action_id'] for r in replies if r['state'] == 'accepted']
@@ -778,11 +1859,48 @@ def test_prepare_already_ready_skips_all_writes(prep):
     assert prep.events[0][2]['lio_ready'] and prep.events[0][2]['pose_source'] == '/LIO_ODOM'
 
 
-def test_prepare_waits_after_stand_without_repeating_or_extending_deadline(prep, rm):
+@pytest.mark.parametrize('persistent', [False, True])
+def test_prepare_regression_never_repeats_pending_gait(prep, rm, persistent):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+    prep.native.basic['ControlUsageMode'] = 1
+    c = rm.Preparation(prep.motion, None)
+    c.waiting = 'gait'
+    c.sent = ['stand_up', 'mode', 'gait']
+    deadline = c.deadline
+    prep.native.basic['ControlUsageMode'] = 0
+    time.sleep(.005)
+    refresh(prep.nodes)
+    assert not c.step(prep.motion) and c.waiting == 'gait'
+    assert c.stable is None and c.result()['regressed_stage'] == 'mode'
+    time.sleep(.005)
+    refresh(prep.nodes)
+    if persistent:
+        c.regression_at -= .61
+        with pytest.raises(ValueError, match='PREPARATION_STATE_CHANGED'):
+            c.step(prep.motion)
+    else:
+        prep.native.basic['ControlUsageMode'] = 1
+        prep.nodes.gait_state = 12290
+        assert not c.step(prep.motion) and c.stage == 'ready' and c.waiting is None
+    assert c.deadline == deadline and not prep.native.writes
+
+
+def test_stand_up_verifies_already_standing_with_ordinary_gait_bias(prep, rm):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+    c = rm.StandUp(prep.motion, [-.012, -.039])
+    for i in range(2):
+        time.sleep(.006)
+        refresh(prep.nodes, velocity=(-.012, -.039, 0.))
+        if i:
+            c.stable -= .51
+        assert c.step(prep.motion) == bool(i)
+    assert not prep.native.writes and c.result()['stage'] == 'standing'
+
+
+def test_prepare_waits_without_repeating_or_extending_deadline(prep, rm):
     prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
     c = rm.Preparation(prep.motion, None)
-    c.sent.append('stand_up')
-    c.since -= 6
+    c.since -= 2
     deadline = c.deadline
     time.sleep(.005)
     refresh(prep.nodes, velocity=(.05, 0., 0.))
@@ -832,7 +1950,7 @@ def test_ambiguous_stand_up_write_keeps_full_wait_window(prep, monkeypatch):
         prep.native.writes.append(args)
         raise OSError('write unconfirmed')
     monkeypatch.setattr(prep.native, 'send', ambiguous)
-    assert prep.card.dispatch('prepare', {'confirm': True})['state'] == 'accepted'
+    assert prep.card.dispatch('stand_up', {'confirm': True})['state'] == 'accepted'
     advance_preparation(prep, 1)
     assert prep.done.wait(1) and prep.events[0][2]['sent'] == []
     duplicate = prep.card.dispatch('prepare', {'confirm': True})
@@ -850,14 +1968,33 @@ def test_prepare_rejects_unconfirmed_and_unsafe_states(prep):
         prep.native.basic[key] = 0
     prep.nodes.body_height_m = .4
     assert action()['error'] == 'UNKNOWN_POSTURE'
-    prep.nodes.relative_battery = (12, time.monotonic())
+    prep.nodes.relative_battery = (4, time.monotonic())
     assert action()['error'] == 'LOW_BATTERY'
     prep.nodes.relative_battery = None
     assert action()['error'] == 'NO_FRESH_BATTERY'
     assert not prep.native.writes
 
 
+@pytest.mark.parametrize('action', ['stand_up', 'prepare'])
+def test_setup_battery_threshold_inclusive(prep, rm, action):
+    if action == 'prepare':
+        prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+        prep.nodes.body_height_m = .38
+    controller = rm.StandUp if action == 'stand_up' else rm.Preparation
+    for level in (0, 4):
+        prep.nodes.relative_battery = (level, time.monotonic())
+        with pytest.raises(ValueError, match='LOW_BATTERY'):
+            controller(prep.motion, None)
+    prep.nodes.relative_battery = (5, time.monotonic()-6)
+    with pytest.raises(ValueError, match='NO_FRESH_BATTERY'):
+        controller(prep.motion, None)
+    prep.nodes.relative_battery = (5, time.monotonic())
+    controller(prep.motion, None)
+    assert not prep.native.writes
+
+
 def test_prepare_repeated_tick_does_not_advance_or_send(prep, rm):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
     controller = rm.Preparation(prep.motion, None)
     assert not controller.step(prep.motion)
     assert not controller.fresh and not prep.native.writes and controller.stable is None
@@ -865,6 +2002,7 @@ def test_prepare_repeated_tick_does_not_advance_or_send(prep, rm):
 
 
 def test_prepare_lost_feedback_aborts_before_write(prep):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
     prep.card.dispatch('prepare', {'confirm': True})
     assert prep.done.wait(1) and prep.events[0][1] == 'error'
     assert prep.events[0][2]['reason'] == 'STALE_FEEDBACK'
@@ -1009,6 +2147,14 @@ def test_response_guard_stops_worker_and_reports_once(rig, reverse):
 
 
 def test_closed_loop_worker_reports_once_after_settling(rig):
+    rig.nodes.motion_event_topic = '/s10_pro/state/motion_events'
+    rig.nodes.motion_events = deque(maxlen=64)
+    rig.nodes.motion_result_topic = '/s10_pro/state/motion_result'
+    ports = rig.card.get_tool()['topic_out']
+    assert ports == rig.card.dispatch('info', {})['topic_out']
+    # The deployed Canvas uses topic_out.find(t => t && t.topic).
+    assert [(p['topic'], p['format']) for p in ports] == [
+        (rig.nodes.motion_result_topic, 'data/json'), (rig.nodes.motion_event_topic, 'data/json')]
     receipt = rig.card.dispatch('move', {'x_m': .1, 'confirm': True})
     deadline = time.monotonic() + 2
     while not rig.done.wait(.025) and time.monotonic() < deadline:
@@ -1020,6 +2166,22 @@ def test_closed_loop_worker_reports_once_after_settling(rig):
     aid, status, result, name = rig.events[0]
     assert name == 'loco_relative_move' and aid == receipt['action_id']
     assert status == 'completed' and result['error_m'] == pytest.approx(.03)
+    assert result['requested']['x_m'] == .1 and result['actual']['x_m'] == .07
+    assert result['target_error']['position_m'] == result['error_m']
+    assert result['stop_confirmed'] and result['settled'] and result['elapsed_s'] >= .4
+    assert result['zero_commands_sent'] == sum(not any(w.values()) for w in rig.native.writes)
+    stream = list(rig.nodes.motion_events)
+    assert [p['seq'] for p in stream] == list(range(len(stream)))
+    assert all(p['schema'] == 'motus.motion_event/1' and p['action_id'] == aid for p in stream)
+    assert stream[0]['phase'] == 'start' and stream[0]['target_x_m'] == .1
+    assert any(p['phase']=='coasting' for p in stream)
+    assert stream[-1]['phase'] == 'terminal' and stream[-1]['settled']
+    assert stream[-1]['x_m'] == pytest.approx(.07)
+    view = rig.nodes.motion_result
+    assert view['state'] == 'completed' and view['settled'] and view['stop_confirmed']
+    assert view['target_met'] is True
+    assert (view['unit'], view['target'], view['measured'], view['abs_error']) == ('cm', 10., 7., 3.)
+    assert view['action_id'] == aid
     assert result == {k: v for k, v in rig.card.dispatch('status', {}).items()
                       if k not in ('allow_live', 'rotation_test_only', 'stop_pending')}
     assert not any(rig.native.writes[-1].values())
@@ -1375,6 +2537,13 @@ def test_actual_lio_cache_excludes_stale_and_single_samples(device):
     reader._latest[key] = (item, first)
     assert reader.control_sample() == (key, item, first)
     assert reader.control_diagnostics()['source'] == key
+    other = '/LIO_ODOM_HIGH_FREQUENCY'
+    with pytest.raises(ValueError, match='NO_CONTINUOUS_LIO'):
+        reader.control_sample(source=other)
+    reader._publishers[other] = b'high'
+    reader._latest[other] = (item, first)
+    assert reader.control_sample(source=other)[0] == other
+    assert reader.control_sample()[0] == key
     item.arrival -= .5
     assert reader.control_diagnostics()['streams'][key]['reason'] == 'stale_control_pose'
     with pytest.raises(ValueError, match='NO_CONTINUOUS_LIO'):
@@ -1391,11 +2560,34 @@ def test_expired_velocity_cannot_reconnect_or_write(device, monkeypatch):
         native.send(0x00100001, 0x00110002, {}, valid_until=time.monotonic()-1)
 
 
+def test_relative_acp_waits_for_admitted_response_not_status_or_stop(rig, device, monkeypatch):
+    monkeypatch.setattr(device, '_notify_acp_async', rig.notify)
+    def receive(*args):
+        rig.events.append(args)
+        rig.done.set()
+    monkeypatch.setattr(device, '_post_acp_callback', receive)
+    bundle = DriverBundle([rig.card])
+    admission = rig.card.dispatch('move', {'x_m': 1., 'confirm': True})
+    aid = admission['action_id']
+    assert isinstance(aid, device.AdmittedAction)
+    rig.card.dispatch('stop_move', {})
+    result = rig.card.dispatch('status', {})
+    assert result['stop_confirmed'] and not result['settled']
+    assert result['elapsed_s'] >= 0 and result['zero_commands_sent'] == 1
+    bundle.action_response_sent(result['action_id'])
+    assert not rig.done.wait(.05)
+    bundle.action_response_sent(aid)
+    assert rig.done.wait(.5) and len(rig.events) == 1
+    assert rig.events[0][:2] == (aid, 'cancelled')
+
+
 def test_failed_stop_blocks_reuse_until_explicit_retry(rig):
     rig.card.dispatch('move', {'x_m': 1, 'confirm': True})
     rig.native.fail_zero = True
     assert rig.card.dispatch('stop_move', {})['code'] == 'STOP_UNCONFIRMED'
-    assert rig.card.dispatch('status', {})['stop_pending']
+    status = rig.card.dispatch('status', {})
+    assert status['stop_pending'] and not status['stop_confirmed']
+    assert status['zero_commands_sent'] == 0
     assert rig.card.dispatch('move', {'x_m': 1, 'confirm': True})['code'] == 'BASE_BUSY'
     rig.native.fail_zero = False
     rig.card.dispatch('stop_move', {})

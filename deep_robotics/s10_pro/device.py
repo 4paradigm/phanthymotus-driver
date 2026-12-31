@@ -18,6 +18,7 @@ from pathlib import Path
 
 from basic_server import BasicServerClient, _protocol_int
 from common.vendor_runtime import action_schema, tool
+from common.snapshot_archive import AdmittedAction, CompletionGate
 from camera_imu import CameraImu, imu_preview
 from domain_bridge import CoreBridge
 from display_odometry import DisplayOdometry
@@ -110,15 +111,40 @@ def _post_acp_callback(action_id, status, result, tool_name):
     raise RuntimeError(f"ACP callback failed after 3 attempts: {last_error}")
 
 
-def _notify_acp_async(action_id, status, result, tool_name):
+def _notify_acp_async(action_id, status, result, tool_name, gate=None):
     """Deliver completion without blocking the motion/navigation worker."""
     def worker():
+        # Never wait on the control thread or while holding the chassis lock.
+        if gate is not None and not gate.wait(action_id, 2.):
+            print(f'[ACP] response barrier timed out: {action_id}', flush=True)
         if tool_name == relative_move.NAME and isinstance(result, dict):
             fields = ('action', 'reason', 'stage', 'speed', 'x_m', 'angle_deg', 'actual_angle_deg', 'error_deg',
                       'actual_x_m', 'actual_y_m', 'error_m', 'stop_x_m', 'stop_pose_age_ms', 'coast_x_m',
+                      'sent', 'waiting', 'regressed_stage', 'pose_source',
+                      'elapsed_s', 'zero_commands_sent', 'stop_confirmed', 'settled', 'target_met',
+                      'stop_trigger', 'stop_aim_m', 'stop_approach_m_s',
                       'peak_turn_drift_m', 'motion_guard', 'motion_response', 'settle_wait', 'last_velocity',
-                      'stop_angle_deg', 'coast_angle_deg', 'guard_observed_ms', 'turn_trace')
+                      'stop_angle_deg', 'coast_angle_deg', 'guard_observed_ms', 'turn_trace',
+                      'turn_phase', 'peak_yaw_command_rad_s', 'stop_aim_deg',
+                      'turn_evidence', 'confirmed_progress_deg', 'turn_confirmed_ms', 'launch_yaw_rate_rad_s',
+                      'coast_spike_observed', 'turn_speed_warnings', 'peak_horizontal_speed_m_s', 'first_turn_speed_warning',
+                      'nominal_turn_s', 'turn_command_s', 'turn_drive_budget_s', 'estimated_coast_s',
+                      'coast_estimate_rejected',
+                      'turn_confirmed_after_zero',
+                      'turn_displacement_m', 'turn_drift_limit_m', 'heading_target_met',
+                      'turn_stop_xy_m', 'turn_stop_pose_age_ms', 'turn_coast_xy_m', 'turn_coast_peak_m',
+                      'peak_reverse_x_m', 'rebound_m', 'reverse_lead_credit_m', 'reverse_stop_credit_m',
+                      'reverse_plan_offset_m', 'reverse_trace', 'lio_yaw_deg', 'launch_waited',
+                      'coast_radius_used', 'quiet_recovery')
             summary = {key: result[key] for key in fields if key in result}
+            # Keep the outcome parseable when the runtime truncates long log
+            # lines. The callback still receives every trace sample.
+            if len(json.dumps(summary, default=str)) > 3800:
+                for key in ('turn_trace', 'reverse_trace'):
+                    rows = summary.pop(key, [])
+                    for index in range(0, len(rows), 12):
+                        block = json.dumps({key: rows[index:index+12]}, default=str)
+                        print(f'[relative-trace] {action_id} {index} {block}', flush=True)
             print(f'[relative] {action_id} {status} {json.dumps(summary, default=str)}', flush=True)
         try:
             _post_acp_callback(action_id, status, result, tool_name)
@@ -219,6 +245,27 @@ class S10Nodes:
             "lidar_cloud": {"topic": base + "lidar_cloud", "format": "sensor/pointcloud"},
             "lidar_map": {"topic": base + "lidar_map", "format": "sensor/pointcloud"},
         }
+        # Reporting is read-only. Keep serialization and bridge recovery off
+        # the 10 Hz chassis worker, even if Core is offline.
+        self.motion_events = deque(maxlen=64)
+        self.motion_event_topic = None
+        self._motion_heartbeat_at = 0.
+        self.motion_result_topic = self.motion_result = None
+        self._last_result_sent = None
+        self._result_repeat_at = 0.
+        if str(config.get('model_variant', 'standard')).lower() == 'pro':
+            topic = base + 'state/motion_events'
+            try:
+                self._motion_event_pub = self.bridge.create_publisher(
+                    'motion_events', topic, String, queue_depth=32, latest_only=False)
+                self._motion_event_timer = self.robot.create_timer(.05, self._flush_motion_events)
+                self.motion_event_topic = topic
+                result_topic = base + 'state/motion_result'
+                self._motion_result_pub = self.bridge.create_publisher(
+                    'motion_events', result_topic, String, queue_depth=32, latest_only=False)
+                self.motion_result_topic = result_topic
+            except Exception as exc:
+                print(f'[s10] motion report output unavailable: {exc}', flush=True)
         self._rtsp_sources = dict(config.get("camera_rtsp", {}))
         if set(self._rtsp_sources) != set(CAMERA_LANES):
             raise ValueError("camera_rtsp must define front, rear, left, and right camera lanes")
@@ -549,6 +596,40 @@ class S10Nodes:
             return self.robot.count_publishers(topic)
         except (AttributeError, RuntimeError, TypeError, ValueError):
             return None
+
+    def _flush_motion_events(self):
+        from std_msgs.msg import String
+        # CoreBridge creates its DDS publisher lazily on the first message.
+        # Advertise while idle, otherwise the very first start event is lost
+        # during discovery. Heartbeats are never motion observations.
+        now = time.monotonic()
+        if not self.motion_events and now >= self._motion_heartbeat_at:
+            self.motion_events.append({'schema': 'motus.motion_event/1', 'phase': 'heartbeat'})
+            self._motion_heartbeat_at = now + 1.
+        # Immutable-by-replacement single-slot snapshot. Repaint for late
+        # viewers; setup actions and idle discovery never overwrite a run.
+        result = self.motion_result
+        if result is not None and (result is not self._last_result_sent or now >= self._result_repeat_at):
+            self._result_repeat_at = now + 1.
+            self._last_result_sent = result
+            try:
+                msg = String()
+                msg.data = json.dumps(result, allow_nan=False, separators=(',', ':'))
+                self._motion_result_pub.publish(msg)
+            except Exception as exc:
+                print(f'[s10] motion result dropped: {exc}', flush=True)
+        for _ in range(8):
+            if not self.motion_events:
+                break
+            event = self.motion_events.popleft()
+            try:
+                msg = String()
+                msg.data = json.dumps(event, allow_nan=False, separators=(',', ':'))
+                self._motion_event_pub.publish(msg)
+            except Exception as exc:
+                # The consumer detects sequence gaps, never fill in lost poses.
+                print(f'[s10] motion event dropped: {exc}', flush=True)
+                break
 
     def _publish_json(self, key, value):
         from std_msgs.msg import String
@@ -1299,6 +1380,15 @@ class S10StatePlugin:
         return items
 
 
+def _velocity_frame(vx, vy, yaw_rad_s, *, z=0., roll=0., pitch=0.):
+    """Single S10 velocity wire format. Convert degrees only at the loco UI boundary."""
+    values = {'X': vx, 'Y': vy, 'Z': z, 'Roll': roll, 'Pitch': pitch, 'Yaw': yaw_rad_s}
+    if (not all(math.isfinite(value) for value in values.values())
+            or abs(vx) > 1.67 or abs(vy) > .4 or abs(yaw_rad_s) > 1.):
+        raise ValueError('velocity exceeds documented limits: X=1.67 m/s, Y=0.4 m/s, yaw=57.3 degrees/s')
+    return 0x00100001, 0x00110002, values
+
+
 class S10MotionPlugin:
     ACTIONS = {
         "move": (["vx", "vy", "yaw_rate_deg_s", "duration"], "导航模式下按速度移动；偏航角速度使用度/秒；duration=-1 最多持续 60 秒"),
@@ -1317,8 +1407,10 @@ class S10MotionPlugin:
         self._condition = threading.Condition()
         self._active = None
         self.relative_result = None
+        self.relative_gate = CompletionGate()
         self.prepare_retry_at = 0.
-        self.prepare_outcome = None
+        self.stand_down_pending_until = 0.
+        self.prepare_outcome = self.last_setup_action = None
         self.relative_stop_pending = False
         self._transition_lock = threading.Lock()
         self._active_transition = None
@@ -1487,14 +1579,73 @@ class S10MotionPlugin:
         zero = {"X": 0.0, "Y": 0.0, "Z": 0.0, "Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0}
         if kind in (None, "axis"): self.native.send(0x00100001, 0x00100002, zero)
         if kind in (None, "velocity"):
-            return self.native.send(0x00100001, 0x00110002, zero)
+            return self.native.send(*_velocity_frame(0., 0., 0.))
 
-    def _relative_zero(self):
+    def _report_relative(self, active, phase, terminal=None):
+        # Reporting must not block cancellation, alter ACP or fail a tick.
+        try:
+            self._queue_relative_event(active, phase, terminal)
+        except Exception:
+            active['seq'] += 1  # leave a detectable gap, not a fabricated sample
+
+    def _queue_relative_event(self, active, phase, terminal):
+        c = active['relative']
+        if not isinstance(c, relative_move.RelativeController) or not getattr(self.nodes, 'motion_event_topic', None):
+            return
+        # Only accepted samples from the same controller segment. Do not
+        # substitute a rejected speed-guard frame or derive a pose from time.
+        sample = c.observed_pose
+        x, y, yaw = sample.position
+        event = {'schema': 'motus.motion_event/1', 'action_id': active['action_id'],
+                 'seq': active['seq'], 'phase': phase, 'action': 'rotate' if c.angle else 'move',
+                 'speed': c.speed, 'target_x_m': c.x, 'target_yaw_deg': math.degrees(c.angle),
+                 'pose_source': c.start.segment[0], 'x_m': x, 'y_m': y,
+                 'lio_yaw_rad': yaw, 'imu_yaw_rad': sample.yaw,
+                 'elapsed_s': time.monotonic()-active['accepted_at']}
+        if terminal is not None:
+            event.update({key: terminal[key] for key in ('state', 'reason', 'stop_confirmed', 'settled')})
+        self.nodes.motion_events.append(event)
+        active['seq'] += 1
+        if getattr(self.nodes, 'motion_result_topic', None):
+            self.nodes.motion_result = self._motion_snapshot(c, event, terminal)
+
+    @staticmethod
+    def _motion_snapshot(c, event, terminal):
+        turn = bool(c.angle)
+        state = terminal['state'] if terminal else 'running'
+        target = math.degrees(c.angle) if turn else c.x*100
+        measured = math.degrees(c.turn) if turn else c.dx*100
+        error = abs(target-measured) if turn else math.hypot(c.x-c.dx, c.dy)*100
+        view = {'action': event['action'], 'state': state, 'phase': event['phase'],
+                'target_met': c.target_met(),
+                'unit': 'deg' if turn else 'cm', 'target': round(target, 2),
+                'measured': round(measured, 2), 'abs_error': round(error, 2),
+                'x_cm': round(c.dx*100, 2), 'y_cm': round(c.dy*100, 2),
+                'displacement_cm': round(math.hypot(c.dx, c.dy)*100, 2),
+                'imu_deg': round(math.degrees(c.turn), 2), 'lio_deg': round(math.degrees(c.heading), 2),
+                'elapsed_s': round(terminal['elapsed_s'] if terminal else event['elapsed_s'], 2),
+                'speed': c.speed, 'action_id': event['action_id']}
+        if terminal:
+            for key in ('reason', 'stop_confirmed', 'settled', 'zero_commands_sent',
+                        'coast_radius_used', 'quiet_recovery', 'coast_spike_observed'):
+                if key in terminal:
+                    view[key] = terminal[key]
+            for key in ('coast_x_m', 'rebound_m', 'reverse_lead_credit_m', 'reverse_stop_credit_m',
+                        'reverse_plan_offset_m'):
+                if terminal.get(key) is not None:
+                    view[key[:-2]+'_cm'] = round(100*terminal[key], 2)
+            if terminal.get('coast_angle_deg') is not None:
+                view['coast_angle_deg'] = round(terminal['coast_angle_deg'], 2)
+        return view
+
+    def _relative_zero(self, active=None):
         self.relative_stop_pending = True
         result = self._send_zero('velocity')
         if result.get('state') != 'sent':
             raise RuntimeError('zero velocity not sent')
         self.relative_stop_pending = False
+        if active is not None:
+            active['zero_count'] += 1
 
     def _end_relative(self, status, reason):
         # Under _condition: serialize the last zero with cancellation and all ticks.
@@ -1504,32 +1655,44 @@ class S10MotionPlugin:
             prep = active['relative']
             prep.finish()
             self.prepare_outcome = (status, reason)
+            self.last_setup_action = prep.action
             # Coalesce clicks crossing completion. Cancellation cannot recall an in-flight write.
             self.prepare_retry_at = time.monotonic() + 2.
             if prep.waiting:
+                if prep.waiting == 'stand_down':
+                    self.stand_down_pending_until = prep.since + 15.
                 self.prepare_retry_at = max(self.prepare_retry_at, prep.since + (8 if prep.waiting == 'stand_up' else 4))
         else:
             try:
-                self._relative_zero()
+                self._relative_zero(active)
             except Exception as exc:
                 status, reason = 'error', f'STOP_UNCONFIRMED: {exc}; {reason}'
         self.relative_result = {**active['relative'].result(), 'action_id': active['action_id'],
                                 'state': status, 'reason': reason}
-        _notify_acp_async(active['action_id'], status, self.relative_result.copy(), relative_move.NAME)
+        self.relative_result['elapsed_s'] = time.monotonic()-active['accepted_at']
+        if isinstance(active['relative'], relative_move.RelativeController):
+            # TCP send confirmation is not a physical stop acknowledgement.
+            self.relative_result.update(zero_commands_sent=active['zero_count'],
+                                        stop_confirmed=not self.relative_stop_pending and active['zero_count'] > 0)
+            self._report_relative(active, 'terminal', self.relative_result)
+        _notify_acp_async(active['action_id'], status, self.relative_result.copy(), relative_move.NAME,
+                          self.relative_gate)
 
     def _relative_tick(self, command):
         controller = command['relative']
         try:
             if isinstance(controller, relative_move.Preparation):
                 if controller.step(self):
-                    self._end_relative('completed', 'navigation_ready')
+                    self._end_relative('completed', controller.success_reason)
                 else:
                     command['next_send'] = time.monotonic() + .1
                 return
-            sample = relative_move.feedback(self, controller.trial_bias)
+            sample = relative_move.feedback(self, controller.trial_bias, source=controller.start.segment[0])
             now = time.monotonic()
             if controller.guard_zero_at is not None:
-                if controller.observe_guard_stop(sample, now):
+                observed = controller.observe_guard_stop(sample, now)
+                self._report_relative(command, 'coasting')
+                if observed:
                     self._end_relative('error', 'UNEXPECTED_MOTION')
                 else:
                     command['next_send'] = now + .1
@@ -1539,11 +1702,13 @@ class S10MotionPlugin:
                 vx, vy, wz = velocity
                 if vy != 0. or (controller.angle and vx != 0.):
                     raise ValueError('UNSUPPORTED_MOTION_AXES')
-                items = {'X': vx, 'Y': 0., 'Z': 0., 'Roll': 0., 'Pitch': 0., 'Yaw': wz}
                 expiry = min(controller.deadline, now + .1, *(at + relative_move.MAX_AGE for _, at in sample.clocks))
-                sent = self.native.send(0x00100001, 0x00110002, items, valid_until=expiry)
+                sent = self.native.send(*_velocity_frame(vx, 0., wz), valid_until=expiry)
                 if sent.get('state') != 'sent':
                     raise RuntimeError('velocity not sent')
+                if velocity == relative_move.ZERO and controller.zero_since is not None:
+                    command['zero_count'] += 1
+                self._report_relative(command, 'coasting' if controller.zero_since is not None else 'tracking')
                 command['next_send'] = now + .1
                 return
         except Exception as exc:
@@ -1555,11 +1720,12 @@ class S10MotionPlugin:
                     # First stop immediately. Keep base ownership only for a short
                     # read-only coast measurement; this action can never resume.
                     try:
-                        self._relative_zero()
+                        self._relative_zero(command)
                     except Exception as stop_exc:
                         reason = f'UNEXPECTED_MOTION; first zero failed: {stop_exc}'
                     else:
                         controller.guard_stopped(time.monotonic())
+                        self._report_relative(command, 'coasting')
                         command['next_send'] = controller.guard_zero_at + .1
                         return
             self._end_relative('error', reason)
@@ -1688,11 +1854,10 @@ class S10MotionPlugin:
             yaw_rate = args.get("yaw_rate_deg_s", math.degrees(float(args.get("vyaw", 0))))
             items = {wire_names[key]: float(args.get(key if is_manual else {"x": "vx", "y": "vy", "yaw": "_yaw_rate"}.get(key, key), 0)) for key in axes}
             if action == "move":
-                items["Yaw"] = math.radians(float(yaw_rate))
-                bounds = {"X": 1.67, "Y": 0.4, "Yaw": 1.0}
-                if any(abs(items[key]) > limit for key, limit in bounds.items()):
-                    raise ValueError("velocity exceeds documented limits: X=1.67 m/s, Y=0.4 m/s, yaw=57.3 degrees/s")
-                kind, message_type, command = "velocity", 0x00100001, 0x00110002
+                kind = 'velocity'
+                message_type, command, items = _velocity_frame(
+                    items['X'], items['Y'], math.radians(float(yaw_rate)),
+                    z=items['Z'], roll=items['Roll'], pitch=items['Pitch'])
             else:
                 if any(abs(value) > 1 for value in items.values()): raise ValueError("axis values must be within [-1, 1]")
                 kind, message_type, command = "axis", 0x00100001, 0x00100002
@@ -1734,7 +1899,21 @@ class S10RelativeMovePlugin:
         self.allow_trim = config.get('allow_translation_trim') is True
 
     def get_tool(self):
-        return relative_move.definition()
+        definition = relative_move.definition()
+        topic = getattr(self.motion.nodes, 'motion_event_topic', None)
+        if topic:
+            definition['topic_out'] = [{'topic': topic, 'format': 'data/json',
+                                        'desc': '原始运动事件与实测位姿'}]
+            result = getattr(self.motion.nodes, 'motion_result_topic', None)
+            if result:
+                # Canvas 查看数据流 opens the first resolved output, not a picker.
+                definition['topic_out'].insert(0, {'topic': result, 'format': 'data/json',
+                                                   'desc': '运动结果：目标、实测、误差、停稳（cm / °）'})
+        return definition
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, AdmittedAction):
+            self.motion.relative_gate.release(action_id)
 
     def start(self):
         if self.lio_on_start:
@@ -1792,7 +1971,7 @@ class S10RelativeMovePlugin:
                 request = self.lio_enable.status()
             return {**result, 'enable_service_visible': visible, 'request': request,
                     'enable_on_prepare': self.lio_on_prepare, 'enable_on_start': self.lio_on_start}
-        if action in {'prepare', 'enable_lio'}:
+        if action in {'stand_up', 'prepare', 'stand_down', 'enable_lio'}:
             try:
                 args = relative_move.action_args(action, args)
             except ValueError as exc:
@@ -1812,8 +1991,9 @@ class S10RelativeMovePlugin:
                     result = {**current['relative'].result(), 'state': 'running', 'action_id': current['action_id']}
                 else:
                     result = motion.relative_result or {'state': 'idle'}
-                return {**result, 'allow_live': self.allow_live, 'rotation_test_only': self.rotation_test_only,
-                        'stop_pending': motion.relative_stop_pending}
+                ports = {'topic_out': self.get_tool().get('topic_out', [])} if action == 'info' else {}
+                return {**result, **ports, 'allow_live': self.allow_live,
+                        'rotation_test_only': self.rotation_test_only, 'stop_pending': motion.relative_stop_pending}
         if action in {'stop_move', 'stop'}:
             with self.servo.chassis_lifecycle, motion._condition:
                 self.lio_enable.cancel()
@@ -1823,9 +2003,9 @@ class S10RelativeMovePlugin:
                     except Exception as exc:
                         return {'ok': False, 'code': 'STOP_UNCONFIRMED', 'error': str(exc)}
                 return {'state': 'idle'}
-        if action not in {'prepare', 'move', 'rotate'}:
+        preparing = action in ('stand_up', 'prepare', 'stand_down')
+        if not preparing and action not in {'move', 'rotate'}:
             return None
-        preparing = action == 'prepare'
         try:
             goal = None if preparing else relative_move.target(action, args)
         except ValueError as exc:
@@ -1847,7 +2027,7 @@ class S10RelativeMovePlugin:
                 with motion._condition:
                     active = motion._active or {}
                     prep = active.get('relative')
-                    if isinstance(prep, relative_move.Preparation):
+                    if isinstance(prep, relative_move.Preparation) and prep.action == action:
                         # A second action_id would register another pending ACP completion.
                         return {**prep.result(), 'state': 'running', 'duplicate': True,
                                 'current_action_id': active['action_id']}
@@ -1857,26 +2037,39 @@ class S10RelativeMovePlugin:
                 if motion._shutdown or not motion._thread.is_alive():
                     return {'ok': False, 'code': 'WORKER_UNAVAILABLE'}
                 try:
+                    if time.monotonic() < motion.stand_down_pending_until:
+                        return {'ok': False, 'code': 'STAND_DOWN_PENDING'}
                     if self.lio_enable.timer is not None:
                         return {'ok': False, 'code': 'LIO_REQUEST_PENDING'}
                     if preparing:
                         remaining = motion.prepare_retry_at - time.monotonic()
-                        if remaining > 0:
+                        next_step = (action == 'prepare' and motion.last_setup_action == 'stand_up'
+                                     and motion.prepare_outcome == ('completed', 'standing_confirmed'))
+                        if remaining > 0 and not next_step:
                             last_state, last_reason = motion.prepare_outcome
                             return {'state': 'debounced', 'duplicate': True, 'retry_after_ms': math.ceil(remaining*1000),
                                     'last_state': last_state, 'last_reason': last_reason}
-                        if self.lio_on_prepare and self.lio_enable.command is None:
-                            return {'ok': False, 'code': 'LIO_ENABLE_NOT_CONFIGURED'}
-                        controller = relative_move.Preparation(
-                            motion, self.trial_bias, self.lio_enable if self.lio_on_prepare else None)
+                        if action == 'stand_up':
+                            controller = relative_move.StandUp(motion, self.trial_bias)
+                        elif action == 'stand_down':
+                            controller = relative_move.StandDown(motion, self.trial_bias)
+                        else:
+                            if self.lio_on_prepare and self.lio_enable.command is None:
+                                return {'ok': False, 'code': 'LIO_ENABLE_NOT_CONFIGURED'}
+                            controller = relative_move.Preparation(
+                                motion, self.trial_bias, self.lio_enable if self.lio_on_prepare else None)
                     else:
                         controller = self._new_controller(goal, args.get('speed', 'normal'))
                 except (ValueError, RuntimeError) as exc:
                     return {'ok': False, 'code': 'NOT_READY', 'error': str(exc)}
                 action_id = f's10_relative_{uuid4().hex}'
-                motion._active = {'relative': controller, 'action_id': action_id, 'next_send': time.monotonic() + .1}
+                accepted = time.monotonic()
+                motion.relative_gate.open(action_id)
+                motion._active = {'relative': controller, 'action_id': action_id, 'accepted_at': accepted,
+                                  'zero_count': 0, 'seq': 0, 'next_send': accepted + .1}
+                motion._report_relative(motion._active, 'start')
                 motion._condition.notify_all()
-                return {'state': 'accepted', 'action_id': action_id}
+                return {'state': 'accepted', 'action_id': AdmittedAction(action_id)}
 
 
 class S10NavigationPlugin:
