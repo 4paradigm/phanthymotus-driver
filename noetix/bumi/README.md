@@ -319,6 +319,22 @@ ffmpeg is sending.
 
 ## New cards
 
+### `battery_estimation`
+
+随 StatePlugin 启动，共享原 `battery` 的 1 Hz BMS 读取。Canvas 停止卡片后仍持续监测。
+可在 Canvas 查看卡片，或用 `ros2 topic echo /<namespace>/state/battery_estimation` 读取 JSON。
+
+在 `config.yaml` 的 `plugins.state.battery_estimation` 中配置。默认窗口 600 秒，要求连续观测至少
+540 秒、覆盖窗口的 90%，且 SOC 净下降至少 5 个百分点。剩余分钟数按「当前 SOC × 实际窗口秒数 ÷
+窗口 SOC 下降百分点 ÷ 60」计算，每 10 秒最多更新一次。读数无效、SOC 回升、相邻读数下降至少
+2 个百分点（保守阈值，待标定）或间隔超过 3 秒都会清窗。超过 5 秒未读到新值时标记过期。
+
+容量默认未知。确认电池铭牌后可设置 `nominal_capacity_wh`，以当前 SOC 估算剩余标称能量，
+以窗口 SOC 净下降估算该窗口的净耗能和平均功耗。以上均为间接估算，容量不按 SOH 缩放。
+净耗能只表示当前有效窗口。无法估算的数值为 `null`。`timestamp_ms` 和 `fresh` 描述 Driver 读取时间及新鲜度；
+SDK 缺少电池侧时间戳，无法识别底层缓存冻结。若原生调用阻塞并持续持有 Python GIL，
+同进程 executor 的过期发布也会暂停。实际续航预测精度仍待真机验证。
+
 ### `motion_state`
 
 Passive, read-only whole-body motion telemetry from `HighController`. The card has no action parameters or execute button. Its single JSON output combines the former summary and joint views:

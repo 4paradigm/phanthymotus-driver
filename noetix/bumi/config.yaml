@@ -4,6 +4,16 @@ ros_namespace: ""   # 留空则自动使用 hostname
 plugins:
   state:
     enabled: true
+    battery_estimation:
+      enabled: true
+      window_s: 600
+      min_observation_s: 540
+      min_coverage: 0.90
+      min_soc_drop_pp: 5
+      max_gap_s: 3.0
+      stale_s: 5.0
+      runtime_update_interval_s: 10.0
+      nominal_capacity_wh: null
   loco:
     enabled: true
   # 底盘的流式控制卡片（motus.control/1 的 twist）。和上面的 loco 是同一个身体的
