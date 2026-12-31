@@ -93,6 +93,8 @@ class BasicServerClient:
         self._thread = None
         self.latest = {}
         self._received_at = {}
+        self._report_received_at = {}
+        self._pushed_reports = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -110,6 +112,16 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            items = body.get("Items")
+            # 1002/6 and 1002/7 are device pushes. Explicit requests on some
+            # firmware return 57347; those error replies must never refresh
+            # the last genuine state report.
+            if isinstance(items, dict) and ((key == "1002:6" and isinstance(items.get("BasicStatus"), dict))
+                    or (key == "1002:7" and isinstance(items.get("NavStatus"), dict)
+                        and isinstance(items.get("LocationStatus"), dict))):
+                self._pushed_reports[key] = payload
+                self._report_received_at[key] = time.monotonic()
+
             self._received_at[key] = time.monotonic()
 
     def read_report(self, key: str, *, since: float, max_age: float) -> dict | None:
@@ -118,6 +130,22 @@ class BasicServerClient:
             if received_at <= since or time.monotonic() - received_at > max_age:
                 return None
             return self.latest.get(key)
+
+    def report(self, message_type: int, command: int):
+        """Return genuine status push and monotonic reception time atomically."""
+        key = f"{message_type}:{command}"
+        with self._state_lock:
+            return self._report_received_at.get(key), self._pushed_reports.get(key)
+
+    def submit_patrol_goal(self, items: dict) -> int:
+        """1003/1 may reply only at termination. Never retry or wait for it here."""
+        if not self.enabled:
+            raise ConnectionError("basic_server disabled")
+        with self._tcp_lock:
+            self._connect_tcp()
+            mid = self._next_id()
+            self._tcp.sendall(encode_frame(mid, 1003, 1, items))
+            return mid
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -180,6 +208,8 @@ class BasicServerClient:
             self._decoder = StreamDecoder()
             with self._state_lock:
                 self._received_at.clear()
+                self._report_received_at.clear()
+                self._pushed_reports.clear()
 
     def _close_udp(self):
         with self._udp_lock:

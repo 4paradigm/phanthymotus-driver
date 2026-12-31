@@ -11,6 +11,7 @@ import struct
 import threading
 import time
 from array import array
+from typing import NamedTuple, Callable
 
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -513,6 +514,12 @@ class M20Nodes:
         if not self.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
         try:
+            patrol = vars(self).get("patrol")
+            if patrol is not None and patrol.active():
+                if hasattr(self, "publish_motion_event"):
+                    self.publish_motion_event("motion_command_blocked", reason="patrol_active")
+                return {"state": "precondition_failed", "reason": "patrol_active",
+                        "message": "Cancel patrol_task first."}
             if not allow_while_asleep and (not self.sleep_state_known or self.sleep_interlock):
                 self.refresh_sleep_interlock()
             if self.sleep_interlock and not allow_while_asleep:
@@ -577,6 +584,25 @@ class M20Nodes:
             status = {**self.values.get(key, {}), **self._stream_status(key, time.monotonic(), errors)}
         status["source_publishers"] = self.robot.count_publishers(status["robot_topic"])
         return status
+
+    def check_patrol_motion(self):
+        with self._motion_condition:
+            if self._motion_command is not None or self._motion_shutdown:
+                raise ValueError("motion_busy")
+        with self.lock:
+            if time.monotonic() - self._received_at.get("motion_info", -math.inf) > 1:
+                raise ValueError("stale_motion")
+            try:
+                state = self.values["motion_info"]["data"]["motion_state"]["state"]
+            except (KeyError, TypeError) as exc:
+                raise ValueError("missing_motion") from exc
+            if type(state) is not int or state not in (1, 17):
+                raise ValueError("motion_inhibited")
+            hes = self.values.get("hard_estop", {}).get("value", 0)
+            if isinstance(hes, dict):
+                hes = hes["value"]
+            if hes != 0:
+                raise ValueError("hard_estop")
 
     def close(self, *, stop_motion=True):
         if self._closed:
@@ -645,6 +671,34 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
 
 
+class PatrolControl(NamedTuple):
+    lock: object
+    active: Callable[[], bool]
+    notify_estop: Callable
+    cancel_navigation: Callable
+
+
+def patrol_guard(dispatch):
+    def guarded(self, action, args):
+        patrol = vars(self.nodes).get("patrol")
+        if patrol is not None and action == "soft_estop":
+            patrol.notify_estop()
+        if patrol is not None and action == "cancel":
+            return patrol.cancel_navigation(lambda: dispatch(self, action, args))
+        if patrol is None or action in ("soft_estop", "stopmotion", "stop", "info", "start", "status"):
+            return dispatch(self, action, args)
+        with patrol.lock:
+            if patrol.active():
+                if action == "hibernate":
+                    return {"state": "precondition_failed", "reason": "patrol_active",
+                            "sleep_ready": False, "physical_state_confirmed": False,
+                            "message": "Cancel patrol_task first."}
+                if action != "wake":
+                    raise ValueError("cancel patrol_task first")
+            return dispatch(self, action, args)
+    return guarded
+
+
 class M20MotionPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
@@ -679,9 +733,11 @@ class M20MotionPlugin:
             "duration": {"type": "number", "minimum": 0, "maximum": 60, "default": 1, "description": "持续秒数；留空默认 1 秒，1-60 秒后自动停止，明确输入 0 表示持续到显式 stopmotion"},
         })
         schema["x-resource"] = "base"
+        schema["x-hooks"] = {"on_interrupt_m20_estop": {"action": "soft_estop"}}
         return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", schema)
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    @patrol_guard
     def dispatch(self, action, args):
         try:
             if action in ("stand", "lie", "gait", "axis", "velocity"):
@@ -778,6 +834,7 @@ class M20ChargePlugin:
         return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", schema)
     def start(self): pass
     def stop(self): pass
+    @patrol_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -1007,6 +1064,7 @@ class M20HibernatePlugin:
             check = self._check()
         return check
 
+    @patrol_guard
     def dispatch(self, action, args):
         if action in ("start", "info"):
             return {"state": "ready"}
@@ -1111,9 +1169,11 @@ class M20ProNavigationPlugin:
             {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
         )
         schema["x-resource"] = ["base", "map"]
+        schema["x-hooks"] = {"on_interrupt_m20_navigation": {"action": "cancel"}}
         return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", schema)
     def start(self): pass
     def stop(self): pass
+    @patrol_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -1157,6 +1217,12 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if nodes.is_pro:
+            from deep_robotics.lynx_m20.patrol_task import PatrolTask
+            task = PatrolTask(nodes, namespace)
+            task.prepare()
+            nodes.patrol = PatrolControl(task.lock, lambda: task.active, task.notify_estop, task.cancel_navigation)
+            plugins.append(task)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

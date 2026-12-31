@@ -146,7 +146,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "gas_sensor", "patrol_task"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
@@ -193,7 +193,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                          card["topic_out"])
                                     if name == "imu":
                                         self.assertEqual([{"topic": f"{base}/imu", "format": "data/json"}], card["topic_out"])
-                                    start = "running" if card.get("topic_out") else "ready"
+                                    # Patrol publishes progress but only moves with an explicit route.
+                                    start = "running" if card.get("topic_out") and name != "patrol_task" else "ready"
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])
@@ -234,12 +235,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
         }
         for name, (failure, publisher_error) in failures.items():
             nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
-            nodes.core.create_publisher.return_value = None
-            nodes.core.create_publisher.side_effect = publisher_error
+            def create_publisher(message_type, topic, depth):
+                if topic.endswith("/patrol_task/state"):
+                    return Mock()
+                if publisher_error is not None:
+                    raise publisher_error
+                return None
+            nodes.core.create_publisher.side_effect = create_publisher
             with (
                 self.subTest(failure=name),
                 patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": "true"}, clear=True),
                 patch.object(device, "M20Nodes", return_value=nodes),
+                patch.dict(sys.modules, string_module),
                 failure,
                 patch("socket.socket") as sock,
                 self.assertLogs(level="WARNING") as logs,
@@ -248,7 +255,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 bundle = DriverBundle(plugins)
                 names = {tool["name"] for tool in bundle.get_all_tools()}
                 self.assertNotIn("gas_sensor", names)
-                self.assertTrue({"state", "motion", "navigation"} <= names)
+                self.assertTrue({"state", "motion", "navigation", "patrol_task"} <= names)
                 self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
                 nodes.core.start.assert_called_once()
                 nodes.close.assert_not_called()

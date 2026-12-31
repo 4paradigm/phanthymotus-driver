@@ -156,3 +156,56 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 `0.05 m/s` 是用于判断线速度静止的保守工程阈值，`0.05 rad/s` 是用于判断角速度静止的保守工程阈值。`2 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。M20 Pro 的导航状态 `0` 表示空闲、`4` 表示完成，`0x2300` 表示单点任务完成，`0x2302` 表示任务取消。来源是云深处 M20 导航任务接口。
 
 M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动互锁的代码变更仍应在 M20 Pro 上复测运动、导航与休眠之间的切换。仓库中的离线回归和协议回读测试也已通过。
+
+### M20 Pro 多点巡检 patrol_task
+
+仅在 M20_MODEL_VARIANT=pro 下注册。保持 basic_server 可用，人工确认地图、定位、导航模式、站立状态和急停，独占控制端。先在隔离空场验证低速单点，确认停机手段后再测试多点。以下调用会实发移动指令。
+
+#### 遥控标点（无需填写坐标）
+
+1. 在当前地图上用遥控器走到 A，调整朝向，停稳并等待定位推送更新。在 patrol_task 选择「记录当前位置」（mark_here），点执行。对 B、C 等点重复操作。常规模式和导航模式均能标点，记录时不发运动指令。
+2. 「查看状态与标点」（status）中的 marks 按顺序显示名称、x、y、yaw。误标可选「撤销最后一点」（undo_mark）或「清空标点」（clear_marks）。最多 26 点，相邻点间距至少 0.15 m。标点仅保留在当前驱动进程，切换地图、重设定位后请清空重录。协议未提供可核实的地图标识，卡片无法自动核对地图。
+3. 切到导航模式，保持站立、静止、定位正常和独占控制。选「按标点巡检」（run_marked），选择单程（one_way）或往返（round_trip），核对地图和路径后选 confirmed，点击执行会立即移动。按低速、自主导航、开启避障运行。任务运行、暂停或取消未确认时不能编辑标点。
+4. 单程依次到 A、B、C，往返到 A、B、C、B、A，每点保留记录时的朝向。若当前距离 A 小于 0.15 m 则跳过首次 A。若从最后标记的 B 启动两点往返，会先到 A，再到 B，最后回 A。route_names 对应实际下发顺序，index 从 0 开始。往返只约束航点顺序，不保证沿相同轨迹返回。
+
+#### 手动输入航点
+
+PM 画布默认选中 status。选 run_patrol，在 waypoints_json 粘贴航点数组（只填下例中方括号及其内容），核对地图坐标和路径后点击执行。画布保留 start 作为系统动作，不显示在下拉框中。暂停、继续和取消分别选 pause、resume、cancel 后执行。
+
+直接调用 MCP 时仍可用 start 和原生 waypoints 数组，例如：
+
+```json
+{"action":"start","waypoints":[{"x":1,"y":0,"yaw":0,"point_type":0,"gait":"agile_flat","speed":1,"manner":0,"obs_mode":0,"nav_mode":1,"timeout":60},{"x":2,"y":0,"yaw":1.57,"speed":1}]}
+```
+
+x/y 单位米，yaw 弧度。默认任务点 1、平地 agile_flat、正常速度 0、前进 0、避障开启 0、自主导航 1、每次下发默认超时 120 秒，允许范围为 (0, 600] 秒。JSON 和 MCP 数组最多输入 26 点，标点往返可展开至 51 点。可选 agile_stairs、低速 1 / 高速 2、倒退 1、关闭避障 1、直线导航 0。当前版本仅接受过渡点 0 和任务点 1，拒绝充电点 3。
+
+status 和 /<namespace>/lynx_m20/patrol_task/state 返回零基 index、state、原始 status/error_code、results、reason。无航点 start 返回 ready，stop 在确认停止后返回 idle，停止未确认时仍返回失败详情。pause 取消并核实停止，resume 从当前点重新计时下发，cancel 终止。巡检正在控制底盘时，导航卡取消也会终止巡检并返回巡检状态。暂停后导航卡取消只针对独立导航，保留巡检进度。要放弃暂停任务，请在巡检卡终止。
+
+标点及按标点启动沿用平移合速度 0.08 m/s、偏航角速度 0.1 rad/s 的工程容差，未经硬件标定。休眠使用独立阈值。
+
+巡检声明 base、map 资源。run_marked、run_patrol、带航点的 start 及 resume 成功下发后返回独立 action_id。通过 ACP 回报 completed、cancelled（含暂停）或 error。暂停保留路线，继续时创建新 ID。调度超时 15900 秒覆盖 26 × 600 秒及通信余量，单点超时仍独立生效。实时进度可读上述状态话题。中断绑定 on_interrupt_patrol_pause、on_interrupt_patrol_cancel、on_interrupt_all（终止）、on_interrupt_m20_navigation（导航取消）和 on_interrupt_m20_estop（软急停）。
+
+暂停或取消请求在等待巡检锁前登记。若正在查询状态，查询返回后优先处理中断，跳过下一目标的下发。原生请求共享 TCP 通道，登记请求不代表设备已停止。取消应答缺少 ErrorCode 时保留互锁。stop_unconfirmed=true 时禁止重启，需现场确认安全并重试 cancel。
+
+读取 1002/6、1002/7 推送，独立调用 1003/1、1007/1、1004/1，不调用其他卡。先观察执行态再接受完成，短距离可能错过执行态而超时。250 ms 为轮询间隔，网络阻塞会延长响应。异常时尝试取消，不能替代硬急停。进程内互斥不覆盖外部控制端。实机待核验 BasicStatus、定位、任务应答时序、暂停重发与制动。
+
+#### Patrol real-machine protocol compatibility
+
+M20 Pro firmware returned ErrorCode 57347 for a direct 1002/6 status query.
+The patrol controller therefore uses fresh, timestamped 1002/6 BasicStatus and
+1002/7 NavStatus/LocationStatus pushes for admission, localization and stop
+confirmation. An unsupported query response does not refresh the genuine push
+cache; disconnect invalidates it. Navigation remains blocked on stale reports,
+invalid localization, E-stop, charging, non-navigation mode, or prior nonzero
+navigation error. Patrol accepts task or transition points, not charging points.
+
+
+2026-12-27 机上测试发现，1003/1 可在机器人执行移动后仍未同步应答。巡检每点仅发送一次，独立轮询 1007/1，观察执行态后才接受完成。上一点完成后若 1002/7 仍报告行进，则复查 1007/1，确认可用才交接。临时加载源码在低速直线、避障开启下连续完成两个 0.32 m 目标。未覆盖正式镜像、画布调用、暂停恢复和硬急停。
+
+巡检的每次新航点写入也通过上游休眠/底盘互锁，巡检进行中拒绝休眠与其他底盘运动；支持现场唤醒及原巡检取消、急停流程。与新休眠卡及气体卡的组合仍需同版本实机验收。
+
+
+### 巡检镜像与验收
+
+M20 镜像使用显式文件列表。Dockerfile 的 COPY 包含 Pro 注册所需的 patrol_task.py，沿用原有基础镜像和依赖。见[巡检真机验收记录](acceptance/patrol.md)。
