@@ -172,3 +172,31 @@ def test_laser_scan_poll_loop_counts_and_recovers_from_errors(monkeypatch):
     unpub_info = unpub_plugin.dispatch("info", {})
     assert unpub_info["publish_errors"] >= 1
     assert "unavailable" in unpub_info["last_error"]
+
+
+def test_slamtec_get_laser_scan_uses_short_timeout(monkeypatch):
+    import nav_client
+
+    seen = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"laser_points": []}'
+
+    def _fake_urlopen(req, timeout=None):
+        seen.append((req.full_url, timeout))
+        return _FakeResp()
+
+    monkeypatch.setattr(nav_client.urllib.request, "urlopen", _fake_urlopen)
+    client = nav_client.SlamtecClient("http://192.168.11.1:1448")
+    assert client.get_laser_scan() == {"laser_points": []}
+    assert client.get_pose() == {"laser_points": []}
+    assert seen[0] == ("http://192.168.11.1:1448/api/core/system/v1/laserscan", nav_client._LASER_SCAN_TIMEOUT)
+    assert nav_client._LASER_SCAN_TIMEOUT <= 0.5
+    assert seen[1] == ("http://192.168.11.1:1448/api/core/slam/v1/localization/pose", nav_client._TIMEOUT)

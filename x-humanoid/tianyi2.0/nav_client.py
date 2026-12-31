@@ -8,12 +8,15 @@ API文档: https://docs.slamtec.com (Swagger UI)
 底盘地址默认: http://192.168.11.1:1448
 """
 
+from __future__ import annotations
+
 import json
 import urllib.request
 import urllib.error
 from typing import Optional
 
 _TIMEOUT = 5  # seconds
+_LASER_SCAN_TIMEOUT = 0.35  # seconds — bounded so a single stalled HTTP poll retries within navi freshness budget
 _UPLOAD_TIMEOUT = 30  # seconds for map upload/download
 
 
@@ -23,11 +26,11 @@ class SlamtecClient:
     def __init__(self, base_url: str = "http://192.168.11.1:1448"):
         self._base = base_url.rstrip("/")
 
-    def _get(self, path: str) -> dict:
+    def _get(self, path: str, *, timeout: float = _TIMEOUT) -> dict:
         url = f"{self._base}{path}"
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 resp_body = resp.read()
                 if not resp_body:
                     return {}
@@ -347,9 +350,9 @@ class SlamtecClient:
         """获取底盘设备信息"""
         return self._get("/api/core/system/v1/robot/info")
 
-    def get_laser_scan(self) -> dict:
-        """获取当前激光观测帧"""
-        return self._get("/api/core/system/v1/laserscan")
+    def get_laser_scan(self, timeout: float = _LASER_SCAN_TIMEOUT) -> dict:
+        """获取当前激光观测帧（使用短超时避免单次 HTTP 卡死拖垮 8Hz 雷达流）"""
+        return self._get("/api/core/system/v1/laserscan", timeout=timeout)
 
     # ── Mapping (建图) ─────────────────────────────────────────────────────────
 
