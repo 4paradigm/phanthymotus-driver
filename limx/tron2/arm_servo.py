@@ -154,6 +154,8 @@ class ArmServoPlugin:
                 raise ValueError('夹爪动作正在占用控制权')
         if self.adapter.motion.active or self.adapter.head.active:
             raise ValueError('双臂或头部动作正在占用控制权')
+        if getattr(self.adapter, 'eef', None) is not None and self.adapter.eef.active:
+            raise ValueError('末端执行器动作正在占用控制权')
         follow = self.adapter.follow_runtime
         if follow is not None and follow.info().get('state') not in ('idle', 'paused', 'stopped', 'settled'):
             raise ValueError('请先暂停人物头部跟随')

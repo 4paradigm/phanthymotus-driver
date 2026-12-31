@@ -63,7 +63,7 @@ def load_settings():
     if settings['stale_after_seconds'] < settings['poll_interval_seconds']:
         raise ValueError('Stale threshold must cover the poll interval')
     plugins = config.get('plugins', {})
-    allowed = {'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
+    allowed = {'eef', 'vision_capture', 'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
     if not isinstance(plugins, dict) or set(plugins) - allowed:
         raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
     enabled = []
@@ -72,7 +72,7 @@ def load_settings():
             raise ValueError('Expected boolean enabled for ' + name)
         if value['enabled']:
             enabled.append(name)
-    if not set(enabled) & ({'joints','battery','joint_state'} | set(CAMERA_SOURCES)):
+    if not set(enabled) & ({'joints','battery','joint_state','eef','vision_capture'} | set(CAMERA_SOURCES)):
         raise ValueError('Enable at least one read-only sensor')
     if 'head_visual_follow' in enabled and (not {'camera','move_head'} <= set(enabled) or not {'joint_state','joints'} & set(enabled)):
         raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -147,6 +147,8 @@ async def run():
                     task.result()
             finally:
                 await adapter.close_lower(shutting_down=True)
+                if adapter.eef is not None:
+                    await adapter.eef.close()
                 await adapter.arm_servo.close()
                 if adapter.follow_runtime is not None:
                     await adapter.follow_runtime.close()
@@ -163,6 +165,8 @@ async def run():
             await adapter.follow_runtime.close()
         if adapter is not None:
             await adapter.close_lower(shutting_down=True)
+            if adapter.eef is not None:
+                await adapter.eef.close()
             await adapter.arm_servo.close()
         if runner:
             await runner.cleanup()
