@@ -1,4 +1,5 @@
 """Q1 SDK walking mode and velocity commands, on the vendor DDS participant."""
+import json
 import math
 import time
 from collections import deque
@@ -229,6 +230,13 @@ class MotionController:
             self.pending = self.held = None
         for completion in writers:
             self.report(completion, final, action)
+        if action == joint_command.CIRCLE:
+            # ACP can truncate the result before the stop reason. Keep one
+            # compact record per attempt even after the next trace starts.
+            keys = ("radius_mm", "state", "phase", "sent_count", "drawing_frames", "frame_index",
+                    "sweep_deg", "path_error_m", "error_m", "peak_tilt_deg", "message")
+            print("[joint_command] circle " + json.dumps(
+                {key: final[key] for key in keys if key in final}, ensure_ascii=False), flush=True)
 
     @staticmethod
     def report(completion, result, action):
@@ -663,6 +671,7 @@ class MotionController:
                                   trim_limited_frames=limited_frames, wait_frames=point.get("wait_frames", 0),
                                   trim_m=point.get("trim_m", 0), sweep_deg=point.get("sweep_deg", 0),
                                   frame_index=point["frame_index"], error_m=point["error_m"],
+                                  path_error_m=point.get("path_error_m"),
                                   target_m=point["target_m"], actual_m=point["actual_m"], closure=closure)
         if self.cancel.is_set():
             raise MotionCancelled()

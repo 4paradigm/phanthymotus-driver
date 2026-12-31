@@ -13,6 +13,62 @@ from teleop_kinematics import DUAL_ARM_INDICES, JOINT_NAMES, Q1ArmKinematics
 
 
 class Q1IKTest(unittest.TestCase):
+    def test_50mm_lag_on_the_circle_is_not_a_contour_violation(self):
+        from q1_ik import PATH_TOLERANCE_M, _circle_error
+
+        # Last Q1 sample at waypoint 501. The wrist was trailing along
+        # the arc. After a long hold all 15 old targets were identical.
+        center = [.04195727, -.21842863, .11674349]
+        target = [.08695459, -.19668690, .11678372]
+        actual = [.08607796, -.19466823, .11530676]
+        self.assertGreater(math.dist(actual, target), PATH_TOLERANCE_M)
+        self.assertLess(math.dist(actual, target), .004)
+        self.assertAlmostEqual(_circle_error(actual, center, .05), .001441, delta=.000002)
+        for offset in ([.053, 0, 0], [.05, 0, .003], [.048, 0, -.002]):
+            self.assertGreater(_circle_error(np.add(center, offset), center, .05), PATH_TOLERANCE_M)
+
+    def test_50mm_circle_with_asymmetric_friction_and_a_frozen_wrist(self):
+        model = Q1ArmKinematics(None)
+        held = np.array([-.007737, .005682, .0172, .2251, -.0035, 1.0187,
+                         .050239, -.239090, -.016233, .953957])
+        path = plan_command_circle(model, held[6:], held[:2], Event(), .05)
+        # Approximate shoulder drag and the sustained roll offset from
+        # the 50 mm trace. New measurements arrive every other tick.
+        friction = np.array([.012, .012, .009, .009])
+        bias = np.array([.004, .014, .002, .001])
+        q = held.copy()
+        history = deque([q.copy(), q.copy()], maxlen=2)
+        previous = q[6:].copy()
+        frames = standalone_circle_frames(model, lambda: (history[0], .067), Event(), (held, path))
+        for i, (_, arms, _, closure, point) in enumerate(frames):
+            command = np.array(arms[4:])
+            self.assertLessEqual(max(abs(command - previous)) * 100 / (3 + (i % 3 == 2)), .25)
+            self.assertLessEqual(point.get("trim_m", 0), .006)
+            if point["phase"] == "drawing" and not point["waiting"]:
+                self.assertLessEqual(point["path_error_m"], .0025)
+                self.assertLessEqual(point["error_m"], .004)
+            delta = command + bias - q[6:]
+            q[6:] += (delta - np.clip(delta, -friction, friction)) * (1 - math.exp(-1 / 6))
+            history.append(q.copy() if i % 2 else history[-1])
+            previous = command
+        self.assertTrue(closure["ok"])
+        self.assertAlmostEqual(closure["sweep_deg"], 360, delta=2.5)
+        self.assertLessEqual(closure["arc_end_error_m"], .002)
+        self.assertLess(i, 3 * len(path.frames))
+
+        # Stay on the geometric circle but stop progressing along it.
+        q = held.copy()
+        frozen = False
+        with self.assertRaisesRegex(ValueError, "未跟上目标，画圆"):
+            for _, arms, _, _, point in standalone_circle_frames(
+                    model, lambda: (q.copy(), .01), Event(), (held, path)):
+                if point.get("sweep_deg", 0) > 80:
+                    frozen = True
+                if not frozen:
+                    q[6:] = arms[4:]
+        self.assertTrue(frozen)
+        self.assertLess(point["sweep_deg"], 100)
+
     def test_command_plans_true_diameters_with_reversible_approach(self):
         model = Q1ArmKinematics(None)
         start = [.00934, -.2104, .01856, 1.0281]

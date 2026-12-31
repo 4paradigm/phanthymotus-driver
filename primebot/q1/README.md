@@ -520,7 +520,9 @@ at their starting positions. It requires the mounted Q1 URDF.
    stop available, run `start`. Select `draw_right_circle`, set the same
    `radius_mm` and confirm with `confirm=true`. The action replans from fresh
    feedback. A larger circle raises the arm to an outboard horizontal plane
-   before drawing and reverses the approach afterwards. Allow clearance for
+   before drawing and reverses the approach afterwards. The entry angle is
+   capped at 60° from +Y toward +X to reduce the outward reach at entry.
+   Check the new preview even if you have already tried this radius. Allow clearance for
    the elbow behind the robot and for both transfers as well as the circle.
    The model checks joint limits and lateral clearance. It cannot detect
    people, obstacles or every possible self-collision. Stop if the body leans.
@@ -545,11 +547,23 @@ and transfer commands. `drawing_frames` counts 30 Hz drawing samples only,
 including waits. Zero means that the wrist never started tracing the loop.
 The correction is bounded to 6 mm relative to both the planned and adjusted
 wrist positions at every planner sample, regardless of the requested radius.
-`trim_limited_frames` counts bounded corrections. A delayed wrist can catch
+`trim_limited_frames` counts bounded corrections. For raised circles the driver
+adjusts this trim while moving, using joint feedback against the goal from
+up to 100 ms earlier. A delayed wrist can catch
 up at a fixed waypoint while its error is decreasing. The driver aborts
 after one second without measurable progress or two seconds at one waypoint,
 with a separate timeout for final closure. Inspect `sweep_deg`, `closure.ok`
 and the terminal `state` before treating a run as complete.
+
+For raised circles, `error_m` is the distance to the current timed target.
+During drawing, `path_error_m` is the 3D distance to the horizontal circle,
+combining radial and height errors. The controller holds if the latter
+exceeds 2.5 mm, or if the former exceeds 8% of radius (clamped to 2.5–8 mm).
+The entry and exit still require a distance of at most 2 mm to their
+specific targets. A wrist that stalls on the circle eventually exceeds the
+target lag bound and stops. During transfers, path distance is computed
+from recent distinct waypoints. Look for `[joint_command] circle` in the
+driver container log for a compact result of each attempt.
 
 The local Q1 adaptation uses the separate minimum-jerk approach and arc-length
 sampling of [ActuCore #544](https://github.com/4paradigm/phanthymotus/pull/544)

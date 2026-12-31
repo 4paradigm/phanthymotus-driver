@@ -274,6 +274,10 @@ class RightCircleTest(WaistRobotFixture):
         self.assertLessEqual(result["closure"]["arc_end_error_m"], .002)
         self.assertLessEqual(result["closure"]["pelvis_error_m"], .002)
         samples = self.call("circle_trace", card)["samples"]
+        self.assertEqual(result["path_error_m"], samples[-1]["path_error_m"])
+        for sample in samples:
+            if sample["phase"] == "drawing" and not sample["waiting"]:
+                self.assertLessEqual(sample["path_error_m"], .0025)
         xyz = [s["actual_m"] for s in samples if s["phase"] == "drawing"]
         for axis in (0, 1):
             coords = [p[axis] for p in xyz]

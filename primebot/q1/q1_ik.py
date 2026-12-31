@@ -32,6 +32,7 @@ CLOSE_TRIM_SPEED_RAD_S = 0.018
 # Independent of the requested circle radius. Both the planned XYZ and the
 # bias-adjusted target must remain within 6 mm of every command.
 MAX_TRIM_M = 0.006
+PATH_TOLERANCE_M = 0.0025
 COMMANDS = {"右臂画园", "右臂画圆", "右手画园", "右手画圆"}
 
 
@@ -83,7 +84,9 @@ def plan_command_circle(model, right, waist, cancelled, radius_m):
     small = np.array([x, y - RADIUS_M, z])
     large = np.asarray(pose["chain_points"][1]) + [0.035, -0.130, -0.128]
     center = small + scale * (large - small)
-    angle0 = 2.25 * scale  # clockwise from +Y, entering the large loop on its forward/outside edge
+    # Enter on the forward, inboard quadrant. Moving the entry farther
+    # outboard at large radii loads the roll joint before the arc starts.
+    angle0 = min(2.25 * scale, math.pi / 3)  # clockwise from +Y
     speed = PLAN_SPEED_RAD_S + scale * (COMMAND_SPEED_RAD_S - PLAN_SPEED_RAD_S)
     # Keep the original small-motion cap at 6 mm. Allow at most 0.025
     # rad per additional mm, with an independent 2 rad excursion ceiling.
@@ -234,6 +237,12 @@ def _bounded_trim(model, waist, nominal, trim, planned, target):
     return best, accepted, True
 
 
+def _circle_error(actual, center, radius):
+    """Shortest 3-D distance to the horizontal circle, independent of phase."""
+    radial = math.hypot(actual[0] - center[0], actual[1] - center[1])
+    return math.hypot(radial - radius, actual[2] - center[2])
+
+
 def circle_steps(model, feedback, cancel, valid, *, prepared=None):
     """Share the same path, tracking checks and closure test across both execution modes."""
     start, _ = feedback()
@@ -265,10 +274,10 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
     last_angle = path.angle0 if offset_circle else 0.0
     travel_limit = path.travel_limit if path else MAX_JOINT_TRAVEL_RAD
     arc_end_error = None
-    # Bound both distance to the commanded point and distance to a short
-    # history of commands. A delayed sample may trail along the arc, but
-    # cannot cut a corner, skip a waypoint or stay still indefinitely.
+    # Use recent commands on the transfers. On the loop the exact contour
+    # is known, even when a dwell has evicted the previous waypoints.
     recent_targets = deque(maxlen=RATE_HZ // 2)
+    recent_goals = deque(maxlen=RATE_HZ // 10 + 1)
     lag_limit = min(0.008, max(0.0025, radius * 0.08))
     max_drawing_error = 0.0
     lower, upper = model.limits("right")
@@ -307,8 +316,13 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
                                                         np.subtract(planned, nominal_origin)) > POSITION_TOLERANCE_M)):
                 raise ValueError("稳定后的右腕起点与预检轨迹不一致")
         error = math.dist(target, actual)
-        recent_targets.append(target)
-        path_error = min(math.dist(p, actual) for p in recent_targets) if offset_circle else error
+        if not stalled:
+            recent_targets.append(target)
+        on_arc = offset_circle and phase == "drawing"
+        if on_arc:
+            path_error = _circle_error(actual, center, radius)
+        else:
+            path_error = min(math.dist(p, actual) for p in recent_targets) if offset_circle else error
         radial_x = actual[0] - center[0]
         radial_y = actual[1] - center[1]
         if phase == "drawing" and math.hypot(radial_x, radial_y) >= radius / 2:
@@ -320,8 +334,9 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
                 max_drawing_error = max(max_drawing_error, error)
             arc_end = path is not None and index == path.last_arc_index
             boundary = arc_end or (offset_circle and index == path.approach_steps)
-            waiting = error > (CLOSE_TOLERANCE_M if boundary else lag_limit) or path_error > 0.0025
-            if offset_circle and np.max(np.abs(goal - measured[6:])) > 0.055:
+            waiting = error > (CLOSE_TOLERANCE_M if boundary else lag_limit) or path_error > PATH_TOLERANCE_M
+            if offset_circle and max(np.max(np.abs(goal - measured[6:])),
+                                     np.max(np.abs(previous - measured[6:]))) > 0.055:
                 waiting = True
             if prepared is not None and waiting:
                 stalled += 1
@@ -333,7 +348,8 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
                     if path is None:
                         raise ValueError("右腕连续 1 秒未跟上目标，已停止画圆")
                     stage = {"approaching": "起手", "drawing": "画圆", "returning": "回程"}[phase]
-                    raise ValueError(f"右腕未跟上目标，{stage}第 {index} 帧误差 {error * 1000:.2f} mm，已停止画圆")
+                    raise ValueError(f"右腕未跟上目标，{stage}第 {index} 帧目标误差 {error * 1000:.2f} mm，"
+                                     f"轨迹偏差 {path_error * 1000:.2f} mm，已停止画圆")
             else:
                 stalled = 0
                 if arc_end:
@@ -342,16 +358,21 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
             pelvis_error = math.dist(pelvis, pelvis_origin)
             stable = stable + 1 if max(error, pelvis_error) <= CLOSE_TOLERANCE_M else 0
         step = CLOSE_TRIM_SPEED_RAD_S / RATE_HZ
-        if (closing and error > CLOSE_TOLERANCE_M) or stalled > RATE_HZ // 5:
-            # Correct only while holding a waypoint, using the same bounded
-            # joint trim as the return phase.
+        if offset_circle and not closing:
+            # The arm has a persistent posture-dependent offset. Estimate
+            # it against the recent joint goal, not the advancing tip of
+            # the trajectory. Retain compensation during motion and let it
+            # change sign on reversal, subject to the same trim limits.
+            recent_goals.append(goal)
+            residual = recent_goals[0] - measured[6:]
+            trim += np.clip(residual * 0.06, -step, step)
+            trim = np.clip(trim, -CLOSE_TRIM_LIMIT_RAD, CLOSE_TRIM_LIMIT_RAD)
+        elif (closing and error > CLOSE_TOLERANCE_M) or stalled > RATE_HZ // 5:
+            # The original streaming path corrects only on holds and closure.
             trim += np.clip((goal - measured[6:]) * 0.15, -step, step)
             trim = np.clip(trim, -CLOSE_TRIM_LIMIT_RAD, CLOSE_TRIM_LIMIT_RAD)
         elif not closing and not stalled:
-            # Avoid dropping all useful compensation as soon as an arm
-            # with friction catches up. Unwind at full rate on reversal.
-            rate = np.where((goal - measured[6:]) * trim > 0, 0.2 * step, step) if offset_circle else step
-            trim -= np.clip(trim, -rate, rate)
+            trim -= np.clip(trim, -step, step)
         trim = np.clip(nominal + trim, lower, upper) - nominal
         limited = False
         if path is not None:
