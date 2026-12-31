@@ -27,11 +27,16 @@ PINNED_STEP = 1e-6
 JOINTS = ("neck_pitch_joint", "neck_yaw_joint")
 TICK_S = 0.05
 MAX_INTEGRATION_S = 0.15
-# Provisional timing budgets pending end-to-end measurements. Allow ten
-# 20 Hz ticks without a valid command, or less if the command expires.
-WATCHDOG_MS = 500
-# The observation age budget includes two extra ticks for perception.
-MAX_OBS_AGE_MS = 600
+# Timing budgets matched to Q5 #010's camera_depth + vop + navi (10 Hz, ttl=200 ms)
+# pipeline. Unlike a velocity-coasting wheel base, head_servo integrates position
+# targets with hold_on_command_expiry=True (total observation-to-hold age is bounded
+# by MAX_OBS_AGE_MS, and silence never coasts past the last integrated target):
+# per-command travel is bounded by max_wz * dt <= max_lead_deg (5 deg default,
+# 10 deg ceiling), and every target is hard-clamped inside the verified envelope.
+# Even under a conservative velocity-coasting upper bound, MAX_WZ_CEILING * WATCHDOG_MS
+# = 0.75 * 0.35 = 0.2625 rad (~15.0 deg) stays within the verified half-envelope.
+WATCHDOG_MS = 350
+MAX_OBS_AGE_MS = 500
 # Default/ceiling speed caps grounded in Q5 head_gesture's verified 0.75 rad/s
 # average rate. Raising default max_wz from 0.25 to 0.60 lifts navi's
 # coordinated chassis yaw cap (0.65 * max_wz) from 0.16 to 0.39 rad/s.
@@ -48,13 +53,15 @@ MAX_LEAD_RAD = math.radians(DEFAULT_MAX_LEAD_DEG)
 # Keep targets ~1.72 degrees inside each URDF limit. This is an estimated
 # clearance, not a measured stopping distance.
 SOFT_MARGIN_RAD = 0.03
-# Configurable soft limits (degrees), always clamped inside URDF +/- SOFT_MARGIN_RAD.
-# Yaw defaults conservatively to +/-15 deg (Beijing Q5 #010's verified stall-free
-# envelope) and can be widened up to +/-43.5 deg via canvas config.
+# Configurable soft limits (degrees), clamped inside both URDF +/- SOFT_MARGIN_RAD
+# and Beijing Q5 #010's verified stall-free yaw envelope (+/-15 deg; widening yaw
+# beyond +/-15 deg requires a measured stall/torque sweep first).
+VERIFIED_YAW_MIN_DEG = -15.0
+VERIFIED_YAW_MAX_DEG = 15.0
 DEFAULT_PITCH_MIN_DEG = -13.0
 DEFAULT_PITCH_MAX_DEG = 38.0
-DEFAULT_YAW_MIN_DEG = -15.0
-DEFAULT_YAW_MAX_DEG = 15.0
+DEFAULT_YAW_MIN_DEG = VERIFIED_YAW_MIN_DEG
+DEFAULT_YAW_MAX_DEG = VERIFIED_YAW_MAX_DEG
 CONFIG_LIMITS = {
     "max_wy": MAX_WY_CEILING,
     "max_wz": MAX_WZ_CEILING,
@@ -77,8 +84,8 @@ CONFIG_DESCRIPTIONS = {
     "max_lead_deg": "目标位置相对实际位置的最大领先角度（度，默认 5.0）",
     "pitch_min_deg": "俯仰软下限（度，负为抬头），须在 URDF 软限位内",
     "pitch_max_deg": "俯仰软上限（度，正为低头），须在 URDF 软限位内",
-    "yaw_min_deg": "偏航软下限（度，负为右转，默认 -15），可在 URDF 软限位内放开",
-    "yaw_max_deg": "偏航软上限（度，正为左转，默认 +15），可在 URDF 软限位内放开",
+    "yaw_min_deg": "偏航软下限（度，负为右转，默认 -15），限于已实测无堵转包络 [-15, 15]",
+    "yaw_max_deg": "偏航软上限（度，正为左转，默认 +15），限于已实测无堵转包络 [-15, 15]",
 }
 # Independent estimates for local feedback freshness. Joint positions
 # drive each integration step, while the slower state checks gate motion.
@@ -203,7 +210,7 @@ class Plugin:
         self._client = client
         self._executor = executor
         self._router = router if router is not None else get_router(client, executor)
-        self._bridge = bridge if bridge is not None else getattr(client, "head_servo_bridge", None)
+        self._bridge = bridge
         self._dry_run = config.get("dry_run", True)
         self._signs = (config.get("pitch_sign", 1), config.get("yaw_sign", 1))
         if type(self._dry_run) is not bool or any(type(v) is not int or v not in (-1, 1) for v in self._signs):
@@ -213,7 +220,11 @@ class Plugin:
             bounds = JOINT_LIMITS.get(name)
             if not bounds or not all(map(math.isfinite, bounds)) or bounds[1] - bounds[0] <= 2 * SOFT_MARGIN_RAD:
                 raise ValueError(f"missing or invalid Q5 URDF limits for {name}")
-            self._urdf_soft_limits[name] = (bounds[0] + SOFT_MARGIN_RAD, bounds[1] - SOFT_MARGIN_RAD)
+            lo, hi = bounds[0] + SOFT_MARGIN_RAD, bounds[1] - SOFT_MARGIN_RAD
+            if name == "neck_yaw_joint":
+                lo = max(lo, math.radians(VERIFIED_YAW_MIN_DEG))
+                hi = min(hi, math.radians(VERIFIED_YAW_MAX_DEG))
+            self._urdf_soft_limits[name] = (lo, hi)
         self._descriptor = {
             "control_interface": "motus.control/1",
             "mode": "twist",
@@ -387,10 +398,10 @@ class Plugin:
             self._announce("dry_run_changed", f"dry_run={dry_run}")
 
     def get_tool(self):
-        pitch_lo_deg = math.ceil(math.degrees(self._urdf_soft_limits["neck_pitch_joint"][0]) * 10.0) / 10.0
-        pitch_hi_deg = math.floor(math.degrees(self._urdf_soft_limits["neck_pitch_joint"][1]) * 10.0) / 10.0
-        yaw_lo_deg = math.ceil(math.degrees(self._urdf_soft_limits["neck_yaw_joint"][0]) * 10.0) / 10.0
-        yaw_hi_deg = math.floor(math.degrees(self._urdf_soft_limits["neck_yaw_joint"][1]) * 10.0) / 10.0
+        pitch_lo_deg = math.ceil((math.degrees(self._urdf_soft_limits["neck_pitch_joint"][0]) - 1e-9) * 10.0) / 10.0
+        pitch_hi_deg = math.floor((math.degrees(self._urdf_soft_limits["neck_pitch_joint"][1]) + 1e-9) * 10.0) / 10.0
+        yaw_lo_deg = math.ceil((math.degrees(self._urdf_soft_limits["neck_yaw_joint"][0]) - 1e-9) * 10.0) / 10.0
+        yaw_hi_deg = math.floor((math.degrees(self._urdf_soft_limits["neck_yaw_joint"][1]) + 1e-9) * 10.0) / 10.0
         fields = {
             "dry_run": {
                 "type": "boolean",

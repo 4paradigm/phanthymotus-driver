@@ -502,6 +502,7 @@ class Plugin:
     # ── MCP tool schema & dispatch ───────────────────────────────────────────
 
     def get_tool(self) -> dict:
+        watchdog_ms = PRESET_WATCHDOG_MS[self._speed_preset]
         return {
             "name": CARD,
             "type": TYPE,
@@ -509,7 +510,7 @@ class Plugin:
             "description": (
                 "Q5 差速底盘连续速度控制（control/velocity）：订阅一路 motus.control/1 twist "
                 f"指令流（6 维，仅接受 vx/wz，≤{self._expected_hz:g} Hz），经 ControlSink 校验与 "
-                f"{WATCHDOG_MS}ms 看门狗保护后驱动底盘。普通定长走动请用 base_drive，本卡专供 "
+                f"{watchdog_ms}ms 看门狗保护后驱动底盘。普通定长走动请用 base_drive，本卡专供 "
                 "actucore/navi 等策略使用；默认开启 dry_run 空跑，首次真机实走前请在卡片齿轮配置中关闭空跑保护。"
             ),
             "inputSchema": {
@@ -535,7 +536,7 @@ class Plugin:
                     "on_interrupt_all": {"action": "pause"},
                 },
                 "x-is-dangerous": True,
-                "x-resource": ["base"],
+                "x-resource": "base",
             },
             "topic_in": [
                 {
@@ -1226,13 +1227,7 @@ class Plugin:
         if not self._require_fsm_ready:
             return ""
         lifecycle = getattr(self._client, "get_lifecycle_state", None)
-        if callable(lifecycle):
-            try:
-                state = lifecycle(max_age_s=LIFECYCLE_MAX_AGE_S)
-            except TypeError:
-                state = lifecycle()
-        else:
-            state = "unknown"
+        state = lifecycle(max_age_s=LIFECYCLE_MAX_AGE_S) if callable(lifecycle) else "unknown"
         if state != "active":
             return f"Q5 motion_manager lifecycle={state}（需要新鲜的 active，≤{LIFECYCLE_MAX_AGE_S:g}s）"
         ready, fsm = q5_is_control_ready(self._client)

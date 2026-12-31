@@ -1,17 +1,25 @@
 import json
 import math
 import multiprocessing as mp
+import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import body_command
-import head_control
-import head_servo
-from common.control import parse_descriptor
-from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH, _HeadServoInbox
-from q5_sdk_client import Q5SdkClient
+ROOT = Path(__file__).resolve().parents[1]
+Q5_DIR = ROOT / "robotera" / "q5_bundle"
+for p in (str(ROOT), str(Q5_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import body_command  # noqa: E402
+import head_control  # noqa: E402
+import head_servo  # noqa: E402
+from common.control import parse_descriptor  # noqa: E402
+from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH, _HeadServoInbox  # noqa: E402
+from q5_sdk_client import Q5SdkClient  # noqa: E402
 
 
 WIRE = {"input_topic": "/producer/head"}
@@ -58,13 +66,15 @@ def rig(monkeypatch):
     joints = dict(zip(head_servo.JOINTS, (0.12, -0.18)))
     robot = {"state": 4, "available": True, "age_ms": 50, "fresh": True, "lifecycle": "active"}
     client = SimpleNamespace(
-        _q5_body_command_router=router, head_servo_bridge=bridge,
+        _q5_body_command_router=router,
         snapshot=lambda: dict(joints=joints, fresh=True, age_ms=10),
         sensor_snapshot=lambda name: robot, get_lifecycle_state=lambda *, max_age_s=None: robot["lifecycle"],
     )
 
     def make(dry_run=True, **config):
-        plugin = head_servo.Plugin({"dry_run": dry_run, **config}, "test", None, client)
+        plugin = head_servo.Plugin(
+            {"dry_run": dry_run, **config}, "test", None, client, router=router, bridge=bridge
+        )
         if not dry_run:
             plugin._interlocks = SimpleNamespace(
                 idle=lambda now: True, poll=lambda now: None, blocking_fault=None,
@@ -147,16 +157,22 @@ def test_router_acquire_head_hands_over_to_head_gesture_without_client_lookup(ri
     assert rig.router.owner is None
 
 
-def test_head_servo_accepts_explicit_bridge_without_client_attribute(rig):
+def test_head_servo_requires_explicit_bridge_injection(rig):
     bare_client = SimpleNamespace(
+        head_servo_bridge=rig.bridge,
         snapshot=lambda: dict(joints=rig.joints, fresh=True, age_ms=10),
         sensor_snapshot=lambda name: rig.robot,
         get_lifecycle_state=lambda *, max_age_s=None: rig.robot["lifecycle"],
     )
+    # Without explicit bridge=, head_servo must fail closed and ignore client attributes.
+    unwired = head_servo.Plugin({"dry_run": True}, "test", None, bare_client, router=rig.router)
+    res = unwired.dispatch("start", WIRE)
+    assert res["ok"] is False and "bridge is unavailable" in res["error"]
+    assert not rig.bridge.configured
+
     servo = head_servo.Plugin(
         {"dry_run": True}, "test", None, bare_client, router=rig.router, bridge=rig.bridge
     )
-    assert not hasattr(bare_client, "head_servo_bridge")
     assert servo.dispatch("start", WIRE)["ok"]
     assert servo.dispatch("stop", {})["state"] == "idle"
 
@@ -261,6 +277,8 @@ def test_config_schema_start_and_resume(rig):
     assert tool["configSchema"]["properties"]["max_wy"]["default"] == 0.12
     assert tool["configSchema"]["properties"]["yaw_min_deg"]["default"] == -15.0
     assert tool["configSchema"]["properties"]["yaw_max_deg"]["default"] == 15.0
+    assert tool["configSchema"]["properties"]["yaw_min_deg"]["minimum"] == -15.0
+    assert tool["configSchema"]["properties"]["yaw_max_deg"]["maximum"] == 15.0
     result = plugin.dispatch("start", {**WIRE, "max_wz": 0.15, "max_lead_deg": 1.0})
     assert result["config"] == {
         "max_wy": 0.12, "max_wz": 0.15, "max_lead_deg": 1.0,
@@ -272,16 +290,17 @@ def test_config_schema_start_and_resume(rig):
     assert result["control_interface"]["limits"]["lower"][4:] == [-0.12, -0.15]
     assert result["control_interface"]["dry_run"] is True
     plugin.dispatch("pause", {})
-    assert plugin.dispatch("config", {"max_wy": 0.08, "yaw_min_deg": -25.0, "yaw_max_deg": 25.0, "instance_id": "q5"})["ok"]
+    assert plugin.dispatch("config", {"max_wy": 0.08, "yaw_min_deg": -12.0, "yaw_max_deg": 12.0, "instance_id": "q5"})["ok"]
     result = plugin.dispatch("resume", {})
     assert result["control_interface"]["limits"]["upper"][4:] == [0.08, 0.15]
-    assert result["limits_deg"]["yaw"] == [-25.0, 25.0]
+    assert result["limits_deg"]["yaw"] == [-12.0, 12.0]
 
 
 @pytest.mark.parametrize("bad", [
     {"max_wy": True}, {"max_wy": 0.501}, {"max_wz": 0.751}, {"max_wz": 0},
     {"max_lead_deg": 10.1}, {"max_lead_deg": -1}, {"max_wz": float("nan")},
     {"max_wz": float("inf")}, {"max_wz": "0.1"},
+    {"yaw_min_deg": -16.0}, {"yaw_max_deg": 16.0},
     {"yaw_min_deg": -44.0}, {"yaw_max_deg": 44.0},
     {"pitch_min_deg": -14.0}, {"pitch_max_deg": 39.0},
     {"yaw_min_deg": 10.0, "yaw_max_deg": 5.0},
@@ -493,8 +512,8 @@ def test_ten_hertz_integrates_elapsed_time_and_zero_axis_stays_anchored(rig):
     ("neck_pitch_joint", 4, 1, 38.0, {}),
     ("neck_yaw_joint", 5, -1, -15.0, {}),
     ("neck_yaw_joint", 5, 1, 15.0, {}),
-    ("neck_yaw_joint", 5, -1, -43.5, {"yaw_min_deg": -43.5, "yaw_max_deg": 43.5}),
-    ("neck_yaw_joint", 5, 1, 43.5, {"yaw_min_deg": -43.5, "yaw_max_deg": 43.5}),
+    ("neck_yaw_joint", 5, -1, -10.0, {"yaw_min_deg": -10.0, "yaw_max_deg": 10.0}),
+    ("neck_yaw_joint", 5, 1, 10.0, {"yaw_min_deg": -10.0, "yaw_max_deg": 10.0}),
 ])
 def test_servo_target_stops_before_hard_limit(rig, joint, axis, direction, limit_deg, extra_cfg):
     limit = math.radians(limit_deg)

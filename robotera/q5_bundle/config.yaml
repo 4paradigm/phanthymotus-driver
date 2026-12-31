@@ -195,8 +195,9 @@ plugins:
     max_lead_deg: 5.0  # deg (ceiling 10.0; ~3 full-speed 20 Hz ticks)
     pitch_min_deg: -13.0  # URDF soft envelope [-13.1, +38.3] deg
     pitch_max_deg: 38.0
-    # Conservative +/-15 deg default matches Beijing Q5 #010's verified
-    # neck_yaw_joint stall-free envelope; adjustable up to +/-43.5 deg via config.
+    # Verified stall-free neck yaw envelope on Beijing Q5 #010; configurable
+    # range is clamped within +/-15 deg (narrowing allowed, widening requires a
+    # measured sweep first).
     yaw_min_deg: -15.0
     yaw_max_deg: 15.0
   head_gesture:

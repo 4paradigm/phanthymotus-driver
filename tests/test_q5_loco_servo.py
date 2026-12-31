@@ -257,7 +257,7 @@ def test_tool_schema_follows_r1_llm_and_hook_contract():
     assert "x-action-params" not in schema
     assert schema["properties"]["action"]["enum"] == ["start", "stop", "info"]
     assert set(schema["properties"]) == {"action", "input_topic"}
-    assert schema["x-resource"] == ["base"]
+    assert schema["x-resource"] == "base"
     assert schema["x-is-dangerous"] is True
     assert schema["x-hooks"] == {
         "on_interrupt_motion": {"action": "pause"},
@@ -566,6 +566,7 @@ def test_speed_preset_updates_descriptor_and_caps_velocity():
     assert normal["control_interface"]["limits"]["upper"][0] == pytest.approx(0.30)
     assert normal["control_interface"]["rate"]["max_obs_age_ms"] == 400
     assert normal["control_interface"]["rate"]["watchdog_ms"] == 400
+    assert "400ms" in card.get_tool()["description"]
     assert card.dispatch("info", {})["command_lease_s"] == pytest.approx(0.50)
 
     fast = card.dispatch("config", {"speed_preset": "fast"})
@@ -573,6 +574,7 @@ def test_speed_preset_updates_descriptor_and_caps_velocity():
     assert fast["control_interface"]["limits"]["upper"][0] == pytest.approx(0.50)
     assert fast["control_interface"]["rate"]["max_obs_age_ms"] == 250
     assert fast["control_interface"]["rate"]["watchdog_ms"] == 250
+    assert "250ms" in card.get_tool()["description"]
     assert card.dispatch("info", {})["command_lease_s"] == pytest.approx(0.35)
 
     # Pin both the normal-path stale-travel bound v * (obs + watchdog) and the
