@@ -84,13 +84,16 @@ ORDER_OPERATIONS: frozenset[str] = frozenset(
     }
 )
 
-# TODO(incafe-status-schema): align exact field names & status enums once the vendor
-# supplies the `/api/order/place/status` request/response specification.
+# QarmBot/inCafe `/api/order/place/status` `tradeState` values (spec §4.2):
+#   - `NOT_PAY` -> OPEN (unpaid)
+#   - `SUCCESS` -> PAID (settled; still track fulfillment via otdstatus / makeState)
+#   - `CLOSED`  -> CLOSED (business order closed; does NOT confirm WeChat-side revocation)
+# Additional aliases stay supported for backwards/future compatibility; unknown values fail closed.
 _HOSTED_PAID_VALUES = frozenset({
-    "PAID", "SUCCESS", "PAY_SUCCESS", "TRADE_SUCCESS", "COMPLETED", "FINISHED", "ALREADY_PAID",
+    "SUCCESS", "PAID", "PAY_SUCCESS", "TRADE_SUCCESS", "COMPLETED", "FINISHED", "ALREADY_PAID",
 })
 _HOSTED_OPEN_VALUES = frozenset({
-    "UNPAID", "WAIT_PAY", "WAITING_PAY", "NOTPAY", "PENDING", "PAYING", "CREATED", "OPEN", "INIT",
+    "NOT_PAY", "NOTPAY", "UNPAID", "WAIT_PAY", "WAITING_PAY", "PENDING", "PAYING", "CREATED", "OPEN", "INIT",
 })
 _HOSTED_CLOSED_VALUES = frozenset({
     "CLOSED", "CANCELLED", "CANCELED", "REVOKED", "PAY_CANCELLED",
@@ -103,12 +106,16 @@ _HOSTED_REFUNDED_VALUES = frozenset({
 })
 
 
-def parse_order_payment_status(result: Any) -> dict[str, Any]:
-    """Normalize `/api/order/place/status` result into Core's `motus.payable/1` payment status shape.
+def parse_order_payment_status(
+    result: Any,
+    *,
+    expected_order_uuid: str | None = None,
+) -> dict[str, Any]:
+    """Normalize QarmBot/inCafe `POST /api/order/place/status` result into `motus.payable/1` status shape.
 
-    Fail-Closed: unrecognized status values always normalize to `"UNKNOWN"` (never guessed as `"PAID"`).
-    Once QarmBot/inCafe provides the exact `/api/order/place/status` payload schema, update the field
-    lookups here (or configure `ARMCAFE_PAY_STATUS_PAID_VALUES` as an interim comma-separated override).
+    Aligned with QarmBot/inCafe API spec §4.2 (`tradeState`: `NOT_PAY` | `SUCCESS` | `CLOSED`,
+    `totalPrice`, `orderUUID`, `orderCode`, `makeState`, `deviceSn`).
+    Fail-Closed: unrecognized status values or mismatched `orderUUID` normalize to `"UNKNOWN"`.
     """
     if not isinstance(result, dict):
         return {
@@ -116,7 +123,23 @@ def parse_order_payment_status(result: Any) -> dict[str, Any]:
             "paid_fen": 0,
             "paid_fen_unreported": True,
             "provider_txn_id": "",
-            "raw": result,
+            "trade_state": "",
+            "make_state": "",
+            "order_code": "",
+            "wechat_close_unconfirmed": False,
+        }
+
+    resp_uuid = str(result.get("orderUUID") or "").strip()
+    if expected_order_uuid and resp_uuid and resp_uuid != str(expected_order_uuid).strip():
+        return {
+            "state": "UNKNOWN",
+            "paid_fen": 0,
+            "paid_fen_unreported": True,
+            "provider_txn_id": "",
+            "trade_state": "ORDER_UUID_MISMATCH",
+            "make_state": "",
+            "order_code": "",
+            "wechat_close_unconfirmed": False,
         }
 
     extra_paid = {
@@ -127,16 +150,20 @@ def parse_order_payment_status(result: Any) -> dict[str, Any]:
     paid_values = _HOSTED_PAID_VALUES | extra_paid
 
     state = "UNKNOWN"
+    raw_trade_state = ""
     if result.get("isPaid") is True or result.get("paid") is True:
         state = "PAID"
+        raw_trade_state = "PAID"
     else:
         raw_status = None
-        for key in ("payStatus", "payState", "paymentStatus", "tradeState", "orderStatus", "status", "state"):
+        # Spec §4.2 authoritative key `tradeState` checked first.
+        for key in ("tradeState", "payStatus", "payState", "paymentStatus", "orderStatus", "status", "state"):
             if result.get(key) not in (None, ""):
                 raw_status = result[key]
                 break
         if raw_status is not None:
             norm = str(raw_status).strip().upper()
+            raw_trade_state = norm
             if norm in paid_values:
                 state = "PAID"
             elif norm in _HOSTED_OPEN_VALUES:
@@ -169,7 +196,7 @@ def parse_order_payment_status(result: Any) -> dict[str, Any]:
                     pass
 
     txn_id = ""
-    for txn_key in ("transactionId", "wxTransactionId", "tradeNo", "payOrderNo", "orderUUID"):
+    for txn_key in ("transactionId", "wxTransactionId", "tradeNo", "payOrderNo", "orderCode", "orderUUID"):
         if result.get(txn_key):
             txn_id = str(result[txn_key]).strip()
             break
@@ -179,7 +206,12 @@ def parse_order_payment_status(result: Any) -> dict[str, Any]:
         "paid_fen": max(0, paid_fen),
         "paid_fen_unreported": paid_fen_unreported,
         "provider_txn_id": txn_id,
-        "raw": result,
+        "trade_state": raw_trade_state,
+        "make_state": str(result.get("makeState") or "").strip(),
+        "order_code": str(result.get("orderCode") or "").strip(),
+        # Per QarmBot spec §4.2: tradeState=CLOSED only means the business order closed and
+        # does NOT confirm WeChat-side QR revocation (WeChat QR expires naturally at 330s).
+        "wechat_close_unconfirmed": state == "CLOSED",
     }
 
 
@@ -817,22 +849,24 @@ class CoffeeApiClient:
         *,
         corp_uuid: str | None = None,
         equipment_id: int | None = None,
+        device_sn: str | None = None,
+        lang: str | None = None,
         sign: bool = False,
     ) -> dict[str, Any]:
-        """Poll vendor cloud payment status (`POST /api/order/place/status`) for a hosted-checkout order."""
+        """Poll vendor cloud payment status (`POST /api/order/place/status`, spec §4.1)."""
         corp, eq_id = self._require_target(corp_uuid, equipment_id)
         ouid = str(order_uuid or "").strip()
         if not ouid:
             raise ValueError("order_uuid is required")
-        data = self._call(
-            "/order/place/status",
-            {
-                "corpUUID": corp,
-                "equipmentId": eq_id,
-                "orderUUID": ouid,
-            },
-            sign=sign,
-        )
+        payload: dict[str, Any] = {
+            "corpUUID": corp,
+            "equipmentId": eq_id,
+            "orderUUID": ouid,
+            "lang": (lang or self.lang or "zh_cn"),
+        }
+        if device_sn and str(device_sn).strip():
+            payload["deviceSn"] = str(device_sn).strip()
+        data = self._call("/order/place/status", payload, sign=sign)
         return data.get("result") or {}
 
     def query_otd_status(

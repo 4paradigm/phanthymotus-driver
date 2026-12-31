@@ -383,7 +383,21 @@ function renderOrder(order) {
     const qrBox = document.createElement('div');
     qrBox.className = isConfirm ? 'ord-qr-box masked' : 'ord-qr-box';
     try {
-      qrBox.innerHTML = qrSvg(order.payment.qr_code_url, { margin: 2, color: '#3a1a0c', background: '#ffffff' });
+      if (order.payment.qr_render_mode === 'image_url' && /^https:\/\//i.test(order.payment.qr_code_url)) {
+        // Direct PNG/image QR from vendor cloud (e.g. QarmBot/inCafe /qrcode.png) — NEVER double-encode!
+        const img = document.createElement('img');
+        img.className = 'ord-qr-img';
+        img.src = order.payment.qr_code_url;
+        img.alt = '付款二维码';
+        img.referrerPolicy = 'no-referrer';
+        img.style.width = '100%';
+        img.style.height = '100%';
+        img.style.objectFit = 'contain';
+        img.style.display = 'block';
+        qrBox.replaceChildren(img);
+      } else {
+        qrBox.innerHTML = qrSvg(order.payment.qr_code_url, { margin: 2, color: '#3a1a0c', background: '#ffffff' });
+      }
     } catch {
       qrBox.textContent = '二维码生成失败';
     }

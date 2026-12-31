@@ -1644,10 +1644,25 @@ class CoffeePlugin:
             }
 
         locked_prices_fen: dict[str, int] = {}
+        expected_sum_fen = 0
         if isinstance(priced_items, list):
             for it in priced_items:
                 if isinstance(it, dict) and it.get("item_key") and it.get("unit_price_fen") is not None:
-                    locked_prices_fen[str(it["item_key"])] = int(it["unit_price_fen"])
+                    up = int(it["unit_price_fen"])
+                    qty = int(it.get("qty", 1) or 1)
+                    locked_prices_fen[str(it["item_key"])] = up
+                    expected_sum_fen += up * qty
+
+        # Fail-Closed: vendor hosted checkout prices each cup at unit_price_fen; refuse discounted
+        # total_fen != sum(unit_price_fen * qty) rather than silently charging undiscounted list price.
+        if args.get("total_fen") is not None and expected_sum_fen > 0 and int(args["total_fen"]) != expected_sum_fen:
+            return {
+                "error": (
+                    f"Hosted checkout total_fen ({int(args['total_fen'])}) does not match "
+                    f"sum of item subtotals ({expected_sum_fen}); discounted hosted checkout is unsupported"
+                ),
+                "error_code": "PRE_DISPATCH_REJECTED",
+            }
 
         resolved_items, total_cups = self._resolve_order_items(
             canonical_req,
@@ -1665,20 +1680,34 @@ class CoffeePlugin:
                 item_keys.append(ik)
             cloud_items.append({k: v for k, v in it.items() if not str(k).startswith("_")})
 
+        coffee_cfg = self.config.get("coffee", {}) if isinstance(self.config, dict) else {}
+        cfg_device_sn = str(coffee_cfg.get("device_sn") or "").strip() or None
         order = self.client.create_order(
             cloud_items,
             corp_uuid=corp_uuid,
             equipment_id=equipment_id,
             lang=lang,
-            app_code=PORTAL_APP_CODE,
-            device_type="browser",
-            table_id="self-pickup",
+            app_code=str(coffee_cfg.get("app_code") or PORTAL_APP_CODE),
+            device_sn=cfg_device_sn,
+            device_type=str(coffee_cfg.get("device_type") or "browser"),
+            table_id=str(coffee_cfg.get("table_id") or "self-pickup"),
         )
         vendor_order_id = str(order.get("orderUUID") or "").strip()
         qr_code_url = str(order.get("qrCodeUrl") or "").strip()
         is_free = bool(order.get("isFree", False))
+        # Per QarmBot spec §3.4 & §5: countdown defaults to 300s, WeChat QR expires naturally at 330s.
         duration = int(order.get("duration") or 300)
-        trade_type = str(order.get("tradeType") or "")
+        trade_type = str(order.get("tradeType") or "").strip()
+        device_sn = str(order.get("deviceSn") or cfg_device_sn or "").strip() or None
+        # Per QarmBot spec §3.4: qrCodeUrl returns a direct PNG image URL (e.g. .../qrcode.png) —
+        # NEVER re-encode an image URL into a QR code!
+        parsed_qr = urlsplit(qr_code_url)
+        qr_render_mode = (
+            "image_url"
+            if parsed_qr.scheme.lower() == "https"
+            and (parsed_qr.path or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".svg"))
+            else "encode_qr"
+        )
         vendor_total_fen: int | None = None
         if order.get("totalPrice") is not None:
             try:
@@ -1711,6 +1740,8 @@ class CoffeePlugin:
                 "order": order,
                 "corp_uuid": corp_uuid,
                 "equipment_id": equipment_id,
+                "device_sn": device_sn,
+                "lang": lang,
                 "created_at": time.time(),
             })
 
@@ -1719,7 +1750,9 @@ class CoffeePlugin:
             "vendor_order_id": vendor_order_id,
             "vendor_item_refs": vendor_item_refs,
             "qr_code_url": qr_code_url,
-            "expires_in_s": duration,
+            "qr_render_mode": qr_render_mode,
+            "expires_in_s": max(duration, 330) if not is_free else duration,
+            "display_countdown_s": duration,
             "is_free": is_free,
             "vendor_total_fen": vendor_total_fen,
             "trade_type": trade_type,
@@ -1728,7 +1761,7 @@ class CoffeePlugin:
         }
 
     def _hosted_query_payment(self, args: dict[str, Any]) -> dict[str, Any]:
-        """motus.payable/1 `hosted_query_payment`: poll `/api/order/place/status`."""
+        """motus.payable/1 `hosted_query_payment`: poll `POST /api/order/place/status` (spec §4.1-4.2)."""
         order_id = str(args.get("order_id") or "").strip()
         hosted_rec = self._get_hosted_order(order_id)
         vendor_order_id = str(
@@ -1738,10 +1771,16 @@ class CoffeePlugin:
             return {"error": "vendor_order_id is required", "error_code": "missing_vendor_order_id"}
         corp_uuid = args.get("corp_uuid") or (hosted_rec or {}).get("corp_uuid")
         equipment_id = parse_equipment_id(args.get("equipment_id") or (hosted_rec or {}).get("equipment_id"))
+        device_sn = args.get("device_sn") or (hosted_rec or {}).get("device_sn")
+        lang = args.get("lang") or (hosted_rec or {}).get("lang")
         raw = self.client.query_order_payment_status(
-            vendor_order_id, corp_uuid=corp_uuid, equipment_id=equipment_id,
+            vendor_order_id,
+            corp_uuid=corp_uuid,
+            equipment_id=equipment_id,
+            device_sn=device_sn,
+            lang=lang,
         )
-        parsed = parse_order_payment_status(raw)
+        parsed = parse_order_payment_status(raw, expected_order_uuid=vendor_order_id)
         return {
             "ok": True,
             "vendor_order_id": vendor_order_id,
@@ -1750,19 +1789,24 @@ class CoffeePlugin:
         }
 
     def _hosted_close_order(self, args: dict[str, Any]) -> dict[str, Any]:
-        """motus.payable/1 `hosted_close_order`: verify payment first, then report CLOSED_UNREVOKED."""
+        """motus.payable/1 `hosted_close_order`: verify payment first, then report CLOSED_UNREVOKED.
+
+        Per QarmBot spec §4.2 & §5: there is no WeChat-side close API (even business `tradeState=CLOSED`
+        cannot confirm WeChat-side revocation; the QR expires naturally 330s after creation).
+        """
         q = self._hosted_query_payment(args)
         if q.get("error"):
             return {"error": q["error"], "outcome": "ERROR"}
         st = str(q.get("state") or "UNKNOWN").upper()
         if st == "PAID":
             return {"ok": True, "outcome": "ALREADY_PAID", "detail": "Vendor payment already settled"}
-        if st in ("CLOSED", "EXPIRED"):
-            return {"ok": True, "outcome": "CLOSED", "detail": f"Vendor order already {st}"}
         return {
             "ok": True,
             "outcome": "CLOSED_UNREVOKED",
-            "detail": "ArmCafe cloud has no unpaid-order cancel API; hide QR locally and keep polling for late payments",
+            "detail": (
+                "ArmCafe cloud does not revoke WeChat QR on cancel (expires naturally after 330s); "
+                "hide QR locally and continue late-payment polling"
+            ),
         }
 
     def _hosted_refund(self, args: dict[str, Any]) -> dict[str, Any]:

@@ -2,11 +2,15 @@
 
 The canonical quote-hash and signing payload definitions here MUST stay byte-for-byte
 identical to `phanthymotus/agent-core/src/commerce/grant.py`.
+
+Deployment note: Ed25519 verification (production default) requires `cryptography>=43.0`
+installed in the driver container image (e.g. via the driver's `requirements.txt`).
 """
 
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -418,9 +422,16 @@ class PaymentGrantVerifier:
             rec = self._ledger['orders'].get(order_id)
             if rec is None:
                 return None
+            prev = copy.deepcopy(rec)
             rec.update(updates)
             rec['updated_at'] = time.time()
-            self._save_ledger_locked()
+            try:
+                self._save_ledger_locked()
+            except BaseException:
+                # Roll back in-memory mutation if disk persistence fails so callers still
+                # in pre-dispatch phase can cleanly release an unused 'reserved' grant.
+                self._ledger['orders'][order_id] = prev
+                raise
             return dict(rec)
 
     def release_unused_reservation(self, order_id: str, jti: str) -> bool:

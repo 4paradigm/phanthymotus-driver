@@ -2641,14 +2641,17 @@ All four actions are automatically added to Core's hidden framework-action list
 
 1. `hosted_create_order(order_id, out_trade_no, canonical_request, priced_items, total_fen, currency, expires_in_s)`
    creates the vendor cloud order once, persists `(order_id -> vendor_order_id, vendor_item_refs)`
-   locally, and returns `{vendor_order_id, vendor_item_refs, qr_code_url, expires_in_s, vendor_total_fen, is_free, auto_fulfills_on_pay}`.
+   locally (single driver container per host `grants` directory), and returns
+   `{vendor_order_id, vendor_item_refs, qr_code_url, qr_render_mode: "encode_qr"|"image_url", expires_in_s, vendor_total_fen, is_free, auto_fulfills_on_pay}`.
+   Use `qr_render_mode: "image_url"` when the vendor returns a ready-to-display PNG URL (e.g. QarmBot's `.../qrcode.png`) so screens and chat channels display the image directly instead of double-encoding it into a QR code.
 2. `hosted_query_payment(order_id, out_trade_no, vendor_order_id)` polls vendor
    payment status and returns `{state: "OPEN"|"PAID"|"CLOSED"|"EXPIRED"|"REFUNDED"|"UNKNOWN", paid_fen, paid_fen_unreported, currency, provider_txn_id}`.
-3. `hosted_close_order(order_id, out_trade_no, vendor_order_id)` revokes an unpaid
-   vendor order if supported; when the vendor exposes no unpaid-cancel API, it MUST
-   query payment first (`ALREADY_PAID` if settled) and honestly return
-   `{"outcome": "CLOSED_UNREVOKED"}` so Core removes the QR from the screen while
-   continuing late-payment polling.
+3. `hosted_close_order(order_id, out_trade_no, vendor_order_id)` (invoked when
+   `supports_close: true`) revokes an unpaid vendor order if supported; when the
+   vendor exposes no WeChat-side cancel API (such as QarmBot where the WeChat QR
+   naturally expires after 330 s), it MUST query payment first (`ALREADY_PAID` if
+   settled) and honestly return `{"outcome": "CLOSED_UNREVOKED"}` so Core removes
+   the QR from the screen while continuing late-payment polling until expiry.
 4. `hosted_refund(order_id, out_trade_no, out_refund_no, vendor_order_id, item_keys, vendor_item_refs, refund_fen, total_fen, reason)`
    initiates a vendor refund (gated off for automatic refunds in Core by default
    until real原路 refund semantics are verified with the vendor).

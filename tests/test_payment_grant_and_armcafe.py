@@ -1256,21 +1256,47 @@ def test_ram_only_ledger_warning_and_dispatching_write_failure_releases_reservat
 
 
 def test_parse_order_payment_status_fail_closed_and_formats(monkeypatch):
-    """parse_order_payment_status normalizes known statuses, handles yuan/fen amounts, and fails closed to UNKNOWN."""
-    from coffee_client import parse_order_payment_status
+    """parse_order_payment_status matches QarmBot spec §4.2 (NOT_PAY/SUCCESS/CLOSED + totalPrice) and fails closed."""
+    from qarmbot.armcafe.coffee_client import parse_order_payment_status
 
-    p1 = parse_order_payment_status({'payStatus': 'PAID', 'paidAmount': 12.5, 'transactionId': 'wx_1'})
-    assert p1['state'] == 'PAID'
-    assert p1['paid_fen'] == 1250
-    assert p1['paid_fen_unreported'] is False
-    assert p1['provider_txn_id'] == 'wx_1'
+    # Exact QarmBot spec §4.2: NOT_PAY / SUCCESS / CLOSED
+    p_open = parse_order_payment_status(
+        {'orderUUID': 'u1', 'orderCode': 'DEMO0001', 'tradeState': 'NOT_PAY', 'makeState': 'WAIT_MAKE', 'totalPrice': 12.0},
+        expected_order_uuid='u1',
+    )
+    assert p_open['state'] == 'OPEN'
+    assert p_open['paid_fen'] == 1200
+    assert p_open['paid_fen_unreported'] is False
+    assert p_open['trade_state'] == 'NOT_PAY'
+    assert p_open['make_state'] == 'WAIT_MAKE'
 
-    p2 = parse_order_payment_status({'status': 'WAIT_PAY'})
-    assert p2['state'] == 'OPEN'
-    assert p2['paid_fen_unreported'] is True
+    p_paid = parse_order_payment_status(
+        {'orderUUID': 'u1', 'orderCode': 'DEMO0001', 'tradeState': 'SUCCESS', 'makeState': 'WAIT_MAKE', 'totalPrice': 12.0},
+        expected_order_uuid='u1',
+    )
+    assert p_paid['state'] == 'PAID'
+    assert p_paid['paid_fen'] == 1200
+    assert p_paid['provider_txn_id'] == 'DEMO0001'
+    assert p_paid['wechat_close_unconfirmed'] is False
 
-    p3 = parse_order_payment_status({'orderStatus': 'WEIRD_FUTURE_STATE'})
-    assert p3['state'] == 'UNKNOWN'
+    p_closed = parse_order_payment_status(
+        {'orderUUID': 'u1', 'tradeState': 'CLOSED', 'totalPrice': 12.0},
+        expected_order_uuid='u1',
+    )
+    assert p_closed['state'] == 'CLOSED'
+    assert p_closed['wechat_close_unconfirmed'] is True
+
+    # Mismatched orderUUID fails closed to UNKNOWN
+    p_mismatch = parse_order_payment_status(
+        {'orderUUID': 'other_uuid', 'tradeState': 'SUCCESS', 'totalPrice': 12.0},
+        expected_order_uuid='u1',
+    )
+    assert p_mismatch['state'] == 'UNKNOWN'
+
+    # Unrecognized state fails closed to UNKNOWN; env override works
+    p_unk = parse_order_payment_status({'tradeState': 'WEIRD_FUTURE_STATE'})
+    assert p_unk['state'] == 'UNKNOWN'
+    assert p_unk['paid_fen_unreported'] is True
 
     monkeypatch.setenv('ARMCAFE_PAY_STATUS_PAID_VALUES', 'CUSTOM_CODE_2')
     p4 = parse_order_payment_status({'status': 'CUSTOM_CODE_2', 'totalFee': 1800})
@@ -1279,11 +1305,42 @@ def test_parse_order_payment_status_fail_closed_and_formats(monkeypatch):
     assert p4['paid_fen_unreported'] is False
 
 
+def test_update_order_record_rolls_back_in_memory_on_save_error(tmp_path, monkeypatch):
+    """If _save_ledger_locked raises OSError during update_order_record('dispatching'), in-memory status
+    rolls back to 'reserved' so release_unused_reservation succeeds and never burns a paid grant."""
+    hmac_key = 'rollback_test_key'
+    verifier = PaymentGrantVerifier('armcafe', hmac_key=hmac_key, ledger_path=tmp_path / 'grants.json')
+    qhash = compute_quote_hash(
+        currency='CNY', machine_ref='armcafe:eq:12',
+        items_priced=[{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}],
+        total_fen=1800, canonical_request={'action': 'make_batch', 'items': [{'item_key': 'item_0', 'makeConfigId': 101, 'count': 1}]},
+    )
+    grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_rb_1', jti='jti_rb_1',
+        tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
+    )
+    is_dup, rec = verifier.verify_and_reserve(grant, tool_name='coffee_maker', expected_quote_hash=qhash)
+    assert is_dup is False
+    assert rec['status'] == 'reserved'
+
+    orig_save = verifier._save_ledger_locked
+    monkeypatch.setattr(verifier, '_save_ledger_locked', lambda: (_ for _ in ()).throw(OSError('ENOSPC')))
+    with pytest.raises(OSError, match='ENOSPC'):
+        verifier.update_order_record('ord_rb_1', status='dispatching')
+
+    # In-memory record MUST have rolled back to 'reserved' so release_unused_reservation succeeds!
+    assert verifier.get_order_record('ord_rb_1')['status'] == 'reserved'
+    monkeypatch.setattr(verifier, '_save_ledger_locked', orig_save)
+    assert verifier.release_unused_reservation('ord_rb_1', 'jti_rb_1') is True
+    assert verifier.get_order_record('ord_rb_1') is None
+
+
 def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
-    """ArmCafe hosted_* actions return WeChat QR, poll /place/status, refund via tradeDetail, and NEVER double-brew."""
+    """ArmCafe hosted_* actions return direct PNG QR (image_url), poll /place/status with deviceSn+lang, and NEVER double-brew."""
     create_calls: list[dict] = []
+    status_calls: list[dict] = []
     refund_calls: list[dict] = []
-    pay_state = {'payStatus': 'WAIT_PAY', 'paidAmount': 0.0}
+    pay_state = {'tradeState': 'NOT_PAY', 'makeState': 'WAIT_MAKE', 'totalPrice': 18.0}
 
     def hosted_requester(url: str, payload: dict, headers: dict, timeout: float) -> dict:
         if url.endswith('/user/auth/login'):
@@ -1309,16 +1366,18 @@ def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
                 'result': {
                     'orderUUID': 'vend_order_99',
                     'orderCode': 'IC99',
-                    'tradeType': 'WECHAT',
+                    'deviceSn': 'CA1CNP-20261208-0001',
+                    'tradeType': 'WECHAT_MCH_ID',
                     'isFree': False,
-                    'qrCodeUrl': 'weixin://wxpay/bizpayurl?pr=TEST99',
+                    'qrCodeUrl': 'https://coffee.qarmbot.cn/api/order/place/qrcode/vend_order_99/qrcode.png',
                     'duration': 300,
                     'totalPrice': 18.0,
                     'items': [{'otdUUID': 'otd_99_0'}],
                 },
             }
         if url.endswith('/order/place/status'):
-            return {'code': 200, 'result': {'orderUUID': payload['orderUUID'], **pay_state}}
+            status_calls.append(dict(payload))
+            return {'code': 200, 'result': {'orderUUID': payload['orderUUID'], 'orderCode': 'IC99', **pay_state}}
         if url.endswith('/order/place/otdstatus'):
             return {'code': 200, 'result': {'makeState': 'SUCCESS'}}
         if url.endswith('/order/tradeDetail/refund'):
@@ -1340,16 +1399,28 @@ def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
     )
     bundle = DriverBundle([plugin])
 
-    # 1. Schema declares hosted_payment capability
+    # 1. Schema declares hosted_payment capability with supports_close=True
     payable = plugin.get_tools()[0]['inputSchema']['x-payable']
     assert payable['hosted_payment']['supported'] is True
     assert payable['hosted_payment']['auto_fulfills_on_pay'] is True
+    assert payable['hosted_payment']['supports_close'] is True
 
-    # 2. hosted_create_order calls /order/place/create ONCE and returns WeChat QR + vendor refs
+    # 2. Discounted total_fen != sum(subtotals) fails closed PRE_DISPATCH_REJECTED
     quote = bundle.dispatch('coffee_maker', {
         'action': 'quote', 'target_action': 'make_batch', 'params': {'items': [{'sku_id': '101', 'qty': 1}]},
     })
     priced = [{'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 1800}]
+    disc_reject = bundle.dispatch('coffee_maker', {
+        'action': 'hosted_create_order',
+        'order_id': 'ord_disc_reject',
+        'canonical_request': quote['canonical_request'],
+        'priced_items': priced,
+        'total_fen': 1200,
+    })
+    assert disc_reject['error_code'] == 'PRE_DISPATCH_REJECTED'
+    assert len(create_calls) == 0
+
+    # 3. hosted_create_order calls /order/place/create ONCE and returns qr_render_mode='image_url'
     hc = bundle.dispatch('coffee_maker', {
         'action': 'hosted_create_order',
         'order_id': 'ord_hosted_1',
@@ -1359,27 +1430,33 @@ def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
     })
     assert hc['ok'] is True
     assert hc['vendor_order_id'] == 'vend_order_99'
-    assert hc['qr_code_url'] == 'weixin://wxpay/bizpayurl?pr=TEST99'
+    assert hc['qr_code_url'] == 'https://coffee.qarmbot.cn/api/order/place/qrcode/vend_order_99/qrcode.png'
+    assert hc['qr_render_mode'] == 'image_url'
+    assert hc['expires_in_s'] >= 330
     assert hc['vendor_item_refs'] == {'item_0': 'otd_99_0'}
     assert hc['vendor_total_fen'] == 1800
     assert len(create_calls) == 1
 
-    # 3. hosted_query_payment returns OPEN, hosted_close_order returns CLOSED_UNREVOKED while unpaid
+    # 4. hosted_query_payment sends deviceSn + lang, returns OPEN on NOT_PAY, CLOSED_UNREVOKED on close (even if CLOSED!)
     q_open = bundle.dispatch('coffee_maker', {'action': 'hosted_query_payment', 'order_id': 'ord_hosted_1'})
     assert q_open['state'] == 'OPEN'
+    assert status_calls[-1].get('deviceSn') == 'CA1CNP-20261208-0001'
+    assert status_calls[-1].get('lang') == 'zh_cn'
     cl_open = bundle.dispatch('coffee_maker', {'action': 'hosted_close_order', 'order_id': 'ord_hosted_1'})
     assert cl_open['outcome'] == 'CLOSED_UNREVOKED'
+    pay_state['tradeState'] = 'CLOSED'
+    cl_biz_closed = bundle.dispatch('coffee_maker', {'action': 'hosted_close_order', 'order_id': 'ord_hosted_1'})
+    assert cl_biz_closed['outcome'] == 'CLOSED_UNREVOKED'
 
-    # 4. After payment, hosted_query_payment returns PAID and hosted_close_order returns ALREADY_PAID
-    pay_state['payStatus'] = 'PAID'
-    pay_state['paidAmount'] = 18.0
+    # 5. After payment (tradeState=SUCCESS), hosted_query_payment returns PAID and hosted_close_order returns ALREADY_PAID
+    pay_state['tradeState'] = 'SUCCESS'
     q_paid = bundle.dispatch('coffee_maker', {'action': 'hosted_query_payment', 'order_id': 'ord_hosted_1'})
     assert q_paid['state'] == 'PAID'
     assert q_paid['paid_fen'] == 1800
     cl_paid = bundle.dispatch('coffee_maker', {'action': 'hosted_close_order', 'order_id': 'ord_hosted_1'})
     assert cl_paid['outcome'] == 'ALREADY_PAID'
 
-    # 5. Tampered _vendor_order_ref is rejected PRE_DISPATCH_REJECTED (does not consume grant or double-brew!)
+    # 6. Tampered _vendor_order_ref is rejected PRE_DISPATCH_REJECTED (does not consume grant or double-brew!)
     qhash = compute_quote_hash(
         currency='CNY', machine_ref=quote['machine_ref'],
         items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
@@ -1400,7 +1477,7 @@ def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
     assert bad_res['error_code'] == 'PRE_DISPATCH_REJECTED'
     assert len(create_calls) == 1
 
-    # 6. Legitimate _vendor_order_ref attaches & polls otdstatus WITHOUT calling create_order a second time!
+    # 7. Legitimate _vendor_order_ref attaches & polls otdstatus WITHOUT calling create_order a second time!
     grant_ok = _sign_hmac_grant(
         hmac_key=hmac_key, order_id='ord_hosted_1', jti='jti_ok_ref',
         tool='coffee_maker', quote_hash=qhash, paid_fen=1800,
@@ -1420,7 +1497,7 @@ def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
     assert acp_done.wait(timeout=5.0)
     assert acp_payloads[0]['st'] == 'completed'
 
-    # 7. hosted_refund delegates to /order/tradeDetail/refund for target otdUUID
+    # 8. hosted_refund delegates to /order/tradeDetail/refund for target otdUUID
     rf = bundle.dispatch('coffee_maker', {
         'action': 'hosted_refund',
         'order_id': 'ord_hosted_1',

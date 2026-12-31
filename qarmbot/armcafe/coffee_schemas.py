@@ -283,7 +283,7 @@ def build_coffee_tools(
             "close_order_action": "hosted_close_order",
             "refund_action": "hosted_refund",
             "auto_fulfills_on_pay": True,
-            "supports_close": False,
+            "supports_close": True,
             "supports_refund": True,
         },
     }

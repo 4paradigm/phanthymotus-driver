@@ -128,11 +128,18 @@ def sanitize_order_view(raw: dict[str, Any]) -> dict[str, Any] | None:
     is_mock = bool(raw.get("is_mock", False))
     if isinstance(raw_pay, dict) and raw_pay.get("qr_code_url"):
         qr_url = str(raw_pay.get("qr_code_url") or "").strip()
-        if not _is_safe_payment_qr_url(qr_url, is_mock=is_mock):
+        render_mode = _clean_text(raw_pay.get("qr_render_mode"), 20).lower()
+        if render_mode not in ("encode_qr", "image_url"):
+            render_mode = "encode_qr"
+        if render_mode == "image_url":
+            if not (qr_url.lower().startswith("https://") and _is_safe_http_url(qr_url)):
+                return None
+        elif not _is_safe_payment_qr_url(qr_url, is_mock=is_mock):
             return None
         payment_out = {
             "out_trade_no": _clean_text(raw_pay.get("out_trade_no"), 80),
             "qr_code_url": qr_url,
+            "qr_render_mode": render_mode,
             "provider_label": _clean_text(raw_pay.get("provider_label"), 60),
             "attempt_status": _clean_text(raw_pay.get("attempt_status"), 24).upper(),
             "expires_at": _safe_float(raw_pay.get("expires_at"), 0.0),

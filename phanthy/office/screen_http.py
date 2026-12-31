@@ -286,17 +286,26 @@ def make_office_handler(
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
+        @staticmethod
+        def _is_loopback_peer(host: str) -> bool:
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                return False
+            if addr.is_loopback:
+                return True
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                return addr.ipv4_mapped.is_loopback
+            return False
+
         def do_POST(self):
             req_path = urlparse(self.path).path
-            if req_path == "/file/upload" and not ipaddress.ip_address(
-                self.client_address[0]
-            ).is_loopback:
+            peer_host = str(self.client_address[0] or "")
+            if req_path == "/file/upload" and not self._is_loopback_peer(peer_host):
                 self.close_connection = True
                 self.send_json(403, {"ok": False, "error": "upload requires loopback"})
                 return
-            if req_path == "/mcp" and not ipaddress.ip_address(
-                self.client_address[0]
-            ).is_loopback:
+            if req_path == "/mcp" and not self._is_loopback_peer(peer_host):
                 self.close_connection = True
                 self.send_json(403, {
                     "jsonrpc": "2.0",

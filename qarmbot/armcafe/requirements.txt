@@ -1,1 +1,1 @@
-cryptography>=43.0,<47
+cryptography==44.0.2

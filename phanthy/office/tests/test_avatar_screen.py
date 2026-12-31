@@ -539,6 +539,42 @@ class ConversationTapTest(unittest.TestCase):
         self.assertIn("ROS 2 is not available", tap.status()[1])
         tap.stop()
 
+    def test_sanitize_order_view_image_url_qr_mode_and_loopback_peer_guard(self) -> None:
+        # 1. Valid HTTPS PNG QR image_url passes through cleanly
+        ok_view = avatar_screen.sanitize_order_view({
+            "order_id": "ord_img_1",
+            "status": "AWAITING_PAYMENT",
+            "total_fen": 1200,
+            "payment": {
+                "out_trade_no": "pm_img_1",
+                "qr_code_url": "https://coffee.qarmbot.cn/api/order/place/qrcode/u1/qrcode.png",
+                "qr_render_mode": "image_url",
+            },
+        })
+        self.assertIsNotNone(ok_view)
+        self.assertEqual(ok_view["payment"]["qr_render_mode"], "image_url")
+        # Non-HTTPS image_url is rejected Fail-Closed
+        bad_view = avatar_screen.sanitize_order_view({
+            "order_id": "ord_img_2",
+            "status": "AWAITING_PAYMENT",
+            "total_fen": 1200,
+            "payment": {
+                "out_trade_no": "pm_img_2",
+                "qr_code_url": "http://evil.example/qr.png",
+                "qr_render_mode": "image_url",
+            },
+        })
+        self.assertIsNone(bad_view)
+
+        # 2. screen_http._is_loopback_peer handles IPv4, IPv6, IPv4-mapped IPv6, LAN, and garbage cleanly
+        import screen_http as _sh
+        handler_cls = _sh.make_office_handler(lambda: None, lambda: None, "office", "phanthy/office")
+        self.assertTrue(handler_cls._is_loopback_peer("127.0.0.1"))
+        self.assertTrue(handler_cls._is_loopback_peer("::1"))
+        self.assertTrue(handler_cls._is_loopback_peer("::ffff:127.0.0.1"))
+        self.assertFalse(handler_cls._is_loopback_peer("192.168.1.50"))
+        self.assertFalse(handler_cls._is_loopback_peer("not-an-ip"))
+
 
 if __name__ == "__main__":
     unittest.main()
