@@ -322,7 +322,8 @@ class _BumiStateNode(Node):
                         hip_rads = [float(joint_state[idx].pos) for idx in PostureEvaluator.HIP_PITCH_INDICES]
                         knee_rads = [float(joint_state[idx].pos) for idx in PostureEvaluator.KNEE_INDICES]
                         knee_taus = [float(joint_state[idx].tau) for idx in PostureEvaluator.KNEE_INDICES]
-                        posture_data = self._posture.update(rpy, hip_rads, knee_rads, knee_taus)
+                        leg_taus = [float(joint_state[idx].tau) for idx in PostureEvaluator.LEG_LOAD_INDICES]
+                        posture_data = self._posture.update(rpy, hip_rads, knee_rads, knee_taus, leg_taus_nm=leg_taus)
                         posture_out = String()
                         posture_out.data = json.dumps(posture_data)
                         self._posture_pub.publish(posture_out)
@@ -427,7 +428,11 @@ class StatePlugin:
     def dispatch(self, action: str, args: dict) -> dict | None:
         if args.get("_tool_name") == "posture":
             if action == "info":
-                return {"state": "running", **self._node.get_posture()}
+                return {
+                    "state": "running",
+                    "topic_out": [{"topic": f"/{self._namespace}/state/posture", "format": "data/json"}],
+                    **self._node.get_posture(),
+                }
             if action == "posture":
                 return self._node.get_posture()
             if action == "start":

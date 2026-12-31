@@ -9,14 +9,19 @@ import time
 class PostureEvaluator:
     HIP_PITCH_INDICES = (4, 14)   # l_leg_pitch_joint, r_leg_pitch_joint
     KNEE_INDICES = (7, 17)        # l_knee_pitch_joint, r_knee_pitch_joint
+    # Primary weight-bearing leg joints on Bumi (hip pitch/roll, knee pitch, ankle pitch).
+    # Measured on hardware: Bumi stands nearly straight-legged (knee q ~0.17 rad, knee tau
+    # ~1.1 N*m) while hip roll (~12.9 N*m) and ankle pitch (~3.9 N*m) carry static stance load;
+    # prone/idle max across these joints is ~3.6 N*m.
+    LEG_LOAD_INDICES = (4, 5, 7, 8, 14, 15, 17, 18)
 
     def __init__(
         self,
-        tilt_warn_deg: float = 25.0,
-        fall_deg: float = 55.0,
+        tilt_warn_deg: float = 15.0,
+        fall_deg: float = 50.0,
         knee_folded_rad: float = 1.5,
         knee_extended_rad: float = 0.6,
-        loaded_tau_nm: float = 4.0,
+        loaded_tau_nm: float = 6.0,
         debounce_sec: float = 0.25,
         stale_sec: float = 1.0,
     ):
@@ -47,6 +52,7 @@ class PostureEvaluator:
         hip_pitch_rads: list[float] | tuple[float, ...],
         knee_rads: list[float] | tuple[float, ...],
         knee_taus_nm: list[float] | tuple[float, ...],
+        leg_taus_nm: list[float] | tuple[float, ...] | None = None,
         now: float | None = None,
     ) -> dict:
         if now is None:
@@ -60,14 +66,18 @@ class PostureEvaluator:
             self._fall_since = None
             self._status = "unknown"
 
-        roll_deg = math.degrees(float(rpy_rad[0]))
-        pitch_deg = math.degrees(float(rpy_rad[1]))
-        tilt_deg = max(abs(roll_deg), abs(pitch_deg))
+        roll_rad = float(rpy_rad[0])
+        pitch_rad = float(rpy_rad[1])
+        roll_deg = math.degrees(roll_rad)
+        pitch_deg = math.degrees(pitch_rad)
+        cos_tilt = max(-1.0, min(1.0, math.cos(roll_rad) * math.cos(pitch_rad)))
+        tilt_deg = math.degrees(math.acos(cos_tilt))
 
         hip_rad = sum(float(v) for v in hip_pitch_rads) / len(hip_pitch_rads)
         knee_rad = sum(float(v) for v in knee_rads) / len(knee_rads)
         knee_tau_nm = max(abs(float(v)) for v in knee_taus_nm)
-        loaded = knee_tau_nm > self._loaded_tau_nm
+        support_taus = leg_taus_nm if leg_taus_nm else knee_taus_nm
+        leg_tau_nm = max(abs(float(v)) for v in support_taus)
 
         if tilt_deg >= self._tilt_warn_deg:
             if self._warn_since is None:
@@ -97,6 +107,8 @@ class PostureEvaluator:
         else:
             posture = "crouched"
 
+        loaded = (self._status != "fallen") and (leg_tau_nm > self._loaded_tau_nm)
+
         self._latest_metrics = {
             "posture": posture,
             "loaded": loaded,
@@ -106,6 +118,7 @@ class PostureEvaluator:
             "knee_rad": round(knee_rad, 3),
             "hip_pitch_rad": round(hip_rad, 3),
             "knee_tau_nm": round(knee_tau_nm, 2),
+            "leg_tau_nm": round(leg_tau_nm, 2),
         }
         self._last_update = now
         return self.snapshot(now=now)
@@ -126,6 +139,7 @@ class PostureEvaluator:
                 "knee_rad": None,
                 "hip_pitch_rad": None,
                 "knee_tau_nm": None,
+                "leg_tau_nm": None,
                 "fresh": False,
                 "timestamp_ms": timestamp_ms,
             }
