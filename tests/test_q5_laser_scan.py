@@ -106,8 +106,10 @@ def test_livox_sdk2_crc_check_vectors_and_real_q5_captures():
 
 def test_decode_pointcloud_packet_filters_noise_tags_and_zeros():
     pkt = _make_mid360_high_packet([
-        (2000, -500, 300, 120, 0x00),   # valid return 0
-        (1500, 1000, 200, 90, 0x10),    # valid return 1 (bits [5:4]=01, noise bits [3:0]=0)
+        (2000, -500, 300, 120, 0x00),   # valid primary return 0
+        (1500, 1000, 200, 1, 0x00),     # valid low-reflectivity matte-black obstacle (refl=1 must NOT be dropped)
+        (1500, 1000, 200, 90, 0x10),    # multi-return echo (bits [5:4]=01) -> dropped
+        (1500, 1000, 200, 90, 0x20),    # multi-return echo (bits [5:4]=10) -> dropped
         (1000, 0, 100, 50, 0x01),       # spatial noise -> dropped
         (1000, 0, 100, 50, 0x04),       # intensity noise -> dropped
         (0, 0, 0, 0, 0x00),             # zero sentinel -> dropped
@@ -118,6 +120,46 @@ def test_decode_pointcloud_packet_filters_noise_tags_and_zeros():
     assert pts[0] == pytest.approx([2.0, -0.5, 0.3], abs=1e-5)
     assert pts[1] == pytest.approx([1.5, 1.0, 0.2], abs=1e-5)
     assert ls.decode_pointcloud_packet(b"\x00" * 10) is None
+
+
+def test_lidar_link_min_range_and_near_field_support_filter():
+    # Mount from Q5 URDF: (0.1875, 0.1145, 0.1089).
+    pts_lidar = np.array([
+        # Blind-zone halo point in lidar_link (r_lidar=0.13 m < 0.15 m) that
+        # transforms to base_link x=0.3075 m (outside self_filter_box front=0.30 m).
+        [0.12, 0.05, 0.0],
+        # Isolated near-field flying pixel (1 pt in cell at base_link x=0.35 m).
+        [0.1625, 0.05, 0.05],
+        # Pair of near-field strays (2 pts < 3 in cell at base_link x=0.42 m).
+        [0.2325, 0.06, 0.05],
+        [0.2355, 0.065, 0.06],
+        # Real solid matte-black obstacle face (>=3 pts in one 3 cm cell at base_link x=0.52 m).
+        [0.3325, 0.05, 0.05],
+        [0.3355, 0.055, 0.06],
+        [0.3385, 0.052, 0.07],
+        # Single distant point (r_base > 1.0 m) must pass untouched.
+        [1.8125, -0.1145, 0.30],
+    ], dtype=np.float32)
+
+    kept = ls.transform_and_filter_points(
+        pts_lidar,
+        ls.DEFAULT_MOUNT_XYZ_M,
+        ls.DEFAULT_MOUNT_RPY_RAD,
+        z_min_m=0.05,
+        z_max_m=1.65,
+        min_range_m=0.15,
+        max_range_m=20.0,
+        self_filter_box=ls.DEFAULT_SELF_FILTER_BOX,
+        sector_count=720,
+        near_support_min_points=3,
+        near_support_cell_m=0.03,
+        near_support_range_m=1.0,
+    )
+    # Blind-zone halo + isolated 1-pt & 2-pt near strays are dropped;
+    # real obstacle face (~0.52 m) and distant point (~2.0 m) survive.
+    assert kept.shape[0] >= 2
+    assert kept[:, 0].min() == pytest.approx(0.52, abs=0.01)
+    assert kept[:, 0].max() == pytest.approx(2.0, abs=0.01)
 
 
 def test_transform_filters_floor_ceiling_self_box_and_keeps_nearest_per_sector():
@@ -168,6 +210,11 @@ def test_scan_interface_declaration_and_config_validation():
     info = plugin.dispatch("info", {})
     assert info["state"] == "idle"
     assert info["integration_window_s"] == pytest.approx(ls.DEFAULT_INTEGRATION_WINDOW_S)
+    assert info["near_support"] == {
+        "min_points": ls.DEFAULT_NEAR_SUPPORT_MIN_POINTS,
+        "cell_m": ls.DEFAULT_NEAR_SUPPORT_CELL_M,
+        "range_m": ls.DEFAULT_NEAR_SUPPORT_RANGE_M,
+    }
     iface = info["scan_interface"]
     assert iface["schema"] == "motus.scan/1"
     assert iface["points_topic"] == "/nvidia_desktop/state/laser_scan/points"
@@ -196,6 +243,14 @@ def test_scan_interface_declaration_and_config_validation():
         ls.Plugin({"integration_window_s": 1.5}, "q5", None, client)
     with pytest.raises(ValueError, match="integration_window_s"):
         ls.Plugin({"integration_window_s": True}, "q5", None, client)
+    with pytest.raises(ValueError, match="near_support_min_points"):
+        ls.Plugin({"near_support_min_points": 0}, "q5", None, client)
+    with pytest.raises(ValueError, match="near_support_min_points"):
+        ls.Plugin({"near_support_min_points": True}, "q5", None, client)
+    with pytest.raises(ValueError, match="near_support_cell_m"):
+        ls.Plugin({"near_support_cell_m": 0.0}, "q5", None, client)
+    with pytest.raises(ValueError, match="near_support_range_m"):
+        ls.Plugin({"near_support_range_m": -0.5}, "q5", None, client)
 
 
 def test_sliding_integration_window_bridges_sparse_mid360_slices_and_evicts_old():
@@ -312,7 +367,7 @@ def test_loopback_mid360_handshake_streams_points_and_restores_host_cfg(monkeypa
                         cmd_type=ls.CMD_TYPE_ACK, sender_type=ls.SENDER_LIDAR,
                     )
                     cmd_sock.sendto(ack, addr)
-            except socket.timeout:
+            except (socket.timeout, ConnectionResetError):
                 pass
 
             if stream_target is not None:

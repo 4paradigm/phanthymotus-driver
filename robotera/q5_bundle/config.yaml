@@ -190,6 +190,15 @@ plugins:
     dry_run: true
     pitch_sign: 1  # Positive pitch points down.
     yaw_sign: 1
+    max_wy: 0.40       # rad/s (ceiling 0.50; safely below head_gesture's verified 0.75 rad/s)
+    max_wz: 0.60       # rad/s (ceiling 0.75; lifts navi chassis yaw cap to ~0.39 rad/s)
+    max_lead_deg: 5.0  # deg (ceiling 10.0; ~3 full-speed 20 Hz ticks)
+    pitch_min_deg: -13.0  # URDF soft envelope [-13.1, +38.3] deg
+    pitch_max_deg: 38.0
+    # Conservative +/-15 deg default matches Beijing Q5 #010's verified
+    # neck_yaw_joint stall-free envelope; adjustable up to +/-43.5 deg via config.
+    yaw_min_deg: -15.0
+    yaw_max_deg: 15.0
   head_gesture:
     enabled: true
     # Verified on RobotEra Q5 (10.100.128.225): nod 25 deg fast and shake 15 deg
@@ -238,6 +247,11 @@ plugins:
     z_max_m: 1.65
     min_range_m: 0.15
     max_range_m: 20.0
+    # Near-field (< 1.0 m) 2D cell support suppresses isolated Mid-360 flying
+    # pixels off dark/sharp edges without attenuating distant sparse returns.
+    near_support_min_points: 3
+    near_support_cell_m: 0.03
+    near_support_range_m: 1.0
     sector_count: 720
     self_filter_box:
       front: 0.30

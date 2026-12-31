@@ -18,9 +18,9 @@ from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH
 CARD = "head_servo"
 # Navi port 2 is separate from the chassis velocity stream on port 0.
 INPUT_FORMAT = "control/head_velocity"
-# Estimated motion limits. A step of 0.05 rad/s takes at least four
-# commands to reach full pitch speed from rest, five for yaw.
-MAX_SPEED_STEP = 0.05  # rad/s per command
+# 0.15 rad/s per 50 ms tick = 3.0 rad/s^2 (matching Tianyi 2.0's angular_acceleration).
+# Reaches default max_wz (0.60 rad/s) smoothly in four 20 Hz ticks.
+MAX_SPEED_STEP = 0.15  # rad/s per command
 # The descriptor requires positive steps even for axes pinned to zero.
 PINNED_STEP = 1e-6
 JOINTS = ("neck_pitch_joint", "neck_yaw_joint")
@@ -31,18 +31,53 @@ MAX_INTEGRATION_S = 0.15
 WATCHDOG_MS = 500
 # The observation age budget includes two extra ticks for perception.
 MAX_OBS_AGE_MS = 600
-# At 20 Hz these caps advance pitch/yaw by 0.010/0.0125 rad per tick.
-MAX_SPEED = (0.20, 0.25)
-# Bound accumulated target lead to four nominal full-speed yaw ticks.
-MAX_LEAD_RAD = 0.05
+# Default/ceiling speed caps grounded in Q5 head_gesture's verified 0.75 rad/s
+# average rate. Raising default max_wz from 0.25 to 0.60 lifts navi's
+# coordinated chassis yaw cap (0.65 * max_wz) from 0.16 to 0.39 rad/s.
+DEFAULT_MAX_WY = 0.40
+DEFAULT_MAX_WZ = 0.60
+MAX_WY_CEILING = 0.50
+MAX_WZ_CEILING = 0.75
+MAX_SPEED = (DEFAULT_MAX_WY, DEFAULT_MAX_WZ)
+# At 20 Hz and 0.60 rad/s one tick is 1.72 deg; 5.0 deg allows ~3 ticks of
+# tracking headroom while preventing overshoot against mechanical resistance.
+DEFAULT_MAX_LEAD_DEG = 5.0
+MAX_LEAD_DEG_CEILING = 10.0
+MAX_LEAD_RAD = math.radians(DEFAULT_MAX_LEAD_DEG)
 # Keep targets ~1.72 degrees inside each URDF limit. This is an estimated
 # clearance, not a measured stopping distance.
 SOFT_MARGIN_RAD = 0.03
-CONFIG_LIMITS = {"max_wy": MAX_SPEED[0], "max_wz": MAX_SPEED[1], "max_lead_deg": math.degrees(MAX_LEAD_RAD)}
+# Configurable soft limits (degrees), always clamped inside URDF +/- SOFT_MARGIN_RAD.
+# Yaw defaults conservatively to +/-15 deg (Beijing Q5 #010's verified stall-free
+# envelope) and can be widened up to +/-43.5 deg via canvas config.
+DEFAULT_PITCH_MIN_DEG = -13.0
+DEFAULT_PITCH_MAX_DEG = 38.0
+DEFAULT_YAW_MIN_DEG = -15.0
+DEFAULT_YAW_MAX_DEG = 15.0
+CONFIG_LIMITS = {
+    "max_wy": MAX_WY_CEILING,
+    "max_wz": MAX_WZ_CEILING,
+    "max_lead_deg": MAX_LEAD_DEG_CEILING,
+}
+ANGLE_LIMIT_KEYS = ("pitch_min_deg", "pitch_max_deg", "yaw_min_deg", "yaw_max_deg")
+DEFAULT_SETTINGS = {
+    "max_wy": DEFAULT_MAX_WY,
+    "max_wz": DEFAULT_MAX_WZ,
+    "max_lead_deg": DEFAULT_MAX_LEAD_DEG,
+    "pitch_min_deg": DEFAULT_PITCH_MIN_DEG,
+    "pitch_max_deg": DEFAULT_PITCH_MAX_DEG,
+    "yaw_min_deg": DEFAULT_YAW_MIN_DEG,
+    "yaw_max_deg": DEFAULT_YAW_MAX_DEG,
+}
+SETTINGS_KEYS = frozenset(DEFAULT_SETTINGS)
 CONFIG_DESCRIPTIONS = {
-    "max_wy": "俯仰角速度上限（rad/s）",
-    "max_wz": "偏航角速度上限（rad/s）",
-    "max_lead_deg": "目标位置相对实际位置的最大领先角度（度）",
+    "max_wy": "俯仰角速度上限（rad/s，默认 0.40）",
+    "max_wz": "偏航角速度上限（rad/s，默认 0.60）",
+    "max_lead_deg": "目标位置相对实际位置的最大领先角度（度，默认 5.0）",
+    "pitch_min_deg": "俯仰软下限（度，负为抬头），须在 URDF 软限位内",
+    "pitch_max_deg": "俯仰软上限（度，正为低头），须在 URDF 软限位内",
+    "yaw_min_deg": "偏航软下限（度，负为右转，默认 -15），可在 URDF 软限位内放开",
+    "yaw_max_deg": "偏航软上限（度，正为左转，默认 +15），可在 URDF 软限位内放开",
 }
 # Independent estimates for local feedback freshness. Joint positions
 # drive each integration step, while the slower state checks gate motion.
@@ -157,12 +192,12 @@ class Plugin:
         self._signs = (config.get("pitch_sign", 1), config.get("yaw_sign", 1))
         if type(self._dry_run) is not bool or any(type(v) is not int or v not in (-1, 1) for v in self._signs):
             raise ValueError("dry_run must be boolean and pitch_sign/yaw_sign must be +1 or -1")
-        self._soft_limits = {}
+        self._urdf_soft_limits = {}
         for name in JOINTS:
             bounds = JOINT_LIMITS.get(name)
             if not bounds or not all(map(math.isfinite, bounds)) or bounds[1] - bounds[0] <= 2 * SOFT_MARGIN_RAD:
                 raise ValueError(f"missing or invalid Q5 URDF limits for {name}")
-            self._soft_limits[name] = (bounds[0] + SOFT_MARGIN_RAD, bounds[1] - SOFT_MARGIN_RAD)
+            self._urdf_soft_limits[name] = (bounds[0] + SOFT_MARGIN_RAD, bounds[1] - SOFT_MARGIN_RAD)
         self._descriptor = {
             "control_interface": "motus.control/1",
             "mode": "twist",
@@ -182,7 +217,7 @@ class Plugin:
             "groups": [{"name": "head", "offset": 0, "count": 6, "unit": "rad/s", "resource": "head"}],
             "force_torque": None,
         }
-        self._settings, self._descriptor, _ = self._candidate(config, CONFIG_LIMITS)
+        self._settings, self._soft_limits, self._descriptor, _ = self._candidate(config, DEFAULT_SETTINGS)
         self._interlocks = _RobotInterlocks(executor) if not self._dry_run and executor is not None else None
         self._events = []
         self._awaiting_motion = False
@@ -249,18 +284,39 @@ class Plugin:
             if type(value) not in (int, float) or not 0 < value <= ceiling:
                 raise ValueError(f"{key} must be a number in (0, {ceiling}]")
             settings[key] = float(value)
+        soft_limits = {}
+        for axis_key, joint in (("pitch", "neck_pitch_joint"), ("yaw", "neck_yaw_joint")):
+            lo_key, hi_key = f"{axis_key}_min_deg", f"{axis_key}_max_deg"
+            lo_deg = args.get(lo_key, settings[lo_key])
+            hi_deg = args.get(hi_key, settings[hi_key])
+            if (type(lo_deg) not in (int, float) or type(hi_deg) not in (int, float)
+                    or not math.isfinite(lo_deg) or not math.isfinite(hi_deg)):
+                raise ValueError(f"{lo_key}/{hi_key} must be finite numbers")
+            lo_deg, hi_deg = float(lo_deg), float(hi_deg)
+            if lo_deg >= hi_deg:
+                raise ValueError(f"{lo_key} ({lo_deg:g}) must be < {hi_key} ({hi_deg:g})")
+            urdf_lo, urdf_hi = self._urdf_soft_limits[joint]
+            lo_rad, hi_rad = math.radians(lo_deg), math.radians(hi_deg)
+            if lo_rad < urdf_lo - 1e-9 or hi_rad > urdf_hi + 1e-9:
+                raise ValueError(
+                    f"{axis_key} limits [{lo_deg:g}, {hi_deg:g}] deg exceed Q5 soft URDF "
+                    f"bounds [{math.degrees(urdf_lo):.1f}, {math.degrees(urdf_hi):.1f}] deg"
+                )
+            settings[lo_key] = lo_deg
+            settings[hi_key] = hi_deg
+            soft_limits[joint] = (_clamp(lo_rad, urdf_lo, urdf_hi), _clamp(hi_rad, urdf_lo, urdf_hi))
         descriptor = copy.deepcopy(self._descriptor)
         speeds = [settings["max_wy"], settings["max_wz"]]
         descriptor["limits"]["lower"][4:] = [-v for v in speeds]
         descriptor["limits"]["upper"][4:] = speeds
-        return settings, descriptor, parse_descriptor(descriptor)
+        return settings, soft_limits, descriptor, parse_descriptor(descriptor)
 
     def _configure(self, args):
         if self._shutdown.is_set():
             raise RuntimeError("head_servo is shutting down")
         if self._unsubscribe_error:
             raise RuntimeError("retry stop to clear the previous subscription before configuring")
-        unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id", "dry_run"}
+        unknown = args.keys() - SETTINGS_KEYS - {"instance_id", "dry_run"}
         if unknown:
             raise ValueError(f"unsupported head_servo settings: {sorted(unknown)}")
         dry_run = args.get("dry_run", self._dry_run)
@@ -269,7 +325,7 @@ class Plugin:
         switching = dry_run != self._dry_run
         if switching and self._state not in ("idle", "error"):
             raise ValueError("stop head_servo before changing dry_run")
-        settings, descriptor, parsed = self._candidate(args)
+        settings, soft_limits, descriptor, parsed = self._candidate(args)
         if switching:
             if not dry_run and self._interlocks is None:
                 if self._executor is None:
@@ -282,19 +338,41 @@ class Plugin:
             upper = descriptor["limits"]["upper"]
             self._last_twist = tuple(_clamp(v, -cap, cap) for v, cap in zip(self._last_twist, upper))
             self._sink.rebase(self._last_twist)
-        self._settings, self._descriptor = settings, descriptor
+        self._settings, self._soft_limits, self._descriptor = settings, soft_limits, descriptor
         if switching:
             self._announce("dry_run_changed", f"dry_run={dry_run}")
 
     def get_tool(self):
+        pitch_lo_deg = math.ceil(math.degrees(self._urdf_soft_limits["neck_pitch_joint"][0]) * 10.0) / 10.0
+        pitch_hi_deg = math.floor(math.degrees(self._urdf_soft_limits["neck_pitch_joint"][1]) * 10.0) / 10.0
+        yaw_lo_deg = math.ceil(math.degrees(self._urdf_soft_limits["neck_yaw_joint"][0]) * 10.0) / 10.0
+        yaw_hi_deg = math.floor(math.degrees(self._urdf_soft_limits["neck_yaw_joint"][1]) * 10.0) / 10.0
         fields = {
-            key: {"type": "number", "exclusiveMinimum": 0, "maximum": ceiling,
-                  "description": CONFIG_DESCRIPTIONS[key]}
-            for key, ceiling in CONFIG_LIMITS.items()
-        }
-        fields["dry_run"] = {
-            "type": "boolean",
-            "description": "空跑模式（停止后或启动失败并完成清理后可切换）。开启时不下发关节指令，关闭后启动可驱动实机。",
+            "dry_run": {
+                "type": "boolean",
+                "description": "空跑模式（停止后或启动失败并完成清理后可切换）。开启时不下发关节指令，关闭后启动可驱动实机。",
+            },
+            **{
+                key: {"type": "number", "exclusiveMinimum": 0, "maximum": ceiling,
+                      "description": CONFIG_DESCRIPTIONS[key]}
+                for key, ceiling in CONFIG_LIMITS.items()
+            },
+            "pitch_min_deg": {
+                "type": "number", "minimum": pitch_lo_deg, "maximum": pitch_hi_deg,
+                "description": CONFIG_DESCRIPTIONS["pitch_min_deg"],
+            },
+            "pitch_max_deg": {
+                "type": "number", "minimum": pitch_lo_deg, "maximum": pitch_hi_deg,
+                "description": CONFIG_DESCRIPTIONS["pitch_max_deg"],
+            },
+            "yaw_min_deg": {
+                "type": "number", "minimum": yaw_lo_deg, "maximum": yaw_hi_deg,
+                "description": CONFIG_DESCRIPTIONS["yaw_min_deg"],
+            },
+            "yaw_max_deg": {
+                "type": "number", "minimum": yaw_lo_deg, "maximum": yaw_hi_deg,
+                "description": CONFIG_DESCRIPTIONS["yaw_max_deg"],
+            },
         }
         defaults = {**self._settings, "dry_run": self._dry_run}
         return {
@@ -318,10 +396,11 @@ class Plugin:
                 "x-is-dangerous": True,
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
-                # The canvas supplies the wired topic on start. Keep start/stop
-                # in the MCP enum but omit them from the LLM action list.
+                # `start`/`stop`/`config` stay in the MCP enum (for the canvas
+                # gear form and project lifecycle) but are omitted from the LLM
+                # action list: `start` needs a canvas-wired topic and `config`
+                # can flip `dry_run` to false (matching Tianyi 2.0 head_servo).
                 "x-action-params": {
-                    "config": {"params": list(fields), "description": "调整速度和领先角度上限，停止后或启动失败并完成清理后可切换空跑模式"},
                     "pause": {"params": [], "description": "暂停并保持当前位置"},
                     "resume": {"params": [], "description": "重新获取控制权并恢复订阅"},
                     "info": {"params": [], "description": "查看协议、限位及执行状态"},
@@ -351,7 +430,7 @@ class Plugin:
                 if action == "start":
                     if self._state not in ("idle", "error"):
                         raise ValueError("head_servo already started")
-                    unknown = args.keys() - CONFIG_LIMITS.keys() - {"instance_id", "input_topic", "input_topics"}
+                    unknown = args.keys() - SETTINGS_KEYS - {"instance_id", "input_topic", "input_topics"}
                     if unknown:
                         raise ValueError(f"unsupported start settings: {sorted(unknown)}")
                     topics = args.get("input_topics", [])
@@ -396,6 +475,8 @@ class Plugin:
             port = {"format": INPUT_FORMAT}
             if self._topic:
                 port["topic"] = self._topic
+            descriptor = copy.deepcopy(self._descriptor)
+            descriptor["dry_run"] = self._dry_run
             return {
                 "ok": state != "error" and not failed,
                 "error": reason if state == "error" or failed else "",
@@ -407,10 +488,15 @@ class Plugin:
                 "topic_in": [port],
                 "message": "等待头部控制话题订阅就绪" if self._state == "loading" else reason,
                 "activity": dict(self._events[-1]) if self._events else None,
-                "control_interface": copy.deepcopy(self._descriptor),
+                "control_interface": descriptor,
                 "subscription": self._subscription, "hold_status": self._hold_status,
                 "joint_limits_rad": limits_for(JOINTS),
                 "soft_limits_rad": dict(self._soft_limits),
+                "limits_deg": {
+                    "pitch": [self._settings["pitch_min_deg"], self._settings["pitch_max_deg"]],
+                    "yaw": [self._settings["yaw_min_deg"], self._settings["yaw_max_deg"]],
+                    "max_lead": self._settings["max_lead_deg"],
+                },
                 "actual_rad": self._feedback(),
                 "target_rad": dict(self._target) if self._target is not None else None,
                 "last_verdict": self._last_verdict, "reason": reason,
@@ -421,7 +507,7 @@ class Plugin:
     def _activate(self, topic, args, *, resume=False):
         if self._unsubscribe_error:
             raise RuntimeError("retry stop to clear the previous subscription before starting")
-        settings, descriptor, parsed = self._candidate(args)
+        settings, soft_limits, descriptor, parsed = self._candidate(args)
         if self._shutdown.is_set() or self._bridge is None:
             raise RuntimeError("Q5 Domain-42 bridge is unavailable")
         self._session_number += 1
@@ -448,7 +534,7 @@ class Plugin:
             if not self._dry_run:
                 self._router.release(CARD)
             raise RuntimeError(f"head_servo subscription failed: {exc}") from exc
-        self._settings, self._descriptor = settings, descriptor
+        self._settings, self._soft_limits, self._descriptor = settings, soft_limits, descriptor
         self._last_twist = (0.0,) * 6
         self._topic, self._session, self._sink = topic, session, sink
         self._subscription = "pending"

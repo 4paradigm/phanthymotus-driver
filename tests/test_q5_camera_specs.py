@@ -82,6 +82,7 @@ def test_fallback_declarations_parse_and_share_optical_identity():
     assert "realsense/align-to-color" in depth.pipeline
     assert "robotera/q5/depth_to_640x480" in depth.pipeline
     assert depth.vendor["depth_aligned_to"] == "color"
+    assert depth.vendor["registration_to_color"] == "registered"
     assert depth.vendor["depth_unit"] == "mm"
     assert depth.vendor["source_size"] == [848, 480]
     assert rgb.half_fov_rad == pytest.approx(math.radians(90.0) / 2.0)
@@ -130,6 +131,7 @@ def test_runtime_ros_camera_info_replaces_fallback_and_matches_live_q5_fov():
         camera_specs.declare("camera_depth", DEPTH_TOPIC, "image/depth-zlib", intrinsics=parsed)[0]
     )
     assert depth_runtime.source == "derived-from-K"
+    assert depth_runtime.vendor["registration_to_color"] == "registered"
     assert (depth_runtime.width, depth_runtime.height) == (640, 480)
     assert depth_runtime.K[0] == pytest.approx(427.7096252441406 * (640.0 / 848.0))
     assert depth_runtime.K[2] == pytest.approx(426.15582275390625 * (640.0 / 848.0))

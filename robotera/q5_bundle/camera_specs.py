@@ -64,6 +64,7 @@ SPECS = {
                 "image/depth-zlib with scaled intrinsics matching camera_rgb's FOV."
             ),
             "depth_aligned_to": "color",
+            "registration_to_color": "registered",
             "depth_unit": "mm",
             "depth_encoding": DEPTH_ROS_FORMAT,
         },

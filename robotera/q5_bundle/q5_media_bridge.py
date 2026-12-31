@@ -331,6 +331,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     # container.
     profile = configure_bundled_fastdds_transport()
 
+    from array import array
     import hashlib
     import signal
 
@@ -549,7 +550,9 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             out = CompressedImage()
             out.header.stamp = node.get_clock().now().to_msg()
             out.format = "jpeg"
-            out.data = media["data"]
+            # Humble's generated uint8[] setter accepts array('B') directly
+            # without two Python per-byte validation passes.
+            out.data = array("B", media["data"])
             pub_rgb.publish(out)
         elif kind == "depth_zlib":
             mount_pkt = media.get("body_mount")
@@ -568,19 +571,19 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             if isinstance(frame_id, str) and frame_id:
                 out.header.frame_id = frame_id
             out.format = "16UC1; compressedDepth zlib"
-            out.data = media["data"]
+            out.data = array("B", media["data"])
             pub_depth.publish(out)
         elif kind == "pointcloud":
             # Agent Core's point-cloud renderer consumes this compact binary
             # envelope: uint32 point_step, uint32 count, float32 xyz * count.
             out = UInt8MultiArray()
-            out.data = list(media["data"])
+            out.data = array("B", media["data"])
             pub_pointcloud.publish(out)
         elif kind == "laser_scan":
             # motus.scan/1 binary envelope: uint32 step=12, uint32 count,
             # float32 (x, y, z) * count in base_link.
             out = UInt8MultiArray()
-            out.data = list(media["data"])
+            out.data = array("B", media["data"])
             pub_laser_scan.publish(out)
 
     # ── Main loop ──────────────────────────────────────────────────────────────

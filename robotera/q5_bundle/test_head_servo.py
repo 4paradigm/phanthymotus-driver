@@ -242,26 +242,46 @@ def test_config_schema_start_and_resume(rig):
     plugin = rig.make(max_wy=0.12)
     tool = plugin.get_tool()
     schema = tool["inputSchema"]
-    assert set(schema["x-action-params"]) == {"pause", "resume", "info", "config"}
-    assert set(schema["properties"]["action"]["enum"]) == set(schema["x-action-params"]) | {"start", "stop"}
+    # `start`/`stop`/`config` stay in the MCP enum (for canvas/lifecycle) but are
+    # omitted from `x-action-params` so an LLM cannot arm hardware via `config`.
+    assert set(schema["x-action-params"]) == {"pause", "resume", "info"}
+    assert set(schema["properties"]["action"]["enum"]) == set(schema["x-action-params"]) | {"start", "stop", "config"}
     assert {"input_topic", "input_topics"} <= schema["properties"].keys()
-    for key in ("max_wy", "max_wz", "max_lead_deg"):
-        assert key in schema["x-action-params"]["config"]["params"]
+    for key in ("dry_run", "max_wy", "max_wz", "max_lead_deg",
+                "pitch_min_deg", "pitch_max_deg", "yaw_min_deg", "yaw_max_deg"):
+        assert key in tool["configSchema"]["properties"]
+        assert "default" in tool["configSchema"]["properties"][key]
+        assert key in schema["properties"]
         assert "default" not in schema["properties"][key]
     assert tool["configSchema"]["properties"]["max_wy"]["default"] == 0.12
+    assert tool["configSchema"]["properties"]["yaw_min_deg"]["default"] == -15.0
+    assert tool["configSchema"]["properties"]["yaw_max_deg"]["default"] == 15.0
     result = plugin.dispatch("start", {**WIRE, "max_wz": 0.15, "max_lead_deg": 1.0})
-    assert result["config"] == {"max_wy": 0.12, "max_wz": 0.15, "max_lead_deg": 1.0, "dry_run": True}
+    assert result["config"] == {
+        "max_wy": 0.12, "max_wz": 0.15, "max_lead_deg": 1.0,
+        "pitch_min_deg": -13.0, "pitch_max_deg": 38.0,
+        "yaw_min_deg": -15.0, "yaw_max_deg": 15.0,
+        "dry_run": True,
+    }
+    assert result["limits_deg"] == {"pitch": [-13.0, 38.0], "yaw": [-15.0, 15.0], "max_lead": 1.0}
     assert result["control_interface"]["limits"]["lower"][4:] == [-0.12, -0.15]
+    assert result["control_interface"]["dry_run"] is True
     plugin.dispatch("pause", {})
-    assert plugin.dispatch("config", {"max_wy": 0.08, "instance_id": "q5"})["ok"]
+    assert plugin.dispatch("config", {"max_wy": 0.08, "yaw_min_deg": -25.0, "yaw_max_deg": 25.0, "instance_id": "q5"})["ok"]
     result = plugin.dispatch("resume", {})
     assert result["control_interface"]["limits"]["upper"][4:] == [0.08, 0.15]
+    assert result["limits_deg"]["yaw"] == [-25.0, 25.0]
 
 
 @pytest.mark.parametrize("bad", [
-    {"max_wy": True}, {"max_wy": 0.201}, {"max_wz": 0.251}, {"max_wz": 0},
-    {"max_lead_deg": 2.87}, {"max_lead_deg": -1}, {"max_wz": float("nan")},
+    {"max_wy": True}, {"max_wy": 0.501}, {"max_wz": 0.751}, {"max_wz": 0},
+    {"max_lead_deg": 10.1}, {"max_lead_deg": -1}, {"max_wz": float("nan")},
     {"max_wz": float("inf")}, {"max_wz": "0.1"},
+    {"yaw_min_deg": -44.0}, {"yaw_max_deg": 44.0},
+    {"pitch_min_deg": -14.0}, {"pitch_max_deg": 39.0},
+    {"yaw_min_deg": 10.0, "yaw_max_deg": 5.0},
+    {"pitch_min_deg": 10.0, "pitch_max_deg": 10.0},
+    {"yaw_max_deg": True}, {"pitch_min_deg": float("nan")},
 ])
 def test_invalid_config_is_atomic(rig, bad):
     plugin = rig.make()
@@ -276,6 +296,7 @@ def test_invalid_config_is_atomic(rig, bad):
         plugin.dispatch("config", {"dry_run": False})
     after = plugin.dispatch("info", {})
     assert after["config"] == before["config"]
+    assert after["soft_limits_rad"] == before["soft_limits_rad"]
     assert after["control_interface"] == before["control_interface"]
 
 
@@ -291,7 +312,7 @@ def test_failed_subscription_does_not_commit_start_settings(rig):
     failed = plugin.dispatch("start", {**WIRE, "max_wy": 0.1, "instance_id": "q5"})
     assert not failed["ok"] and failed["state"] == "error" and failed["error"]
     assert failed["servo_state"] == "idle"
-    assert plugin.dispatch("info", {})["config"]["max_wy"] == 0.20
+    assert plugin.dispatch("info", {})["config"]["max_wy"] == 0.40
 
 
 def test_live_config_rejects_stale_navi_limits_without_resetting_session(rig):
@@ -334,7 +355,7 @@ def test_navi_head_port_and_topic_lifecycle(rig):
     assert "input_topics" in tool["inputSchema"]["properties"]
     assert tool["inputSchema"]["x-resource"] == ["head"]
     limits = plugin.dispatch("info", {})["control_interface"]["limits"]
-    assert limits["max_delta_per_step"] == [1e-6] * 4 + [0.05] * 2
+    assert limits["max_delta_per_step"] == [1e-6] * 4 + [0.15] * 2
     assert limits["lower"][:4] == limits["upper"][:4] == [0] * 4
     for args in ({}, {"input_topic": "relative"}, {"input_topics": ["/a", "/b"]},
                  {**WIRE, "input_topics": ["/other"]}, {**WIRE, "typo": 1}):
@@ -367,7 +388,7 @@ def test_dry_run_negotiates_and_rejects_disabled_and_expired_axes(rig):
     rig.tick(plugin, [0, 0, 0, 0, 0.1, 0.2], seq=3)
     info = plugin.dispatch("info", {})
     assert info["counts"]["dry_run"] == 1
-    assert info["target_rad"] == pytest.approx({"neck_pitch_joint": 0.1225, "neck_yaw_joint": -0.1775})
+    assert info["target_rad"] == pytest.approx({"neck_pitch_joint": 0.125, "neck_yaw_joint": -0.1725})
     assert rig.router.owner is None and rig.router.messages == []
 
 
@@ -377,8 +398,9 @@ def test_hardware_uses_both_neck_joints_and_holds_on_zero_and_watchdog(rig):
     assert rig.router.owner == "head_servo"
     for seq in range(1, 13):
         rig.tick(plugin, [0, 0, 0, 0, 0.2, 0.25], seq=seq)
-    assert rig.router.messages[0] == pytest.approx({"neck_pitch_joint": 0.1175, "neck_yaw_joint": -0.1775})
-    assert rig.router.messages[-1] == pytest.approx({"neck_pitch_joint": 0.07, "neck_yaw_joint": -0.13})
+    assert rig.router.messages[0] == pytest.approx({"neck_pitch_joint": 0.1125, "neck_yaw_joint": -0.1725})
+    lead = math.radians(head_servo.DEFAULT_MAX_LEAD_DEG)
+    assert rig.router.messages[-1] == pytest.approx({"neck_pitch_joint": 0.12 - lead, "neck_yaw_joint": -0.18 + lead})
     rig.tick(plugin, [0] * 6, seq=13)
     assert rig.router.messages[-1] == rig.joints
     rig.tick(plugin, [0, 0, 0, 0, 0.15, 0], seq=14)
@@ -388,7 +410,7 @@ def test_hardware_uses_both_neck_joints_and_holds_on_zero_and_watchdog(rig):
     assert plugin.dispatch("info", {})["last_verdict"] == "hold"
     assert plugin.dispatch("info", {})["events"][-1]["event"] == "watchdog_hold"
     rig.tick(plugin, [0, 0, 0, 0, -0.2, 0], seq=15)
-    assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(rig.joints["neck_pitch_joint"] + 0.0025)
+    assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(rig.joints["neck_pitch_joint"] + 0.0075)
     assert plugin.dispatch("info", {})["events"][-1]["event"] == "watchdog_recovered"
     assert plugin.dispatch("pause", {})["state"] == "paused"
     assert rig.router.owner is None and rig.bridge.configured[-1] == (None, None)
@@ -451,23 +473,25 @@ def test_ten_hertz_integrates_elapsed_time_and_zero_axis_stays_anchored(rig):
     assert plugin.dispatch("start", WIRE)["ok"]
     for seq in range(1, 4):
         rig.tick(plugin, [0, 0, 0, 0, 0.1, 0.1], seq=seq, dt=0.1, ttl_ms=200)
-    assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(0.1425)
+    assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(0.145)
     rig.tick(plugin, [0, 0, 0, 0, 0, 0.1], seq=4, dt=0.1, ttl_ms=200)
     rig.joints["neck_pitch_joint"] += 0.02
     rig.tick(plugin, [0, 0, 0, 0, 0, 0.1], seq=5, dt=0.1, ttl_ms=200)
     assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(0.12)
 
 
-@pytest.mark.parametrize(("joint", "axis", "direction", "limit"), [
-    ("neck_pitch_joint", 4, -1, -0.26),
-    ("neck_pitch_joint", 4, 1, 0.70),
-    ("neck_yaw_joint", 5, -1, -0.79),
-    ("neck_yaw_joint", 5, 1, 0.79),
+@pytest.mark.parametrize(("joint", "axis", "direction", "limit_deg", "extra_cfg"), [
+    ("neck_pitch_joint", 4, -1, -13.0, {}),
+    ("neck_pitch_joint", 4, 1, 38.0, {}),
+    ("neck_yaw_joint", 5, -1, -15.0, {}),
+    ("neck_yaw_joint", 5, 1, 15.0, {}),
+    ("neck_yaw_joint", 5, -1, -43.5, {"yaw_min_deg": -43.5, "yaw_max_deg": 43.5}),
+    ("neck_yaw_joint", 5, 1, 43.5, {"yaw_min_deg": -43.5, "yaw_max_deg": 43.5}),
 ])
-def test_servo_target_stops_before_hard_limit(rig, joint, axis, direction, limit):
-    limit -= direction * 0.03
+def test_servo_target_stops_before_hard_limit(rig, joint, axis, direction, limit_deg, extra_cfg):
+    limit = math.radians(limit_deg)
     rig.joints[joint] = limit - direction * 0.001
-    plugin = rig.make(False)
+    plugin = rig.make(False, **extra_cfg)
     assert plugin.dispatch("start", WIRE)["ok"]
     values = [0.0] * 6
     values[axis] = direction * 0.1
@@ -475,8 +499,8 @@ def test_servo_target_stops_before_hard_limit(rig, joint, axis, direction, limit
     for seq in range(1, 4):
         rig.tick(plugin, values, seq=seq)
 
-    assert [message[joint] for message in rig.router.messages] == [limit] * 3
-    assert plugin.dispatch("info", {})["soft_limits_rad"][joint][(direction + 1) // 2] == limit
+    assert [message[joint] for message in rig.router.messages] == pytest.approx([limit] * 3)
+    assert plugin.dispatch("info", {})["soft_limits_rad"][joint][(direction + 1) // 2] == pytest.approx(limit)
 
 
 @pytest.mark.parametrize(("joint", "axis", "direction", "position"), [
@@ -843,7 +867,9 @@ def test_canvas_dry_run_switch_requires_inactive_servo_and_checks_hardware(rig, 
     field = tool["configSchema"]["properties"]["dry_run"]
     assert field["type"] == "boolean" and field["default"] is True
     actions = tool["inputSchema"]["x-action-params"]
-    assert {name for name, spec in actions.items() if "dry_run" in spec["params"]} == {"config"}
+    assert "config" not in actions
+    assert "config" in tool["inputSchema"]["properties"]["action"]["enum"]
+    assert "dry_run" in tool["inputSchema"]["properties"]
     for invalid in (0, "false", None):
         with pytest.raises(ValueError):
             plugin.dispatch("config", {"dry_run": invalid})
@@ -858,7 +884,7 @@ def test_canvas_dry_run_switch_requires_inactive_servo_and_checks_hardware(rig, 
     assert plugin._interlocks is None
     result = plugin.dispatch("config", {"instance_id": "q5", "dry_run": False})
     assert result["ok"] and result["config"]["dry_run"] is False
-    assert result["dry_run"] is False and "dry_run" not in result["control_interface"]
+    assert result["dry_run"] is False and result["control_interface"]["dry_run"] is False
     assert not rig.router.messages and rig.router.owner is None
     gates.idle = lambda now: False
     assert not plugin.dispatch("start", WIRE)["ok"]
@@ -871,7 +897,7 @@ def test_canvas_dry_run_switch_requires_inactive_servo_and_checks_hardware(rig, 
     assert rig.router.messages and rig.router.owner == "head_servo"
     with pytest.raises(ValueError):
         plugin.dispatch("config", {"dry_run": True, "max_wz": 0.1})
-    assert plugin.dispatch("info", {})["config"]["max_wz"] == 0.25
+    assert plugin.dispatch("info", {})["config"]["max_wz"] == 0.60
     assert plugin.dispatch("config", {"dry_run": False, "max_wz": 0.1})["ok"]
     plugin.dispatch("pause", {})
     with pytest.raises(ValueError):
@@ -880,7 +906,7 @@ def test_canvas_dry_run_switch_requires_inactive_servo_and_checks_hardware(rig, 
     before = len(rig.router.messages)
     result = plugin.dispatch("config", {"dry_run": True})
     assert result["dry_run"] and result["config"]["dry_run"]
-    assert "dry_run" not in result["control_interface"]
+    assert result["control_interface"]["dry_run"] is True
     gates.poll = lambda now: pytest.fail("MPC polled in dry run")
     assert plugin.dispatch("start", WIRE)["ok"]
     rig.tick(plugin, move)

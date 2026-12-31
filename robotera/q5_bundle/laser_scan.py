@@ -90,6 +90,12 @@ DEFAULT_Z_MIN_M = 0.05   # base_link z=0 is wheel axis (~8-10 cm above floor)
 DEFAULT_Z_MAX_M = 1.65   # Q5 standing height
 DEFAULT_MIN_RANGE_M = 0.15
 DEFAULT_MAX_RANGE_M = 20.0
+# Near-field (< 1.0 m) 2D cell support filter suppresses isolated Livox Mid-360
+# flying pixels off dark/sharp obstacle edges without attenuating distant sparse
+# obstacles (verified on live Beijing Q5 #010 Mid-360 capture).
+DEFAULT_NEAR_SUPPORT_MIN_POINTS = 3
+DEFAULT_NEAR_SUPPORT_CELL_M = 0.03
+DEFAULT_NEAR_SUPPORT_RANGE_M = 1.0
 DEFAULT_SECTOR_COUNT = 720
 DEFAULT_BROADCASTS = ("192.168.8.255", "255.255.255.255")
 
@@ -289,9 +295,11 @@ def decode_pointcloud_packet(raw: bytes) -> np.ndarray | None:
     if len(payload) < needed:
         return None
     arr = np.frombuffer(payload[:needed], dtype=dtype, count=dot_num)
-    # Keep normal-confidence points (spatial bits [1:0]==0 and intensity bits [3:2]==0)
-    # and drop zero-return sentinel points.
-    valid = ((arr["tag"] & 0x0F) == 0) & (
+    # Keep normal-confidence primary returns only (spatial bits [1:0]==0,
+    # intensity bits [3:2]==0, return-index bits [5:4]==0 -> tag & 0x3F == 0)
+    # and drop zero-return sentinel points. Multi-return echoes (tag & 0x30 != 0)
+    # produce near-field flying-pixel trails off dark/sharp edges on Mid-360.
+    valid = ((arr["tag"] & 0x3F) == 0) & (
         (arr["x"] != 0) | (arr["y"] != 0) | (arr["z"] != 0)
     )
     if not np.any(valid):
@@ -338,6 +346,39 @@ def _thin_by_sector(base: np.ndarray, sector_count: int) -> np.ndarray:
     return np.ascontiguousarray(base, dtype=np.float32)
 
 
+def _filter_near_isolated(
+    base: np.ndarray,
+    *,
+    range_m: float,
+    cell_m: float,
+    min_points: int,
+) -> np.ndarray:
+    """Drop isolated near-field flying pixels lacking local 2D cell support.
+
+    Within ``range_m`` of ``base_link`` origin, solid obstacles return dense
+    clusters on a Mid-360 even inside one 100 ms slice, whereas grazing/bloom
+    strays appear as 1-2 isolated points that would otherwise dominate the
+    per-sector minimum. Points at ``>= range_m`` are kept untouched.
+    """
+    if base.shape[0] == 0 or min_points <= 1 or range_m <= 0.0 or cell_m <= 0.0:
+        return base
+    r2 = base[:, 0] * base[:, 0] + base[:, 1] * base[:, 1]
+    near = r2 < (range_m * range_m)
+    if not np.any(near):
+        return base
+    near_pts = base[near]
+    gx = np.floor(near_pts[:, 0] / cell_m).astype(np.int64).view(np.uint64)
+    gy = np.floor(near_pts[:, 1] / cell_m).astype(np.int64).view(np.uint64)
+    keys = (gx << np.uint64(32)) | (gy & np.uint64(0xFFFFFFFF))
+    _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    keep_near = counts[inv] >= min_points
+    if np.all(keep_near):
+        return base
+    keep = np.ones(base.shape[0], dtype=bool)
+    keep[near] = keep_near
+    return base[keep]
+
+
 def transform_and_filter_points(
     pts_lidar: np.ndarray,
     mount_xyz: tuple[float, float, float],
@@ -349,8 +390,11 @@ def transform_and_filter_points(
     max_range_m: float = DEFAULT_MAX_RANGE_M,
     self_filter_box: dict | None = None,
     sector_count: int = DEFAULT_SECTOR_COUNT,
+    near_support_min_points: int = 1,
+    near_support_cell_m: float = DEFAULT_NEAR_SUPPORT_CELL_M,
+    near_support_range_m: float = DEFAULT_NEAR_SUPPORT_RANGE_M,
 ) -> np.ndarray:
-    """Transform `lidar_link` points into `base_link`, filter floor/self, and project."""
+    """Transform `lidar_link` points into `base_link`, filter floor/self/noise, and project."""
     if pts_lidar is None or pts_lidar.size == 0:
         return np.empty((0, 3), dtype=np.float32)
     pts = np.asarray(pts_lidar, dtype=np.float32)
@@ -363,6 +407,18 @@ def transform_and_filter_points(
     if pts.shape[0] == 0:
         return np.empty((0, 3), dtype=np.float32)
 
+    # Apply min_range_m in lidar_link (where optical blind-zone halo returns
+    # occur around the Mid-360 dome) before offsetting to base_link.
+    if min_range_m > 0.0:
+        lidar_r2 = (
+            pts[:, 0] * pts[:, 0]
+            + pts[:, 1] * pts[:, 1]
+            + pts[:, 2] * pts[:, 2]
+        )
+        pts = pts[lidar_r2 >= min_range_m * min_range_m]
+        if pts.shape[0] == 0:
+            return np.empty((0, 3), dtype=np.float32)
+
     rot = _rotation_matrix_rpy(*mount_rpy)
     trans = np.asarray(mount_xyz, dtype=np.float32)
     base = pts @ rot.T + trans
@@ -374,7 +430,6 @@ def transform_and_filter_points(
     mask = (
         (z >= z_min_m)
         & (z <= z_max_m)
-        & (r2 >= min_range_m * min_range_m)
         & (r2 <= max_range_m * max_range_m)
     )
     if self_filter_box:
@@ -387,6 +442,12 @@ def transform_and_filter_points(
         mask &= ~inside_self
 
     base = base[mask]
+    base = _filter_near_isolated(
+        base,
+        range_m=near_support_range_m,
+        cell_m=near_support_cell_m,
+        min_points=near_support_min_points,
+    )
     return _thin_by_sector(base, sector_count)
 
 
@@ -459,6 +520,27 @@ class Plugin:
         self._min_range_m = max(0.05, float(cfg.get("min_range_m", DEFAULT_MIN_RANGE_M)))
         self._max_range_m = max(self._min_range_m + 0.1, float(cfg.get("max_range_m", DEFAULT_MAX_RANGE_M)))
         self._sector_count = max(0, int(cfg.get("sector_count", DEFAULT_SECTOR_COUNT)))
+
+        raw_ns_min = cfg.get("near_support_min_points", DEFAULT_NEAR_SUPPORT_MIN_POINTS)
+        if isinstance(raw_ns_min, bool) or not isinstance(raw_ns_min, int) or not 1 <= raw_ns_min <= 20:
+            raise ValueError("laser_scan.near_support_min_points must be an integer in [1, 20]")
+        self._near_support_min_points = raw_ns_min
+
+        raw_ns_cell = cfg.get("near_support_cell_m", DEFAULT_NEAR_SUPPORT_CELL_M)
+        if isinstance(raw_ns_cell, bool) or not isinstance(raw_ns_cell, (int, float)):
+            raise ValueError("laser_scan.near_support_cell_m must be in (0.0, 0.5]")
+        ns_cell = float(raw_ns_cell)
+        if not math.isfinite(ns_cell) or not 0.0 < ns_cell <= 0.5:
+            raise ValueError("laser_scan.near_support_cell_m must be in (0.0, 0.5]")
+        self._near_support_cell_m = ns_cell
+
+        raw_ns_range = cfg.get("near_support_range_m", DEFAULT_NEAR_SUPPORT_RANGE_M)
+        if isinstance(raw_ns_range, bool) or not isinstance(raw_ns_range, (int, float)):
+            raise ValueError("laser_scan.near_support_range_m must be in [0.0, 5.0]")
+        ns_range = float(raw_ns_range)
+        if not math.isfinite(ns_range) or not 0.0 <= ns_range <= 5.0:
+            raise ValueError("laser_scan.near_support_range_m must be in [0.0, 5.0]")
+        self._near_support_range_m = ns_range
 
         box = dict(DEFAULT_SELF_FILTER_BOX)
         if isinstance(cfg.get("self_filter_box"), dict):
@@ -711,6 +793,9 @@ class Plugin:
             max_range_m=self._max_range_m,
             self_filter_box=self._self_filter_box,
             sector_count=self._sector_count,
+            near_support_min_points=self._near_support_min_points,
+            near_support_cell_m=self._near_support_cell_m,
+            near_support_range_m=self._near_support_range_m,
         )
         if self._integration_window_s > 0.0:
             with self._lock:
@@ -991,6 +1076,11 @@ class Plugin:
                 "z_band_m": [self._z_min_m, self._z_max_m],
                 "sector_count": self._sector_count,
                 "integration_window_s": self._integration_window_s,
+                "near_support": {
+                    "min_points": self._near_support_min_points,
+                    "cell_m": self._near_support_cell_m,
+                    "range_m": self._near_support_range_m,
+                },
                 "packets_received": self._packets_received,
                 "scans_published": self._scans_published,
                 "last_points_count": self._last_points_count,
