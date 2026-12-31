@@ -3328,18 +3328,6 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("motus.camera_mount/1", mount_payload["schema"])
         self.assertEqual("/robot/vision/depth/body_mount", mount_payload["topic"])
 
-        # Resolution mismatch between received depth image (4x3) and calibrated
-        # intrinsics (640x544) must degrade camera_info to source="unknown".
-        import camera_specs
-        plugin._left_intrinsics = camera_specs.Intrinsics(
-            width=640, height=544, fx=231.65, fy=231.64, cx=311.67, cy=263.52,
-        )
-        mismatched = plugin._camera_info_for("depth")[0]
-        self.assertEqual("unknown", mismatched["source"])
-        plugin._depth_source_dims = (640, 544)
-        matched = plugin._camera_info_for("depth")[0]
-        self.assertEqual("derived-from-K", matched["source"])
-
     def test_vision_fast_executor_teardown_and_non_mutating_restamp(self):
         created_executors = []
         destroyed_nodes = []

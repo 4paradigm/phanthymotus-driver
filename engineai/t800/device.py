@@ -6520,7 +6520,6 @@ class VisionPlugin:
         self._mount_cfg = dict(vision_config.get("body_mount", {}) or {})
         self._left_intrinsics = None
         self._right_intrinsics = None
-        self._depth_source_dims: tuple[int, int] | None = None
         self._load_camera_specs()
         self._sub_node = Node("t800_vision_sub", context=ros2.ctx_robot)
         self._pub_node = Node("t800_vision_pub", context=ros2.ctx_core)
@@ -6578,19 +6577,10 @@ class VisionPlugin:
                 right_intrinsics=self._right_intrinsics,
             )
         if tool_name == "depth":
-            intr = self._left_intrinsics
-            if (
-                intr is not None
-                and self._depth_source_dims is not None
-                and self._depth_source_dims != (intr.width, intr.height)
-            ):
-                # Received depth dimensions disagree with calib.yaml; degrade to
-                # source="unknown" instead of scaling K from an assumed resolution.
-                intr = None
             return camera_specs.declare_depth(
                 self._depth_topic,
                 body_mount_topic=self._body_mount_topic,
-                intrinsics=intr,
+                intrinsics=self._left_intrinsics,
                 mount_cfg=self._mount_cfg,
             )
         return []
@@ -6882,7 +6872,6 @@ class VisionPlugin:
         row_step = int(msg.step)
         if width <= 0 or height <= 0 or row_step < width * item_size:
             return
-        self._depth_source_dims = (width, height)
         data = memoryview(msg.data)
         required = (height - 1) * row_step + width * item_size
         if len(data) < required:
