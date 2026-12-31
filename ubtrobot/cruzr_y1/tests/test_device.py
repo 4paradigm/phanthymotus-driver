@@ -47,6 +47,49 @@ class CardContractTests(unittest.TestCase):
                          [item["name"] for item in definitions])
         self.assertEqual([card["type"] for card in manifest["cards"]],
                          [item["type"] for item in definitions])
+        actuators = [card for card in definitions if any(
+            port['format'] == 'control/velocity' for port in card.get('topic_in', []))]
+        self.assertEqual(['base_servo'], [card['name'] for card in actuators])
+        self.assertNotIn('loco_servo', config['plugins'])
+
+    def test_legacy_dual_config_registers_one_servo_and_cannot_replay_real_control(self):
+        from main import canvas_plugins
+        from common.vendor_runtime import DriverBundle
+
+        plugins = {'base_servo': {'enabled': True, 'expected_hz': 10, 'dry_run': True},
+                   'loco_servo': {'enabled': True, 'dry_run': False, 'speed_preset': 'fast'}}
+        bundle = DriverBundle(canvas_plugins({'plugins': plugins}, 'test', None))
+        tool, = bundle.get_all_tools()
+        self.assertEqual('base_servo', tool['name'])
+        self.assertIsNone(bundle.dispatch('loco_servo', {'action': 'resume'}))
+        self.assertEqual('error', bundle.dispatch('base_servo', {'action': 'resume'})['state'])
+        info = bundle.dispatch('base_servo', {'action': 'info'})
+        self.assertTrue(info['dry_run'])
+        self.assertEqual('normal', info['speed_preset'])
+        self.assertEqual((.1, .1, .2), (info['vx_limit'], info['vy_limit'], info['wz_limit']))
+        plugins['base_servo']['enabled'] = False
+        self.assertEqual([], build_plugins({'plugins': plugins}, 'test', None))
+
+    def test_base_servo_gear_settings_reach_navi_without_changing_action_forms(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
+        card, = [p for p in build_plugins(config, 'test', None) if p.get_tool()['name'] == 'base_servo']
+        initial = card.get_tool()
+        saved = dict(speed_preset='slow', dry_run=True, auto_arm_on_start=False, rotate_only=True)
+        self.assertEqual('idle', card.dispatch('config', saved)['state'])
+        updated = card.get_tool()
+        self.assertEqual(set(saved), set(updated['configSchema']['properties']))
+        for key, value in saved.items():
+            self.assertEqual(value, updated['configSchema']['properties'][key]['default'])
+        self.assertEqual(initial['inputSchema'], updated['inputSchema'])
+        for action in ('pause', 'resume'):
+            self.assertEqual([], updated['inputSchema']['x-action-params'][action]['params'])
+        limits = updated['control_interface']['limits']
+        self.assertEqual([.15, .15, 0, 0, 0, 1.], limits['upper'])
+        self.assertTrue(updated['control_interface']['rotate_only'])
+        self.assertEqual([.03, .03, 1e-6, 1e-6, 1e-6, .06], limits['max_delta_per_step'])
+        for old in ({'speed_preset': 'custom'}, {'speed_preset': 'fast', 'max_vy': .12}):
+            self.assertEqual('error', card.dispatch('config', old)['state'])
+            self.assertEqual(updated, card.get_tool())
 
     def test_mcp_port_is_consistent_and_not_used_by_another_driver(self):
         root = Path(__file__).resolve().parents[1]
@@ -83,6 +126,31 @@ class CardContractTests(unittest.TestCase):
     def test_worker_client_rejects_non_loopback_urls(self):
         with self.assertRaises(ValueError):
             WorkerClient("http://192.168.1.4:18748")
+
+    def test_worker_timeout_rebinds_default_http_and_leaves_original_unchanged(self):
+        client = WorkerClient("http://127.0.0.1:18748/", timeout_s=50)
+        fast = client.with_timeout(1)
+        with patch("device.urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = b'{"state":"ready"}'
+            self.assertEqual({"state": "ready"}, fast.health())
+            client.health()
+        self.assertEqual([1., 50.], [call.kwargs["timeout"] for call in urlopen.call_args_list])
+        self.assertEqual(client.base_url, fast.base_url)
+        with self.assertRaises(ValueError):
+            client.with_timeout(0)
+
+    def test_base_servo_keeps_injected_transport_with_its_own_timeout(self):
+        from base_servo import BaseServoPlugin
+
+        def transport(path, payload):
+            self.assertEqual("/rpc", path)
+            return {"id": payload["id"], "result": {"method": payload["method"]}}
+
+        client = WorkerClient("http://127.0.0.1:18748", timeout_s=50, transport=transport)
+        card = BaseServoPlugin({}, {}, "test", None, client, MotionGate())
+        self.assertEqual((1., 50.), (card.worker.timeout_s, client.timeout_s))
+        with patch("device.urlopen", side_effect=AssertionError("unexpected HTTP call")):
+            self.assertEqual({"method": "chassis.status"}, card.worker.call("chassis.status"))
 
     def test_worker_client_checks_response_id_and_errors(self):
         client = WorkerClient("http://127.0.0.1:18748", transport=lambda *_: {

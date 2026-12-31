@@ -9,6 +9,25 @@ from common import vendor_runtime as runtime
 
 
 class MCPBindingTests(unittest.TestCase):
+    def test_final_image_copies_all_y1_runtime_modules(self):
+        root = Path(__file__).resolve().parents[1]
+        # The calibration CLI runs on archived logs outside the driver image.
+        required = {p.name for p in root.glob('*.py')} - {'calibrate_loco.py'}
+        copied = set()
+        dockerfile = (root / 'Dockerfile').read_text().replace('\\\n', ' ')
+        for line in dockerfile.splitlines():
+            fields = line.split(None, 1)
+            if not fields:
+                continue
+            if fields[0].upper() == 'FROM':
+                copied.clear()
+            elif fields[0].upper() == 'COPY':
+                _, *sources, destination = shlex.split(line)
+                if destination == '/work/' and not any(s.startswith('--from=') for s in sources):
+                    copied.update(sources)
+        missing = sorted(required - copied)
+        self.assertFalse(missing, f'Missing from final /work/ COPY: {missing}')
+
     def test_container_entrypoint_replaces_setup_shell_with_driver(self):
         dockerfile=(Path(__file__).resolve().parents[1] / 'Dockerfile').read_text()
         commands=[line[4:] for line in dockerfile.splitlines() if line.startswith('CMD ')]

@@ -37,9 +37,13 @@ plugins:
   laser_scan:
     enabled: true
     hz: 10
+    # 首口点云按 base_link 前后左右各 35 cm 的方框过滤，原始扫描口保留全部测距。
+    self_filter_enabled: true
   loco_state:
     enabled: true
     hz: 10
+    # 030 实测原厂 /odom 的平移速度随里程计坐标轴。已输出车身速度的固件应选 body。
+    ros_twist_frame: odom
   lifting:
     enabled: true
     direct_min_position_m: -0.35
@@ -73,3 +77,6 @@ plugins:
     enabled: true
     expected_hz: 10
     dry_run: true
+    auto_arm_on_start: false
+    speed_preset: normal
+    rotate_only: false

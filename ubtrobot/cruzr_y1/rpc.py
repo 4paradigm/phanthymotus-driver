@@ -22,6 +22,16 @@ def _jsonable(value):
     return value
 
 
+def _encode(payload, *, ensure_ascii=False):
+    # ROS snapshots already contain finite floats or None. Let the strict JSON
+    # encoder check them in one pass. Other backends can still return NaN/Inf.
+    options = dict(ensure_ascii=ensure_ascii, separators=(",", ":"), allow_nan=False)
+    try:
+        return json.dumps(payload, **options).encode()
+    except ValueError:
+        return json.dumps(_jsonable(payload), **options).encode()
+
+
 class AsyncRunner:
     """One asyncio loop for all ROSA calls, independent of HTTP request threads."""
 
@@ -92,7 +102,7 @@ def make_handler(backend, runner: AsyncRunner):
                 raw = result['data_bytes']
                 metadata = {k:v for k,v in result.items() if k != 'data_bytes'}
                 metadata['data_length'] = len(raw)
-                header = json.dumps({**payload,'result':metadata},separators=(',',':')).encode()
+                header = _encode({**payload, 'result': metadata}, ensure_ascii=True)
                 if len(header)>65536 or len(raw)>16*1024*1024:
                     raise ValueError('camera_frame_too_large')
                 self.send_response(status)
@@ -103,7 +113,7 @@ def make_handler(backend, runner: AsyncRunner):
                 self.wfile.write(header)
                 self.wfile.write(raw)
                 return
-            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            body = _encode(payload)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -132,7 +142,7 @@ def make_handler(backend, runner: AsyncRunner):
                     raise ValueError("invalid_request")
                 self._rpc_method = method
                 result = runner.call(backend.dispatch(method, params))
-                self._send(200, {"id": request_id, "result": _jsonable(result)})
+                self._send(200, {"id": request_id, "result": result})
             except Exception as exc:
                 self._send(200, {"id": locals().get("request_id"),
                                  "error": {"code": type(exc).__name__, "message": str(exc)[:500]}})

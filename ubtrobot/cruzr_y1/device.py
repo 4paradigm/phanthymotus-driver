@@ -18,8 +18,13 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRedirectHandler
 
 from common.vendor_runtime import tool
-from factory_ros import RECORD_COLOR, RECORD_FPS
-from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
+from common.camera_info import build as build_camera_info
+from factory_ros import CAMERAS as FACTORY_RGBD, RECORD_COLOR, RECORD_FPS, WRIST_IDS
+from head_calibration import HEAD_FRAME, matches_head_optics
+from head_camera import HEAD_ID, HeadCapture
+from laser_mount import checked_mount, scan_deadline
+from laser_self_filter import LaserSelfFilter, NearReturns
+from telemetry import source_timing, camera_timing, set_message_stamp, display_fields, check_receipt_age
 
 
 class WorkerError(RuntimeError):
@@ -35,9 +40,14 @@ class WorkerClient:
             raise ValueError("worker timeout_s must be positive")
         self.base_url = base_url.rstrip("/")
         self.timeout_s = float(timeout_s)
-        self._transport = transport or self._http_transport
+        self._injected_transport = transport
+        self._transport = self._http_transport if transport is None else transport
         self._request_id = 0
         self._request_id_lock = threading.Lock()
+
+    def with_timeout(self, timeout_s: float) -> WorkerClient:
+        """Share an injected transport, but bind default HTTP to the new client."""
+        return WorkerClient(self.base_url, timeout_s, transport=self._injected_transport)
 
     def _http_transport(self, path: str, payload: dict | None):
         body = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -172,10 +182,81 @@ def _sensor_ack(snapshot: dict, state: str) -> dict:
     return {**snapshot, "data_state": snapshot["state"], "state": state}
 
 
+def camera_declarations(topic, fmt, camera_id, name, metadata):
+    """Describe the published pixels, including the factory RGB-D canvas before start."""
+    factory = FACTORY_RGBD.get(camera_id)
+    raw = metadata.get('camera_info_raw')
+    if not factory and not raw:
+        return []
+    malformed_wrist_info = camera_id in WRIST_IDS and raw is not None and not isinstance(raw, dict)
+    raw = raw if isinstance(raw, dict) else {}
+    transform = metadata.get('geometry_transform') or {}
+    width, height = metadata.get('width'), metadata.get('height')
+    output_width = transform.get('output_width', width) or (640 if factory else None)
+    output_height = transform.get('output_height', height) or (480 if factory else None)
+    header = raw.get('header')
+    info_frame = (header.get('frame_id') if isinstance(header, dict) else None) or raw.get('frame_id')
+    frame = metadata.get('frame_id')
+    model = raw.get('distortion_model', 'unknown')
+    k = raw.get('k', raw.get('K'))
+    d = raw.get('d', raw.get('D'))
+
+    def finite(values):
+        return isinstance(values, (list, tuple)) and all(
+            type(v) in (int, float) and math.isfinite(v) for v in values)
+
+    # Never use a calibration from a different source geometry or optical frame.
+    status = 'ready'
+    if malformed_wrist_info:
+        status = 'invalid_camera_calibration'
+    elif not raw:
+        status = 'waiting_for_camera_info'
+        if camera_id in WRIST_IDS:
+            status = metadata.get('camera_info_error', status)
+    elif (type(width) is not int or type(height) is not int
+          or (raw.get('width'), raw.get('height')) != (width, height)):
+        status = 'camera_info_size_mismatch'
+    elif ((info_frame and frame and info_frame != frame)
+          or (camera_id in WRIST_IDS and (not isinstance(frame, str) or not frame or not info_frame))):
+        status = 'camera_info_frame_mismatch'
+    elif (not finite(k) or len(k) != 9 or k[0] <= 0 or k[4] <= 0
+          or list(k[6:]) != [0, 0, 1] or not (0 <= k[2] < width and 0 <= k[5] < height)
+          or (d is not None and not finite(d))):
+        status = 'invalid_camera_calibration'
+    if status == 'ready':
+        sx, sy = transform.get('scale_x', 1), transform.get('scale_y', 1)
+        k = list(k)
+        k[0], k[1], k[2] = k[0]*sx, k[1]*sx, k[2]*sx+transform.get('offset_x', 0)
+        k[3], k[4], k[5] = k[3]*sy, k[4]*sy, k[5]*sy+transform.get('offset_y', 0)
+    else:
+        k = d = None
+
+    # Factory D2C is documented in BOARD_INSPECTION.md. A depth image in the
+    # colour frame still does not imply synchronized capture or measured extrinsics.
+    vendor = {'native_distortion_model': model, 'rectified': False,
+              'frame_id': frame or info_frame, 'geometry_transform': transform,
+              'registered_rgbd_validated': False, 'calibration_status': status}
+    if factory and fmt == 'image/depth-zlib':
+        registered = (status == 'ready' and metadata.get('source') == 'factory_rosbridge'
+                      and frame == info_frame == factory + '_color_frame'
+                      and (width, height) == (640, 360))
+        vendor['registration_to_color'] = 'registered' if registered else 'unknown'
+    if camera_id == HEAD_ID and status == 'ready':
+        vendor.update(metadata.get('head_vendor', {}))
+    return [build_camera_info(
+        topic=topic, id='ubtrobot/cruzr_y1/'+(camera_id if factory else name),
+        format=fmt, width=output_width, height=output_height, K=k, D=d,
+        distortion_model=model if model in ('pinhole', 'fisheye', 'equidistant') else 'unknown',
+        source='derived-from-K' if k is not None else 'unknown', vendor=vendor)]
+
+
 class CameraPlugin:
     """RGB acquisition/encoding worker owned by a multi-instance camera card."""
     FORMAT = "image/jpeg"
-    FRAME_FIELDS = ("stream_id", "frame_id", "timestamp", "width", "height", "encoding", "step")
+    # Match the Y1 500 ms observation budget. This covers host receipt to
+    # publication only, not an estimate of sensor or network latency.
+    MAX_RECEIPT_AGE_S = .5
+    FRAME_FIELDS = ("stream_id", "frame_id", "timestamp", "width", "height", "encoding", "step", "source")
     Y_LUT = tuple(min(255, max(0, round((v-16)*255/219))) for v in range(256))
     C_LUT = tuple(min(255, max(0, round((v-128)*255/224+128))) for v in range(256))
 
@@ -190,6 +271,8 @@ class CameraPlugin:
         self._viewpoint = config.get("viewpoint")
         self._topic = f"/{namespace}/camera/{self._name.removeprefix('camera_')}"
         self._capture_only = config.get("capture_only", False)
+        self._head = (HeadCapture(namespace, self.FORMAT == "image/depth-zlib")
+                      if not self._capture_only and self._camera_id == HEAD_ID else None)
         self._hz = max(1.0, min(float(config.get("hz", 10.0)), 15.0))
         if self._capture_only and self._stream_type == RECORD_COLOR:
             self._hz = RECORD_FPS
@@ -203,6 +286,9 @@ class CameraPlugin:
         self._frame_received_at = None
         self._last_error = ""
         self._metadata = {}
+        self._calibration_ready = threading.Event()
+        self._calibration_wait_expired = False
+        self._pinned_optics = None
         self._last_capture_key = None
         self._encoder_thread = None
         self._frame_condition = threading.Condition()
@@ -231,6 +317,9 @@ class CameraPlugin:
                           context=self._ros2.ctx_core)
         self._ros2.executor_core.add_node(self._node)
         from rclpy.qos import QoSProfile, ReliabilityPolicy
+        if self._head and self._head.depth:
+            from std_msgs.msg import String
+            self._head.publisher = self._node.create_publisher(String, self._topic + '/body_mount', 5)
         self._publisher = self._node.create_publisher(CompressedImage, self._topic,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 
@@ -243,10 +332,16 @@ class CameraPlugin:
             if any(t is not None and t.is_alive() for t in (self._thread,self._encoder_thread)):
                 raise RuntimeError("previous_sensor_worker_still_stopping")
             self._camera_started = False
+            if self._head:
+                self._head.reset()
             self._latest_rgb = None
             self._stop_event = threading.Event()
             self._running = True
             self._frame_received_at = None
+            self._metadata = {}
+            self._calibration_ready.clear()
+            self._calibration_wait_expired = False
+            self._pinned_optics = None
             self._last_capture_key = None
             self._last_error = ""
             self._pending_frame = None
@@ -263,6 +358,7 @@ class CameraPlugin:
         with self._lifecycle_lock:
             self._running = False
             self._stop_event.set()
+            self._calibration_ready.set()
             with self._frame_condition:
                 self._pending_frame = None
                 self._latest_rgb = None
@@ -286,6 +382,14 @@ class CameraPlugin:
         self._stream_id = response["streams"][0]
         self._camera_started = True
 
+    def wait_for_calibration(self, timeout_s=1.5):
+        # Core snapshots info() immediately after start. The camera registry
+        # lock is released, but the canvas still serializes this instance.
+        if self._camera_id in FACTORY_RGBD:
+            ready = self._calibration_ready.wait(timeout_s)
+            if not ready and self._camera_id in WRIST_IDS:
+                self._calibration_wait_expired = True
+
     @staticmethod
     def _frame_key(frame):
         stamp = (frame.get('timing') or {}).get('source_stamp_ns')
@@ -301,7 +405,8 @@ class CameraPlugin:
                     self._start_camera()
                 frame = self._worker.call("camera.capture_frame", camera_id=self._camera_id,
                                           stream_id=self._stream_id, timeout_ms=1000,
-                                          after_stamp_ns=source_key[1] if source_key else None)
+                                          after_stamp_ns=source_key[1] if source_key else None,
+                                          **({'head_sync': True} if self._head else {}))
                 if frame.get('frame_unchanged'):
                     self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
                     continue
@@ -345,24 +450,80 @@ class CameraPlugin:
             msg = CompressedImage()
             msg.header = Header()
             timing, computation = camera_timing(frame)
-            set_message_stamp(msg.header, timing)
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
             msg.format, msg.data = wire_format, data
+            metadata = {field: frame.get(field) for field in self.FRAME_FIELDS}
+            metadata.update(timing=timing, computation=computation,
+                            camera_info_raw=frame.get('camera_info_raw'), transport=frame.get('transport'),
+                            geometry_transform=transform)
+            # Downstream consumers cache optics at startup. Never publish a
+            # different calibration under an already negotiated topic.
+            optics = None
+            if self._camera_id in FACTORY_RGBD:
+                wrist = self._camera_id in WRIST_IDS
+                if wrist and frame.get('camera_info_error') == 'factory_rgbd_calibration_mismatch':
+                    metadata.update(camera_info_raw=None, camera_info_error=frame['camera_info_error'])
+                declaration, = camera_declarations(self._topic, self.FORMAT, self._camera_id,
+                                                    self._name, metadata)
+                vendor = declaration['vendor']
+                status = vendor['calibration_status']
+                if wrist and status != 'ready' and self._pinned_optics is None:
+                    # Keep the reason, not untrusted (possibly non-finite)
+                    # calibration data. This frame cannot complete negotiation.
+                    metadata.update(camera_info_raw=None, camera_info_error=status)
+                elif status not in ('ready', 'waiting_for_camera_info'):
+                    raise ValueError(status)
+                calibrated_head = bool(self._head and matches_head_optics(metadata['camera_info_raw']))
+                if status == 'ready':
+                    optics = (calibrated_head, frame.get('frame_id'), declaration['width'], declaration['height'],
+                              declaration['K'], declaration['D'], vendor['native_distortion_model'],
+                              vendor.get('registration_to_color'), transform)
+                if self._pinned_optics is not None and self._pinned_optics != optics:
+                    raise ValueError('camera_calibration_changed_restart_required')
             if self._stop_event.is_set():
                 return
-            self._publisher.publish(msg)
-            if wire_format == "jpeg":
+            check_receipt_age(timing, max_age_s=self.MAX_RECEIPT_AGE_S)
+            if wire_format == "jpeg" and self._head:
+                # Local still capture is arrival-based and does not consume poses.
                 self._cache_rgb(frame, data)
-            self._metadata = {field: frame.get(field) for field in self.FRAME_FIELDS}
-            self._metadata.update(timing=timing, computation=computation,
-                                  camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'),
-                                  geometry_transform=transform)
+            if self._head and optics is None and frame.get('source') == 'factory_rosbridge':
+                self._last_error = 'waiting_for_camera_info'
+                return
+            if self._head and optics is not None:
+                if calibrated_head:
+                    if (frame.get('source') != 'factory_rosbridge' or frame.get('frame_id') != HEAD_FRAME
+                            or (self._head.depth and vendor.get('registration_to_color') != 'registered')):
+                        raise ValueError('head_camera_geometry_unverified')
+                    metadata['head_vendor'] = self._head.vendor(self._topic)
+                    # A slow first joint packet must not cause Core to cache a 2D
+                    # declaration and then consume mapped timestamps as raw stamps.
+                    if self._pinned_optics is None:
+                        self._pinned_optics = optics
+                        self._metadata = metadata
+                    self._head.publish(timing, frame.get('head_sync'))
+                else:
+                    self._head.status = dict(status='unavailable', reason='head_calibration_not_matched')
+            if self._stop_event.is_set():
+                return
+            set_message_stamp(msg.header, timing)
+            self._publisher.publish(msg)
+            if wire_format == "jpeg" and not self._head:
+                self._cache_rgb(frame, data)
+            self._pinned_optics = optics
+            self._metadata = metadata
             self._last_capture_key = key
             self._frames += 1
             self._frame_received_at = time.monotonic()
             self._last_error = ""
+            if optics is not None and not self._calibration_ready.is_set():
+                self._calibration_ready.set()
         except Exception as exc:
             self._last_error = str(exc)[:256]
+            if self._head and self._metadata.get('head_vendor'):
+                try:
+                    self._head.unavailable(self._last_error)
+                except Exception:
+                    self._last_error = 'head_mount_publish_failed'
 
     def _cache_rgb(self, frame, data):
         with self._frame_condition:
@@ -432,41 +593,37 @@ class CameraPlugin:
             jpeg = jpeg[:-2] + b'\xff\xfe\x00\x03\x00' + jpeg[-2:]
         return jpeg
 
-    def _camera_info(self):
-        raw = self._metadata.get('camera_info_raw') or {}
-        if not raw:
-            return []
-        width, height = raw.get('width'), raw.get('height')
-        k = raw.get('k') or raw.get('K')
-        if not isinstance(k, list) or len(k) != 9 or not width or not height:
-            return []
-        transform = self._metadata.get('geometry_transform') or {}
-        sx, sy = transform.get('scale_x', 1), transform.get('scale_y', 1)
-        k = list(k)
-        k[0], k[2] = k[0]*sx, k[2]*sx+transform.get('offset_x', 0)
-        k[4], k[5] = k[4]*sy, k[5]*sy+transform.get('offset_y', 0)
-        from common.camera_info import build
-        model = raw.get('distortion_model', 'unknown')
-        canonical_model = model if model in ('pinhole', 'fisheye', 'equidistant') else 'unknown'
-        declaration = build(topic=self._topic, id='ubtrobot/cruzr_y1/'+self._name,
-                            format=self.FORMAT,
-                            width=transform.get('output_width', width), height=transform.get('output_height', height),
-                            K=k, D=raw.get('d') or raw.get('D'), distortion_model=canonical_model,
-                            source='derived-from-K', vendor={
-                                'native_distortion_model': model, 'rectified': False,
-                                'frame_id': (raw.get('header') or {}).get('frame_id') or raw.get('frame_id'),
-                                'geometry_transform': transform, 'registered_rgbd_validated': False})
-        return [declaration]
+    def _camera_info(self, metadata=None):
+        return camera_declarations(self._topic, self.FORMAT, self._camera_id, self._name,
+                                   self._metadata if metadata is None else metadata)
 
     def _state(self):
         age = None if self._frame_received_at is None else time.monotonic() - self._frame_received_at
         state = "error" if self._last_error else "idle"
         if self._running and not self._last_error:
             state = "loading" if age is None else "stale" if age > 3 else "running"
+        metadata = self._metadata
         result = {"state": state, "age_s": age,
                   "topic_out": [{"topic": self._topic, "format": self.FORMAT}],
+                  "max_receipt_age_s": self.MAX_RECEIPT_AGE_S,
                   "frames_published": self._frames, "frames_replaced": self._frames_replaced,
-                  "metadata": dict(self._metadata), "camera_info": self._camera_info()}
+                  "metadata": dict(metadata), "camera_info": self._camera_info(metadata)}
+        if self._camera_id in WRIST_IDS and state == 'running':
+            if metadata.get('camera_info_error'):
+                result['preview_only'] = True
+                result['message'] = metadata['camera_info_error']
+            elif self._calibration_wait_expired:
+                # A downstream consumer may have cached unknown optics at start.
+                result['downstream_refresh_required'] = True
+        if self._head:
+            status = self._head.status
+            if not self._running:
+                status = dict(status='unavailable', reason='stream_idle')
+            elif self._last_error:
+                status = dict(status='unavailable', reason=self._last_error)
+            elif age is not None and age > self.MAX_RECEIPT_AGE_S:
+                status = dict(status='unavailable', reason='stream_stale')
+            result['body_mount_status' if self._head.depth else 'capture_clock_status'] = status
         if self._last_error:
             result["message"] = self._last_error
         return result
@@ -595,8 +752,7 @@ class _JsonSensorPlugin:
             try:
                 payload = self._read()
                 if payload is not None and not self._stop_event.is_set():
-                    msg = self._make_message(payload)
-                    self._publisher.publish(msg)
+                    self._publish_payload(payload)
                     self._last = payload
                     self._samples += 1
                     self._received_at = time.monotonic()
@@ -604,6 +760,9 @@ class _JsonSensorPlugin:
             except Exception as exc:
                 self._last_error = str(exc)[:256]
             self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+
+    def _publish_payload(self, payload):
+        self._publisher.publish(self._make_message(payload))
 
     def _make_message(self, payload):
         from std_msgs.msg import String
@@ -794,7 +953,7 @@ class EstopSensorPlugin(_JsonSensorPlugin):
 
 class LidarSensorPlugin:
     PREFIX = "laser_scan"
-    DESCRIPTION = "Cruzr Y1 底盘前侧 2D 激光雷达 LaserScan。"
+    DESCRIPTION = "Cruzr Y1 前侧 2D 激光雷达，向 Navi 提供车体坐标系点云，另保留原始扫描。"
 
     def __init__(self, config, namespace, worker, ros2):
         self._namespace = namespace
@@ -802,6 +961,9 @@ class LidarSensorPlugin:
         self._ros2 = ros2
         self._hz = max(1.0, min(float(config.get("hz", 10.0)), 30.0))
         self._topic = f"/{namespace}/scan"
+        # Deployment-only opt-in. Canvas start arguments cannot change filtering.
+        self._self_filter_enabled = config.get("self_filter_enabled") is True
+        self._near_returns = NearReturns()
         self._json_topic = f"/{namespace}/state/laser_scan"
         self._points_topic = f"/{namespace}/state/laser_scan/points"
         self._json_publisher = self._points_publisher = None
@@ -812,38 +974,53 @@ class LidarSensorPlugin:
         self._node = None
         self._last_error = ""
         self._scans = 0
-        self._received_at = None
+        self._clouds = 0
+        self._scan_timing = None
         self._last = {}
         self._lock = threading.RLock()
 
     def get_tool(self):
-        return tool(self.PREFIX, "sensor", self.DESCRIPTION,
-                    {"type": "object", "properties": {}},
-                    topic_out=self._topics())
+        result = tool(self.PREFIX, "sensor", self.DESCRIPTION,
+                      {"type": "object", "properties": {}},
+                      topic_out=self._topics())
+        result["scan_interface"] = self._scan_interface()
+        return result
+
+    def _scan_interface(self):
+        # Transform and optional self-filter run before float32 encoding.
+        # A consumer-side box would discard retained points rounded onto the edge.
+        return {"schema": "motus.scan/1", "frame_id": "base_link",
+                "points_topic": self._points_topic, "rate_hz": self._hz,
+                "mount_to_base": {"x": 0., "y": 0., "yaw": 0., "source": "chassis_sdk"}}
 
     def _topics(self):
         return [{"topic": self._points_topic, "format": "sensor/pointcloud",
-                 "desc": "二维雷达扫描转 XYZ 点云，z=0；laser 坐标系，非三维雷达"},
+                 "desc": "Navi 点云 · base_link，X 向前，Y 向左，单位米。使用原厂底盘 TF 或原生 base_link 扫描。"},
                 {"topic": self._json_topic, "format": "data/json", "desc": "原始测距与角度，米/弧度"}]
 
     def _ensure_ros(self):
         if self._ros2 is None or self._ros2.ctx_core is None:
             raise RuntimeError("lidar_core_ros_context_unavailable")
-        if self._publisher is not None:
+        if (self._publisher is not None and self._json_publisher is not None
+                and self._points_publisher is not None):
             return
         from rclpy.node import Node
         from sensor_msgs.msg import LaserScan
         from std_msgs.msg import String, UInt8MultiArray
         from rclpy.qos import QoSProfile, ReliabilityPolicy
 
-        self._node = Node("cruzr_y1_lidar", namespace=self._namespace,
-                          context=self._ros2.ctx_core)
-        self._ros2.executor_core.add_node(self._node)
+        # A previous start may have created only the preview publishers.
+        if self._node is None:
+            node = Node("cruzr_y1_lidar", namespace=self._namespace, context=self._ros2.ctx_core)
+            self._ros2.executor_core.add_node(node)
+            self._node = node
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        self._publisher = self._node.create_publisher(LaserScan, self._topic, qos)
-        self._json_publisher = self._node.create_publisher(String, self._json_topic, qos)
-        self._points_publisher = self._node.create_publisher(
-            UInt8MultiArray, self._points_topic, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        if self._publisher is None:
+            self._publisher = self._node.create_publisher(LaserScan, self._topic, qos)
+        if self._json_publisher is None:
+            self._json_publisher = self._node.create_publisher(String, self._json_topic, qos)
+        if self._points_publisher is None:
+            self._points_publisher = self._node.create_publisher(UInt8MultiArray, self._points_topic, qos)
 
     def start(self):
         with self._lock:
@@ -856,9 +1033,11 @@ class LidarSensorPlugin:
             # polling thread rather than leaving this card permanently idle.
             self._source_started = False
             self._source_scan_key = None
+            self._near_returns = NearReturns()
             self._stop_event = threading.Event()
             self._running = True
-            self._received_at = None
+            self._last = {}
+            self._scan_timing = None
             self._last_error = ""
             self._thread = threading.Thread(target=self._poll_loop,
                                             name="cruzr-y1-lidar", daemon=True)
@@ -899,27 +1078,29 @@ class LidarSensorPlugin:
                 self._last_error = str(exc)[:256]
             self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
 
-    def _publish(self, scan):
+    def _publish_native(self, scan, payload):
         from std_msgs.msg import Header
         from sensor_msgs.msg import LaserScan
-        if not isinstance(scan, dict):
-            raise ValueError("lidar_scan_invalid")
         msg = LaserScan()
         msg.header = Header()
-        now = time.time()
-        set_message_stamp(msg.header, source_timing(scan))
-        msg.header.frame_id = str(scan.get("frame_id") or "lidar-chassis-front")
+        msg.header.frame_id = payload["frame_id"]
         for field in ("angle_min", "angle_max", "angle_increment", "time_increment",
                       "scan_time", "range_min", "range_max"):
             if scan.get(field) is not None:
                 setattr(msg, field, float(scan[field]))
         msg.ranges = [float("inf") if value is None else float(value)
-                      for value in (scan.get("ranges") or [])]
+                      for value in scan["ranges"]]
         if scan.get("intensities"):
             msg.intensities = [float("nan") if value is None else float(value)
                                for value in scan["intensities"]]
-        payload = self.scan_payload(scan)
+        set_message_stamp(msg.header, payload['timing'])
         self._publisher.publish(msg)
+        self._scans += 1
+
+    def _publish_raw(self, scan, payload):
+        # An unlabelled scan is useful for diagnosis, but has no ROS frame for consumers.
+        if payload["frame_id"]:
+            self._publish_native(scan, payload)
         # Agent Core's sensor/data formats subscribe to String, not LaserScan.
         # Keep native /scan for ROS consumers and declare matching preview topics.
         if self._json_publisher is not None:
@@ -928,17 +1109,90 @@ class LidarSensorPlugin:
             raw.data = json.dumps({k: v for k, v in payload.items() if k != "points"},
                                   allow_nan=False, separators=(",", ":"))
             self._json_publisher.publish(raw)
-        if self._points_publisher is not None:
+
+    def _publish(self, scan):
+        if not isinstance(scan, dict):
+            raise ValueError("lidar_scan_invalid")
+        payload = self.scan_payload(scan)
+        first = payload["timing"].get("receipt_monotonic_s")
+        reader_to_cloud_ms = None
+        # A missing transform must never turn an optical-frame scan into an
+        # apparent base_link observation, including an empty "clear" cloud.
+        mount = None
+        error = ""
+        try:
+            mount = checked_mount(scan, now=time.monotonic())
+        except ValueError as exc:
+            error = str(exc)
+        if not error and not payload["valid_points"]:
+            error = "lidar_no_valid_returns"
+        if not error and self._points_publisher is None:
+            error = "lidar_points_publisher_unavailable"
+        self_filter = None
+        proximity = None
+        published = 0
+        received = deadline = None
+        if not error:
             from std_msgs.msg import UInt8MultiArray
             from array import array
-            cloud = UInt8MultiArray()
-            cloud.data = array('B', self.pointcloud_bytes(payload))
-            self._points_publisher.publish(cloud)
-        self._last = {"frame_id": msg.header.frame_id, "ranges": len(msg.ranges),
-                      "timestamp_ms": int(now * 1000)}
-        self._scans += 1
-        self._received_at = time.monotonic()
-        self._last_error = ""
+            self_filter = LaserSelfFilter(self._self_filter_enabled)
+            wire = self.pointcloud_bytes(payload, mount, self_filter)
+            # Navi separates near obstacles and distant rays. Only a genuinely
+            # empty cloud would give it no observations after masking.
+            remaining = payload["valid_points"] - self_filter.removed
+            if not remaining:
+                error = "lidar_no_returns_after_self_filter"
+            # The binary cloud has no source stamp. Check the original deadline
+            # again after serialization, before starting Navi's arrival clock.
+            if not error:
+                cloud = UInt8MultiArray()
+                cloud.data = array('B', wire)
+                try:
+                    ready = time.monotonic()
+                    checked_mount(scan, now=ready)
+                    received = first if first is not None else ready
+                    deadline = min(scan_deadline(received), scan.get("scan_deadline", math.inf))
+                    if not received <= ready <= deadline:
+                        raise ValueError("lidar_scan_stale")
+                    if first is not None:
+                        reader_to_cloud_ms = round((ready - first) * 1000, 3)
+                except ValueError as exc:
+                    error = str(exc)
+            if not error:
+                self._points_publisher.publish(cloud)
+                self._clouds += 1
+                published = remaining
+                proximity = self._near_returns.describe(scan, self_filter, received)
+        if not published:
+            self._near_returns = NearReturns()
+        # Keep JSON encoding and native preview traffic off the cloud's critical
+        # path. Neither diagnostic metadata nor timestamps enter the XYZI wire.
+        payload["odom_pair"] = scan.get("odom_pair")
+        payload["reader_to_cloud_ms"] = reader_to_cloud_ms
+        payload["proximity"] = proximity
+        try:
+            self._publish_raw(scan, payload)
+        except Exception as exc:
+            # Retry failed cloud delivery, but a failed preview must never
+            # renew Navi's arrival clock for a cloud already on the bus.
+            if not published:
+                raise
+            error = str(exc)[:256] or type(exc).__name__
+        self._last = {"frame_id": payload["frame_id"], "ranges": len(payload["ranges"]),
+                      "valid_points": payload["valid_points"], "mount_to_base": mount,
+                      "timing": payload["timing"], "proximity": proximity,
+                      "reader_to_cloud_ms": reader_to_cloud_ms,
+                      "odom_pair": payload["odom_pair"],
+                      "points_frame_id": "base_link" if published else None,
+                      "published_points": published,
+                      "self_filter": {
+                          "active": bool(self_filter and self_filter.enabled),
+                          "candidates": self_filter.candidates if self_filter else None,
+                          "removed": self_filter.removed if self_filter else 0,
+                      },
+                      "timestamp_ms": time.time_ns() // 1_000_000}
+        self._scan_timing = (received, deadline) if published else None
+        self._last_error = error
 
     @staticmethod
     def scan_payload(scan):
@@ -958,31 +1212,56 @@ class LidarSensorPlugin:
             ranges.append(float(value) if valid else None)
             if valid:
                 angle = angle_min + index * increment
-                points.append({"x": value * math.cos(angle), "y": value * math.sin(angle)})
+                points.append({"beam": index, "x": value * math.cos(angle), "y": value * math.sin(angle)})
+        frame = scan.get("frame_id")
+        if not isinstance(frame, str) or not frame.strip():
+            frame = ""
         return {"valid": True, "units": {"range": "m", "angle": "rad"},
                 "header": scan.get('header'), "timing": source_timing(scan),
-                "frame_id": scan.get("frame_id", "laser"), "angle_min": angle_min,
+                "frame_id": frame, "angle_min": angle_min,
                 "angle_increment": increment, "range_min": low, "range_max": high,
                 "ranges": ranges, "points": points, "valid_points": len(points)}
 
     @staticmethod
-    def pointcloud_bytes(payload):
-        # Same native envelope as kuavo5-w: uint32 step/count, then float32
-        # x/y/z/intensity. Distances stay in the actual laser frame, z=0.
-        import struct
+    def pointcloud_bytes(payload, mount, self_filter=None):
+        # Apply the factory transform once, before the frame-less XYZI wire
+        # format. This also works with Core versions that omit scan_info.
         points = payload["points"]
-        return struct.pack('<II', 16, len(points)) + b''.join(
-            struct.pack('<ffff', p["x"], p["y"], 0., 0.) for p in points)
+        c, s = math.cos(mount["yaw"]), math.sin(mount["yaw"])
+        tx, ty, tz = mount["x"], mount["y"], mount["z"]
+        buf = bytearray(8 + 16 * len(points))
+        count = 0
+        for point in points:
+            x, y = point["x"], point["y"]
+            forward, left = tx + c*x - s*y, ty + s*x + c*y
+            if self_filter is not None and self_filter.omit(forward, left, point.get('beam')):
+                continue
+            struct.pack_into('<ffff', buf, 8 + 16*count, forward, left, tz, 0.)
+            count += 1
+        struct.pack_into('<II', buf, 0, 16, count)
+        del buf[8 + 16*count:]
+        return bytes(buf)
 
     def _state(self):
-        age = None if self._received_at is None else time.monotonic() - self._received_at
+        timing = self._scan_timing
+        now = time.monotonic()
+        age = None if timing is None else now - timing[0]
         state = "error" if self._last_error else "idle"
         if self._running and not self._last_error:
-            state = "loading" if age is None else "stale" if age > 3 else "running"
+            state = "loading" if timing is None else "stale" if now > timing[1] else "running"
         result = {"state": state, "age_s": age,
                   "topic_out": self._topics(),
+                  "self_filter_enabled": self._self_filter_enabled,
+                  "self_filter_profile": LaserSelfFilter.PROFILE,
+                  "self_filter_half_length_m": LaserSelfFilter.HALF_LENGTH_M,
+                  "self_filter_half_width_m": LaserSelfFilter.HALF_WIDTH_M,
+                  "scan_interface": self._scan_interface(),
                   "native_topic": {"topic": self._topic, "type": "sensor_msgs/msg/LaserScan"},
-                  "scans_published": self._scans, "latest": self._last}
+                  "scans_published": self._scans, "clouds_published": self._clouds,
+                  "latest": self._last}
+        # The hardware identifier is not a TF frame. Never synthesize a missing frame.
+        if result["latest"] and not result["latest"].get("frame_id"):
+            result["native_topic"]["frame_id_error"] = "lidar_scan_frame_missing"
         if self._last_error:
             result["message"] = self._last_error
         return result
@@ -1033,7 +1312,8 @@ def build_plugins(config: dict, namespace: str, ros2):
     if enabled('base_drive'):
         cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
     if enabled('base_servo'):
-        cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
+        drive = plugins.get('base_drive', {})
+        cards.append(BaseServoPlugin(plugins['base_servo'], drive, namespace, ros2, worker, gate))
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('camera') or enabled('vision_capture'):

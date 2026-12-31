@@ -7,6 +7,8 @@ class CanvasCard:
         self.card, self.started = card, False
         self.instances = set()
         self.lock = threading.RLock()
+        self._operations = threading.Condition(self.lock)
+        self._busy = set()
 
     def get_tool(self):
         return self.card.get_tool()
@@ -22,17 +24,33 @@ class CanvasCard:
         return {'state': 'idle'}
 
     def stop(self):
-        with self.lock:
-            if not self.started:
-                return {'state': 'idle'}
-        result = self.card.dispatch('stop', {})
-        if not isinstance(result, dict) or result.get('state') != 'error':
-            with self.lock:
-                self.started = False
-                self.instances.clear()
-        return result
+        return self.dispatch('stop', {})
 
     def dispatch(self, action, args):
+        # The single base servo owns its start/cancel fence. In particular, a
+        # stop during admission or after a lost mode reply cannot be skipped.
+        if getattr(type(self.card), 'MANAGES_CANVAS_LIFECYCLE', False) is True:
+            return self.card.dispatch(action, args)
+        # A camera can be waiting for calibration before its first running
+        # acknowledgement. A concurrent stop must not mistake that for idle.
+        # Never queue a motion interrupt behind the start of an actuator.
+        if (action not in ('start', 'config', 'stop') or
+                getattr(type(self.card), 'SERIALIZE_INSTANCE_LIFECYCLE', False) is not True):
+            return self._dispatch(action, args)
+        ident = args.get('instance_id')
+        key = ident if isinstance(ident, str) and ident else None
+        with self._operations:
+            self._operations.wait_for(lambda: not self._busy or
+                                      (key is not None and None not in self._busy and key not in self._busy))
+            self._busy.add(key)
+        try:
+            return self._dispatch(action, args)
+        finally:
+            with self._operations:
+                self._busy.remove(key)
+                self._operations.notify_all()
+
+    def _dispatch(self, action, args):
         if action == 'stop':
             with self.lock:
                 started = self.started
