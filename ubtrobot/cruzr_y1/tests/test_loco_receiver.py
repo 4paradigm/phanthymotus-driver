@@ -46,13 +46,18 @@ class ServoReceiverTests(unittest.TestCase):
     def test_executor_stall_is_independent_of_silence_and_cannot_refresh_velocity(self):
         s = self.sim
         s.activate()
+        heartbeat = s.card.receiver.heartbeat
         s.ms += 10000
         s.card._tick()
+        self.assertEqual(heartbeat + 10, s.card.receiver.heartbeat)
+        self.assertEqual(0, s.card.receiver.status()['spin_age_ms'])
         self.assertTrue(s.call('info')['armed'])
         s.send()
         s.card._tick()
         s.ms += 50
-        s.card.receiver.heartbeat -= .4
+        s.card.receiver.heartbeat -= .300
+        s.card.receiver.check()
+        s.card.receiver.heartbeat -= .001
         s.card._run()
         info = s.call('info')
         self.assertEqual('spin_stalled', info['receiver']['error'])

@@ -19,12 +19,25 @@ from native_backend import NativeBackend
 
 
 class ServoTests(unittest.TestCase):
+    @property
+    def ms(self):
+        return self._ms
+
+    @ms.setter
+    def ms(self, value):
+        self._ms = value
+        # call() mocks the receiver thread. Simulate healthy spins as this rig
+        # advances time, even in the absence of commands. Never revive a fault.
+        rx = self.card.receiver
+        if rx and isinstance(rx.thread, Mock) and not rx.closing.is_set() and rx.error is None:
+            rx.heartbeat = self.clock.monotonic()
+
     def setUp(self):
-        self.ms = -1000
-        clock = SimpleNamespace(sleep=Mock(), monotonic=lambda: (self.ms + 1_000_000) / 1000,
-                                time=lambda: (self.ms + 1_000_000_000) / 1000)
-        for name in ('loco_stream', 'native_backend', 'common.control.sink'):
-            self.enter(patch(name + '.time', clock))
+        self._ms = -1000
+        self.clock = SimpleNamespace(sleep=Mock(), monotonic=lambda: (self.ms + 1_000_000) / 1000,
+                                     time=lambda: (self.ms + 1_000_000_000) / 1000)
+        for name in ('loco_stream', 'loco_receiver', 'native_backend', 'common.control.sink'):
+            self.enter(patch(name + '.time', self.clock))
         self.node = Mock()
         self.ros = SimpleNamespace(ctx_core=object(), executor_core=Mock())
         self.enter(patch.dict(sys.modules, {
