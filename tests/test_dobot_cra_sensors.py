@@ -13,7 +13,7 @@ import pytest
 import yaml
 
 from common.vendor_runtime import DriverBundle, make_handler
-from dobot.cra.device import CARD_DESCRIPTIONS, DobotSensors
+from dobot.cra.device import CARD_DESCRIPTIONS, DobotSensors, build_plugins
 from dobot.cra.feedback import FeedbackClient, PacketStream, decode_packet, disconnect, endpoint
 
 
@@ -612,23 +612,46 @@ def test_real_sdk_receive_path_is_receive_only():
         writer.close()
 
 
-def test_metadata_and_mcp_http_contract():
+def test_arm_plugin_contract():
+    tools = DobotSensors({}).get_tools()
+    assert {t["name"]: t["type"] for t in tools} == {
+        "joints": "sensor", "joint_move": "actuator", "teach": "actuator", "model": "resource",
+    }
+    joints = next(t for t in tools if t["name"] == "joints")
+    assert joints["topic_out"] == [
+        {"topic": "/dobot_cra/state/joints", "format": "sensor/skeleton"},
+        {"topic": "/dobot_cra/state/joint_angles", "format": "data/json"},
+    ]
+    assert joints["configSchema"]["properties"]["controller_ip"]["x-sensitive"]
+
+
+def test_metadata_and_mcp_http_contract(monkeypatch):
     from pathlib import Path
 
+    class NoCameraSDK:
+        def __init__(self, settings):
+            self.settings = settings
+
+        def enumerate(self):
+            return []
+
+    monkeypatch.setenv("DOBOT_CONTROLLER_IP", "")
+    monkeypatch.setattr("dobot.cra.camera.HikrobotSDK", NoCameraSDK)
     root = Path(__file__).resolve().parents[1]
     metadata = yaml.safe_load((root / "dobot/cra/driver.yaml").read_text())
-    plugin = DobotSensors({})
-    tools = plugin.get_tools()
-    assert {t["name"] for t in tools} == {t["name"] for t in metadata["cards"]}
-    sensors = [t for t in tools if t["type"] == "sensor"]
-    assert len(sensors) == 1 and sensors[0]["name"] == "joints"
-    assert {t["name"] for t in tools} == {"joints", "joint_move", "teach", "model"}
-    assert {t["name"] for t in tools if t["type"] != "resource"} == {"joints", "joint_move", "teach"}
-    assert next(t for t in tools if t["name"] == "model")["type"] == "resource"
-    assert all(t["topic_out"][0]["format"] == ("sensor/skeleton" if t["name"] == "joints" else "data/json") for t in sensors)
-    assert tools[0]["topic_out"][1] == {"topic": "/dobot_cra/state/joint_angles", "format": "data/json"}
-    assert tools[0]["configSchema"]["properties"]["controller_ip"]["x-sensitive"]
-    bundle = DriverBundle([plugin])
+    bundle = DriverBundle(build_plugins({"controller_ip": "192.0.2.1"}, "dobot_cra", None))
+    plugin = next(p for p in bundle.plugins if isinstance(p, DobotSensors))
+    assert plugin.client.address == ""
+    expected = {
+        "joints": "sensor", "joint_move": "actuator", "teach": "actuator", "model": "resource",
+        "ext_camera": "sensor",
+    }
+
+    def check_inventory(cards):
+        assert len(cards) == len(expected)
+        assert {card["name"]: card["type"] for card in cards} == expected
+
+    check_inventory(metadata["cards"])
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "dobot-cra", metadata["id"]))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -643,8 +666,26 @@ def test_metadata_and_mcp_http_contract():
             return json.load(response)
 
     try:
+        bundle.start_all()
+        assert plugin.client._thread is None
+        check_inventory(bundle.get_all_tools())
         assert rpc("initialize", {})["result"]["serverInfo"]["name"] == "dobot-cra"
-        assert len(rpc("tools/list", {})["result"]["tools"]) == 4
+        tools = rpc("tools/list", {})["result"]["tools"]
+        check_inventory(tools)
+        sensors = {t["name"]: t for t in tools if t["type"] == "sensor"}
+        assert sensors["joints"]["topic_out"][0]["format"] == "sensor/skeleton"
+        camera = sensors["ext_camera"]
+        assert camera["multiInstance"] is True and not camera.get("topic_in")
+        assert [output["format"] for output in camera["topic_out"]] == ["image/jpeg"]
+        fields = camera["configSchema"]["properties"]
+        assert {k: v["scope"] for k, v in fields.items()} == {"device_path": "instance", "channel": "instance"}
+        result = rpc("tools/call", {"name": "ext_camera", "arguments": {
+            "action": "info", "instance_id": "wrist-rgb",
+        }})
+        info = json.loads(result["result"]["content"][0]["text"])
+        assert info["topic_out"] == [{"topic": "/dobot_cra/ext_camera/wrist_rgb/rgb", "format": "image/jpeg"}]
+        assert not info["active_instances"]
+        assert plugin.client._thread is None
         result = rpc("tools/call", {"name": "joints", "arguments": {
             "action": "config", "controller_ip": "", "feedback_port": 30006,
         }})
@@ -688,4 +729,4 @@ def test_metadata_and_mcp_http_contract():
         server.shutdown()
         server.server_close()
         thread.join(2)
-        plugin.stop()
+        bundle.stop_all()

@@ -1,7 +1,7 @@
-# Dobot CRA joints, joint_move and teach
+# Dobot CRA joints, joint_move, teach and ext_camera
 
-基于官方 V4 Python SDK 的 Jetson Docker 驱动。本版提供并列的 `joints`、`joint_move` 和 `teach`
-三张可见卡片，URDF 由后台 `model` 资源提供。SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
+基于官方 V4 Python SDK 的 Jetson Docker 驱动。本版提供 `joints`、`joint_move`、`teach` 和 `ext_camera`
+四张可见卡片，URDF 由后台 `model` 资源提供。越疆 SDK 版本及源码校验值固定在 [requirements.txt](requirements.txt)。
 
 ## 卡片
 
@@ -10,6 +10,7 @@
 | `joint_move` | actuator | 绝对/相对关节运动、停止、暂停及继续 |
 | `joints` | sensor | 六轴实际角度驱动的 CR3A 结构骨架、逐关节转角 JSON，以及共享连接配置 |
 | `teach` | actuator | 驱动控制的拖拽录制、按名称管理轨迹、到起点运动、ServoJ 流式回放及暂停/恢复 |
+| [`ext_camera`](EXT_CAMERA.md) | sensor | 海康 MV-DB02SNU，每个实例选择一路彩色或深度，在 Jetson [一次预置 ARM64 RGB-D SDK](third_party/README.md)。**实机取流仅验证到 `96737109`。修订版镜像已通过模拟输入验证，仍待实机复测。** 参见[卡片设计](docs/ext_camera/DESIGN.md)和[验收记录](docs/ext_camera/ACCEPTANCE.md) |
 
 `model` 为渲染器内部读取的 resource，不是可见卡片。
 本版不注册 `safe_skin` 或 `safe_skin_control`，不发布安全皮肤 topic。
@@ -46,7 +47,7 @@ JSON 输出示例（数值为示例）：
 
 ## 卡片介绍
 
-内部 `info` 只返回卡片介绍、参数 schema、配置 schema 和输入输出口定义。
+机械臂各卡内部 `info` 只返回卡片介绍、参数 schema、配置 schema 和输入输出口定义。
 `joints` 通过输出口持续发布数据，不提供业务 action；joint_move 按需建立 Dashboard 命令连接。
 
 ## 固定直角结构
@@ -88,10 +89,11 @@ bash build.sh --mirror none dobot/cra
 ```
 
 SDK 及构建工具固定版本，源码校验 SHA-256；构建机需访问 GitHub codeload。
-两阶段构建仅在 builder 中安装构建工具，运行镜像仍包含 SDK、numpy、requests、PyYAML 等必要第三方依赖。
-这些运行依赖会增加镜像体积；本次未测量实际 ARM64 镜像体积。
+多阶段构建仅在 builder 中安装构建工具，运行镜像按 [requirements.txt](requirements.txt) 安装越疆 SDK、NumPy、Pillow、requests 和 PyYAML。外接相机的彩色 JPEG 编码与校验依赖 `Pillow==12.2.0`。
+只启用机械臂时也会安装 Pillow。ARM64 的 Pillow 12.2.0 按发行包文件清单统计为 22.18 MiB，不代表网络传输量。海康运行库不随镜像分发。
 部署使用 `/deploy/service.yml`、host 网络、平台 DDS loopback 配置，domain 42，
-MCP 端口 `15746`，容器名 `embodied-dobot-cra`；无需主机 SDK 或 privileged。
+MCP 端口 `15746`，容器名 `embodied-dobot-cra`。机械臂组件无需主机 SDK 或 privileged。相机所需的厂商库、模式参数和 USB 访问条件见[外接相机说明](EXT_CAMERA.md)。
+纯机械臂部署默认挂载空的 USB 目录。设备维护方在 Jetson [一次预置相机 SDK 并启用总线](third_party/README.md)后，日常升级使用 GitHub 原命令。启用整条总线时，同总线可见 USB 字符设备均可读写。缺少 SDK 时相机显示 `SDK_MISSING`，机械臂工具仍可注册。详见[标准部署](EXT_CAMERA.md#github-标准部署)。
 
 ```bash
 python3 -m venv .venv
@@ -103,10 +105,10 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest tests/test_dobot_*.p
 
 ## PR 验收
 
-1. 可见卡片为 `joints`、`joint_move` 和 `teach`；`model` 保留为后台资源。
+1. 可见卡片为 `joints`、`joint_move`、`teach` 和 `ext_camera`；`model` 保留为后台资源。
 2. 骨架使用六轴实际角度，默认 30 Hz；JSON 的六个角度字段分别占一行。
 3. systemcontrol 不注册，joint_move 不提供独立使能或上电动作；运动前未使能时自动使能。
-4. 反馈失效时骨架为空、角度为 null；`info` 只返回卡片介绍。
+4. 反馈失效时骨架为空、角度为 null。关节卡 `info` 只返回卡片介绍，相机按实例返回实际话题与帧状态。
 5. 本地模拟验证不操作真机，模型与实际机械臂的显示效果由现场验收。
 
 ## 关节运动
@@ -282,6 +284,6 @@ J6 0→+3°→0 的跟随滞后约 92 ms，去滞后后 RMS 误差 0.027°，过
 
 早期版本录制目录中遗留的 `native.csv` 不再使用，delete_trajectory 时一并删除。不自动记录/回放 DO，也不改变工具负载设置。
 
-本次新增代码仅使用标准库，requirements.txt 与 SDK pin 不变。
+示教模块未额外引入第三方依赖，越疆 SDK 版本保持不变。
 本地测试覆盖真实回环 TCP 的官方 SDK、1440 字节反馈、MCP HTTP、ACP、录制与 ServoJ 回放/暂停/继续/停止模拟；
 模拟器不代表控制器固件行为。
