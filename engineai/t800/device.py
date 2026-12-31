@@ -1660,6 +1660,7 @@ class OdometerPlugin:
         self._motus_max_delay_ms = max(150.0, 1000.0 / self._publish_rate_hz + 50.0)
         self._motus_latest: dict | None = None
         self._motus_burst: list[list[float | None]] = []
+        self._motus_stamp_source = "received"
         self._motus_latest_rejected = False
 
     _MOTUS_ODOM_AXES = ("vx", "vy", "wz")
@@ -1667,6 +1668,8 @@ class OdometerPlugin:
     def _odom_interface(self) -> dict:
         from common.odom import build_interface
 
+        with self._lock:
+            stamp_source = self._motus_stamp_source
         # Report body-frame twist only (pose=None, pose_drift="none") so a
         # world-frame odometry pose is never mixed into a frame="body" sample.
         iface = build_interface(
@@ -1674,7 +1677,7 @@ class OdometerPlugin:
             rate_hz=self._publish_rate_hz,
             pose_drift="none",
             timing={
-                "stamp_source": "received",
+                "stamp_source": stamp_source,
                 "max_measurement_delay_ms": self._motus_max_delay_ms,
             },
         )
@@ -1923,6 +1926,7 @@ class OdometerPlugin:
                     None, None, angular[2],
                 ]
                 self._motus_burst.append(twist_sample)
+                self._motus_stamp_source = str(motus_stamp_provenance.get("stamp_source") or "received")
                 self._motus_latest = {
                     "stamp_ms": motus_stamp_ms,
                     "stamp_provenance": dict(motus_stamp_provenance),
@@ -2008,10 +2012,10 @@ class OdometerPlugin:
         from common.odom import build_sample, mean_twist
 
         # Average all valid samples received during the publish window per
-        # README_dev.md § Downsampling; if the timer ticks with no new sample,
-        # keep the last valid twist and its original receipt timestamp so
-        # consumers can detect staleness honestly.
-        twist = mean_twist(burst) if burst else latest["twist"]
+        # README_dev.md § Downsampling; an empty window emits all-None twist
+        # with vendor.samples=0 (never falling back to an unaveraged sample)
+        # while preserving the last receipt timestamp for freshness checks.
+        twist = mean_twist(burst)
         vendor = {
             "source": "engineai_t800/odin2_odometry",
             "samples": len(burst),

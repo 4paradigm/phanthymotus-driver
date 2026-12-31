@@ -766,7 +766,13 @@ class DevicePluginContractTests(unittest.TestCase):
         second = json.loads(plugin._motus_odom_publisher.messages[-1].data)
 
         self.assertEqual(first["stamp_ms"], second["stamp_ms"])
+        self.assertEqual([None] * 6, second["twist"])
+        self.assertEqual(0, second["vendor"]["samples"])
         self.assertEqual(second["vendor"]["stamp_source"], "received")
+        self.assertEqual(
+            plugin.dispatch("info", {})["odom_interface"]["timing"]["stamp_source"],
+            second["vendor"]["stamp_source"],
+        )
         self.assertIn("not a wall clock", second["vendor"]["stamp_reason"])
         now_ms = int(time.time() * 1000)
         self.assertFalse(is_fresh(second, now_ms=now_ms, max_age_ms=250))

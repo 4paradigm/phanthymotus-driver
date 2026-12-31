@@ -75,16 +75,15 @@ PINNED_ACCEL = 1e-6
 
 # Measured on T800 rl_basic: vx=0.35 m/s does not step; vx=0.40 m/s walks reliably.
 # wz=0.3/0.4 rad/s produces no standstill turn; wz=0.50 rad/s turns reliably.
-# Lateral vy deadband is not yet measured, so declare 0.0 (avoid floor == cap).
-# Keep walking yaw floor gentle (0.15 rad/s) so forward walking never weaves
-# violently left/right; when rotate_only=True, _interface() lifts the moving
-# yaw floor to min_wz (0.50 rad/s) because the robot is turning in place.
+# Unmeasured deadbands (lateral vy and while-moving floors) are declared 0.0;
+# when rotate_only=True, _interface() lifts the moving yaw floor to the
+# measured standstill deadband min_wz (0.50 rad/s) because the robot turns in place.
 DEFAULT_MIN_VX = 0.40
 DEFAULT_MIN_VY = 0.0
 DEFAULT_MIN_WZ = 0.50
 DEFAULT_MIN_VX_MOVING = 0.0
 DEFAULT_MIN_VY_MOVING = 0.0
-DEFAULT_MIN_WZ_MOVING = 0.15
+DEFAULT_MIN_WZ_MOVING = 0.0
 
 _ZERO_TWIST = (0.0, 0.0, 0.0)
 
@@ -544,7 +543,9 @@ class T800LocoServoPlugin:
         if self._interrupt_group is None:
             return []
         try:
-            return list(self._interrupt_group.blocking_outputs(exclude=("loco_servo",)))
+            # Exclude speaker alongside self (matching teleop_control and
+            # main._NON_JOINT_OUTPUTS): audio playback never moves the chassis.
+            return list(self._interrupt_group.blocking_outputs(exclude=("loco_servo", "speaker")))
         except Exception as exc:
             # Fail closed if the interrupt group cannot be queried.
             return [f"interrupt_group_error:{exc}"]

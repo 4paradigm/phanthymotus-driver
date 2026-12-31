@@ -203,12 +203,12 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         info = plugin.dispatch("info", {})
         self.assertEqual(info["suppressed_translations"], 1)
         # In rotate_only mode, moving yaw floor lifts to standstill min_wz (0.50),
-        # while normal walking mode keeps a gentle 0.15 rad/s floor to avoid weaving.
+        # while normal walking mode declares 0.0 (unmeasured while-moving floor).
         self.assertAlmostEqual(info["control_interface"]["limits"]["min_magnitude_moving"][5], 0.50)
         plugin.dispatch("config", {"rotate_only": False})
         self.assertAlmostEqual(
             plugin.dispatch("info", {})["control_interface"]["limits"]["min_magnitude_moving"][5],
-            0.15,
+            0.0,
         )
 
     def test_posture_gate_refuses_non_walk_and_brakes_mid_motion(self):
