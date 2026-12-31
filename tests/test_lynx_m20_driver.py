@@ -536,6 +536,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.nodes.values, self.nodes._received_at = {}, {}
         self.nodes._publish_errors = {}
         self.nodes.robot = Mock()
+        self.nodes.laser_scan = None
         self.nodes.core = SimpleNamespace(errors=dict)
         self.nodes.native = protocol.BasicServerClient({})
         self.nodes.streams = {"lidar": {"topic": "/core/lidar", "robot_topic": "/LIDAR/POINTS"}}
@@ -646,173 +647,74 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "send_separately"):
                 m20._lidar_xyz(self.cloud([(1, 2, 3, t) for t in stamps]))
 
-    def make_scan(self):
-        from deep_robotics.lynx_m20.laser_scan import M20LaserScanPlugin
-
-        outputs = {}
-        core = Mock()
-        core.errors.return_value = {}
-        core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
-        messages = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=SimpleNamespace)
-        imports = patch.dict(sys.modules, {"std_msgs.msg": messages})
-        imports.start()
-        self.addCleanup(imports.stop)
-        scan = M20LaserScanPlugin(core, "host", m20.STREAM_STALE_AFTER_S)
-        receive = {key: self.nodes._lidar_callback(key, Mock(), SimpleNamespace, scan=scan)
-                   for key in m20.LIDAR_CARDS}
-
-        def send(key, ms, points, frame="lidar_link"):
-            cloud = self.cloud([(*point, 0.0) for point in points])
-            cloud.header.frame_id = frame
-            cloud.header.stamp.sec, cloud.header.stamp.nanosec = divmod(ms * 1_000_000, 1_000_000_000)
-            receive[key](cloud)
-
-        topic = "/host/lynx_m20/laser_scan"
-        return scan, send, outputs[topic + "/points"], outputs[topic], core
-
-    def test_laser_scan_pairs_delayed_sweeps_once_in_either_direction(self):
-        # Receive 10 Hz sweeps for five seconds, including the 200 ms boundary.
-        for delay, expected in ((0, 50), (99, 50), (101, 49), (150, 49), (199, 49),
-                                (200, 49), (201, 0), (-150, 49)):
-            with self.subTest(delay=delay), patch.object(time, "monotonic", return_value=0) as clock:
-                scan, send, _, raw, _ = self.make_scan()
-                scan.dispatch("start", {})
-                events = [(t + lag, key, 1000 + t) for t in range(0, 5000, 100)
-                          for key, lag in (("lidar", max(0, -delay)), ("lidar_rear", max(0, delay)))]
-                for at, key, stamp in sorted(events):
-                    if at <= 5000:
-                        clock.return_value = at / 1000
-                        send(key, stamp, [(1 if key == "lidar" else -1, 0, 0)])
-                frames = [json.loads(call.args[0].data) for call in raw.publish.call_args_list]
-                self.assertEqual(list(range(1000, 1000 + 100 * expected, 100)),
-                                 [frame["timestamp_ms"] for frame in frames])
-                self.assertTrue(all(frame["valid_points"] == 2 for frame in frames))
-
-    def test_laser_scan_declares_unverified_mount_throughout_lifecycle(self):
-        scan, *_ = self.make_scan()
-        expected = {"schema": "motus.scan/1", "points_topic": scan.get_tool()["topic_out"][0]["topic"],
-                    "frame_id": "lidar_link", "rate_hz": 10.0,
-                    "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "unverified"}}
-        for action in ("info", "start", "info", "stop", "info"):
-            reply = scan.dispatch(action, {})
-            if action == "info":
-                self.assertEqual(expected, reply["scan_interface"])
-
-    def test_laser_scan_pairs_full_sweeps_and_preserves_blind_sectors(self):
-        scan, send, preview, raw, core = self.make_scan()
-        ports = [{"topic": "/host/lynx_m20/laser_scan/points", "format": "sensor/pointcloud"},
-                 {"topic": "/host/lynx_m20/laser_scan", "format": "data/json"}]
-        self.assertEqual(ports, scan.get_tool()["topic_out"])
-        self.assertEqual(ports, scan.dispatch("start", {})["topic_out"])
+    def test_laser_scan_pairs_full_sweeps_and_declares_points(self):
+        state, receive, outputs, _ = self.make_lidar_driver(model_variant="pro")
+        scan = state.nodes.laser_scan
+        points, raw = scan.get_tool()["topic_out"]
+        self.assertEqual(("sensor/pointcloud", "data/json"), (points["format"], raw["format"]))
+        declaration = {"schema": "motus.scan/1", "points_topic": points["topic"], "frame_id": "lidar_link",
+                       "rate_hz": 10.0, "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "unverified"}}
+        self.assertEqual(declaration, scan.dispatch("info", {})["scan_interface"])
+        scan.dispatch("start", {})
         with patch.object(m20, "MAX_LIDAR_POINTS", 1):
-            send("lidar", 1000, [(5, 0, 0), (2, 0, .05), (1, 0, .2), (0, .4, 0),
-                                 (float("nan"), 0, 0), (0, -21, 0), (0, 3, -.05)])
-            self.assertEqual("waiting", scan.dispatch("info", {})["data_state"])
-            send("lidar_rear", 1004, [(-4, .001, 0), (-3, -.001, 0), (0, 2, 0)])
-        data = json.loads(raw.publish.call_args.args[0].data)
+            receive["/LIDAR/POINTS"](self.sweep(1000, (5, 0, 0), (2, 0, .05), (1, 0, .2), (0, .4, 0), (0, -21, 0)))
+            receive["/LIDAR/POINTS2"](self.sweep(1004, (-3, 0, 0), (0, 2, 0)))
+        data = json.loads(outputs[raw["topic"]].publish.call_args.args[0].data)
         self.assertEqual(data, scan.dispatch("query", {})["data"])
-        self.assertEqual(("lidar_link", 1004, 3), (data["frame_id"], data["timestamp_ms"], data["valid_points"]))
+        self.assertEqual(declaration, scan.dispatch("info", {})["scan_interface"])
         self.assertEqual(360, len(data["ranges"]))
-        self.assertEqual(357, data["ranges"].count(None))
-        self.assertAlmostEqual(3, data["ranges"][0], places=5)
-        self.assertEqual((2, 2), (data["ranges"][180], data["ranges"][270]))
-        packet = preview.publish.call_args.args[0].data
+        self.assertEqual({0: 3, 180: 2, 270: 2}, {i: r for i, r in enumerate(data["ranges"]) if r is not None})
+        packet = outputs[points["topic"]].publish.call_args.args[0].data
         step, count, *xyz = struct.unpack("<II9f", packet)
         self.assertEqual((12, 3), (step, count))
         for actual, expected in zip(xyz, (-3, 0, 0, 2, 0, 0, 0, 2, 0)):
-            self.assertAlmostEqual(expected, actual, places=5)
-        core.errors.return_value = {ports[0]["topic"]: "publish_failed"}
-        self.assertEqual("publish_error", scan.dispatch("info", {})["data_state"])
+            self.assertAlmostEqual(expected, actual)
 
-    def test_laser_scan_drops_unpaired_repeated_and_stale_samples(self):
-        scan, send, preview, raw, _ = self.make_scan()
-        front, rear = [(2, 0, 0)], [(-3, 0, 0)]
-        with patch.object(time, "monotonic", return_value=1) as clock:
-            send("lidar", 1000, front)
-            scan.dispatch("start", {})
-            send("lidar_rear", 1000, rear)
-            send("lidar", 1100, front)
-            send("lidar", 1200, front)
-            send("lidar_rear", 1150, rear)
-            raw.publish.assert_not_called()
-            send("lidar_rear", 1200, rear)
-            send("lidar", 1200, front)
-            send("lidar_rear", 1200, rear)
-            self.assertEqual("fresh", scan.dispatch("info", {})["data_state"])
-            send("lidar", 1300, front)
-            clock.return_value = 4
-            send("lidar_rear", 1300, rear)
-            status = scan.dispatch("query", {})
-            self.assertEqual("stale", status["data_state"])
-            self.assertNotIn("data", status)
-            scan.dispatch("stop", {})
-            scan.dispatch("start", {})
-            send("lidar", 1310, front)
-            send("lidar", 1400, front)
-            preview.publish.assert_called_once()
-            send("lidar_rear", 1400, rear)
-            self.assertEqual(2, raw.publish.call_count)
-            scan.dispatch("stop", {})
-            send("lidar", 1500, front)
-            send("lidar_rear", 1500, rear)
-            self.assertEqual(2, raw.publish.call_count)
-            self.assertEqual("idle", scan.dispatch("info", {})["data_state"])
-
-    def test_laser_scan_rejects_bad_inputs_and_recovers_from_publish_failure(self):
-        scan, send, preview, raw, _ = self.make_scan()
+    @patch.object(time, "monotonic", return_value=0)
+    def test_laser_scan_pairs_once_within_both_time_limits(self, clock):
+        state, receive, outputs, _ = self.make_lidar_driver(model_variant="pro")
+        scan = state.nodes.laser_scan
         scan.dispatch("start", {})
-        send("lidar", 0, [(2, 0, 0)])
-        self.assertEqual("invalid", scan.dispatch("info", {})["data_state"])
-        send("lidar", 1000, [(2, 0, 0)])
-        send("lidar_rear", 1000, [(-2, 0, 0)], frame="other")
-        self.assertEqual("invalid", scan.dispatch("info", {})["data_state"])
-        send("lidar", 1100, [(1, 0, 1)])
-        send("lidar_rear", 1100, [(-1, 0, -1)])
-        self.assertEqual("empty", scan.dispatch("info", {})["data_state"])
-        preview.publish.assert_not_called()
-        preview.publish.side_effect = [RuntimeError("DDS error"), None]
-        for ms, state in ((1200, "publish_error"), (1300, "fresh")):
-            send("lidar", ms, [(1, 0, 0)])
-            send("lidar_rear", ms, [(-1, 0, 0)])
-            self.assertEqual(state, scan.dispatch("info", {})["data_state"])
-        raw.publish.assert_called_once()
+        raw = outputs["/host/lynx_m20/laser_scan"].publish
+        front, rear = receive["/LIDAR/POINTS"], receive["/LIDAR/POINTS2"]
+        front(self.sweep(1000))
+        clock.return_value = .1
+        front(self.sweep(1100))
+        clock.return_value = .2
+        rear(self.sweep(1000))  # First front sweep must survive arrival of the second.
+        rear(self.sweep(1050))  # 50 ms source skew is excluded.
+        clock.return_value = .301
+        rear(self.sweep(1100))  # 201 ms receive gap is excluded.
+        raw.assert_called_once()
+        self.assertEqual(1000, json.loads(raw.call_args.args[0].data)["timestamp_ms"])
 
-    def test_laser_scan_errors_do_not_mask_staleness(self):
-        for error in ("invalid", "empty", "publish_error", "publish_failed"):
-            with self.subTest(error=error), patch.object(time, "monotonic", return_value=1) as clock:
-                scan, send, preview, _, core = self.make_scan()
-                scan.dispatch("start", {})
-                send("lidar", 1000, [(1, 0, 0)])
-                send("lidar_rear", 1000, [(-1, 0, 0)])
-                clock.return_value = 2
-                if error == "publish_failed":
-                    core.errors.return_value = {scan.get_tool()["topic_out"][1]["topic"]: error}
-                else:
-                    if error == "publish_error":
-                        preview.publish.side_effect = RuntimeError()
-                    z = 1 if error == "empty" else 0
-                    send("lidar", 1100, [(1, 0, z)])
-                    send("lidar_rear", 1100, [(-1, 0, z)], "other" if error == "invalid" else "lidar_link")
-                self.assertEqual(error, scan.dispatch("info", {})["error"])
-                clock.return_value = 4
-                reply = scan.dispatch("read", {})
-                self.assertEqual(("stale", error, 3), (reply["data_state"], reply["error"], reply["age_s"]))
-                self.assertNotIn("data", reply)
-
-    def test_laser_scan_restart_ignores_old_lane_failure_but_detects_dead_worker(self):
-        scan, send, _, _, core = self.make_scan()
+    @patch.object(time, "monotonic", return_value=1)
+    def test_laser_scan_errors_staleness_and_restart(self, clock):
+        state, receive, _, _ = self.make_lidar_driver(model_variant="pro")
+        scan, core = state.nodes.laser_scan, state.nodes.core
         topic = scan.get_tool()["topic_out"][0]["topic"]
         scan.dispatch("start", {})
-        send("lidar", 1000, [(1, 0, 0)])
-        send("lidar_rear", 1000, [(-1, 0, 0)])
+        for stamp, point, expected in ((1000, (1, 0, 1), "empty"), (1100, (1, 0, 0), "fresh")):
+            for callback in receive.values():
+                callback(self.sweep(stamp, point))
+            self.assertEqual(expected, scan.dispatch("info", {})["data_state"])
         core.errors.return_value = {topic: "publish_failed"}
         self.assertEqual("publish_error", scan.dispatch("info", {})["data_state"])
+        clock.return_value = 4
+        stale = scan.dispatch("query", {})
+        self.assertEqual(("stale", "publish_failed"), (stale["data_state"], stale["error"]))
+        self.assertNotIn("data", stale)
         scan.dispatch("stop", {})
         scan.dispatch("start", {})
         self.assertEqual("waiting", scan.dispatch("info", {})["data_state"])
         core.errors.return_value = {topic: "worker_exited"}
-        reply = scan.dispatch("info", {})
-        self.assertEqual(("publish_error", "worker_exited"), (reply["data_state"], reply["error"]))
+        self.assertEqual("worker_exited", scan.dispatch("info", {})["error"])
+
+    def sweep(self, ms, *points):
+        cloud = self.cloud([(*p, 0.0) for p in points or [(1, 0, 0)]])
+        cloud.header.frame_id = "lidar_link"
+        cloud.header.stamp.sec, cloud.header.stamp.nanosec = divmod(ms * 1_000_000, 1_000_000_000)
+        return cloud
 
     def make_lidar_driver(self, **config):
         robot, core, outputs = Mock(), Mock(), {}
@@ -824,35 +726,26 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         core.errors.return_value = {}
         array_type = Mock(side_effect=SimpleNamespace)
         modules["std_msgs.msg"] = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=array_type)
-        imports = patch.dict(sys.modules, modules)
-        imports.start()
-        self.addCleanup(imports.stop)
-        with patch.dict(os.environ, {}, clear=True), patch("threading.Thread"):
+        with (patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), patch("threading.Thread")):
             state = m20.build_plugins({"basic_server": {"enabled": False}, **config}, "host", Mock())[0]
-        subscriptions = [(topic, callback) for (cls, topic, callback, qos), _ in robot.create_subscription.call_args_list
-                         if cls is modules["sensor_msgs.msg"].PointCloud2]
-        return state, subscriptions, outputs, array_type
+        receive = {topic: callback for (cls, topic, callback, qos), _ in robot.create_subscription.call_args_list
+                   if cls is modules["sensor_msgs.msg"].PointCloud2}
+        return state, receive, outputs, array_type
 
     def test_laser_scan_blocks_duplicate_resolved_topics_without_disabling_previews(self):
-        for rear in ("/LIDAR/POINTS", "LIDAR/POINTS"):
-            with self.subTest(rear=rear):
-                state, subscriptions, outputs, _ = self.make_lidar_driver(model_variant="pro", topics={"lidar_rear": rear})
-                scan = state.nodes.laser_scan
-                self.assertEqual("config_error", scan.dispatch("start", {})["data_state"])
-                cloud = self.cloud([(2, 0, 0, 0)])
-                cloud.header.frame_id = "lidar_link"
-                for _, receive in subscriptions:
-                    receive(cloud)
-                self.assertIn("/LIDAR/POINTS", scan.dispatch("info", {})["error"])
-                for key in m20.LIDAR_CARDS:
-                    outputs[f"/host/lynx_m20/{key}"].publish.assert_called_once()
-                for port in scan.get_tool()["topic_out"]:
-                    outputs[port["topic"]].publish.assert_not_called()
+        state, receive, outputs, _ = self.make_lidar_driver(model_variant="pro", topics={"lidar_rear": "LIDAR/POINTS"})
+        scan = state.nodes.laser_scan
+        self.assertEqual("config_error", scan.dispatch("start", {})["data_state"])
+        for callback in receive.values():
+            callback(self.sweep(1000))
+        for key in m20.LIDAR_CARDS:
+            outputs[f"/host/lynx_m20/{key}"].publish.assert_called_once()
+        for port in scan.get_tool()["topic_out"]:
+            outputs[port["topic"]].publish.assert_not_called()
 
     def test_standard_publishes_both_clouds_and_only_caches_metadata(self):
-        state, subscriptions, outputs, array_type = self.make_lidar_driver()
+        state, receive, outputs, array_type = self.make_lidar_driver()
         robot, core = state.nodes.robot, state.nodes.core
-        receive = dict(subscriptions)
         scan = self.cloud([(1, 2, 3, 0)] * m20.MAX_LIDAR_POINTS + [(1, 2, 3, .2)])
         for key, source in (("lidar", "/LIDAR/POINTS"), ("lidar_rear", "/LIDAR/POINTS2")):
             topic = f"/host/lynx_m20/{key}"

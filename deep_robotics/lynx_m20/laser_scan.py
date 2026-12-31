@@ -4,13 +4,11 @@ import json
 import math
 import threading
 import time
-from array import array
 from collections import deque
 
 import numpy as np
 
 from common.vendor_runtime import tool
-from deep_robotics.lynx_m20.pointcloud import pack_xyz
 
 
 # The split Airy sensors sweep at 10 Hz. Never reuse a ray from a previous pair.
@@ -35,11 +33,14 @@ def planar_ranges(xyz):
 
 
 class M20LaserScanPlugin:
-    def __init__(self, core, namespace, stale_after, *, duplicate_topic=None):
+    def __init__(self, nodes, namespace, stale_after):
         from std_msgs.msg import String, UInt8MultiArray
 
-        self._core = core
+        self.nodes = nodes
         self._stale_after = stale_after
+        front, rear = (nodes.robot.resolve_topic_name(nodes.streams[key]["robot_topic"])
+                       for key in ("lidar", "lidar_rear"))
+        self._duplicate_topic = front if front == rear else None
         topic = f"/{namespace}/lynx_m20/laser_scan"
         self._outputs = [{"topic": topic + "/points", "format": "sensor/pointcloud"},
                          {"topic": topic, "format": "data/json"}]
@@ -49,9 +50,9 @@ class M20LaserScanPlugin:
             # The split streams' transform to base_link has not been verified.
             "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "unverified"},
         }
-        self._duplicate_topic = duplicate_topic
-        self._points = core.create_publisher(UInt8MultiArray, topic + "/points", 1)
-        self._json = core.create_publisher(String, topic, 1)
+        self._array_type, self._string_type = UInt8MultiArray, String
+        self._points = nodes.core.create_publisher(UInt8MultiArray, topic + "/points", 1)
+        self._json = nodes.core.create_publisher(String, topic, 1)
         self._lock = threading.Lock()
         self._reset()
 
@@ -59,10 +60,8 @@ class M20LaserScanPlugin:
         self._started = None
         # 200 ms at 10 Hz spans at most three sweeps per sensor, including both endpoints.
         self._pending = deque(maxlen=6)
-        self._last_at = None
-        self._last = None
-        self._error = None
-        self._error_at = None
+        self._last = self._last_at = None
+        self._error = self._error_at = None
 
     def get_tool(self):
         return tool("laser_scan", "sensor", "山猫 M20 Pro 双雷达水平截面，每度最近距离（米），盲区为 null",
@@ -95,7 +94,7 @@ class M20LaserScanPlugin:
             if self._started is None:
                 return {**result, "state": "ready", "data_state": "idle"}
             age = None if self._last_at is None else now - self._last_at
-            errors = self._core.errors()
+            errors = self.nodes.core.errors()
             # A lane's failure flag survives stop/start until the worker handles a new sample.
             error = self._error
             status = error or ("waiting" if age is None else "fresh")
@@ -145,26 +144,23 @@ class M20LaserScanPlugin:
             if pair is None:
                 return
             stamp, ranges = pair
-            if not np.isfinite(ranges).any():
+            valid = np.isfinite(ranges)
+            if not valid.any():
                 self._error, self._error_at = "empty", received_at
                 return
             try:
-                self._last = self._publish(ranges, stamp)
+                self._last = self._publish(ranges, valid, stamp)
             except Exception:
                 self._error, self._error_at = "publish_error", received_at
                 return
             self._last_at = received_at
             self._error = self._error_at = None
 
-    def _publish(self, ranges, stamp):
-        from std_msgs.msg import String, UInt8MultiArray
-
-        valid = np.isfinite(ranges)
-        packet, count = pack_xyz(DIRECTIONS[valid] * ranges[valid, None])
+    def _publish(self, ranges, valid, stamp):
+        count = self.nodes.publish_xyz(self._points, self._array_type, DIRECTIONS[valid] * ranges[valid, None])
         data = {"frame_id": FRAME_ID, "timestamp_ms": stamp // 1_000_000,
                 "angle_min": -math.pi, "angle_increment": ANGLE_STEP,
                 "range_min": RANGE_MIN, "range_max": RANGE_MAX, "valid_points": count,
                 "ranges": [v if math.isfinite(v) else None for v in ranges.tolist()]}
-        self._points.publish(UInt8MultiArray(data=array("B", packet)))
-        self._json.publish(String(data=json.dumps(data, allow_nan=False, separators=(",", ":"))))
+        self._json.publish(self._string_type(data=json.dumps(data, allow_nan=False, separators=(",", ":"))))
         return data

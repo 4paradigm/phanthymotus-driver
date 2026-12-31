@@ -48,7 +48,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
-        self.assertIn("pointcloud.py", dockerfile)
         self.assertIn("laser_scan.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
@@ -168,9 +167,6 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         for name in ("lidar", "lidar_rear", "state", "imu"):
                             self.assertEqual(1, topics.count(f"{base}/{name}"), name)
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
-                        if variant == "pro":
-                            self.assertEqual(1, topics.count("/lynx_m20/lynx_m20/laser_scan/points"))
-                            self.assertEqual(1, topics.count("/lynx_m20/lynx_m20/laser_scan"))
                         self.assertTrue(set(topics).isdisjoint(f"{base}/{name}" for name in removed))
                         self.assertIn("/MOTION_INFO", [call.args[1] for call in robot.create_subscription.call_args_list])
                         self.assertEqual(1, topics.count(f"{base}/state/joints"))

@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import struct
 import threading
 import time
 from array import array
@@ -14,7 +15,6 @@ from array import array
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
-from deep_robotics.lynx_m20.pointcloud import pack_xyz
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -165,14 +165,6 @@ class M20Nodes:
         ]
         self.laser_scan = None
         if self.is_pro:
-            from deep_robotics.lynx_m20.laser_scan import M20LaserScanPlugin
-
-            # Resolve ROS namespaces and remaps before treating the inputs as independent.
-            front, rear = (self.robot.resolve_topic_name(topics.get(key, default))
-                           for key, _, default, *_ in streams if key in LIDAR_CARDS)
-            self.laser_scan = M20LaserScanPlugin(
-                self.core, namespace, STREAM_STALE_AFTER_S, duplicate_topic=front if front == rear else None,
-            )
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
@@ -181,10 +173,7 @@ class M20Nodes:
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
             if msg_type is PointCloud2:
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
-                callback = self._lidar_callback(
-                    key, pub, UInt8MultiArray, reject_combined=self.is_pro,
-                    scan=self.laser_scan,
-                )
+                callback = self._lidar_callback(key, pub, UInt8MultiArray, reject_combined=self.is_pro)
                 qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
                 self.robot.create_subscription(msg_type, robot_topic, callback, qos)
                 continue
@@ -198,6 +187,10 @@ class M20Nodes:
                 depth,
             )
 
+        if self.is_pro:
+            from deep_robotics.lynx_m20.laser_scan import M20LaserScanPlugin
+
+            self.laser_scan = M20LaserScanPlugin(self, namespace, STREAM_STALE_AFTER_S)
         self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
         self._motion_thread.start()
 
@@ -217,7 +210,17 @@ class M20Nodes:
                 self._received_at[key] = received_at
         return value
 
-    def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True, scan=None):
+    @staticmethod
+    def publish_xyz(publisher, array_type, xyz, *, max_points=None):
+        """Only the native 3D previews downsample the sweep."""
+        if max_points is not None and len(xyz) > max_points:
+            import numpy as np
+            xyz = xyz[np.arange(max_points) * len(xyz) // max_points]
+        packet = struct.pack("<II", 12, len(xyz)) + xyz.astype("<f4", copy=False).tobytes()
+        publisher.publish(array_type(data=array("B", packet)))
+        return len(xyz)
+
+    def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
         last_stamp, last_at, reset_stamp = 0, float("-inf"), None
 
         def publish(msg):
@@ -236,20 +239,17 @@ class M20Nodes:
                         return
             value = dict(received=True, frame_id=msg.header.frame_id, timestamp=time.time(),
                          point_count=msg.width * msg.height, output_points=0)
-            observed_at = received_at
             try:
                 xyz = _lidar_xyz(msg, reject_combined=reject_combined)
-                packet, value["output_points"] = pack_xyz(xyz, max_points=MAX_LIDAR_POINTS)
             except ValueError as exc:
                 value["error"] = str(exc)
                 xyz = None
-                received_at = None
             else:
-                publisher.publish(array_type(data=array("B", packet)))
+                value["output_points"] = self.publish_xyz(publisher, array_type, xyz, max_points=MAX_LIDAR_POINTS)
                 last_stamp, last_at, reset_stamp = stamp, received_at, None
-            self._record_stream(key, value, received_at)
-            if scan is not None:
-                scan.observe(key, msg.header.frame_id, stamp, observed_at, xyz)
+            self._record_stream(key, value, received_at if xyz is not None else None)
+            if self.laser_scan is not None:
+                self.laser_scan.observe(key, msg.header.frame_id, stamp, received_at, xyz)
 
         return publish
 
