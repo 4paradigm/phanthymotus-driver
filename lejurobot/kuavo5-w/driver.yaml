@@ -18,6 +18,7 @@ cards:
   - { name: leg,         type: actuator }
   - { name: head,        type: actuator }
   - { name: head_servo,  type: actuator }
+  - { name: whole_body_servo, type: actuator }
   - { name: teleop_control, type: actuator }
   - { name: kuavo5w_teaching, type: actuator }
   - { name: vision_capture, type: actuator }

@@ -1337,3 +1337,32 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_parse_descriptor_validates_optional_spatial_fields():
+    """Optional spatial metadata fields are strictly validated when present and preserved in raw."""
+    raw = descriptor_dict()
+    raw["urdf_topic"] = "/robot/whole_body_servo/urdf"
+    raw["floor_z_m"] = 0.0
+    raw["support_radius_m"] = 0.25
+    raw["disabled_collision_pairs"] = [["base_link", "leg_link"]]
+    raw["groups"] = [{"name": "arm", "offset": 0, "count": 2, "unit": "rad", "cost_tier": 0}]
+    parsed = parse_descriptor(raw)
+    assert parsed.raw["urdf_topic"] == "/robot/whole_body_servo/urdf"
+    assert parsed.raw["groups"][0]["cost_tier"] == 0
+
+    for key, bad_val, match in (
+        ("urdf_topic", "relative/topic", "urdf_topic"),
+        ("floor_z_m", float("nan"), "floor_z_m"),
+        ("support_radius_m", -0.1, "support_radius_m"),
+        ("disabled_collision_pairs", [["only_one_link"]], "disabled_collision_pairs"),
+    ):
+        bad = descriptor_dict()
+        bad[key] = bad_val
+        with pytest.raises(DescriptorError, match=match):
+            parse_descriptor(bad)
+
+    bad_tier = descriptor_dict()
+    bad_tier["groups"] = [{"name": "arm", "offset": 0, "count": 2, "unit": "rad", "cost_tier": -1}]
+    with pytest.raises(DescriptorError, match="cost_tier"):
+        parse_descriptor(bad_tier)

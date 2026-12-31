@@ -25,18 +25,20 @@ import threading
 import time
 
 from common.control import ControlSink
-
-# Hard limits match Kuavo 5-W v63 HeadPlugin bounds (yaw ±30°, pitch ±25°);
-# soft defaults leave a 2-3° braking margin inside the mechanical/firmware stops.
-HARD_YAW_MIN_DEG = -30.0
-HARD_YAW_MAX_DEG = 30.0
-HARD_PITCH_MIN_DEG = -25.0
-HARD_PITCH_MAX_DEG = 25.0
-
-DEFAULT_YAW_MIN_DEG = -28.0
-DEFAULT_YAW_MAX_DEG = 28.0
-DEFAULT_PITCH_MIN_DEG = -22.0
-DEFAULT_PITCH_MAX_DEG = 22.0
+from head_limits import (
+    DEFAULT_MAX_WY,
+    DEFAULT_MAX_WZ,
+    DEFAULT_PITCH_MAX_DEG,
+    DEFAULT_PITCH_MIN_DEG,
+    DEFAULT_YAW_MAX_DEG,
+    DEFAULT_YAW_MIN_DEG,
+    HARD_MAX_PITCH_DEG_S,
+    HARD_MAX_YAW_DEG_S,
+    HARD_PITCH_MAX_DEG,
+    HARD_PITCH_MIN_DEG,
+    HARD_YAW_MAX_DEG,
+    HARD_YAW_MIN_DEG,
+)
 
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
@@ -47,8 +49,6 @@ WATCHDOG_MS = 500
 # stale head aim is non-collision-critical.
 MAX_OBS_AGE_MS = 1000
 
-DEFAULT_MAX_WY = 0.35
-DEFAULT_MAX_WZ = 0.45
 MAX_WY_CEILING = 1.5
 MAX_WZ_CEILING = 2.0
 DEFAULT_ANGULAR_ACCEL = 1.2
@@ -58,8 +58,6 @@ DEFAULT_ANGULAR_ACCEL = 1.2
 # physical head speed matches commanded rad/s; also hard-clamp published deg/s
 # to 40/50 deg/s independent of this scale factor.
 CMD_HEAD_VEL_SCALE = 0.4
-HARD_MAX_PITCH_DEG_S = 40.0
-HARD_MAX_YAW_DEG_S = 50.0
 CARD_CONTROL_MODE = 3
 
 

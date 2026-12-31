@@ -420,6 +420,10 @@ class KuavoSensors:
         with self._lock:
             return self._joint_bounds(card)
 
+    def runtime_urdf(self):
+        with self._lock:
+            return self._urdf if self._urdf and not self._model_error else None
+
     def height_target(self, height, with_pose=False):
         target, pose, _ = self._height_plan(height)
         return (target, pose) if with_pose else target
