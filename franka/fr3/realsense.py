@@ -10,7 +10,7 @@ import time
 import zlib
 
 import numpy as np
-from franka.fr3.camera_contract import optical_frame_id, stream_semantics
+from common.camera_contract import ENCODINGS, STREAM_INDEX, UNITS, optical_frame_id, stream_semantics
 
 DEPTH_WIDTH, DEPTH_HEIGHT = 640, 480
 RGB_USB3_WIDTH, RGB_USB3_HEIGHT = 1280, 720
@@ -21,9 +21,6 @@ FORMATS = {
     "depth": "image/depth-zlib",
     "infrared": "image/jpeg",
 }
-ENCODINGS = {"rgb": "bgr8", "depth": "16UC1", "infrared": "mono8"}
-UNITS = {"rgb": "color", "depth": "mm", "infrared": "intensity"}
-STREAM_INDEX = {"rgb": 0, "depth": 0, "infrared": 1}
 STALE_SECONDS = 3.0
 STARTUP_SECONDS = 10.0
 

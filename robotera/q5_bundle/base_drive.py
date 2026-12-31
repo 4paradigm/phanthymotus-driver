@@ -1,7 +1,7 @@
 """Q5 direct base-drive velocity control card.
 
-This card publishes finite-duration TwistStamped commands via a separate
-subprocess running on rmw_cyclonedds_cpp / Domain 211.  The deployed Q5 base
+This card publishes finite-duration TwistStamped commands via the shared
+publisher subprocess in `base_command.py` (rmw_cyclonedds_cpp / Domain 211).  The deployed Q5 base
 controller accepts the verified direct stream (empty frame id, zero timestamp,
 10 Hz); the similarly shaped FastDDS remote-control stream is not a direct SDK
 route.
@@ -13,20 +13,12 @@ or media callbacks.
 from __future__ import annotations
 
 import math
-import multiprocessing as mp
-import os
-import queue
 import threading
 import time
 
+from base_command import BaseCommandRouter, create_base_router, warn_on_mismatch
 from control_contract import q5_active_status, q5_is_control_ready
 from q5_acp import notify as _acp_notify
-
-try:
-    import rclpy as _rclpy  # Verify availability before spawning the publisher process.
-    _HAS_RCLPY = True
-except Exception:
-    _HAS_RCLPY = False
 
 CARD = "base_drive"
 TYPE = "actuator"
@@ -53,201 +45,11 @@ def _number(value, field: str):
     return value
 
 
-class _CommandScheduler:
-    """Apply ordered drive commands without losing a stop behind a move."""
-
-    def __init__(self, publish_rate: float, stop_repetitions: int):
-        self._period_s = 1.0 / publish_rate
-        self._stop_repetitions = stop_repetitions
-        self._active = None
-        self._stop_remaining = 0
-        self._next_publish_at = 0.0
-
-    def accept(self, command: dict, now: float):
-        kind = command.get("kind") if isinstance(command, dict) else None
-        if kind == "stop":
-            self._active = None
-            self._stop_remaining = self._stop_repetitions
-            self._next_publish_at = now
-        elif kind == "move":
-            duration_s = float(command.get("duration_s", 1.0))
-            self._active = {
-                "linear_x": float(command.get("linear_x", 0.0)),
-                "angular_z": float(command.get("angular_z", 0.0)),
-                "deadline": None if duration_s == -1.0 else now + duration_s,
-            }
-            self._stop_remaining = 0
-            self._next_publish_at = now
-
-    def next_output(self, now: float):
-        if now < self._next_publish_at:
-            return None
-        if self._active is not None:
-            if self._active["deadline"] is None or now < self._active["deadline"]:
-                self._next_publish_at = now + self._period_s
-                return self._active["linear_x"], self._active["angular_z"]
-            self._active = None
-            self._stop_remaining = self._stop_repetitions
-        if self._stop_remaining:
-            self._stop_remaining -= 1
-            self._next_publish_at = now + self._period_s
-            return 0.0, 0.0
-        return None
-
-
-# ── Subprocess launcher (CycloneDDS only — publishes TwistStamped) ───────────
-
-class _SubprocDriver:
-    """Spawn a CycloneDDS subprocess and send it commands via a Queue."""
-
-    def __init__(self, publish_rate: float, stop_repetitions: int, frame_id: str, enabled: bool = True):
-        self._ctx = mp.get_context("spawn")
-        self._cmd_q = self._ctx.Queue()
-        self._ready = self._ctx.Event()
-        self._publish_rate = publish_rate
-        self._stop_repetitions = stop_repetitions
-        self._frame_id = frame_id
-        self._enabled = enabled
-        self._proc = None
-        self._lock = threading.Lock()
-
-    def start(self):
-        """Spawn the publisher and wait until its ROS endpoint exists."""
-        if not self._enabled or not _HAS_RCLPY:
-            return False
-        with self._lock:
-            if self._proc is not None and self._proc.is_alive():
-                return self._ready.is_set()
-            self._ready.clear()
-            self._proc = self._ctx.Process(
-                target=_subproc_main,
-                args=(self._cmd_q, self._ready, self._publish_rate, self._stop_repetitions, self._frame_id),
-                name="q5_base_drive_subproc", daemon=True,
-            )
-            self._proc.start()
-            print(f"[base_drive] subproc started → pid={self._proc.pid}", flush=True)
-        if self._ready.wait(timeout=5.0):
-            return True
-        with self._lock:
-            if self._proc is not None and self._proc.is_alive():
-                self._proc.terminate()
-                self._proc.join(timeout=1.0)
-        return False
-
-    def move(self, linear_x: float, angular_z: float, duration_s: float):
-        if not self.start():
-            return False
-        self._cmd_q.put_nowait({
-            "kind": "move",
-            "linear_x": linear_x,
-            "angular_z": angular_z,
-            "duration_s": duration_s,
-        })
-        return True
-
-    def stop(self):
-        if not self.start():
-            return False
-        try:
-            self._cmd_q.put_nowait({"kind": "stop"})
-        except Exception:
-            return False
-        return True
-
-    def get_status(self) -> dict:
-        return {
-            "subproc_alive": self._proc.is_alive() if self._proc else False,
-            "subproc_pid": self._proc.pid if self._proc else None,
-            "publisher_ready": self._ready.is_set(),
-        }
-
-
-def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_repetitions: int,
-                  frame_id: str):
-    """Subprocess entry — CycloneDDS + Domain 211, publishes TwistStamped."""
-    os.environ["ROS_DOMAIN_ID"] = "211"
-    os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
-    os.environ.pop("FASTDDS_BUILTIN_TRANSPORTS", None)
-    os.environ.setdefault("PYTHONUNBUFFERED", "1")
-
-    import signal
-
-    import rclpy
-    import rclpy.executors
-    from rclpy.node import Node
-    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-    from geometry_msgs.msg import TwistStamped
-
-    rclpy.init()
-    node = Node("q5_base_drive_subproc")
-    pub = node.create_publisher(
-        TwistStamped, "/wr1_base_drive_controller/cmd_vel",
-        QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=10,
-        ),
-    )
-    ready.set()
-
-    executor = rclpy.executors.SingleThreadedExecutor()
-    executor.add_node(node)
-
-    running = True
-
-    def _handle_sig(signum, frame):
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGTERM, _handle_sig)
-    signal.signal(signal.SIGINT, _handle_sig)
-
-    last_log = time.time()
-
-    def _publish(linear_x: float, angular_z: float):
-        msg = TwistStamped()
-        # This Q5 controller rejects host-clock-stamped direct commands; its
-        # vendor CLI accepts the ROS zero timestamp and applies receipt time.
-        msg.header.frame_id = frame_id
-        msg.twist.linear.x = linear_x
-        msg.twist.angular.z = angular_z
-        pub.publish(msg)
-
-    scheduler = _CommandScheduler(publish_rate, stop_repetitions)
-
-    while running:
-        now = time.monotonic()
-        # Apply every queued command in arrival order before publishing. This
-        # makes move(-1) followed by stop resolve to zero velocity immediately.
-        try:
-            while True:
-                scheduler.accept(cmd_q.get_nowait(), now)
-        except queue.Empty:
-            pass
-        output = scheduler.next_output(now)
-        if output is not None:
-            _publish(*output)
-
-        # Health log every 10s
-        now = time.time()
-        if now - last_log >= 10.0:
-            last_log = now
-            node.get_logger().info("base_drive_subproc health OK")
-
-        executor.spin_once(timeout_sec=0.005)
-
-    for _ in range(stop_repetitions):
-        _publish(0.0, 0.0)
-        time.sleep(1.0 / publish_rate)
-
-    node.destroy_node()
-    rclpy.shutdown()
-
-
 # ── Plugin ───────────────────────────────────────────────────────────────────
 
 class Plugin:
-    def __init__(self, plugin_config, namespace, executor, client):
+    def __init__(self, plugin_config, namespace, executor, client,
+                 router: BaseCommandRouter | None = None):
         self._client = client
         self._max_linear = float(plugin_config.get("max_linear_x_mps", 0.50))
         self._max_angular = float(plugin_config.get("max_angular_z_radps", math.radians(45.0)))
@@ -256,9 +58,23 @@ class Plugin:
         self._publish_rate = float(plugin_config.get("publish_rate_hz", 10.0))
         self._stop_repetitions = int(plugin_config.get("stop_repetitions", 3))
         self._frame_id = str(plugin_config.get("frame_id", ""))
-        self._driver = _SubprocDriver(
-            self._publish_rate, self._stop_repetitions, self._frame_id, enabled=executor is not None,
-        )
+        if router is None:
+            router = create_base_router(
+                executor,
+                publish_rate=self._publish_rate,
+                stop_repetitions=self._stop_repetitions,
+                frame_id=self._frame_id,
+            )
+        else:
+            warn_on_mismatch(
+                router,
+                publish_rate=self._publish_rate,
+                stop_repetitions=self._stop_repetitions,
+                frame_id=self._frame_id,
+            )
+        self._router = router
+        self._router.register_cancel(CARD, self._external_cancel)
+        self._driver = self._router.driver
         self._action_lock = threading.Lock()
         self._active_action = None
 
@@ -414,18 +230,33 @@ class Plugin:
                             status=self._control_status())
         return {"state": "ready", "safety": self._control_status()}
 
+    def _external_cancel(self):
+        self._driver.stop()
+        self._finish_active("cancelled", {"reason": "cancelled_by_peer_base_card"})
+
     def stop(self):
         self._driver.stop()
-        self._finish_active("cancelled", {"reason": "plugin_stopped"})
+        active = self._finish_active("cancelled", {"reason": "plugin_stopped"})
+        if active is None:
+            self._router.release(CARD)
         return {"state": "idle"}
 
-    def _finish_active(self, status: str, result: dict, action_id: str | None = None):
+    def _finish_active(
+        self,
+        status: str,
+        result: dict,
+        action_id: str | None = None,
+        *,
+        release_router: bool = True,
+    ):
         with self._action_lock:
             active = self._active_action
             if active is None or (action_id is not None and active["action_id"] != action_id):
                 return None
             self._active_action = None
             active["stop_event"].set()
+        if release_router:
+            self._router.release(CARD)
         _acp_notify(active["action_id"], status, {**active["command"], **result}, CARD)
         return active
 
@@ -441,14 +272,27 @@ class Plugin:
         self._finish_active("completed", {"duration_s": duration_s, "stopped_automatically": True}, action_id)
 
     def _cancel_for_replacement(self):
-        active = self._finish_active("cancelled", {"reason": "replaced_by_new_command"})
+        active = self._finish_active(
+            "cancelled",
+            {"reason": "replaced_by_new_command"},
+            release_router=False,
+        )
         if active is not None:
             self._driver.stop()
 
     def _start_async_action(self, action: str, linear_x: float, angular_z: float,
                             angular_z_degps: float, duration_s: float, supplied_action_id=None):
+        ok, owner = self._router.acquire(CARD)
+        if not ok:
+            return _failure(
+                "BASE_BUSY",
+                f"Q5 base is currently owned by '{owner}'; stop it before running {CARD}",
+                active_owner=owner,
+                status=self._control_status(),
+            )
         self._cancel_for_replacement()
         if not self._driver.move(linear_x, angular_z, duration_s):
+            self._router.release(CARD)
             return _failure("ROS_UNAVAILABLE",
             "Q5 base-drive CycloneDDS publisher is unavailable; no velocity command was sent",
                             status=self._control_status())
@@ -483,10 +327,14 @@ class Plugin:
                     "active_command": active["command"] if active else None,
                     "safety": self._control_status()}
         if action in ("cancel", "stop"):
+            cancelled_peer = self._router.cancel_other(CARD)
             self._driver.stop()
             active = self._finish_active("cancelled", {"reason": "cancelled_by_request"})
+            if active is None:
+                self._router.release(CARD)
             return {"ok": True, "state": "idle", "reason": "command",
-                    "action_id": active["action_id"] if active else None}
+                    "action_id": active["action_id"] if active else None,
+                    "cancelled_peer": cancelled_peer}
 
         if action not in ("forward", "backward", "turn_left", "turn_right", "move"):
             return None
@@ -504,5 +352,5 @@ class Plugin:
                                         args.get("action_id"))
 
 
-def make_plugin(plugin_config, namespace, executor, client):
-    return Plugin(plugin_config, namespace, executor, client)
+def make_plugin(plugin_config, namespace, executor, client, router: BaseCommandRouter | None = None):
+    return Plugin(plugin_config, namespace, executor, client, router=router)

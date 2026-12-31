@@ -468,6 +468,18 @@ class ArmSdkChannel:
         return self._weight
 
     @property
+    def subscriber_count(self):
+        # SDK 的 Write(timeout) 只区分零和非零，无法排除遥操自己的监听者。
+        # 依赖 SDK 内部结构（ChannelPublisher → Channel → Writer 的 publication matched 计数），SDK 升级时要核对。
+        try:
+            writer = self._arm_pub._ChannelPublisher__channel._Channel__writer
+            return writer._Writer__publication_matched_count
+        except AttributeError as exc:
+            raise RuntimeError(
+                "unitree_sdk2py 的发布者内部结构已变化，无法确认 rt/arm_sdk 是否有订阅者，请核对 SDK 版本"
+            ) from exc
+
+    @property
     def measured_waist(self) -> dict:
         """接管那一刻读到的腰角，`{"roll"|"pitch"|"yaw": rad}`。三个轴都有。
 
@@ -494,7 +506,7 @@ class ArmSdkChannel:
 
     # ── 发布 ─────────────────────────────────────────────────────────────────
 
-    def publish_arms(self, radians, waist=None):
+    def publish_arms(self, radians, waist=None, *, timeout=None):
         """14 个臂关节角（弧度），可选 3 个腰关节角 `(roll, pitch, yaw)`。"""
         with self._lock:
             publisher, message = self._arm_pub, self._message
@@ -509,9 +521,9 @@ class ArmSdkChannel:
             values = dict(zip(("roll", "pitch", "yaw"), (float(v) for v in waist)))
             for name in self._driven_waist:
                 message.motor_cmd[WAIST_MOTOR_IDS[name]].q = values[name]
-        return self._write(message)
+        return self._write(message, timeout)
 
-    def publish_servo_position(self, radians, *, weight):
+    def publish_servo_position(self, radians, *, weight, waist=None, timeout=None):
         """Use the existing servo gains and position writer, without RNEA.
 
         The execution owner supplies takeover/handback weight. This is not
@@ -530,7 +542,7 @@ class ArmSdkChannel:
             for motor_id in self._driven_arm_ids:
                 cmd = self._message.motor_cmd[motor_id]
                 cmd.kp, cmd.kd = (40.0, 1.5) if motor_id in WRIST_MOTOR_IDS else (80.0, 3.0)
-        return self.publish_arms(radians)
+        return self.publish_arms(radians, waist, timeout=timeout)
 
     def publish_stream(self, radians, tau_ff, *, weight):
         """Strict arm-only stream write with a real SDK write receipt.
@@ -617,11 +629,11 @@ class ArmSdkChannel:
             time.sleep(period)
         self._weight = max(0.0, min(1.0, end))
 
-    def _write(self, message):
+    def _write(self, message, timeout=None):
         message.motor_cmd[WEIGHT_MOTOR_ID].q = float(self._weight)
         if self._crc is not None:
             message.crc = self._crc.Crc(message)
         publisher = self._arm_pub
         if publisher is not None:
-            return publisher.Write(message)
+            return publisher.Write(message) if timeout is None else publisher.Write(message, timeout)
         return False

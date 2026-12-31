@@ -87,8 +87,11 @@ class G1DeviceBundle:
         self._plugins: list = []
         self._smart_motion = smart_motion
         plugins_cfg = cfg.get("plugins", {})
+        self._waist = None
+        load_waist = plugins_cfg.get("waist", {}).get("enabled", False)
         self._low_state = None
-        if plugins_cfg.get('state', {}).get('enabled', False) or cfg.get('teleop_control', {}).get('enabled', False):
+        if (load_waist or plugins_cfg.get('state', {}).get('enabled', False)
+                or cfg.get('teleop_control', {}).get('enabled', False)):
             from low_state import LowStateSource
             self._low_state = LowStateSource()
         camera_plugin = None
@@ -130,11 +133,30 @@ class G1DeviceBundle:
                 self._plugins.append(state_plugin)
                 posture_source = state_plugin.node
                 print("[bundle] StatePlugin loaded (posture source for LocoPlugin)")
-            self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, loco_client,
-                                            slam_client=slam_client, smart_motion=smart_motion,
-                                            state_node=loco_state.node,
-                                            posture_node=posture_source))
+            loco_plugin = LocoPlugin(plugins_cfg["loco"], namespace, executor, loco_client,
+                                     slam_client=slam_client, smart_motion=smart_motion,
+                                     state_node=loco_state.node,
+                                     posture_node=posture_source)
+            self._plugins.append(loco_plugin)
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
+
+        if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+            if not plugins_cfg.get("loco", {}).get("enabled", False):
+                raise ValueError("loco_servo requires the loco_state publisher (enable loco)")
+            from loco_servo import G1LocoServoPlugin, create_servo_client
+            from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
+            # Init() resets SDK timeout to 5s, so SetTimeout(0.05) must run after Init().
+            servo_client = create_servo_client(LocoClient, 0.05)
+            servo_plugin = G1LocoServoPlugin(
+                plugins_cfg["loco_servo"], namespace, executor,
+                servo_client, loco_state.node.get_fsm,
+                can_start=loco_plugin.is_base_available)
+            loco_plugin.set_loco_servo(servo_plugin)
+            # Kept on the bundle, not in a local: the point card is registered in
+            # a separate block that tests exec on its own.
+            self._loco_servo_plugin = servo_plugin
+            self._plugins.append(servo_plugin)
+            print("[bundle] G1LocoServoPlugin loaded (bounded SetVelocity, chassis-arbitrated)")
 
         if plugins_cfg.get("loco_relative_move", {}).get("enabled", False):
             if not plugins_cfg.get("loco", {}).get("enabled", False):
@@ -174,12 +196,21 @@ class G1DeviceBundle:
                 plugins_cfg.get("loco_relative_move", {}),
                 PointBackend(relative_client, feedback, close_relative_feedback), _loco_acp_notify,
                 can_start=relative_base_available, admission=relative_locomotion_admission)
+            # `relative_base_available` reports SmartMotion / explicit-loco
+            # ownership only; it cannot see loco_servo. Wire the two directly so
+            # a point move pauses a running velocity stream, the same way
+            # LocoPlugin does for `loco`'s own moves.
+            servo_card = getattr(self, "_loco_servo_plugin", None)
+            if servo_card is not None:
+                self._point_card.set_loco_servo(servo_card)
             self._plugins.append(self._point_card)
             print("[bundle] LocoRelativeMovePlugin loaded (direct SDK)")
 
+        arm_plugin = None
         if plugins_cfg.get("arm", {}).get("enabled", False):
             from device import ArmActionPlugin
-            self._plugins.append(ArmActionPlugin(plugins_cfg["arm"], namespace, executor, arm_client))
+            arm_plugin = ArmActionPlugin(plugins_cfg["arm"], namespace, executor, arm_client)
+            self._plugins.append(arm_plugin)
             print("[bundle] ArmActionPlugin loaded")
 
         self._motion_bus = None
@@ -197,7 +228,8 @@ class G1DeviceBundle:
                 raise ValueError('teleop_control requires arm plugin')
             effective = dict(control_cfg)
             effective['servo_position'] = True
-            stream = ArmStreamExecutor(effective, namespace, arm_client, low_state=self._low_state)
+            stream = ArmStreamExecutor(effective, namespace, arm_client, low_state=self._low_state,
+                                       legacy_busy=lambda: self._waist is not None and self._waist.busy)
             motion = MotionControl(dict(effective), stream)
             stream.motion_control = motion
             arm._stream = stream
@@ -215,17 +247,38 @@ class G1DeviceBundle:
         # servo 默认**关闭**，和 arm 不同。arm 放的是厂商预设手势，经过内置控制器；
         # servo 直接往 rt/arm_sdk 写关节指令，是这个驱动第一次驱动电机本身。
         # 一个默认开启的执行器卡片，等于容器一重启就可以被 start —— 开关留给人。
+        servos = []
         if plugins_cfg.get("servo", {}).get("enabled", False):
             from servo import G1ServoPlugin
-            self._plugins.append(G1ServoPlugin(plugins_cfg["servo"], namespace, executor))
+            arm_servo = G1ServoPlugin(plugins_cfg["servo"], namespace, executor)
+            servos.append(arm_servo)
+            self._plugins.append(arm_servo)
             print("[bundle] G1ServoPlugin loaded")
 
         # servo_eef 同样默认关闭，理由比 servo 还多一条：它一次真机都没跑过。
         if plugins_cfg.get("servo_eef", {}).get("enabled", False):
             from servo_eef import G1ServoEefPlugin
-            self._plugins.append(
-                G1ServoEefPlugin(plugins_cfg["servo_eef"], namespace, executor))
+            servo_eef = G1ServoEefPlugin(plugins_cfg["servo_eef"], namespace, executor)
+            servos.append(servo_eef)
+            self._plugins.append(servo_eef)
             print("[bundle] G1ServoEefPlugin loaded")
+
+        if load_waist:
+            if not plugins_cfg.get("loco", {}).get("enabled", False):
+                raise ValueError("waist requires the loco_state publisher (enable loco)")
+            from waist import WaistPlugin
+
+            def base_available(plugin=loco_plugin):
+                if smart_motion is None and hasattr(loco_client, "MotionIdle"):
+                    return loco_client.MotionIdle()
+                return plugin.is_base_available()
+
+            self._waist = WaistPlugin(
+                self._low_state, loco_state.node.get_fsm, base_available,
+                loco_plugin, arm=arm_plugin, servos=servos,
+                point=getattr(self, "_point_card", None),
+            )
+            self._plugins.append(self._waist)
 
         if plugins_cfg.get("asr", {}).get("enabled", False):
             from device import AsrPlugin
@@ -322,14 +375,17 @@ class G1DeviceBundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self) -> None:
+        if self._waist is not None:
+            self._waist.stop()
         # Cancel capture consumers before stopping the shared RealSense producer.
         capture_plugins = [
             p for p in self._plugins if getattr(p, "PREFIX", "") == "vision_capture"]
         other_plugins = [
             p for p in self._plugins if getattr(p, "PREFIX", "") != "vision_capture"]
         # Stop the direct closed-loop task before other base plugins.
-        point_plugins = [p for p in other_plugins if getattr(p, "PREFIX", "") == "loco_relative_move"]
-        remaining_plugins = [p for p in other_plugins if p not in point_plugins]
+        point_plugins = [p for p in other_plugins
+                         if getattr(p, "PREFIX", "") in ("loco_relative_move", "loco_servo")]
+        remaining_plugins = [p for p in other_plugins if p not in point_plugins and p is not self._waist]
         for p in capture_plugins + point_plugins + remaining_plugins:
             p.stop()
         # Keep feedback alive until every control owner has completed its stop.
@@ -356,14 +412,31 @@ class G1DeviceBundle:
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name  # let multi-tool plugins know which tool was called
                     point = getattr(self, "_point_card", None)
-                    resource = tool_def.get("inputSchema", {}).get("x-resource")
-                    is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
-                               or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
-                    interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
-                    if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
-                        result = point.dispatch_base(p, action, args)
+                    base_actions = getattr(p, "BASE_ACTIONS", None)
+                    if base_actions is not None:
+                        is_base = action in base_actions
                     else:
-                        result = p.dispatch(action, args)
+                        resource = tool_def.get("inputSchema", {}).get("x-resource")
+                        is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
+                                   or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
+                    interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
+                    waist_card = getattr(self, "_waist", None)
+                    if waist_card and (interrupts_motion or
+                                       tool_name in ("loco", "loco_relative_move") and action == "stop_move"):
+                        waist_card.cancel()
+                    guarded = waist_card and waist_card.conflicts(tool_def, action, args)
+                    if guarded:
+                        error = waist_card.enter_peer(tool_name)
+                        if error:
+                            return {"error": error}
+                    try:
+                        if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
+                            result = point.dispatch_base(p, action, args)
+                        else:
+                            result = p.dispatch(action, args)
+                    finally:
+                        if guarded:
+                            waist_card.leave_peer(tool_name)
                     # A plugin that only knows its own verbs declines these
                     # rather than failing at them — see common/lifecycle.py.
                     if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
@@ -478,7 +551,18 @@ def make_handler():
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        finally:
+                            waist_card = getattr(_bundle, "_waist", None)
+                            hook = getattr(waist_card, "response_sent", None)
+                            if hook is not None and isinstance(result, dict):
+                                action_id = result.get("action_id")
+                                if isinstance(action_id, str) and action_id:
+                                    try:
+                                        hook(action_id)
+                                    except Exception as exc:
+                                        print(f"[mcp] waist response_sent failed: {exc}", flush=True)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:
