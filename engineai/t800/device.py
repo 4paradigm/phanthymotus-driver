@@ -6917,10 +6917,9 @@ class VisionPlugin:
         # per-message width/height.
         import zlib as _zlib
         out = self._image_type()
-        if self._needs_host_realtime_stamp(getattr(msg, "header", None)):
-            self._set_host_realtime_stamp(out.header, msg.header)
-        else:
-            out.header = msg.header
+        # Always stamp at host receive time so vendor.timestamp_source="driver_receive"
+        # holds unconditionally without mutating the incoming ROS message.
+        self._set_host_realtime_stamp(out.header, getattr(msg, "header", None))
         out.format = "16UC1; compressedDepth zlib"
         out.data = _zlib.compress(depth_mm.tobytes(order="C"), 1)
         self._depth_pub.publish(out)
@@ -7034,7 +7033,7 @@ class VisionPlugin:
                 reply["error"] = lifecycle_error
             if self._fast_stopping:
                 reply["stopping"] = True
-            if action != "stop" and tool_name in ("camera", "depth"):
+            if tool_name in ("camera", "depth"):
                 reply["camera_info"] = self._camera_info_for(tool_name)
             return reply
         if action == "select_source":

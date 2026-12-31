@@ -171,6 +171,11 @@ class TestT800LocoServoPlugin(unittest.TestCase):
 
     def test_dry_run_default_never_publishes_to_robot(self):
         plugin = self._make_plugin({"dry_run": True})
+        # Dry-run observer must not claim exclusive output or preempt sibling servos.
+        self.assertFalse(plugin.needs_exclusive_output("start", {}))
+        self.assertFalse(plugin.needs_exclusive_output("resume", {}))
+        self.assertTrue(plugin.needs_exclusive_output("start", {"dry_run": False}))
+        self.assertTrue(plugin.needs_exclusive_output("config", {"dry_run": False}))
         started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         desc = started["control_interface"]
         plugin.handle_command(make_cmd([0.2, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), descriptor=desc))
@@ -837,15 +842,15 @@ class TestT800LocoServoPlugin(unittest.TestCase):
     def test_stale_motion_state_flag_and_timeout_block_live_motion(self):
         plugin = self._make_plugin({"dry_run": False})
         started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
-        # Default timeout matches ros.source_timeout_sec (1.0s), not 5.0s.
-        self.motion_state = {"motion": "rl_basic", "age_sec": 1.2, "stale": False}
+        # Default timeout is 0.5s (independent of ros.source_timeout_sec=1.0s).
+        self.motion_state = {"motion": "rl_basic", "age_sec": 0.6, "stale": False}
         plugin.handle_command(
             make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, descriptor=started["control_interface"])
         )
         self.assertEqual(self.published, [])
 
-        # Even if age_sec <= 1.0s, explicit StatePlugin stale=True must block motion.
-        self.motion_state = {"motion": "rl_basic", "age_sec": 0.4, "stale": True}
+        # Even if age_sec <= 0.5s, explicit StatePlugin stale=True must block motion.
+        self.motion_state = {"motion": "rl_basic", "age_sec": 0.2, "stale": True}
         plugin.handle_command(
             make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2, descriptor=started["control_interface"])
         )

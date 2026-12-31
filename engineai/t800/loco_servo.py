@@ -43,10 +43,10 @@ WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = 0.5
 DEFAULT_PUBLISH_RATE_HZ = 100.0
-# Default matches config.yaml ros.source_timeout_sec (1.0 s). On real T800,
-# /motion/motion_state publishes at ~5 Hz (10 s measured max age 0.203 s),
-# so 1.0 s provides a ~5x cadence margin consistent with StatePlugin.stale.
-MOTION_STATE_MAX_AGE_S = 1.0
+# Independent admission timeout (strictly tighter than ros.source_timeout_sec = 1.0 s).
+# On real T800, /motion/motion_state publishes at ~5 Hz (10 s measured max age 0.203 s),
+# so 0.5 s gives a ~2.5x cadence margin while stopping live commands within ~2-3 missed ticks.
+MOTION_STATE_MAX_AGE_S = 0.5
 
 # Bare static envelope measured on physical standing T800 (2026-12-29);
 # consumers such as actucore/navi add their own clearance margin on top.
@@ -59,12 +59,12 @@ FOOTPRINT_HEIGHT_M = 1.74
 
 # Autonomous navigation velocity bounds (always capped by config.yaml
 # control.max_vx / max_vy / max_vyaw). Lateral vy is pinned to 0.0 until
-# lateral gait response is measured on T800; max_wz=1.00 is an estimate
-# inherited from Unitree G1 covering the measured 0.50 rad/s turn deadband.
+# lateral gait response is measured on T800; max_wz=0.60 stays within the
+# measured T800 turn range (0.50 rad/s deadband, 0.55 rad/s measured turn).
 DEFAULT_MAX_VX_FORWARD = 0.60
 DEFAULT_MAX_VX_BACKWARD = 0.50
 DEFAULT_MAX_VY = 0.0
-DEFAULT_MAX_WZ = 1.00
+DEFAULT_MAX_WZ = 0.60
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
 # build_descriptor() to obtain per-step deltas, then floored at each axis's
@@ -362,12 +362,17 @@ class T800LocoServoPlugin:
     def admission_lock(self):
         return self._session_lock
 
-    @staticmethod
-    def needs_exclusive_output(action: str, args: dict) -> bool:
-        if action in ("start", "resume"):
-            return True
-        if action == "config" and args.get("dry_run") is False:
-            return True
+    def needs_exclusive_output(self, action: str, args: dict) -> bool:
+        if action == "config":
+            return args.get("dry_run") is False
+        if action == "start":
+            with self._lock:
+                dry_run = self._dry_run
+            target_dry_run = args["dry_run"] if isinstance(args.get("dry_run"), bool) else dry_run
+            return not target_dry_run
+        if action == "resume":
+            with self._lock:
+                return not self._dry_run
         return False
 
     def output_reserved(self) -> bool:

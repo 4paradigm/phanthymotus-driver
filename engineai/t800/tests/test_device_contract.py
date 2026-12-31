@@ -3381,7 +3381,7 @@ class DevicePluginContractTests(unittest.TestCase):
         # which is also the only thing that proves the compression is lossless
         # and little-endian, the two properties every consumer depends on.
         self.assertEqual("16UC1; compressedDepth zlib", out.format)
-        self.assertEqual("source-stamp", out.header.stamp)
+        self.assertGreaterEqual(out.header.stamp.sec, 1_500_000_000)
         self.assertEqual("camera", out.header.frame_id)
         raw = zlib.decompress(bytes(out.data))
         self.assertEqual(640 * 480 * 2, len(raw))
@@ -3465,7 +3465,8 @@ class DevicePluginContractTests(unittest.TestCase):
 
             plugin.dispatch("stop", {"_tool_name": "camera"})
             self.assertTrue(first_thread.is_alive())  # depth still subscribed
-            plugin.dispatch("stop", {"_tool_name": "depth"})
+            stop_depth = plugin.dispatch("stop", {"_tool_name": "depth"})
+            self.assertIn("camera_info", stop_depth)
             self.assertTrue(plugin._running)  # pointcloud is independent
             self.assertIsNone(plugin._fast_sub_node)
             self.assertIsNone(plugin._fast_executor)
