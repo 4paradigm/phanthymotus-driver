@@ -139,7 +139,8 @@ plugins:
     source_topic: "/camera/camera/aligned_depth_to_color/image_raw"
     camera_info_topic: "/camera/camera/color/camera_info"
     frame_id: "camera_color_optical_frame"
-    base_ground_z_m: 0.09  # estimated wheel-axle height above floor (accuracy_validated: false)
+    base_ground_z_m: 0.05  # calibrated on Beijing Q5 #010 flat carpet (1.517 m cam height, 11 mm RMS)
+    camera_pitch_offset_rad: 0.225  # +12.9 deg calibrated on Beijing Q5 #010 (27.7 deg vs URDF 14.8 deg)
     max_hz: 15.0
     compression_level: 1
   camera_pointcloud:

@@ -138,22 +138,43 @@ def test_urdf_chain_matches_expected_six_joints_and_zero_pose_geometry():
     assert np.allclose(mat[:3, :3].T @ mat[:3, :3], np.eye(3), atol=1e-9)
     assert math.isclose(float(np.linalg.det(mat[:3, :3])), 1.0, abs_tol=1e-9)
 
-    # Zero pose: base_ground_z_m (0.09) + URDF z sum (1.494796) = 1.584796 m.
-    assert mat[2, 3] == pytest.approx(0.09 + 1.494796, abs=1e-4)
+    # Zero pose: base_ground_z_m (0.05) + URDF z sum (1.494796) = 1.544796 m.
+    assert mat[2, 3] == pytest.approx(hbm.DEFAULT_BASE_GROUND_Z_M + 1.494796, abs=1e-4)
     yaw, pitch_down = hbm.extract_camera_yaw_pitch(mat)
     assert yaw == pytest.approx(0.0, abs=1e-6)
-    # Fixed head_rs_joint pitch in q5_model.urdf is +0.14655 rad (~8.40 deg down).
-    assert pitch_down == pytest.approx(0.14655, abs=1e-5)
+    # URDF head_rs_joint pitch (0.14655 rad) + calibrated bracket offset (0.225 rad).
+    expected_zero_pitch = 0.14655 + hbm.DEFAULT_CAMERA_PITCH_OFFSET_RAD
+    assert pitch_down == pytest.approx(expected_zero_pitch, abs=1e-5)
+
+    # Zero-offset mode reproduces raw URDF pitch exactly.
+    raw_mat = hbm.compute_body_from_camera(_zero_joints(), camera_pitch_offset_rad=0.0)
+    _, raw_pitch = hbm.extract_camera_yaw_pitch(raw_mat)
+    assert raw_pitch == pytest.approx(0.14655, abs=1e-5)
+
+    # Pitch offset stays in local head sagittal plane under yaw (no phantom roll).
+    yawed = np.asarray(
+        hbm.compute_body_from_camera(_zero_joints(neck_yaw_joint=0.6)),
+        dtype=float,
+    )
+    yaw_y, pitch_y = hbm.extract_camera_yaw_pitch(yawed)
+    assert yaw_y == pytest.approx(0.6, abs=1e-5)
+    assert pitch_y == pytest.approx(expected_zero_pitch, abs=1e-5)
+    # Optical +X (image right) must remain horizontal (z == 0) under pure yaw+pitch.
+    assert abs(yawed[2, 0]) < 1e-6
+
+    with pytest.raises(ValueError, match="camera_pitch_offset_rad"):
+        hbm.compute_body_from_camera(_zero_joints(), camera_pitch_offset_rad=2.0)
 
 
 def test_fk_signs_match_navi_conventions_and_leg_crouch_lowers_camera_height():
+    expected_zero_pitch = 0.14655 + hbm.DEFAULT_CAMERA_PITCH_OFFSET_RAD
     # +neck_yaw turns camera LEFT (+yaw in base_link); +neck_pitch pitches DOWN (+pitch_down).
     mat_left_down = hbm.compute_body_from_camera(
         _zero_joints(neck_yaw_joint=0.35, neck_pitch_joint=0.25)
     )
     yaw, pitch_down = hbm.extract_camera_yaw_pitch(mat_left_down)
     assert yaw == pytest.approx(0.35, abs=1e-5)
-    assert pitch_down == pytest.approx(0.14655 + 0.25, abs=1e-5)
+    assert pitch_down == pytest.approx(expected_zero_pitch + 0.25, abs=1e-5)
 
     # waist_yaw and neck_yaw add directly along +Z.
     mat_sum = hbm.compute_body_from_camera(
@@ -169,7 +190,7 @@ def test_fk_signs_match_navi_conventions_and_leg_crouch_lowers_camera_height():
     )
     assert mat_squat[2][3] < mat_stand[2][3] - 0.05
     _, pitch_squat = hbm.extract_camera_yaw_pitch(mat_squat)
-    assert pitch_squat == pytest.approx(0.14655, abs=1e-5)
+    assert pitch_squat == pytest.approx(expected_zero_pitch, abs=1e-5)
 
     # Optical ray [0, 0, z_d] at zero yaw/pitch points forward (+X) and slightly down (-Z).
     p_body = np.asarray(mat_stand)[:3, :3] @ np.array([0.0, 0.0, 2.0]) + np.asarray(mat_stand)[:3, 3]
@@ -189,7 +210,8 @@ def test_joint_buffer_interpolates_holds_and_degrades_on_stale_or_missing():
     assert mid["status"] == "available"
     yaw, pitch = hbm.extract_camera_yaw_pitch(mid["matrix"])
     assert yaw == pytest.approx(0.2, abs=1e-5)
-    assert pitch == pytest.approx(0.14655 + 0.1, abs=1e-5)
+    assert pitch == pytest.approx(0.14655 + hbm.DEFAULT_CAMERA_PITCH_OFFSET_RAD + 0.1, abs=1e-5)
+    assert src.status()["camera_pitch_offset_rad"] == pytest.approx(hbm.DEFAULT_CAMERA_PITCH_OFFSET_RAD)
 
     # Within 150 ms bounded head hold -> still available using latest sample.
     hold = src.compute_packet(t2 + 50_000_000)
@@ -297,7 +319,7 @@ def test_camera_specs_and_worker_proxy_satisfy_navi_mount_contract_end_to_end():
     assert validated is False
     yaw, pitch = hbm.extract_camera_yaw_pitch(cap_mat)
     assert yaw == pytest.approx(-0.25, abs=1e-5)
-    assert pitch == pytest.approx(0.14655 + 0.15, abs=1e-5)
+    assert pitch == pytest.approx(0.14655 + hbm.DEFAULT_CAMERA_PITCH_OFFSET_RAD + 0.15, abs=1e-5)
 
     # Forwarding a depth_zlib frame caches live body_mount_status on parent CameraWorker.
     client.publish_media({

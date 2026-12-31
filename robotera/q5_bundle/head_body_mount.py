@@ -39,12 +39,16 @@ DEFAULT_JOINT_TOPIC = "/joint_states"
 DEFAULT_TARGET_LINK = "head_rs_link"
 
 # Q5's URDF places base_link on the drive-wheel axle (z=0), with head_rs_link
-# at z=1.495 m in the zero-leg posture vs the Q5 V2.0 manual's 1.65 m standing
-# height. The 0.09 m default estimates wheel radius (ground -> base_link) so
-# parent_frame="base_link", origin="ground_projected" places the floor near z=0
-# safely below navi's 0.20 m floor cutoff. Keep accuracy_validated=False until
-# floor-plane height is empirically calibrated on hardware.
-DEFAULT_BASE_GROUND_Z_M = 0.09
+# at z=1.467 m in the standing posture (1.495 m in zero-leg posture). Flat-floor
+# RealSense plane calibration on Beijing Q5 #010 (3,821 floor pixels across
+# left/right carpet, 11-13 mm RMS) measured true camera height = 1.517 m
+# (base_ground_z_m = 0.05 m) and true pitch-down = 27.7 deg vs 14.8 deg from
+# the bundled wr1/lite URDF head_rs_joint (0.14655 rad = 8.4 deg) -> +0.225 rad
+# (+12.9 deg) additional downward tilt on the physical RealSense mount. Without
+# this offset, open floor projected to z = +0.33..+0.66 m above navi's 0.20 m
+# floor cutoff. Keep accuracy_validated=False until multi-posture sweep is done.
+DEFAULT_BASE_GROUND_Z_M = 0.05
+DEFAULT_CAMERA_PITCH_OFFSET_RAD = 0.225
 
 URDF_PATH = Path(__file__).resolve().parent / "resource" / "q5_model.urdf"
 
@@ -209,11 +213,14 @@ def compute_body_from_camera(
     joints: dict[str, float],
     *,
     base_ground_z_m: float = DEFAULT_BASE_GROUND_Z_M,
+    camera_pitch_offset_rad: float = DEFAULT_CAMERA_PITCH_OFFSET_RAD,
     chain=None,
 ) -> list[list[float]]:
     """Compute ground-projected 4x4 ``base_link <- camera_color_optical_frame``."""
     if not _is_finite(base_ground_z_m) or not 0.0 <= float(base_ground_z_m) <= 0.5:
         raise ValueError("base_ground_z_m must be finite and in [0.0, 0.5]")
+    if not _is_finite(camera_pitch_offset_rad) or not -math.pi / 2.0 <= float(camera_pitch_offset_rad) <= math.pi / 2.0:
+        raise ValueError("camera_pitch_offset_rad must be finite and in [-pi/2, pi/2]")
     if not isinstance(joints, dict):
         raise ValueError("joints must be a mapping of joint_name -> radians")
 
@@ -226,6 +233,10 @@ def compute_body_from_camera(
             if not _is_finite(raw_angle):
                 raise ValueError(f"missing or non-finite joint angle for {jname!r}")
             tf = _matmul4(tf, _axis_angle_tf(axis, float(raw_angle)))
+    if float(camera_pitch_offset_rad) != 0.0:
+        # Apply calibrated bracket pitch offset in local head_rs_link (+Y = pitch down)
+        # before the optical-basis swap so yaw turns never introduce phantom roll.
+        tf = _matmul4(tf, _axis_angle_tf((0.0, 1.0, 0.0), float(camera_pitch_offset_rad)))
     tf = _matmul4(tf, _OPTICAL_TO_BODY)
     return [
         [tf[0][0], tf[0][1], tf[0][2], tf[0][3]],
@@ -323,6 +334,7 @@ class Q5HeadBodyMount:
         clock_id: str = DEFAULT_CLOCK_ID,
         clock_fn=None,
         base_ground_z_m: float = DEFAULT_BASE_GROUND_Z_M,
+        camera_pitch_offset_rad: float = DEFAULT_CAMERA_PITCH_OFFSET_RAD,
         joint_state_position_unit: str = "radians",
         joint_topic: str = DEFAULT_JOINT_TOPIC,
         urdf_path: Path | None = None,
@@ -331,6 +343,8 @@ class Q5HeadBodyMount:
             raise ValueError("joint_state_position_unit must be 'radians' or 'degrees'")
         if not _is_finite(base_ground_z_m) or not 0.0 <= float(base_ground_z_m) <= 0.5:
             raise ValueError("base_ground_z_m must be finite and in [0.0, 0.5]")
+        if not _is_finite(camera_pitch_offset_rad) or not -math.pi / 2.0 <= float(camera_pitch_offset_rad) <= math.pi / 2.0:
+            raise ValueError("camera_pitch_offset_rad must be finite and in [-pi/2, pi/2]")
 
         self.topic = str(topic)
         self.body_frame = str(body_frame)
@@ -339,6 +353,7 @@ class Q5HeadBodyMount:
         self.epoch = str(epoch) if epoch else uuid.uuid4().hex
         self._clock_fn = clock_fn or time.time_ns
         self._base_ground_z_m = float(base_ground_z_m)
+        self._camera_pitch_offset_rad = float(camera_pitch_offset_rad)
         self._position_unit = joint_state_position_unit
         self._joint_topic = str(joint_topic)
         self._chain = load_urdf_chain(urdf_path) if urdf_path is not None else default_urdf_chain()
@@ -424,6 +439,7 @@ class Q5HeadBodyMount:
                 "reason": self._last_reason,
                 "accuracy_validated": False,
                 "base_ground_z_m": self._base_ground_z_m,
+                "camera_pitch_offset_rad": self._camera_pitch_offset_rad,
                 "joint_samples": self._joint_samples,
                 "available_packets": self._available_packets,
                 "unavailable_packets": self._unavailable_packets,
@@ -466,6 +482,7 @@ class Q5HeadBodyMount:
             matrix = compute_body_from_camera(
                 sampled,
                 base_ground_z_m=self._base_ground_z_m,
+                camera_pitch_offset_rad=self._camera_pitch_offset_rad,
                 chain=self._chain,
             )
             yaw_rad, pitch_rad = extract_camera_yaw_pitch(matrix)

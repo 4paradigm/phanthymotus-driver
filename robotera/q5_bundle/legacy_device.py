@@ -1588,6 +1588,9 @@ class CameraDepthPlugin(_Q5MediaPlugin):
         self._base_ground_z_m = float(
             plugin_config.get("base_ground_z_m", head_body_mount.DEFAULT_BASE_GROUND_Z_M)
         )
+        self._camera_pitch_offset_rad = float(
+            plugin_config.get("camera_pitch_offset_rad", head_body_mount.DEFAULT_CAMERA_PITCH_OFFSET_RAD)
+        )
         self._joint_state_unit = str(plugin_config.get("joint_state_position_unit") or "radians")
         self._compression_level = max(1, min(9, int(plugin_config.get("compression_level", 1))))
         self._color_profile = str(plugin_config.get("color_profile") or "")
@@ -1606,6 +1609,7 @@ class CameraDepthPlugin(_Q5MediaPlugin):
             epoch=self._mount_epoch,
             child_frame=self._frame_id,
             base_ground_z_m=self._base_ground_z_m,
+            camera_pitch_offset_rad=self._camera_pitch_offset_rad,
             joint_state_position_unit=self._joint_state_unit,
         )
 
