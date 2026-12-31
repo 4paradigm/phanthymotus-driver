@@ -74,19 +74,22 @@ class CardContractTests(unittest.TestCase):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
         card, = [p for p in build_plugins(config, 'test', None) if p.get_tool()['name'] == 'base_servo']
         initial = card.get_tool()
-        saved = dict(speed_preset='custom', max_linear_speed_mps=.22, max_vy=.12,
-                     wz_limit=.4, linear_acceleration=.5, angular_acceleration=.9)
+        saved = dict(speed_preset='slow', dry_run=True, auto_arm_on_start=False, rotate_only=True)
         self.assertEqual('idle', card.dispatch('config', saved)['state'])
         updated = card.get_tool()
+        self.assertEqual(set(saved), set(updated['configSchema']['properties']))
         for key, value in saved.items():
             self.assertEqual(value, updated['configSchema']['properties'][key]['default'])
         self.assertEqual(initial['inputSchema'], updated['inputSchema'])
         for action in ('pause', 'resume'):
             self.assertEqual([], updated['inputSchema']['x-action-params'][action]['params'])
         limits = updated['control_interface']['limits']
-        self.assertEqual([.22, .12, 0, 0, 0, .4], limits['upper'])
-        self.assertAlmostEqual(.05, limits['max_delta_per_step'][0])
-        self.assertAlmostEqual(.09, limits['max_delta_per_step'][5])
+        self.assertEqual([.15, .15, 0, 0, 0, 1.], limits['upper'])
+        self.assertTrue(updated['control_interface']['rotate_only'])
+        self.assertEqual([.03, .03, 1e-6, 1e-6, 1e-6, .06], limits['max_delta_per_step'])
+        for old in ({'speed_preset': 'custom'}, {'speed_preset': 'fast', 'max_vy': .12}):
+            self.assertEqual('error', card.dispatch('config', old)['state'])
+            self.assertEqual(updated, card.get_tool())
 
     def test_mcp_port_is_consistent_and_not_used_by_another_driver(self):
         root = Path(__file__).resolve().parents[1]

@@ -11,7 +11,7 @@ from common import odom
 from device import WorkerClient
 from telemetry import MS, ODOM_AGE_MS
 from loco_receiver import ReceiverError, ServoReceiver
-from loco_settings import configure, defaults, definition, descriptor
+from loco_settings import GEAR_KEYS, configure, defaults, definition, descriptor
 from loco_stream import NaviContract, VelocityStream, finite, latency_stats, monotonic_ms, wall_ms
 
 OWNER = 'cruzr_servo'
@@ -107,6 +107,9 @@ class BaseServoPlugin:
             limits = self.raw['limits']['upper']
             last = stream.last if stream else None
             summary = f"Y1 底盘连续速度控制 · {mode}。"
+            if waiting and not self.settings['auto_arm_on_start']:
+                summary += ('当前自动切换已关闭。stop 会清除本次自动切换许可，'
+                            '再次自动切换需由 Core 在 start 前重新下发已保存的齿轮配置。')
             if self.unpark_unconfirmed:
                 summary += '驻车切换尚未确认，保留控制权且不接收速度。核实现场安全后用 pause 或 stop 只读复核。'
             elif armed and self.mode_transition == 'parked_to_autonomous':
@@ -174,6 +177,8 @@ class BaseServoPlugin:
                 'output': stream.output if stream and self.active else None,
                 'odom_topic': self.odom_topic, 'measured': feedback,
             })
+        # 尺寸来源只保留在 Navi 读取的 footprint 协议中。
+        result.pop('footprint_source', None)
         result['latency_stats'] = latency_stats(samples)
         return result
 
@@ -205,7 +210,7 @@ class BaseServoPlugin:
         timing = vendor.get('timing', {})
         mapping = timing.get('clock_mapping')
         # Preserve the unused portion of the 500 ms window across clock steps.
-        # The local reader and the subscriber share the Jetson monotonic clock.
+        # receipt_monotonic_s is only comparable within the same Jetson boot and time namespace.
         deadline = now + ODOM_AGE_MS - (received - sample['stamp_ms'])
         first = timing.get('receipt_monotonic_s')
         if first is not None:
@@ -488,7 +493,7 @@ class BaseServoPlugin:
             return True
         if not self.session:
             return False
-        # 实控不允许后台配置重放自动扩大运动范围。调整车宽/标定也需重新核对规划。
+        # 实控下提速或增大加速度均须重新确认，包括 fast 换到 normal。
         old, new = self.raw['limits'], raw['limits']
         return (self.settings['rotate_only'] and not candidate['rotate_only']
                 or any(b > a for key in ('upper', 'max_delta_per_step')
@@ -565,7 +570,8 @@ class BaseServoPlugin:
         return {'ok': True, 'state': state['state'], 'changed': changed,
                 'armed': state['armed'], 'navi_restart_required': state['navi_restart_required'],
                 'navi_contract': state['navi_contract'],
-                'control_interface': state['control_interface'], **self.settings}
+                'control_interface': state['control_interface'],
+                **{key: state[key] for key in GEAR_KEYS}}
 
     def _start_canvas(self, args):
         if self.running:
@@ -579,18 +585,15 @@ class BaseServoPlugin:
         if (not isinstance(topic, str) or not re.fullmatch(r'(/[A-Za-z_]\w*)+', topic, re.ASCII)
                 or (topics and topic != topics[0])):
             raise ValueError('one_absolute_input_topic_required')
-        # Only a prior gear configuration can opt in. A legacy start must not
-        # silently persist an opt-in or override the limits used for automatic admission.
-        overrides = {key: args[key] for key in self.settings if key in args}
-        if 'auto_arm_on_start' in overrides or (overrides and self.settings['auto_arm_on_start']):
-            raise ValueError('自动切换和实控参数请先在左侧 base_servo 齿轮中保存')
-        if overrides:
-            self._configure(overrides)
+        # Never ignore an inline dry_run=True and then arm using the saved real-control profile.
+        if self.settings.keys() & args.keys():
+            raise ValueError('start 不接受配置参数，请先在左侧 base_servo 齿轮保存或单独调用 config')
         instance = args.get('instance_id')
         self.canvas_instance = instance if isinstance(instance, str) and instance.strip() else None
         self.topic, self.running, self.paused = topic, True, False
         self.mode_transition = self.mode_recheck = None
         self.stream = self.feedback = self.stop_confirmed = None
+        # Saved opt-in also applies to Core project restores. Canvas metadata cannot attest a click.
         auto = (self.settings['auto_arm_on_start'] and self.canvas_instance is not None
                 and args.get('confirm_motion', True) is True)
         if self.settings['dry_run'] or auto:

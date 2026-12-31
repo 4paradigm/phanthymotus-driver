@@ -144,17 +144,22 @@ class FrontendContracts(unittest.TestCase):
         card._publish(scan)
         missing = dict(scan, mount_error='lidar_scan_frame_unknown')
         del missing['frame_id'], missing['mount_to_base']
-        card._publish(missing)
-        info = card.dispatch('info', {})
-        self.assertEqual('lidar_scan_frame_missing', info['native_topic']['frame_id_error'])
-        self.assertEqual('lidar_scan_frame_unknown', info['message'])
-        self.assertEqual('', card._publisher.publish.call_args.args[0].header.frame_id)
-        self.assertEqual('', json.loads(card._json_publisher.publish.call_args.args[0].data)['frame_id'])
-        self.assertIsNone(info['latest']['points_frame_id'])
-        card._points_publisher.publish.assert_called_once()
+        for count, data in enumerate((missing, dict(missing, frame_id='  '), dict(missing, frame_id=None)), 2):
+            card._publish(data)
+            info = card.dispatch('info', {})
+            self.assertEqual('lidar_scan_frame_missing', info['native_topic']['frame_id_error'])
+            self.assertEqual('lidar_scan_frame_unknown', info['message'])
+            self.assertIsNone(info['latest']['points_frame_id'])
+            self.assertEqual(1, info['scans_published'])
+            card._publisher.publish.assert_called_once()
+            card._points_publisher.publish.assert_called_once()
+            self.assertEqual(count, card._json_publisher.publish.call_count)
+            self.assertEqual('', json.loads(card._json_publisher.publish.call_args.args[0].data)['frame_id'])
         card._publish(scan)
         recovered = card.dispatch('info', {})
         self.assertNotIn('frame_id_error', recovered['native_topic'])
+        self.assertEqual(2, recovered['scans_published'])
+        self.assertEqual('laser', card._publisher.publish.call_args.args[0].header.frame_id)
         self.assertEqual('base_link', recovered['latest']['points_frame_id'])
         self.assertEqual(2, recovered['clouds_published'])
 
@@ -248,6 +253,32 @@ class FrontendContracts(unittest.TestCase):
                 for x, y in ((.35001, 0.), (0., .35001), (.35, .35001), (.35001, .35)):
                     self.assertFalse(mask.omit(x*sx, y*sy))
         self.assertEqual(16, mask.removed)
+
+    def test_laser_side_strips_outside_bare_chassis_are_visible_only_in_raw_scans(self):
+        from base_geometry import BASE_HALF_WIDTH
+        self.assertEqual(.30, BASE_HALF_WIDTH)
+        # Simulate two real obstacles beside the bare chassis and a distant
+        # forward return. Geometry alone masks both side hits through 35 cm.
+        mount = dict(parent='base_link', child='base_link', source='identity',
+                     x=0., y=0., z=0., yaw=0.)
+        for lateral, kept in ((.301, False), (.325, False), (.35, False), (.351, True)):
+            with self.subTest(lateral=lateral):
+                card, scan = self.laser_card(self_filter_enabled=True)
+                ranges = [lateral, 1., lateral]
+                scan.update(frame_id='base_link', mount_to_base=mount, angle_min=-math.pi/2,
+                            angle_increment=math.pi/2, ranges=ranges)
+                card._publish(scan)
+                native = card._publisher.publish.call_args.args[0]
+                raw = json.loads(card._json_publisher.publish.call_args.args[0].data)
+                self.assertEqual(ranges, native.ranges)
+                self.assertEqual(ranges, raw['ranges'])
+                wire = bytes(card._points_publisher.publish.call_args.args[0].data)
+                self.assertEqual((16, 3 if kept else 1), struct.unpack_from('<II', wire))
+                points = list(struct.iter_unpack('<ffff', wire[8:]))
+                self.assertIn((1., 0., 0., 0.), points)
+                if kept:
+                    self.assertAlmostEqual(-lateral, points[0][1])
+                    self.assertAlmostEqual(lateral, points[-1][1])
 
     def test_wire_rounding_does_not_request_a_second_mask_on_the_35cm_edge(self):
         from laser_self_filter import LaserSelfFilter
@@ -561,19 +592,18 @@ class FrontendContracts(unittest.TestCase):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
         drive = config['plugins']['base_drive']
         self.assertEqual(100, drive['watchdog_ms'])
-        for watchdog in (100, 150):
+        for watchdog, linear, angular in ((100, .8, 1.), (150, .22, .6)):
             # A different valid value catches falling back to the built-in default.
-            drive['watchdog_ms'] = watchdog
+            drive.update(watchdog_ms=watchdog, max_linear_speed_mps=linear, max_angular_speed_rad_s=angular)
             cards = build_plugins(config, 'test', None)
             servo = next(card for card in cards if card.get_tool()['name'] == 'base_servo')
-            result = servo.dispatch('config', {'speed_preset': 'custom', 'max_linear_speed_mps': .8,
-                                               'max_vy': .8})
+            result = servo.dispatch('config', {'speed_preset': 'fast'})
             self.assertEqual('idle', result['state'])
             info = servo.dispatch('info', {})
             self.assertEqual(watchdog, info['hardware_watchdog_ms'])
             self.assertEqual(300, info['control_interface']['rate']['watchdog_ms'])
-            self.assertEqual([drive['max_linear_speed_mps']]*2,
-                             info['control_interface']['limits']['upper'][:2])
+            self.assertEqual([min(linear, .50)] * 2 + [0., 0., 0., angular],
+                             info['control_interface']['limits']['upper'])
 
     def test_laser_acquisition_recovers_after_reader_startup_race(self):
         import threading

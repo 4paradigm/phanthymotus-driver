@@ -31,8 +31,7 @@ class CanvasStartTests(unittest.TestCase):
 
     def test_canvas_start_keeps_saved_preset_and_footprint_in_control_interface(self):
         # Core replays shared gear settings separately, then starts the wired instance.
-        saved = dict(dry_run=False, speed_preset='fast', footprint_source='measured',
-                     footprint_half_width=.30, footprint_half_length=.35)
+        saved = dict(dry_run=False, speed_preset='fast', rotate_only=False)
         for auto in (False, True):
             with self.subTest(auto_arm_on_start=auto):
                 configured = self.call('config', **saved, auto_arm_on_start=auto)
@@ -41,13 +40,15 @@ class CanvasStartTests(unittest.TestCase):
                 self.assertIs(auto, started['armed'])
                 info = self.call('info')
                 tool = self.s.card.get_tool()
-                for key in ('speed_preset', 'footprint_source'):
-                    self.assertEqual(saved[key], info[key])
-                    self.assertEqual(saved[key], tool['configSchema']['properties'][key]['default'])
+                for key, value in dict(saved, auto_arm_on_start=auto).items():
+                    self.assertEqual(value, info[key])
+                    self.assertEqual(value, tool['configSchema']['properties'][key]['default'])
                 for reply in (configured, started, info, tool):
+                    self.assertNotIn('footprint_source', reply)
                     interface = reply['control_interface']
                     self.assertEqual([.50, .50], interface['limits']['upper'][:2])
-                    self.assertEqual({'source': 'measured', 'half_width': .30, 'half_length': .35},
+                    self.assertEqual([.03, .03, 1e-6, 1e-6, 1e-6, .06], interface['limits']['max_delta_per_step'])
+                    self.assertEqual({'source': 'estimate', 'half_width': .35, 'half_length': .35},
                                      interface['footprint'])
                 self.call('stop')
         self.assertFalse(self.s.writes)
@@ -90,6 +91,67 @@ class CanvasStartTests(unittest.TestCase):
         self.assertIsNone(self.s.gate.owner)
         self.assertFalse(self.s.writes)
 
+    def test_start_rejects_all_gear_fields_before_configuration_or_admission(self):
+        for auto in (False, True):
+            self.call('config', dry_run=False, auto_arm_on_start=auto, speed_preset='fast')
+            before = self.s.card.get_tool()
+            fields = before['configSchema']['properties']
+            self.assertEqual({'dry_run', 'auto_arm_on_start', 'rotate_only', 'speed_preset'}, set(fields))
+            for key, field in fields.items():
+                value = {'speed_preset': 'slow', 'dry_run': True}.get(key, field['default'])
+                with self.subTest(auto=auto, key=key):
+                    result = self.call('start', **self.start_args, **{key: value})
+                    self.assertEqual('error', result['state'])
+                    self.assertIn('config', result['error'])
+                    self.assertEqual('idle', self.call('info')['state'])
+                    self.assertEqual(before, self.s.card.get_tool())
+                    self.assertIsNone(self.s.gate.owner)
+            self.s.worker.call.assert_not_called()
+            self.s.node.create_subscription.assert_not_called()
+
+    def test_removed_settings_cannot_override_saved_gear_or_arm_the_chassis(self):
+        removed = dict(max_linear_speed_mps=.8, max_vy=.8, wz_limit=1., linear_acceleration=1.,
+                       angular_acceleration=1., footprint_half_length=.35, footprint_half_width=.35,
+                       footprint_source='estimate', turn_radius_m=0., min_vx=0., min_vy=0.,
+                       min_wz=0., min_wz_moving=0.)
+        configured = self.call('config', auto_arm_on_start=True, dry_run=False)
+        self.assertTrue(configured['auto_arm_on_start'])
+        self.assertTrue(removed.keys().isdisjoint(configured))
+        before = self.s.card.get_tool()
+        for key, value in removed.items():
+            with self.subTest(action='config', key=key):
+                bad = self.call('config', speed_preset='fast', **{key: value})
+                self.assertEqual('error', bad['state'])
+                self.assertEqual(before, self.s.card.get_tool())
+                self.assertEqual('error', self.call('start', **self.start_args)['state'])
+                self.opt_in()  # Clear the configuration error before testing start itself.
+            with self.subTest(action='start', key=key):
+                self.assertEqual('error', self.call('start', **self.start_args, **{key: value})['state'])
+                self.assertEqual('idle', self.call('info')['state'])
+        self.call('config', auto_arm_on_start=False)
+        self.assertTrue(self.call('start', **self.start_args)['awaiting_confirmation'])
+        for key, value in removed.items():
+            with self.subTest(action='resume', key=key):
+                result = self.call('resume', input_topic=self.topic, **{key: value})
+                self.assertEqual('error', result['state'])
+                self.assertFalse(self.call('info')['armed'])
+        self.s.worker.call.assert_not_called()
+        self.s.node.create_subscription.assert_not_called()
+        self.assertIsNone(self.s.gate.owner)
+
+    def test_stop_clears_local_opt_in_until_core_replays_settings(self):
+        self.start()
+        self.call('stop')
+        self.s.worker.call.reset_mock()
+        waiting = self.call('start', **self.start_args)
+        self.assertFalse(waiting['auto_arm_on_start'])
+        self.assertTrue(waiting['awaiting_confirmation'])
+        self.assertIn('重新下发', waiting['description'])
+        self.s.worker.call.assert_not_called()
+        self.call('stop')
+        self.opt_in()
+        self.assertTrue(self.call('start', **self.start_args)['armed'])
+
     def test_not_an_inline_start_or_resume_option(self):
         for key in (None, 'true', 1):
             self.assertEqual('error', self.call('config', auto_arm_on_start=key)['state'])
@@ -125,6 +187,41 @@ class CanvasStartTests(unittest.TestCase):
         self.assertEqual('other', self.s.gate.owner)
         self.s.node.create_subscription.assert_not_called()
         self.assertFalse(self.s.writes)
+
+    def test_lost_stop_reply_blocks_auto_restart_until_stationary_recheck(self):
+        s = self.s
+        self.start()
+        s.ms = 0
+        s.send()
+        s.card._tick()
+        backend = s.worker.call.side_effect
+
+        def lose_stop_reply(method, **params):
+            result = backend(method, **params)
+            if method == 'chassis.stop':
+                raise TimeoutError('stop_reply_lost')
+            return result
+
+        with patch.object(s.worker, 'call', side_effect=lose_stop_reply):
+            stopped = self.call('stop')
+        self.assertFalse(stopped['terminal_confirmed'])
+        self.assertIn('stop_reply_lost', stopped['error'])
+        info = self.call('info')
+        self.assertFalse(info['stop_confirmed'])
+        self.assertFalse(info['armed'])
+        self.assertEqual(OWNER, s.gate.owner)
+        self.assertEqual('error', self.call('config', dry_run=False, auto_arm_on_start=True)['state'])
+        self.assertEqual('error', self.call('start', **self.start_args)['state'])
+        self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
+        s.status['moving'] = True
+        retry = self.call('stop')
+        self.assertFalse(retry['terminal_confirmed'])
+        self.assertIn('physical_stop_unconfirmed', retry['error'])
+        self.assertEqual(OWNER, s.gate.owner)
+        s.status['moving'] = False
+        self.assertTrue(self.call('stop')['terminal_confirmed'])
+        self.assertIsNone(s.gate.owner)
+        self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in s.writes])
 
     def test_lost_mode_reply_is_reachable_through_stop_even_if_start_failed(self):
         s = self.s

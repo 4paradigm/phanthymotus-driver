@@ -82,6 +82,12 @@ class ServoTests(unittest.TestCase):
             thread.side_effect = lambda *a, **kw: Mock(**{'is_alive.return_value': False})
             return self.bundle.dispatch('base_servo', {'action': action, **kwargs})
 
+    def simulate_profile(self, **limits):
+        # 仅离线模拟带标定下限或独立横移限速的驱动，不能经画布或 MCP 写入。
+        from loco_settings import _fixed_profile
+        self.enter(patch('loco_settings._fixed_profile',
+                         lambda preset, drive: {**_fixed_profile(preset, drive), **limits}))
+
     def activate(self, dry=False, **kwargs):
         self.assertEqual('idle', self.call('config', dry_run=dry, **kwargs)['state'])
         self.assertEqual('ready', self.call('start', input_topic='/test/cmd')['state'])
@@ -166,8 +172,7 @@ class ServoTests(unittest.TestCase):
 
     def test_canvas_resume_uses_saved_settings_and_checks_wiring_each_time(self):
         topic = '/actucore/navi/cmd'
-        saved = dict(dry_run=False, speed_preset='custom', max_linear_speed_mps=.19,
-                     max_vy=.08, rotate_only=True, wz_limit=.12)
+        saved = dict(dry_run=False, speed_preset='slow', rotate_only=True)
         self.call('config', **saved)
         waiting = self.call('start', input_topic=topic, instance_id='card-1')
         self.assertTrue(waiting['awaiting_confirmation'])
@@ -182,7 +187,7 @@ class ServoTests(unittest.TestCase):
         # Core 的单实例执行按钮仅附带接线话题，不附带配置和卡片 ID。
         armed = self.call('resume', input_topic=topic)
         self.assertTrue(armed['armed'])
-        self.assertEqual((.19, .08, .12, True),
+        self.assertEqual((.15, .15, 1., True),
                          (armed['vx_limit'], armed['vy_limit'], armed['wz_limit'], armed['rotate_only']))
         self.assertFalse(self.writes)
         self.assertEqual('paused', self.call('pause', input_topic=topic)['state'])
@@ -567,7 +572,7 @@ class ServoTests(unittest.TestCase):
         self.assertIsNone(info['measured'])
         self.assertEqual(1, info['counts']['dry_run_frames'])
         self.assertEqual(0, info['counts']['drive_calls'])
-        self.assertAlmostEqual(.03, info['output'][0])
+        self.assertAlmostEqual(.10, info['output'][0])
         sample = build_sample(stamp_ms=1_000_000_000, twist=[.02, None, None, None, None, -.3])
         def publish(**extra):
             self.card._odom(SimpleNamespace(data=json.dumps({**sample, **extra})), self.card.stream)
@@ -704,7 +709,7 @@ class ServoTests(unittest.TestCase):
             self.assertIsNone(self.call('info')['measured'])
 
     def replay(self, age):
-        self.activate()
+        self.activate(speed_preset='fast')
         for self.ms in range(0, 1000, 20):
             if self.ms % 100 == 0:
                 self.send(self.ms // 100 + 1, age=age)
@@ -769,7 +774,7 @@ class ServoTests(unittest.TestCase):
         self.assertAlmostEqual(.30, self.card.stream.output[0])
 
     def test_short_send_interval_limits_growth_but_not_braking_or_zero(self):
-        self.activate(linear_acceleration=1., angular_acceleration=1.)
+        self.activate()
         self.send(1, x=.3, w=-.5)
         self.ms = 40
         self.card._tick()
@@ -829,7 +834,7 @@ class ServoTests(unittest.TestCase):
         self.send(11, source='mcp__actucore__navi')
         self.card._tick()
         self.assertEqual(1, len(self.writes))
-        self.assertAlmostEqual(.03, self.card.stream.output[0])
+        self.assertAlmostEqual(.10, self.card.stream.output[0])
 
     def test_restart_cannot_use_observations_captured_before_navi_stop(self):
         self.activate()
@@ -998,7 +1003,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(0, info['counts']['validated'])
 
     def test_direction_and_combined_acceleration(self):
-        self.activate(speed_preset='custom')
+        self.activate(speed_preset='fast')
         for i in range(1, 33):
             self.ms += 50
             self.card._tick()
@@ -1008,18 +1013,19 @@ class ServoTests(unittest.TestCase):
             self.assertTrue(self.card.stream.last['vector_scaled'])
             x, y, *_, yaw = self.card.stream.output
             self.assertAlmostEqual(x, -y)
-            self.assertAlmostEqual(min(.8, i * .03), math.hypot(x, y))
+            self.assertAlmostEqual(min(.5, i * .03), math.hypot(x, y))
             self.assertAlmostEqual(min(1., i * .06), yaw)
         self.ms += 50
         self.card._tick()
         self.ms += 50
         self.send(33, 0, -.8)
         self.card._tick()
-        self.assertAlmostEqual(-.8 / math.sqrt(2) - .03, self.card.stream.output[1])
+        self.assertAlmostEqual(-.5 / math.sqrt(2) - .03, self.card.stream.output[1])
         self.assertEqual(0, self.card.stream.output[0])
 
     def test_shared_sink_crosses_calibrated_floors_without_boosting_small_targets(self):
-        self.activate(min_vx=.06, min_vy=.045, min_wz=.12, min_wz_moving=.15)
+        self.simulate_profile(min_vx=.06, min_vy=.045, min_wz=.12, min_wz_moving=.15)
+        self.activate(speed_preset='fast')
         stream = self.card.stream
         with patch.object(stream.sink, 'submit', wraps=stream.sink.submit) as submit, \
                 patch.object(stream.sink, 'rebase', wraps=stream.sink.rebase) as rebase:
@@ -1040,7 +1046,7 @@ class ServoTests(unittest.TestCase):
         self.assertFalse(stream.last['step_clamped'])
 
     def test_fast_frames_use_receive_interval_and_keep_nominal_interface(self):
-        self.activate(dry=True)
+        self.activate(dry=True, speed_preset='fast')
         self.send(1, w=.4)
         self.card._tick()
         self.ms = 50
@@ -1056,7 +1062,8 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(.03, self.call('info')['control_interface']['limits']['max_delta_per_step'][0])
 
     def test_diagonal_turn_with_asymmetric_floors_stays_in_translation_envelope(self):
-        self.activate(dry=True, min_vy=.05)
+        self.simulate_profile(min_vy=.05, linear_acceleration=.3)
+        self.activate(dry=True)
         for i in range(1, 13):
             self.ms += 100
             self.send(i, x=.13, y=.27)
@@ -1067,10 +1074,19 @@ class ServoTests(unittest.TestCase):
         self.send(13, x=.001, y=.299)
         self.card._tick()
         self.assertTrue(self.card.stream.last['vector_scaled'])
-        self.assertLessEqual(math.hypot(*self.card.stream.output[:2]), .30 + 1e-12)
-        self.assertGreaterEqual(self.card.stream.output[0], .13 - .03)
+        # 逐轴限步会让 y 先到 .299，合速约 .3155。应只收回增长的 y。
+        x, y = self.card.stream.output[:2]
+        dx, dy = .001 - .13, .299 - .27
+        self.assertAlmostEqual(.13 + .03 * dx / math.hypot(dx, dy), x)
+        self.assertAlmostEqual(.30, math.hypot(x, y))
+        self.assertGreater(y, .27)
         self.ms += 100
-        self.send(14, x=0, y=0)
+        self.send(14, x=.12, y=-.23)
+        self.card._tick()
+        # 下一拍从实际输出限步，若沿用修正前的 .299 则会误得 .249。
+        self.assertAlmostEqual(y - .05, self.card.stream.output[1])
+        self.ms += 100
+        self.send(15, x=0, y=0)
         self.card._tick()
         self.assertFalse(any(self.card.stream.output))
 
@@ -1083,7 +1099,7 @@ class ServoTests(unittest.TestCase):
                 self.send(seq, x=.8)
                 self.card._tick()
                 self.assertAlmostEqual(.3, submit.call_args.args[0]['values'][0])
-                self.assertAlmostEqual(min(seq * .03, .3), stream.output[0])
+                self.assertAlmostEqual(min(seq * .10, .3), stream.output[0])
                 self.assertTrue(stream.last['vector_scaled'])
                 self.assertEqual(.8, stream.last['requested'][0])
         self.assertEqual(12, stream.counts['validated'])
@@ -1099,12 +1115,13 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(1, stream.counts['coalesced'])
         self.card._tick()
         self.assertEqual(2, stream.last_drive['seq'])
-        self.assertEqual(-.03, self.writes[-1][2]['velocity']['linear_x'])
+        self.assertEqual(-.10, self.writes[-1][2]['velocity']['linear_x'])
         self.assertEqual({'axis': 'vx', 'requested': -.8, 'limit': .3, 'seq': 2,
                           'received_ms': 1_000_000_000}, self.call('info')['last_navi_limit_violation'])
 
     def test_turn_rejected_after_shared_step_does_not_renew_previous_drive(self):
-        self.activate(wz_limit=.2)
+        self.card.drive['max_angular_speed_rad_s'] = .2
+        self.activate(speed_preset='fast')
         stream = self.card.stream
         for ms in range(0, 300, 50):
             self.ms = ms
@@ -1131,7 +1148,8 @@ class ServoTests(unittest.TestCase):
         self.assertAlmostEqual(.06, stream.output[5])
 
     def test_lateral_hard_limit_still_rejects_whole_step_including_forward(self):
-        self.activate(max_vy=.15, linear_acceleration=3.)
+        self.simulate_profile(max_vy=.15, linear_acceleration=3.)
+        self.activate()
         self.send(1, x=.05, y=-.25)
         self.card._tick()
         self.assertIn('vy at ', self.card.stream.last['reason'])
@@ -1139,7 +1157,8 @@ class ServoTests(unittest.TestCase):
         self.assertFalse(self.writes)
 
     def test_repeated_lateral_rejections_do_not_renew_the_first_limited_step(self):
-        self.activate(max_vy=.11, linear_acceleration=1.)
+        self.simulate_profile(max_vy=.11)
+        self.activate()
         stream = self.card.stream
         self.send(1, x=0, y=.25)
         self.card._tick()
@@ -1162,13 +1181,13 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('Stop', self.writes[-1][1])
         self.assertFalse(any(stream.output))
 
-    def test_lower_lateral_limit_discards_old_frames_then_enforces_new_limit(self):
-        self.activate(max_vy=.15, linear_acceleration=3.)
+    def test_lower_preset_discards_old_frames_then_enforces_new_lateral_limit(self):
+        self.activate()
         self.send(1, x=0, y=-.14)
         self.card._tick()
         self.ms = 50
         self.send(2, x=0, y=-.14)
-        changed = self.call('config', max_vy=.08)
+        changed = self.call('config', speed_preset='slow')
         self.assertTrue(changed['armed'])
         self.assertTrue(changed['navi_restart_required'])
         stream = self.card.stream
@@ -1177,14 +1196,18 @@ class ServoTests(unittest.TestCase):
         self.ms = 100
         self.send(3, x=0, y=-.04, stamp_ms=1_000_000_045)
         self.assertEqual('before_base_servo_config', stream.last['reason'])
-        self.send(4, x=0, y=-.14)
+        self.send(4, x=0, y=-.21)
         self.card._tick()
-        self.assertIn('vy at ', stream.last['reason'])
-        self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
+        self.assertEqual(.15, self.call('info')['vy_limit'])
+        self.assertTrue(stream.last['vector_scaled'])
+        self.assertAlmostEqual(-.03, stream.output[1])
+        self.assertEqual(['Drive', 'Stop', 'Drive'], [op for _, op, _ in self.writes])
+        self.ms = 150
+        self.card._tick()
         self.ms = 200
-        self.send(5, x=0, y=-.08, control_interface=changed['control_interface'])
+        self.send(5, x=0, y=-.06, control_interface=changed['control_interface'])
         self.card._tick()
-        self.assertAlmostEqual(-.08, self.writes[-1][2]['velocity']['linear_y'])
+        self.assertAlmostEqual(-.06, self.writes[-1][2]['velocity']['linear_y'])
         self.assertFalse(self.call('info')['navi_restart_required'])
 
     def test_oversized_input_does_not_arm_or_resume_a_paused_session(self):
@@ -1231,7 +1254,8 @@ class ServoTests(unittest.TestCase):
         self.worker.call.assert_not_called()
 
     def test_renamed_controller_warning_requires_its_own_matching_echo(self):
-        self.activate(dry=True, wz_limit=.2)
+        self.card.drive['max_angular_speed_rad_s'] = .2
+        self.activate(dry=True)
         current = self.call('info')['control_interface']
         self.send(0, x=0, source='a', control_interface=current)
         self.assertEqual('echo_matched', self.call('info')['navi_contract']['state'])
@@ -1253,7 +1277,8 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('echo_matched', self.call('info')['navi_contract']['state'])
 
     def test_navi_limit_warning_does_not_reject_or_clear_on_its_own_echo(self):
-        self.activate(wz_limit=.2)
+        self.card.drive['max_angular_speed_rad_s'] = .2
+        self.activate()
         current = self.call('info')['control_interface']
         self.send(1, control_interface=current)
         self.ms += 10
@@ -1266,7 +1291,7 @@ class ServoTests(unittest.TestCase):
                           'received_ms': 1_000_000_010}, info['last_navi_limit_violation'])
         self.assertNotIn('已拒绝该帧', info['description'])
         self.assertEqual(2, info['last_drive']['seq'])
-        self.assertAlmostEqual(-.06, info['output'][5])
+        self.assertAlmostEqual(-.10, info['output'][5])
         self.assertEqual(0, info['counts']['rejected'])
         self.ms += 30
         self.send(3, x=0)
@@ -1275,28 +1300,29 @@ class ServoTests(unittest.TestCase):
         self.send(4, x=0, control_interface=current)
         self.assertFalse(self.call('info')['navi_restart_required'])
 
-    def test_live_length_change_pauses_and_survives_loco_restart(self):
-        self.activate()
+    def test_switch_from_fast_to_normal_requires_confirmation_for_higher_acceleration(self):
+        self.activate(speed_preset='fast')
         self.send(1)
         self.card._tick()
-        changed = self.call('config', footprint_half_length=.43)
+        changed = self.call('config', speed_preset='normal')
         self.assertEqual('paused', changed['state'])
-        self.assertEqual(['footprint'], changed['navi_contract']['fields'])
+        self.assertEqual(['limits'], changed['navi_contract']['fields'])
+        self.assertEqual([.1, .1], changed['control_interface']['limits']['max_delta_per_step'][:2])
         self.assertEqual(['Drive', 'Stop'], [entry[1] for entry in self.writes])
         self.call('stop')
         self.assertTrue(self.call('start', input_topic='/test/cmd')['navi_restart_required'])
         self.assertEqual('error', self.call('resume', footprint_half_length=.43, confirm_motion=True)['state'])
         self.assertTrue(self.call('resume', confirm_motion=True)['navi_restart_required'])
-        self.assertFalse(self.call('config', footprint_half_length=.43)['changed'])
+        self.assertFalse(self.call('config', speed_preset='normal')['changed'])
         self.assertTrue(self.call('info')['navi_restart_required'])
 
     def test_zero_from_before_tuning_stops_without_confirming_current_limits(self):
         self.activate(dry=True)
         raw = self.call('info')['control_interface']
         self.ms += 5
-        self.call('config', wz_limit=.8)
+        self.call('config', speed_preset='slow')
         self.ms += 5
-        self.call('config', wz_limit=1.)
+        self.call('config', speed_preset='normal')
         self.ms += 5
         self.send(1, x=0, control_interface=raw, stamp_ms=1_000_000_000)
         info = self.call('info')
@@ -1318,18 +1344,21 @@ class ServoTests(unittest.TestCase):
         self.card._tick()
         self.assertFalse(any(self.card.stream.output))
 
-    def test_new_minimum_cannot_widen_live_steps_without_confirmation(self):
+    def test_minimum_and_acceleration_cannot_be_changed_in_real_control(self):
         self.activate()
         self.send()
         self.card._tick()
-        result = self.call('config', min_vx=.06)
-        self.assertEqual('paused', result['state'])
-        self.assertFalse(result['armed'])
-        self.assertEqual(['Drive', 'Stop'], [w[1] for w in self.writes])
-        self.assertEqual('error', self.call('resume')['state'])
+        before = self.call('info')['control_interface']
+        for key in ('min_vx', 'angular_acceleration', 'linear_acceleration', 'footprint_half_length'):
+            result = self.call('config', speed_preset='fast', **{key: .06})
+            self.assertEqual('error', result['state'])
+            self.assertEqual(before, self.call('info')['control_interface'])
+        self.assertEqual(['Drive'], [w[1] for w in self.writes])
+        self.assertTrue(self.call('pause')['terminal_confirmed'])
+        self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
 
     def test_rotation_only_clears_translation_and_restart_requires_new_input(self):
-        self.activate(rotate_only=True, wz_limit=.1)
+        self.activate(rotate_only=True)
         for i in range(1, 4):
             self.ms += 50
             self.card._tick()
@@ -1360,7 +1389,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
         self.ms = 100
         self.card._tick()
-        self.assertAlmostEqual(.03, self.writes[-1][2]['velocity']['linear_y'])
+        self.assertAlmostEqual(.10, self.writes[-1][2]['velocity']['linear_y'])
         self.assertEqual(0, self.writes[-1][2]['velocity']['linear_x'])
 
     def test_stale_observation_stop_cancels_pending_and_fences_delayed_motion(self):
@@ -1490,7 +1519,7 @@ class ServoTests(unittest.TestCase):
         self.card._tick()
         self.assertEqual(1, self.card.stream.counts['applied'])
         self.assertEqual(2, self.card.stream.counts['accepted'])
-        self.assertAlmostEqual(.03, self.card.stream.output[0])
+        self.assertAlmostEqual(.10, self.card.stream.output[0])
         self.ms = 200
         self.card._tick()
         self.assertEqual('Stop', self.writes[-1][1])
@@ -1608,7 +1637,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('hardware_watchdog_expired', self.card.stream.stop_reason)
         self.send(3)
         self.card._tick()
-        self.assertAlmostEqual(.03, self.writes[-1][2]['velocity']['linear_x'])
+        self.assertAlmostEqual(.10, self.writes[-1][2]['velocity']['linear_x'])
 
     def test_reordered_motion_does_not_replace_newer_pending_command(self):
         self.activate()
@@ -1624,7 +1653,7 @@ class ServoTests(unittest.TestCase):
         self.ms = 140
         self.card._tick()
         self.assertEqual(3, self.card.stream.last_drive['seq'])
-        self.assertAlmostEqual(.06, self.writes[-1][2]['velocity']['linear_x'])
+        self.assertAlmostEqual(.20, self.writes[-1][2]['velocity']['linear_x'])
         self.assertEqual([0, 90, 140], [stamp for stamp, _, _ in self.writes])
 
     def test_backend_rejection_or_timeout_stays_paused_until_explicit_cleanup(self):
@@ -1675,8 +1704,8 @@ class ServoTests(unittest.TestCase):
         self.assertIsNone(self.gate.owner)
 
     def test_yaw_and_sideslip_custom_limits_preserve_direction(self):
-        self.activate(speed_preset='custom', max_linear_speed_mps=.6,
-                      max_vy=.15, linear_acceleration=.5, wz_limit=.2)
+        self.simulate_profile(max_vy=.15, linear_acceleration=.5, wz_limit=.2)
+        self.activate(speed_preset='fast')
         for i in range(12):
             self.ms += 50
             self.card._tick()
@@ -1733,9 +1762,10 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(['Drive', 'Stop'], [name for _, name, _ in self.writes])
         self.assertFalse(self.card.stream.pending)
 
-    def test_adopt_start_settings_and_report_limits_without_lifting_small_commands(self):
-        info = self.call('start', input_topics=['/test/speed'], speed_preset='slow',
-                         max_vy=0, min_vx=.04, min_wz=.1)
+    def test_report_configured_limits_without_lifting_small_commands(self):
+        self.simulate_profile(max_vy=0, min_vx=.04, min_wz=.1)
+        self.call('config', speed_preset='slow')
+        info = self.call('start', input_topics=['/test/speed'])
         self.assertEqual('/test/speed', info['input'])
         self.assertEqual(.15, info['vx_limit'])
         self.assertEqual(0, info['vy_limit'])
@@ -1756,7 +1786,7 @@ class ServoTests(unittest.TestCase):
         self.ms += 10
         old = self.send(5)
         self.assertIsNotNone(self.card.stream.pending)
-        updated = self.call('config', speed_preset='slow', linear_acceleration=.2)
+        updated = self.call('config', speed_preset='slow')
         self.assertTrue(updated['changed'] and updated['armed'] and updated['navi_restart_required'])
         self.assertEqual(original, self.card.session)
         self.assertEqual(['Drive', 'Stop'], [e[1] for e in self.writes])
@@ -1772,7 +1802,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(2, len(self.writes))
         self.send(6, x=.15)
         self.card._tick()
-        self.assertAlmostEqual(.02, self.card.stream.output[0])
+        self.assertAlmostEqual(.03, self.card.stream.output[0])
         self.assertFalse(self.call('config', speed_preset='slow')['changed'])
         self.assertEqual(['Drive', 'Stop', 'Drive'], [e[1] for e in self.writes])
         for i in range(7, 17):
@@ -1800,7 +1830,7 @@ class ServoTests(unittest.TestCase):
                                            rotate_only=True, wz_limit=.12)['state'])
         self.assertEqual('fast', self.call('info')['speed_preset'])
         self.assertIsNone(self.gate.owner)
-        self.call('config', speed_preset='slow', rotate_only=True, wz_limit=.12)
+        self.call('config', speed_preset='slow', rotate_only=True)
         result = self.call('resume', confirm_motion=True)
         self.assertTrue(result['armed'])
         self.assertEqual(.15, result['vx_limit'])
@@ -1818,13 +1848,13 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('error', self.call('config', footprint_half_width=.41, turn_radius_m=.3)['state'])
         self.assertEqual({'half_width': .35, 'half_length': .35, 'source': 'estimate'},
                          self.call('info')['control_interface']['footprint'])
-        still = self.call('config', footprint_half_width=.41, turn_radius_m=.56, max_vy=0)
+        still = self.call('config', speed_preset='fast')
         self.assertEqual('ready', still['state'])
         self.assertTrue(still['navi_restart_required'])
-        self.assertEqual(.56, still['control_interface']['footprint']['turn_radius_m'])
+        self.assertEqual(.50, still['control_interface']['limits']['upper'][0])
         self.assertFalse(any(self.card.stream.output))
         self.ms += 100
-        self.send(2, x=.03, y=.2)
+        self.send(2, x=.03)
         self.card._tick()
         self.assertEqual((.03, 0), self.card.stream.output[:2])
         switched = self.call('config', dry_run=False)
@@ -1859,7 +1889,7 @@ class ServoTests(unittest.TestCase):
         self.send(1)
         self.card._tick()
         with self.card.io:
-            reply = self.call('config', max_vy=0)
+            reply = self.call('config', speed_preset='slow')
         self.assertIn('busy_stop_unconfirmed', reply['error'])
         self.assertEqual(OWNER, self.gate.owner)
         self.assertFalse(self.card.active)

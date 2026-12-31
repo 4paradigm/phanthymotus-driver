@@ -53,7 +53,7 @@ class CalibrationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.data = simulated_capture()
 
-    def test_candidate_values_round_trip_to_navi(self):
+    def test_candidate_values_remain_offline_and_do_not_update_gear_or_navi(self):
         report = estimate(self.data)
         self.assertFalse(report['clock_verified'])
         self.assertIn('源时钟未验证', report['note'])
@@ -62,10 +62,15 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual((.09, 0), report['moving_vx_vy'])
         vx = report['evidence']['min_vx']
         self.assertEqual([True, False, False, False, True, True], [r['stable'] for r in vx])
-        cfg = configure(defaults({}, {}), report['candidates'], {})
-        limits = descriptor(cfg, {}, 10)['limits']
-        self.assertEqual([.04, .05, 0, 0, 0, .1], limits['min_magnitude'])
-        self.assertEqual(.06, limits['min_magnitude_moving'][5])
+        drive = dict(max_linear_speed_mps=.8, max_angular_speed_rad_s=1.)
+        cfg = defaults({'dry_run': False}, drive)
+        before = descriptor(cfg, drive, 10)
+        with self.assertRaises(ValueError):
+            configure(cfg, report['candidates'], drive)
+        self.assertEqual(defaults({'dry_run': False}, drive), cfg)
+        self.assertEqual(before, descriptor(cfg, drive, 10))
+        self.assertNotIn('min_magnitude', before['limits'])
+        self.assertNotIn('min_magnitude_moving', before['limits'])
 
     def test_requires_repeats_and_lower_bound_both_directions(self):
         trials = self.data['trials']

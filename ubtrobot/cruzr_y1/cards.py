@@ -236,6 +236,7 @@ class LocoStatePlugin(_JsonSensorPlugin):
     @staticmethod
     def _check_odom_age(sample):
         timing = sample['vendor']['timing']
+        # Reader and driver share CLOCK_MONOTONIC on the same Jetson boot and time namespace.
         first = timing.get('receipt_monotonic_s')
         now_ms = time.time_ns() // MS
         receipt_ms = timing['receipt_stamp_ns'] // MS

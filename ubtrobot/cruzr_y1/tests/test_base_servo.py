@@ -27,18 +27,26 @@ class BaseServoMigrationTests(unittest.TestCase):
                 args = {'input_topic': '/legacy/velocity', 'dry_run': False}
                 if confirm is not None:
                     args['confirm_motion'] = confirm
+                self.assertEqual('error', self.card.dispatch('start', args)['state'])
+                idle = self.card.dispatch('info', {})
+                self.assertEqual('idle', idle['state'])
+                self.assertTrue(idle['dry_run'])
+                self.card.dispatch('config', {'dry_run': False})
+                del args['dry_run']
                 waiting = self.card.dispatch('start', args)
                 self.assertTrue(waiting['awaiting_confirmation'])
                 self.assertEqual('/legacy/velocity', waiting['input_topic'])
                 self.assertFalse(waiting['armed'])
                 self.assertEqual('error', self.card.dispatch('resume', {})['state'])
                 self.assertEqual('idle', self.card.stop()['state'])
+                self.card.dispatch('config', {'dry_run': True})
                 self.assertIsNone(self.gate.owner)
                 self.worker.call.assert_not_called()
                 subscribe.assert_not_called()
 
     def test_denied_or_unavailable_admission_never_subscribes(self):
-        self.card.dispatch('start', {'dry_run': False, 'input_topic': '/test/cmd'})
+        self.card.dispatch('config', {'dry_run': False})
+        self.card.dispatch('start', {'input_topic': '/test/cmd'})
         for reply in ({'admitted': False}, {}, TimeoutError('unavailable')):
             with self.subTest(reply=reply), patch.object(self.card, '_subscribe') as subscribe:
                 self.worker.call.side_effect = [reply]
@@ -56,7 +64,8 @@ class BaseServoMigrationTests(unittest.TestCase):
             return {'admitted': True, 'servo_session': params['servo_session']}
 
         self.worker.call.side_effect = admit
-        self.card.dispatch('start', {'dry_run': False, 'input_topic': '/test/cmd'})
+        self.card.dispatch('config', {'dry_run': False})
+        self.card.dispatch('start', {'input_topic': '/test/cmd'})
         with patch.object(self.card, '_subscribe') as subscribe, patch('threading.Thread') as thread:
             thread.return_value.is_alive.return_value = False
             self.assertTrue(self.card.dispatch('resume', {'confirm_motion': True})['armed'])

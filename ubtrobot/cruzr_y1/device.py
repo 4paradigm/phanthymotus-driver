@@ -1078,12 +1078,12 @@ class LidarSensorPlugin:
                 self._last_error = str(exc)[:256]
             self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
 
-    def _publish_raw(self, scan, payload):
+    def _publish_native(self, scan, payload):
         from std_msgs.msg import Header
         from sensor_msgs.msg import LaserScan
         msg = LaserScan()
         msg.header = Header()
-        msg.header.frame_id = str(scan.get("frame_id") or "")
+        msg.header.frame_id = payload["frame_id"]
         for field in ("angle_min", "angle_max", "angle_increment", "time_increment",
                       "scan_time", "range_min", "range_max"):
             if scan.get(field) is not None:
@@ -1095,6 +1095,12 @@ class LidarSensorPlugin:
                                for value in scan["intensities"]]
         set_message_stamp(msg.header, payload['timing'])
         self._publisher.publish(msg)
+        self._scans += 1
+
+    def _publish_raw(self, scan, payload):
+        # An unlabelled scan is useful for diagnosis, but has no ROS frame for consumers.
+        if payload["frame_id"]:
+            self._publish_native(scan, payload)
         # Agent Core's sensor/data formats subscribe to String, not LaserScan.
         # Keep native /scan for ROS consumers and declare matching preview topics.
         if self._json_publisher is not None:
@@ -1185,7 +1191,6 @@ class LidarSensorPlugin:
                           "removed": self_filter.removed if self_filter else 0,
                       },
                       "timestamp_ms": time.time_ns() // 1_000_000}
-        self._scans += 1
         self._scan_timing = (received, deadline) if published else None
         self._last_error = error
 
@@ -1208,9 +1213,12 @@ class LidarSensorPlugin:
             if valid:
                 angle = angle_min + index * increment
                 points.append({"beam": index, "x": value * math.cos(angle), "y": value * math.sin(angle)})
+        frame = scan.get("frame_id")
+        if not isinstance(frame, str) or not frame.strip():
+            frame = ""
         return {"valid": True, "units": {"range": "m", "angle": "rad"},
                 "header": scan.get('header'), "timing": source_timing(scan),
-                "frame_id": scan.get("frame_id", ""), "angle_min": angle_min,
+                "frame_id": frame, "angle_min": angle_min,
                 "angle_increment": increment, "range_min": low, "range_max": high,
                 "ranges": ranges, "points": points, "valid_points": len(points)}
 
@@ -1251,7 +1259,7 @@ class LidarSensorPlugin:
                   "native_topic": {"topic": self._topic, "type": "sensor_msgs/msg/LaserScan"},
                   "scans_published": self._scans, "clouds_published": self._clouds,
                   "latest": self._last}
-        # The hardware identifier is not a TF frame. Keep raw scans intact.
+        # The hardware identifier is not a TF frame. Never synthesize a missing frame.
         if result["latest"] and not result["latest"].get("frame_id"):
             result["native_topic"]["frame_id_error"] = "lidar_scan_frame_missing"
         if self._last_error:

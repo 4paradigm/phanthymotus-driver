@@ -80,16 +80,3 @@ plugins:
     auto_arm_on_start: false
     speed_preset: normal
     rotate_only: false
-    linear_acceleration: 0.3
-    angular_acceleration: 0.6
-    # 速度下限仅用实测值。全 0 时不向 Navi 声明最小速度。
-    min_vx: 0.0
-    min_vy: 0.0
-    min_wz: 0.0
-    min_wz_moving: 0.0
-    # 030 裸底盘实测前后 0.70、左右 0.60 m。整机含双臂的运动包络待核验。
-    # 保留原有导航保护宽度，声明独立半长，避免改变宽度时连带缩短车头距离。
-    footprint_half_length: 0.35
-    footprint_half_width: 0.35
-    turn_radius_m: 0.0
-    footprint_source: estimate
