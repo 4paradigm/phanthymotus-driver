@@ -52,6 +52,10 @@ def code(value):
     raise ValueError("invalid native feedback")
 
 
+class StopRequested(ValueError):
+    """A waiting control request interrupted goal submission."""
+
+
 class PatrolAction(str):
     """The runtime returns this same object after writing the MCP reply."""
     response_mark = True
@@ -78,6 +82,7 @@ class PatrolTask:
         self.worker = None
         self.publisher = None
         self.interrupt = threading.Event()
+        self.stop_requested = threading.Event()
         self.active = False
         self.action_id = None
         self.marks = []
@@ -249,7 +254,13 @@ class PatrolTask:
         self.report["marks"] = list(self.marks)
         self.publish()
 
-    def marked_route(self, args):
+    def notify_estop(self):
+        # Replace the latch so an in-flight start can clear only an older stop.
+        stop = threading.Event()
+        stop.set()
+        self.interrupt = stop
+
+    def marked_route(self, args, previous_stop):
         if args.get("same_map") != "confirmed":
             raise ValueError("confirm_same_map_before_running")
         mode = args.get("route_mode")
@@ -257,7 +268,10 @@ class PatrolTask:
             raise ValueError("invalid_route_mode")
         if len(self.marks) < 2:
             raise ValueError("at_least_two_marks_required")
+        previous_stop.clear()
         here = self.stationary_pose()
+        if self.interrupt.is_set():
+            raise ValueError("soft_estop")
         route = list(self.marks)
         if mode == "round_trip":
             route.extend(self.marks[-2::-1])
@@ -304,6 +318,10 @@ class PatrolTask:
         def submit():
             # A write may take effect before raising; retain active ownership
             # for the subsequent guarded cancellation.
+            if self.interrupt.is_set():
+                raise ValueError("soft_estop")
+            if self.stop_requested.is_set():
+                raise StopRequested("stop_requested")
             self.active = True
             return self.nodes.native.submit_patrol_goal(items)
 
@@ -344,7 +362,7 @@ class PatrolTask:
 
     def tick(self):
         with self.lock:
-            if self.report["state"] != "running":
+            if self.stop_requested.is_set() or self.report["state"] != "running":
                 return
             try:
                 if time.monotonic() >= self.deadline:
@@ -356,6 +374,9 @@ class PatrolTask:
                 self.guard()
                 if time.monotonic() >= self.deadline:
                     raise ValueError("timeout")
+                # The waiting caller owns cancellation and its confirmed result.
+                if self.stop_requested.is_set():
+                    return
                 if error not in (0, 0x2300) or status not in range(6):
                     raise ValueError("target_failed")
                 if status in (1, 2, 3, 5) and error == 0:
@@ -372,10 +393,37 @@ class PatrolTask:
                 elif self.seen:
                     raise ValueError("unexpected_idle")
                 self.publish()
+            except StopRequested:
+                # Previous goal completed. Keep the next index for pause/resume.
+                return
             except Exception as exc:
                 self.finish("failed", str(exc) or type(exc).__name__)
 
+    def cancel_navigation(self, cancel_native):
+        return self.request_stop("cancel", cancel_native)
+
+    def request_stop(self, action, cancel_native=None):
+        # Signal before waiting for a poll. Only the lock owner sends 1004.
+        self.stop_requested.set()
+        with self.lock:
+            self.stop_requested.clear()
+            state = self.report["state"]
+            if cancel_native is not None and not self.active and state != "running":
+                return cancel_native()
+            if action == "pause":
+                if state != "running":
+                    raise ValueError(f"cannot pause while {state}")
+                self.finish("paused")
+            elif self.active or state in ("running", "paused"):
+                self.finish("cancelled")
+            if action == "stop" and not self.active:
+                return {"state": "idle"}
+            return copy.deepcopy(self.report)
+
     def dispatch(self, action, args):
+        if action in ("pause", "cancel", "stop"):
+            return self.request_stop(action)
+        previous_stop = self.interrupt
         with self.lock:
             state = self.report["state"]
             if action == "info" or (action == "start" and "waypoints" not in args):
@@ -389,18 +437,10 @@ class PatrolTask:
                 if action != "run_marked":
                     self.edit_marks(action)
                     return copy.deepcopy(self.report)
-                self.interrupt.clear()
-                route = self.marked_route(args)
+                route = self.marked_route(args, previous_stop)
                 args = {"waypoints": [dict(x=m["x"], y=m["y"], yaw=m["yaw"],
                                            speed=1, obs_mode=0, nav_mode=1) for m in route]}
-            if action in ("cancel", "stop"):
-                if self.active or state == "paused":
-                    self.finish("cancelled")
-                if action == "stop" and not self.active:
-                    return {"state": "idle"}
-            elif action == "pause" and state == "running":
-                self.finish("paused")
-            elif (action in ("run_patrol", "start", "run_marked") and not self.active and state != "paused") or (
+            if (action in ("run_patrol", "start", "run_marked") and not self.active and state not in ("running", "paused")) or (
                     action == "resume" and state == "paused"):
                 if action != "resume":
                     field = "waypoints_json" if action == "run_patrol" else "waypoints"
@@ -421,7 +461,7 @@ class PatrolTask:
                     except ValueError as exc:
                         raise ValueError(f"{field}: {exc}") from exc
                     if action != "run_marked":
-                        self.interrupt.clear()
+                        previous_stop.clear()
                     self.report = dict(index=0, results=[dict(state="pending") for _ in points])
                     if self.marks:
                         self.report["marks"] = list(self.marks)

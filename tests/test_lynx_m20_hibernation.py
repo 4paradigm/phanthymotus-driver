@@ -318,7 +318,7 @@ class HibernateCardTests(unittest.TestCase):
         )
 
     def test_paused_patrol_does_not_capture_independent_navigation_cancel(self):
-        patrol = self.nodes.patrol = Mock(active=False, lock=threading.RLock(), report={"state": "paused"})
+        patrol = self.nodes.patrol = Mock(cancel_navigation=Mock(side_effect=lambda cancel_native: cancel_native()))
         nav = device.M20ProNavigationPlugin(self.nodes)
         self.assertEqual("cancel", nav.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_m20_navigation"]["action"])
         motion = device.M20MotionPlugin(self.nodes)
@@ -328,13 +328,22 @@ class HibernateCardTests(unittest.TestCase):
         patrol.dispatch.assert_not_called()
 
     def test_navigation_cancel_delegates_to_active_patrol(self):
-        patrol = self.nodes.patrol = Mock(active=True, lock=threading.RLock())
+        patrol = self.nodes.patrol = Mock(active=Mock(return_value=True), lock=threading.RLock())
         result = device.M20ProNavigationPlugin(self.nodes).dispatch("cancel", {})
-        patrol.dispatch.assert_called_once_with("cancel", {})
-        self.assertIs(result, patrol.dispatch.return_value)
+        patrol.cancel_navigation.assert_called_once()
+        self.assertIs(result, patrol.cancel_navigation.return_value)
+        self.native.request.assert_not_called()
+
+    def test_motion_estop_signals_patrol_before_native_request(self):
+        stopped = threading.Event()
+        self.nodes.patrol = device.PatrolControl(threading.RLock(), lambda: True, stopped.set, Mock())
+        self.native.request.side_effect = lambda *args: self.assertTrue(stopped.is_set())
+        device.M20MotionPlugin(self.nodes).dispatch("soft_estop", {})
+        self.native.request.assert_called_once_with(2, 22, {"MotionParam": 2})
+        self.assertTrue(stopped.is_set())
 
     def test_active_patrol_blocks_hibernate_and_delayed_chassis_motion(self):
-        self.nodes.patrol = Mock(active=True, lock=threading.RLock())
+        self.nodes.patrol = Mock(active=Mock(return_value=True), lock=threading.RLock())
         result = self.call("hibernate")
         self.assertEqual("patrol_active", result["reason"])
         self.assertFalse(result["sleep_ready"])

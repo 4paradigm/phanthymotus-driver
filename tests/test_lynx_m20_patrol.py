@@ -520,3 +520,79 @@ def test_http_acp_marked_cancel(card, monkeypatch):
         assert path == "/api/acp/complete"
         assert body["action_id"] == aid and body["status"] == "cancelled"
         assert body["result"]["state"] == "cancelled"
+
+
+@pytest.mark.parametrize("args", [{}, {"same_map": "confirmed", "route_mode": "bad"},
+                                   {"same_map": "confirmed", "route_mode": "one_way"}])
+def test_invalid_marked_start_preserves_estop(card, args):
+    card.interrupt.set()
+    with pytest.raises(ValueError):
+        card.dispatch("run_marked", args)
+    assert card.interrupt.is_set()
+
+
+def test_estop_during_route_check_blocks_submission(card):
+    mark_pair(card)
+    card.nodes.check_patrol_motion.side_effect = card.notify_estop
+    with pytest.raises(ValueError, match="soft_estop"):
+        card.dispatch("run_marked", dict(route_mode="one_way", same_map="confirmed"))
+    assert card.interrupt.is_set()
+    card.nodes.native.submit_patrol_goal.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["pause", "cancel", "navigation"])
+def test_interrupt_during_poll_prevents_next_goal(card, action):
+    from concurrent.futures import ThreadPoolExecutor
+    card.dispatch("start", ARGS)
+    native = card.nodes.native
+    native.feedback = dict(Status=3, ErrorCode=0)
+    card.tick()
+    poll = threading.Event()
+    release = threading.Event()
+    request = native.request.side_effect
+
+    def delayed(kind, *args):
+        if kind == 1007:
+            poll.set()
+            assert release.wait(3)
+        return request(kind, *args)
+
+    native.request.side_effect = delayed
+    native.feedback = dict(Status=0, ErrorCode=0x2300)
+    with ThreadPoolExecutor(2) as pool:
+        worker = pool.submit(card.tick)
+        assert poll.wait(1)
+        try:
+            stop = (pool.submit(card.cancel_navigation, Mock()) if action == "navigation"
+                    else pool.submit(card.dispatch, action, {}))
+            assert card.stop_requested.wait(1)
+        finally:
+            release.set()
+        worker.result()
+        assert stop.result()["state"] == ("paused" if action == "pause" else "cancelled")
+    assert native.submit_patrol_goal.call_count == 1
+    assert not card.stop_requested.is_set()
+
+
+def test_pause_at_goal_handoff_resumes_next_point(card):
+    from concurrent.futures import ThreadPoolExecutor
+    card.dispatch("start", ARGS)
+    native = card.nodes.native
+    native.feedback = dict(Status=3, ErrorCode=0)
+    card.tick()
+    native.feedback = dict(Status=0, ErrorCode=0x2300)
+    with ThreadPoolExecutor(1) as pool:
+        def before_submit(command):
+            nonlocal pause
+            pause = pool.submit(card.dispatch, "pause", {})
+            assert card.stop_requested.wait(1)
+            return command()
+
+        pause = None
+        card.nodes.run_motion.side_effect = before_submit
+        card.tick()
+        assert pause.result()["state"] == "paused"
+    assert native.submit_patrol_goal.call_count == 1
+    card.nodes.run_motion.side_effect = lambda command: command()
+    assert card.dispatch("resume", {})["index"] == 1
+    assert native.submit_patrol_goal.call_count == 2

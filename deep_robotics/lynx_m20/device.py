@@ -11,6 +11,7 @@ import struct
 import threading
 import time
 from array import array
+from typing import NamedTuple, Callable
 
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -514,7 +515,7 @@ class M20Nodes:
             return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
         try:
             patrol = vars(self).get("patrol")
-            if patrol is not None and patrol.active:
+            if patrol is not None and patrol.active():
                 if hasattr(self, "publish_motion_event"):
                     self.publish_motion_event("motion_command_blocked", reason="patrol_active")
                 return {"state": "precondition_failed", "reason": "patrol_active",
@@ -670,17 +671,24 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
 
 
+class PatrolControl(NamedTuple):
+    lock: object
+    active: Callable[[], bool]
+    notify_estop: Callable
+    cancel_navigation: Callable
+
+
 def patrol_guard(dispatch):
     def guarded(self, action, args):
         patrol = vars(self.nodes).get("patrol")
         if patrol is not None and action == "soft_estop":
-            patrol.interrupt.set()
+            patrol.notify_estop()
+        if patrol is not None and action == "cancel":
+            return patrol.cancel_navigation(lambda: dispatch(self, action, args))
         if patrol is None or action in ("soft_estop", "stopmotion", "stop", "info", "start", "status"):
             return dispatch(self, action, args)
         with patrol.lock:
-            if patrol.active:
-                if action == "cancel" and isinstance(self, M20ProNavigationPlugin):
-                    return patrol.dispatch("cancel", {})
+            if patrol.active():
                 if action == "hibernate":
                     return {"state": "precondition_failed", "reason": "patrol_active",
                             "sleep_ready": False, "physical_state_confirmed": False,
@@ -1211,9 +1219,10 @@ def build_plugins(config, namespace, ros2):
             plugins.append(battery)
         if nodes.is_pro:
             from deep_robotics.lynx_m20.patrol_task import PatrolTask
-            nodes.patrol = PatrolTask(nodes, namespace)
-            nodes.patrol.prepare()
-            plugins.append(nodes.patrol)
+            task = PatrolTask(nodes, namespace)
+            task.prepare()
+            nodes.patrol = PatrolControl(task.lock, lambda: task.active, task.notify_estop, task.cancel_navigation)
+            plugins.append(task)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

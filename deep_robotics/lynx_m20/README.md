@@ -186,7 +186,7 @@ status 和 /<namespace>/lynx_m20/patrol_task/state 返回零基 index、state、
 
 巡检声明 base、map 资源。run_marked、run_patrol、带航点的 start 及 resume 成功下发后返回独立 action_id。通过 ACP 回报 completed、cancelled（含暂停）或 error。暂停保留路线，继续时创建新 ID。调度超时 15900 秒覆盖 26 × 600 秒及通信余量，单点超时仍独立生效。实时进度可读上述状态话题。中断绑定 on_interrupt_patrol_pause、on_interrupt_patrol_cancel、on_interrupt_all（终止）、on_interrupt_m20_navigation（导航取消）和 on_interrupt_m20_estop（软急停）。
 
-取消应答缺少 ErrorCode 时保留互锁。stop_unconfirmed=true 时禁止重启，需现场确认安全并重试 cancel。
+暂停或取消请求在等待巡检锁前登记。若正在查询状态，查询返回后优先处理中断，跳过下一目标的下发。原生请求共享 TCP 通道，登记请求不代表设备已停止。取消应答缺少 ErrorCode 时保留互锁。stop_unconfirmed=true 时禁止重启，需现场确认安全并重试 cancel。
 
 读取 1002/6、1002/7 推送，独立调用 1003/1、1007/1、1004/1，不调用其他卡。先观察执行态再接受完成，短距离可能错过执行态而超时。250 ms 为轮询间隔，网络阻塞会延长响应。异常时尝试取消，不能替代硬急停。进程内互斥不覆盖外部控制端。实机待核验 BasicStatus、定位、任务应答时序、暂停重发与制动。
 
@@ -204,3 +204,8 @@ navigation error. Patrol accepts task or transition points, not charging points.
 2026-12-27 机上测试发现，1003/1 可在机器人执行移动后仍未同步应答。巡检每点仅发送一次，独立轮询 1007/1，观察执行态后才接受完成。上一点完成后若 1002/7 仍报告行进，则复查 1007/1，确认可用才交接。临时加载源码在低速直线、避障开启下连续完成两个 0.32 m 目标。未覆盖正式镜像、画布调用、暂停恢复和硬急停。
 
 巡检的每次新航点写入也通过上游休眠/底盘互锁，巡检进行中拒绝休眠与其他底盘运动；支持现场唤醒及原巡检取消、急停流程。与新休眠卡及气体卡的组合仍需同版本实机验收。
+
+
+### 巡检镜像与验收
+
+M20 镜像使用显式文件列表。Dockerfile 的 COPY 包含 Pro 注册所需的 patrol_task.py，沿用原有基础镜像和依赖。见[巡检真机验收记录](acceptance/patrol.md)。
