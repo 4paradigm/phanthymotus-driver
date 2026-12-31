@@ -89,10 +89,14 @@ def test_standard_deployment_uses_usbfs_and_same_runtime_as_staged_sdk(host, sta
     assert base["cap_drop"] == ["MKNOD"]
     assert [v for v in base["volumes"] if ":/dev" in v] == [
         "${DOBOT_CAMERA_USB_DIR:-/dev/bus/usb}:/dev/bus/usb:ro"]
-    assert "${DOBOT_CAMERA_SDK_DIR:-/opt/dobot-camera}:/opt/dobot-camera:ro" in base["volumes"]
-    env = dict(value.split("=", 1) for value in base["environment"])
+    # A bind sourced from a missing host folder would hide the in-image SDK.
+    assert all(":/opt/dobot-camera" not in value for value in base["volumes"])
+    dockerfile = Path(probe.__file__).parents[1].joinpath("Dockerfile").read_text()
+    assert "COPY --from=camera-sdk /opt/dobot-camera/ /opt/dobot-camera/" in dockerfile
+    assert "RUN --network=none" in dockerfile and "libMvUsb3vTL.so" in dockerfile
     for key, value in probe._staged_runtime(staged_sdk)[1].items():
-        assert env[key] == value
+        assert f"{key}={value}" in dockerfile
+        assert not any(item.startswith(key + "=") for item in base["environment"])
 
 
 def test_compose_preserves_arm_defaults_and_only_camera_overlay_clears_ip(host, staged_sdk, tmp_path):
@@ -118,15 +122,16 @@ def test_compose_preserves_arm_defaults_and_only_camera_overlay_clears_ip(host, 
         )
         return yaml.safe_load(result.stdout)["services"]["dobot-cra"]
 
-    env.update(DOBOT_CAMERA_SDK_DIR="", DOBOT_CAMERA_USB_DIR="")
+    env.update(DOBOT_CAMERA_USB_DIR="")
     for address, expected in [(None, "192.168.200.1"), ("", "192.168.200.1"), ("192.0.2.10", "192.0.2.10")]:
         if address is not None:
             env["DOBOT_CONTROLLER_IP"] = address
         default = resolve()
         assert default["environment"]["DOBOT_CONTROLLER_IP"] == expected
         mounts = {v["target"]: v for v in default["volumes"]}
-        for path in ("/dev/bus/usb", "/opt/dobot-camera"):
-            assert mounts[path]["source"] == path and mounts[path]["read_only"]
+        assert "/opt/dobot-camera" not in mounts
+        assert mounts["/dev/bus/usb"]["source"] == "/dev/bus/usb"
+        assert mounts["/dev/bus/usb"]["read_only"]
         single = resolve(probe.override(None, staged_sdk))
         assert single["environment"]["DOBOT_CONTROLLER_IP"] == ""
         assert single["restart"] == "no"
@@ -137,7 +142,7 @@ def test_compose_preserves_arm_defaults_and_only_camera_overlay_clears_ip(host, 
 
     env.update(DOBOT_CAMERA_SDK_DIR="/opt/hik/staged", DOBOT_CAMERA_USB_DIR="/dev/camera-usb")
     mounts = {v["target"]: v for v in resolve()["volumes"]}
-    assert mounts["/opt/dobot-camera"]["source"] == "/opt/hik/staged"
+    assert "/opt/dobot-camera" not in mounts
     assert mounts["/dev/bus/usb"]["source"] == "/dev/camera-usb"
     usb_only = resolve(probe.override(None, None))
     assert usb_only["environment"]["PYTHONPATH"] == "/work"

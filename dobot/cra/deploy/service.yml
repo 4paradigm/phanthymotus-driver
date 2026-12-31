@@ -14,8 +14,7 @@ dobot-cra:
     - ${DOBOT_TEACH_DATA_DIR:-/opt/phanthy-motus/data/dobot-teach}:/work/data/dobot-teach
     - ${DOBOT_CA_DIR:-/opt/phanthy-motus/data/certs}:/opt/phanthy-motus/data/certs:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
-    # Short binds allow arm-only hosts to start with an empty SDK directory.
-    - ${DOBOT_CAMERA_SDK_DIR:-/opt/dobot-camera}:/opt/dobot-camera:ro
+    # The SDK ships in the image. A host bind over /opt/dobot-camera would hide it.
     - ${DOBOT_CAMERA_USB_DIR:-/dev/bus/usb}:/dev/bus/usb:ro
   environment:
     - ROS_DOMAIN_ID=42
@@ -30,12 +29,6 @@ dobot-cra:
     - DOBOT_FEEDBACK_PORT=${DOBOT_FEEDBACK_PORT:-30004}
     - DOBOT_MODEL_NAME=${DOBOT_MODEL_NAME:-}
     - DOBOT_TEACH_DATA_DIR=/work/data/dobot-teach
-    # stage_ext_camera_sdk.py prepares the ARM64 binding and the two runtimes.
-    - PYTHONPATH=/work:/opt/dobot-camera/python
-    - LD_LIBRARY_PATH=/opt/dobot-camera/Mv3dRgbdSDK/lib/aarch64:/opt/dobot-camera/MVS/lib/aarch64
-    - MV3D_RGBD_SDK_PATH=/opt/dobot-camera/Mv3dRgbdSDK
-    - MV3D_RGBD_COMMON_RUNENV=/opt/dobot-camera/Mv3dRgbdSDK/lib
-    - MVCAM_COMMON_RUNENV=/opt/dobot-camera/MVS/lib
   logging:
     driver: local
     options:

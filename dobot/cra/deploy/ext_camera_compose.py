@@ -126,7 +126,7 @@ def override(port, sdk_dir):
             env["PYTHONPATH"] = f"/work:{RUNTIME}/python"
             env["LD_LIBRARY_PATH"] += f":{RUNTIME}/lib"
     env["DOBOT_CONTROLLER_IP"] = ""
-    # Compose merges volumes by target. Mask both standard directory binds
+    # Compose merges volumes by target. Mask usbfs and the in-image SDK
     # before mounting just the selected node and the validated SDK pieces.
     # Otherwise --usb-only would inherit a working SDK and the entire USB bus.
     isolated = [{"type": "tmpfs", "target": path} for path in (str(DEV_USB), RUNTIME)]
