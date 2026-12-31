@@ -444,10 +444,20 @@ class PaymentGrantVerifier:
             rec = self._ledger['orders'].get(order_id)
             if rec is None or rec.get('status') != 'reserved' or rec.get('jti') != jti:
                 return False
+            prev_rec = copy.deepcopy(rec)
+            prev_jti_owner = self._ledger['jtis'].get(jti)
             self._ledger['orders'].pop(order_id, None)
-            if self._ledger['jtis'].get(jti) == order_id:
+            if prev_jti_owner == order_id:
                 self._ledger['jtis'].pop(jti, None)
-            self._save_ledger_locked()
+            try:
+                self._save_ledger_locked()
+            except BaseException:
+                # Roll back in-memory ledger if disk persistence fails so memory stays
+                # strictly consistent with the durable grant file on disk.
+                self._ledger['orders'][order_id] = prev_rec
+                if prev_jti_owner is not None:
+                    self._ledger['jtis'][jti] = prev_jti_owner
+                raise
             return True
 
     def get_order_record(self, order_id: str) -> dict[str, Any] | None:

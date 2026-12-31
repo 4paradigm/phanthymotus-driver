@@ -273,8 +273,6 @@ def build_coffee_tools(
         "menu_sku_field": "makeConfigId",
         "cancel_item_action": None,
         "currency": "CNY",
-        "cancellable_after_fulfill_start": False,
-        "supports_partial_fulfill": True,
         "require_grant": True,
         "hosted_payment": {
             "supported": True,

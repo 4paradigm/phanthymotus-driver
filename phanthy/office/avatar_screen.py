@@ -530,6 +530,15 @@ class AvatarScreenPlugin:
         if hook_id == "on_order_closed":
             order_id = _clean_text(args.get("order_id"), 80)
             status = _clean_text(args.get("status"), 40).upper()
+            src_mcp = _clean_text(args.get("mcp_id"), 80)
+            src_tool = _clean_text(args.get("tool_name"), 80)
+            with self._lock:
+                allowed_sources = [str(s).strip() for s in (self._cfg.get("order_tools") or []) if str(s).strip()]
+                cur = dict(self._order) if self._order else None
+            if allowed_sources and (src_mcp or src_tool):
+                candidates = {src_tool, src_mcp, f"{src_mcp}/{src_tool}" if src_mcp and src_tool else ""}
+                if not any(s in candidates for s in allowed_sources):
+                    return {"state": "running", "ignored": True, "reason": "filtered_order_source"}
             with self._lock:
                 cur = dict(self._order) if self._order else None
                 if not cur or (order_id and cur.get("order_id") != order_id):

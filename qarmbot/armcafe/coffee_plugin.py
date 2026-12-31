@@ -27,6 +27,7 @@ if __package__:
         CoffeeApiError,
         parse_equipment_id,
         parse_order_payment_status,
+        yuan_to_fen,
     )
     from .coffee_ops import dispatch_ops
     from .coffee_schemas import build_coffee_tools
@@ -38,6 +39,7 @@ else:
         CoffeeApiError,
         parse_equipment_id,
         parse_order_payment_status,
+        yuan_to_fen,
     )
     from coffee_ops import dispatch_ops  # type: ignore[no-redef]
     from coffee_schemas import build_coffee_tools  # type: ignore[no-redef]
@@ -1522,23 +1524,20 @@ class CoffeePlugin:
                 f"Paid total_fen ({total_fen}) does not match grant paid_fen ({payment_grant.get('paid_fen')})",
                 code="quote_hash_mismatch",
             )
-        sum_subtotals = sum(
-            int(it.get("subtotal_fen", int(it["unit_price_fen"]) * int(it["qty"]))) for it in priced_items
-        )
-        # Allow both full-price orders (total_fen == sum_subtotals) and couponed/discounted
-        # external-OMS orders (0 < total_fen <= sum_subtotals; Core's dispatcher sends the 5-key
-        # _priced_items list and binds both items_priced and total_fen under Ed25519 quote_hash).
-        if total_fen > sum_subtotals:
-            raise PaymentGrantError(
-                f"Paid total_fen ({total_fen}) exceeds sum of _priced_items subtotals ({sum_subtotals})",
-                code="quote_hash_mismatch",
-            )
-        if all("allocated_paid_fen" in it for it in priced_items):
-            sum_allocated = sum(int(it["allocated_paid_fen"]) for it in priced_items)
-            if sum_allocated != total_fen:
+        # Validate per-item structure without rejecting total_fen != sum(subtotal_fen):
+        # Core's Ed25519 signature over compute_quote_hash(..., items_priced, total_fen)
+        # cryptographically authenticates full-price, discounted external-OMS, and
+        # follow_vendor_within_bounds (where vendor price may be below OR above Core's catalog).
+        for it in priced_items:
+            if not isinstance(it, dict):
+                raise PaymentGrantError("_priced_items entries must be objects", code="invalid_format")
+            qty = int(it.get("qty") or 0)
+            unit_fen = int(it.get("unit_price_fen") or 0)
+            sub_fen = int(it.get("subtotal_fen", unit_fen * qty))
+            if qty <= 0 or unit_fen < 0 or sub_fen != unit_fen * qty:
                 raise PaymentGrantError(
-                    f"Sum of _priced_items allocated_paid_fen ({sum_allocated}) does not match _total_fen ({total_fen})",
-                    code="quote_hash_mismatch",
+                    f"Invalid _priced_items entry for {it.get('item_key')!r}",
+                    code="invalid_format",
                 )
 
         expected_hash = compute_quote_hash(
@@ -1708,12 +1707,7 @@ class CoffeePlugin:
             and (parsed_qr.path or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".svg"))
             else "encode_qr"
         )
-        vendor_total_fen: int | None = None
-        if order.get("totalPrice") is not None:
-            try:
-                vendor_total_fen = int(round(float(order["totalPrice"]) * 100))
-            except (TypeError, ValueError):
-                vendor_total_fen = None
+        vendor_total_fen: int | None = yuan_to_fen(order.get("totalPrice"))
 
         otd_uuids = [
             str(it["otdUUID"])
@@ -1735,6 +1729,8 @@ class CoffeePlugin:
                 "otd_uuids": otd_uuids,
                 "item_keys": item_keys,
                 "vendor_item_refs": vendor_item_refs,
+                "vendor_total_fen": vendor_total_fen,
+                "total_fen": int(args.get("total_fen") or 0),
                 "items": cloud_items,
                 "total_cups": total_cups,
                 "order": order,
@@ -1823,25 +1819,67 @@ class CoffeePlugin:
         target_otds: list[str] = []
         raw_refs = args.get("vendor_item_refs")
         if isinstance(raw_refs, dict) and raw_refs:
-            for val in raw_refs.values():
-                for part in str(val or "").split(","):
-                    part = part.strip()
-                    if part and part not in target_otds:
+            for ik, val in raw_refs.items():
+                parts = [p.strip() for p in str(val or "").split(",") if p.strip()]
+                if len(parts) > 1:
+                    return {
+                        "ok": False,
+                        "status": "FAILED",
+                        "error": (
+                            f"item_key={ik!r} maps to {len(parts)} otdUUIDs; ArmCafe /order/tradeDetail/refund "
+                            "requires 1:1 item_key -> single otdUUID mapping to prevent over-refunding cups"
+                        ),
+                    }
+                for part in parts:
+                    if part not in target_otds:
                         target_otds.append(part)
         if not target_otds and hosted_rec:
-            req_keys = set(args.get("item_keys") or [])
+            req_keys = list(args.get("item_keys") or [])
             if req_keys:
                 rec_refs = hosted_rec.get("vendor_item_refs") or {}
                 for ik in req_keys:
-                    for part in str(rec_refs.get(ik) or "").split(","):
-                        part = part.strip()
-                        if part and part not in target_otds:
+                    parts = [p.strip() for p in str(rec_refs.get(ik) or "").split(",") if p.strip()]
+                    if len(parts) > 1:
+                        return {
+                            "ok": False,
+                            "status": "FAILED",
+                            "error": (
+                                f"item_key={ik!r} maps to {len(parts)} otdUUIDs; ArmCafe /order/tradeDetail/refund "
+                                "requires 1:1 item_key -> single otdUUID mapping to prevent over-refunding cups"
+                            ),
+                        }
+                    for part in parts:
+                        if part not in target_otds:
                             target_otds.append(part)
             else:
                 target_otds = [str(u) for u in (hosted_rec.get("otd_uuids") or []) if u]
 
         if not target_otds:
             return {"ok": False, "status": "FAILED", "error": "No otdUUIDs found to refund"}
+
+        # ArmCafe `/order/tradeDetail/refund` refunds 100% of each `otdUUID` and has no amount
+        # parameter; reject sub-order partial-amount requests when all cups are targeted so we
+        # never silently over-refund a customer beyond `refund_fen`.
+        req_refund_fen = int(args.get("refund_fen") or 0)
+        req_total_fen = int(args.get("total_fen") or 0)
+        if req_total_fen <= 0 and hosted_rec:
+            req_total_fen = int(hosted_rec.get("vendor_total_fen") or hosted_rec.get("total_fen") or 0)
+        all_recorded_otds = [str(u) for u in ((hosted_rec or {}).get("otd_uuids") or []) if u]
+        if (
+            req_refund_fen > 0
+            and req_total_fen > 0
+            and all_recorded_otds
+            and set(target_otds) == set(all_recorded_otds)
+            and req_refund_fen != req_total_fen
+        ):
+            return {
+                "ok": False,
+                "status": "FAILED",
+                "error": (
+                    f"Partial-amount refund ({req_refund_fen} fen != order total {req_total_fen} fen) "
+                    "is unsupported by ArmCafe full-cup /order/tradeDetail/refund API"
+                ),
+            }
 
         refunded: list[str] = []
         for otd in target_otds:
@@ -1894,7 +1932,7 @@ class CoffeePlugin:
             raise
         if dup_record is not None:
             return {
-                "state": "running" if dup_record.get("status") in ("reserved", "running") else dup_record.get("status", "completed"),
+                "state": "running" if dup_record.get("status") in ("reserved", "dispatching", "running") else dup_record.get("status", "completed"),
                 "idempotent_replay": True,
                 "order_id": dup_record.get("order_id"),
                 "action_id": dup_record.get("action_id") or "",

@@ -281,7 +281,6 @@ def test_armcafe_x_payable_schema_and_double_gate(tmp_path):
     assert payable is not None
     assert payable['protocol'] == 'motus.payable/1'
     assert set(payable['actions']) == {'make', 'make_latte_art', 'make_batch'}
-    assert payable['supports_partial_fulfill'] is True
     assert payable['require_grant'] is True
     assert payable['menu_sku_field'] == 'makeConfigId'
 
@@ -1137,25 +1136,28 @@ def test_golden_quote_hash_couponed_external_oms_and_fulfill_status_survives_led
     assert res_bad['error_code'] == 'PRE_DISPATCH_REJECTED'
     assert res_bad['grant_error_code'] == 'quote_hash_mismatch'
 
-    # Over-subtotal total_fen (3500 > sum(subtotal_fen)=3000) rejected
-    qhash_over = compute_quote_hash(
+    # Malformed _priced_items (subtotal_fen != unit_price_fen * qty) is rejected Fail-Closed
+    bad_priced = [
+        {'item_key': 'item_0', 'sku_id': '101', 'qty': 1, 'unit_price_fen': 1800, 'subtotal_fen': 9999},
+    ]
+    qhash_bad_item = compute_quote_hash(
         currency='CNY', machine_ref=quote['machine_ref'],
-        items_priced=coupon_priced, total_fen=3500, canonical_request=quote['canonical_request'],
+        items_priced=bad_priced, total_fen=1800, canonical_request=quote['canonical_request'],
     )
-    over_grant = _sign_hmac_grant(
-        hmac_key=hmac_key, order_id='ord_coupon_over', jti='jti_coupon_over',
-        tool='coffee_maker', quote_hash=qhash_over, paid_fen=3500,
+    bad_item_grant = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_bad_item', jti='jti_bad_item',
+        tool='coffee_maker', quote_hash=qhash_bad_item, paid_fen=1800,
     )
-    res_over = bundle.dispatch('coffee_maker', {
+    res_bad_item = bundle.dispatch('coffee_maker', {
         **quote['canonical_request'],
-        '_payment_grant': over_grant,
-        '_priced_items': coupon_priced,
-        '_total_fen': 3500,
+        '_payment_grant': bad_item_grant,
+        '_priced_items': bad_priced,
+        '_total_fen': 1800,
         '_currency': 'CNY',
         '_machine_ref': quote['machine_ref'],
     })
-    assert res_over['error_code'] == 'PRE_DISPATCH_REJECTED'
-    assert res_over['grant_error_code'] == 'quote_hash_mismatch'
+    assert res_bad_item['error_code'] == 'PRE_DISPATCH_REJECTED'
+    assert res_bad_item['grant_error_code'] == 'invalid_format'
 
     # Valid couponed external-OMS grant passes and brews!
     ok_grant = _sign_hmac_grant(
@@ -1293,6 +1295,20 @@ def test_parse_order_payment_status_fail_closed_and_formats(monkeypatch):
     )
     assert p_mismatch['state'] == 'UNKNOWN'
 
+    # Fractional yuan conversion via Decimal avoids float cent-drift (e.g. 9.99, 19.90, 0.01)
+    p_frac = parse_order_payment_status(
+        {'orderUUID': 'u2', 'tradeState': 'SUCCESS', 'totalPrice': 9.99},
+        expected_order_uuid='u2',
+    )
+    assert p_frac['paid_fen'] == 999
+    assert p_frac['paid_fen_unreported'] is False
+    p_str = parse_order_payment_status({'tradeState': 'SUCCESS', 'totalPrice': '19.90'})
+    assert p_str['paid_fen'] == 1990
+    p_cent = parse_order_payment_status({'tradeState': 'SUCCESS', 'totalPrice': '0.01'})
+    assert p_cent['paid_fen'] == 1
+    p_bad = parse_order_payment_status({'tradeState': 'SUCCESS', 'totalPrice': '-5.0'})
+    assert p_bad['paid_fen_unreported'] is True
+
     # Unrecognized state fails closed to UNKNOWN; env override works
     p_unk = parse_order_payment_status({'tradeState': 'WEIRD_FUTURE_STATE'})
     assert p_unk['state'] == 'UNKNOWN'
@@ -1330,6 +1346,12 @@ def test_update_order_record_rolls_back_in_memory_on_save_error(tmp_path, monkey
 
     # In-memory record MUST have rolled back to 'reserved' so release_unused_reservation succeeds!
     assert verifier.get_order_record('ord_rb_1')['status'] == 'reserved'
+    # release_unused_reservation also rolls back both orders & jtis on write error
+    with pytest.raises(OSError, match='ENOSPC'):
+        verifier.release_unused_reservation('ord_rb_1', 'jti_rb_1')
+    assert verifier.get_order_record('ord_rb_1')['status'] == 'reserved'
+    assert verifier._ledger['jtis'].get('jti_rb_1') == 'ord_rb_1'
+
     monkeypatch.setattr(verifier, '_save_ledger_locked', orig_save)
     assert verifier.release_unused_reservation('ord_rb_1', 'jti_rb_1') is True
     assert verifier.get_order_record('ord_rb_1') is None
@@ -1497,16 +1519,72 @@ def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
     assert acp_done.wait(timeout=5.0)
     assert acp_payloads[0]['st'] == 'completed'
 
-    # 8. hosted_refund delegates to /order/tradeDetail/refund for target otdUUID
+    # 8. hosted_refund rejects multi-cup item_key & sub-order partial refund_fen Fail-Closed,
+    #    then succeeds for valid 1:1 otdUUID refund
+    rf_multi = bundle.dispatch('coffee_maker', {
+        'action': 'hosted_refund',
+        'order_id': 'ord_hosted_1',
+        'vendor_order_id': 'vend_order_99',
+        'vendor_item_refs': {'item_0': 'otd_99_0,otd_99_1'},
+    })
+    assert rf_multi['ok'] is False
+    assert '1:1' in rf_multi['error']
+
+    rf_partial = bundle.dispatch('coffee_maker', {
+        'action': 'hosted_refund',
+        'order_id': 'ord_hosted_1',
+        'vendor_order_id': 'vend_order_99',
+        'vendor_item_refs': {'item_0': 'otd_99_0'},
+        'refund_fen': 500,
+        'total_fen': 1800,
+    })
+    assert rf_partial['ok'] is False
+    assert 'Partial-amount' in rf_partial['error']
+    assert len(refund_calls) == 0
+
     rf = bundle.dispatch('coffee_maker', {
         'action': 'hosted_refund',
         'order_id': 'ord_hosted_1',
         'vendor_order_id': 'vend_order_99',
         'vendor_item_refs': {'item_0': 'otd_99_0'},
+        'refund_fen': 1800,
+        'total_fen': 1800,
     })
     assert rf['ok'] is True
     assert rf['status'] == 'SUCCEEDED'
     assert len(refund_calls) == 1
     assert refund_calls[0]['orderUUID'] == 'vend_order_99'
     assert refund_calls[0]['otdUUID'] == 'otd_99_0'
+
+    # 9. follow_vendor_within_bounds: _total_fen > sum(subtotal_fen) is accepted when quote_hash & paid_fen match;
+    #    and idempotent replay of a 'dispatching' grant normalizes state to 'running'.
+    qhash_higher = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=2100, canonical_request=quote['canonical_request'],
+    )
+    grant_higher = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_higher_1', jti='jti_higher_1',
+        tool='coffee_maker', quote_hash=qhash_higher, paid_fen=2100,
+    )
+    g_info, _, dup_none = plugin._verify_payment_grant_for_make({
+        **quote['canonical_request'],
+        '_payment_grant': grant_higher,
+        '_priced_items': priced,
+        '_total_fen': 2100,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert g_info['order_id'] == 'ord_higher_1'
+    assert dup_none is None
+    plugin._grant_verifier.update_order_record('ord_higher_1', status='dispatching')
+    replay = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': grant_higher,
+        '_priced_items': priced,
+        '_total_fen': 2100,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+    })
+    assert replay['idempotent_replay'] is True
+    assert replay['state'] == 'running'
     plugin.stop()

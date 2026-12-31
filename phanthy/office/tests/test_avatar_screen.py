@@ -575,6 +575,24 @@ class ConversationTapTest(unittest.TestCase):
         self.assertFalse(handler_cls._is_loopback_peer("192.168.1.50"))
         self.assertFalse(handler_cls._is_loopback_peer("not-an-ip"))
 
+        # 3. on_order_closed enforces the same order_tools source filter as on_order_updated
+        hub = mock.MagicMock()
+        hub.get_screen.return_value = None
+        plug = avatar_screen.AvatarScreenPlugin({"order_tools": ["armcafe/coffee_maker"]}, hub)
+        plug._stop.clear()
+        plug._order = {"order_id": "ord_1", "status": "AWAITING_PAYMENT"}
+        ignored = plug._order_overlay({
+            "_hook_token": plug._hook_token,
+            "hook_id": "on_order_closed",
+            "order_id": "ord_1",
+            "status": "CANCELLED",
+            "mcp_id": "other_room",
+            "tool_name": "vending",
+        })
+        self.assertTrue(ignored.get("ignored"))
+        self.assertEqual(ignored.get("reason"), "filtered_order_source")
+        self.assertEqual(plug._order["status"], "AWAITING_PAYMENT")
+
 
 if __name__ == "__main__":
     unittest.main()

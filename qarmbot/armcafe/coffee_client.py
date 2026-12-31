@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -19,6 +20,37 @@ DEFAULT_BASE_URL = "https://coffee.qarmbot.cn/api"
 PORTAL_APP_CODE = "inCafe"
 MAX_PRINT_IMAGE_BYTES = 2 * 1024 * 1024
 DEFAULT_UPLOAD_SUBDIR = "armcafe_uploads"
+
+def yuan_to_fen(value: Any) -> int | None:
+    """Convert a yuan amount (str/int/float/Decimal) to exact integer fen using Decimal."""
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return int((dec * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _to_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
 
 def parse_equipment_id(value: Any) -> int | None:
     if value is None or isinstance(value, str) and not value.strip():
@@ -178,22 +210,18 @@ def parse_order_payment_status(
     paid_fen = 0
     paid_fen_unreported = True
     for fen_key in ("paidFen", "paid_fen", "totalFee", "payFee"):
-        if result.get(fen_key) is not None and result.get(fen_key) != "":
-            try:
-                paid_fen = int(round(float(result[fen_key])))
-                paid_fen_unreported = False
-                break
-            except (TypeError, ValueError):
-                pass
+        parsed_fen = _to_nonneg_int(result.get(fen_key))
+        if parsed_fen is not None:
+            paid_fen = parsed_fen
+            paid_fen_unreported = False
+            break
     if paid_fen_unreported:
         for yuan_key in ("paidAmount", "payAmount", "realAmount", "actualAmount", "paidPrice", "totalPrice"):
-            if result.get(yuan_key) is not None and result.get(yuan_key) != "":
-                try:
-                    paid_fen = int(round(float(result[yuan_key]) * 100))
-                    paid_fen_unreported = False
-                    break
-                except (TypeError, ValueError):
-                    pass
+            parsed_fen = yuan_to_fen(result.get(yuan_key))
+            if parsed_fen is not None:
+                paid_fen = parsed_fen
+                paid_fen_unreported = False
+                break
 
     txn_id = ""
     for txn_key in ("transactionId", "wxTransactionId", "tradeNo", "payOrderNo", "orderCode", "orderUUID"):

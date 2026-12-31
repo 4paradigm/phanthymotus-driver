@@ -2558,8 +2558,6 @@ pricing rules; everything travels across this contract. Reference driver:
   "menu_sku_field": "makeConfigId",
   "cancel_item_action": null,
   "currency": "CNY",
-  "cancellable_after_fulfill_start": false,
-  "supports_partial_fulfill": true,
   "require_grant": true
 }
 ```
@@ -2573,8 +2571,6 @@ pricing rules; everything travels across this contract. Reference driver:
 | `fulfill_status_action` | Read-only authoritative fulfillment check `{"action": "fulfill_status", "order_id": "..."}` returning `{"ok": true, "order_id": "...", "status": "not_found" \| "running" \| "ambiguous" \| "completed" \| "partial_failed" \| "failed", "item_outcomes": [{"item_key", "vendor_ref", "status": "succeeded" \| "failed" \| "pending"}]}`. Used by Core reconciler and as secondary verification before any automatic refund (`ambiguous` tells Core to escalate to `MANUAL_REVIEW` when hardware dispatch failed mid-flight without returning an order ID) |
 | `menu_action` | Optional read-only listing action name on which Agent Core overlays unified pricebook prices (default `"menu"`), failing closed by stripping vendor prices if overlay fails |
 | `menu_sku_field` | Optional field name on `menu` items identifying the SKU (default `"sku_id"`), so Core overlays unified prices onto `menu` results without device-specific code |
-| `cancellable_after_fulfill_start` | Whether cancellation is supported after hardware execution starts (`false` for consumables) |
-| `supports_partial_fulfill` | Whether per-item `item_outcomes` are reported for exact partial refunds |
 | `require_grant` | Whether paid actions require a Core-signed single-use `_payment_grant` |
 
 ### Driver Grant Verification & Structured Pre-Dispatch Errors
@@ -2587,8 +2583,8 @@ under `/opt/phanthy-motus/data/grants`.
   `/opt/phanthy-motus/data/commerce/public:/opt/phanthy-motus/data/commerce/public:ro`
   into the driver container (`service.yml`) with `MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE=/opt/phanthy-motus/data/commerce/public/grant_public.key`
   (mounting the parent directory rather than a single file avoids Docker creating a phantom directory
-  if the driver starts before Agent Core writes `grant_public.key`), include `cryptography>=43.0` in the driver's
-  `requirements.txt`, and default the driver's grant gate **closed**
+  if the driver starts before Agent Core writes `grant_public.key`), pin `cryptography==44.0.2` (matching
+  `qarmbot/armcafe/requirements.txt`) in the driver's `requirements.txt`, and default the driver's grant gate **closed**
   (e.g. `ARMCAFE_PAYMENT_REQUIRED=${ARMCAFE_PAYMENT_REQUIRED:-1}`; free/demo
   deployments opt out explicitly with `=0`). Never mount Core's private signing
   key or HMAC fallback key.
@@ -2630,7 +2626,7 @@ driver may optionally declare `hosted_payment` inside `x-payable`:
   "close_order_action": "hosted_close_order",
   "refund_action": "hosted_refund",
   "auto_fulfills_on_pay": true,
-  "supports_close": false,
+  "supports_close": true,
   "supports_refund": true
 }
 ```
