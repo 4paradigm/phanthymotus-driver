@@ -82,7 +82,7 @@ class ExternalReaderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ReaderProcess({'worker': {'url': 'http://192.168.1.4:18748'}})
 
-    def _run_fake_reader(self, ticks=(), network=()):
+    def _run_fake_reader(self, ticks=(), network=(), *, ros_ok=None):
         """Drive real subscription callbacks with a monotonic clock and no hardware."""
         from external_ros import main
         node, http, executor = Mock(), Mock(), Mock()
@@ -118,7 +118,7 @@ class ExternalReaderTests(unittest.TestCase):
             profiles.append(profile.read_text())
             self.assertNotEqual('/local.xml', str(profile))
         ros = SimpleNamespace(init=init, create_node=Mock(return_value=node),
-                              ok=lambda: True, try_shutdown=Mock())
+                              ok=Mock(return_value=True, side_effect=ros_ok), try_shutdown=Mock())
         modules = {
             'rclpy': ros, 'rclpy.executors': SimpleNamespace(SingleThreadedExecutor=Mock(return_value=executor),
                 ExternalShutdownException=type('ExternalShutdownException', (Exception,), {})),
@@ -160,6 +160,16 @@ class ExternalReaderTests(unittest.TestCase):
         self.assertIs(modules['rclpy.qos'].qos_profile_sensor_data,
                       node.create_subscription.call_args_list[-1].args[3])
         modules['rclpy.qos'].QoSProfile.assert_any_call(depth=8, reliability=1, durability=1)
+
+    def test_ros_shutdown_while_link_down_cleans_up_without_rebinding(self):
+        ticks = [(1, SnapshotBackend.REQUIRED), (7, ())]
+        node, modules, _, profiles, probe = self._run_fake_reader(
+            ticks, [None], ros_ok=[True, True, False])
+        probe.assert_called_once_with()
+        self.assertEqual(3, modules['rclpy'].ok.call_count)
+        self.assertEqual(1, len(profiles))
+        node.destroy_node.assert_called_once_with()
+        modules['rclpy'].try_shutdown.assert_called_once_with()
 
     def test_stall_waits_for_wired_network_then_rebinds_even_with_same_ip(self):
         all_sources = SnapshotBackend.REQUIRED

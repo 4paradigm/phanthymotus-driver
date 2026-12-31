@@ -10,7 +10,7 @@ import uuid
 from common import odom
 from device import WorkerClient
 from loco_settings import configure, defaults, definition, descriptor
-from loco_stream import NaviContract, VelocityStream, finite, monotonic_ms, wall_ms
+from loco_stream import NaviContract, VelocityStream, finite, latency_stats, monotonic_ms, wall_ms
 
 OWNER = 'cruzr_servo'
 
@@ -73,10 +73,14 @@ class BaseServoPlugin:
     def stop(self):
         return self.dispatch('stop', {})
 
+    def _awaiting_confirmation(self):
+        return (self.running and not self.paused and not self.active
+                and not self.unpark_unconfirmed and not self.settings['dry_run'])
+
     def _info(self):
         with self.lock:
             stream = self.stream
-            waiting = self.running and not self.paused and not self.active and not self.unpark_unconfirmed
+            waiting = self._awaiting_confirmation()
             armed = self.active and self.session is not None
             mode = ('故障，须检查停车结果' if self.error else '未启动' if not self.running
                     else '已暂停' if self.paused else '待确认，确认现场安全后执行 resume 申请实控'
@@ -116,7 +120,8 @@ class BaseServoPlugin:
             port = {'format': 'control/velocity'}
             if self.topic:
                 port['topic'] = self.topic
-            return copy.deepcopy({
+            samples = {k: tuple(v) for k, v in stream.latencies.items()} if stream else {}
+            result = copy.deepcopy({
                 'navi_restart_required': self.navi.restart_required,
                 'navi_contract': self.navi.status,
                 'last_navi_limit_violation': self.navi.last_violation,
@@ -148,6 +153,8 @@ class BaseServoPlugin:
                 'output': stream.output if stream and self.active else None,
                 'odom_topic': self.odom_topic, 'measured': feedback,
             })
+        result['latency_stats'] = latency_stats(samples)
+        return result
 
     def _receive(self, message, stream):
         when, stamp = monotonic_ms(), wall_ms()
@@ -339,6 +346,9 @@ class BaseServoPlugin:
                 return
             self.stop_confirmed = False
             stream.counts['drive_calls'] += 1
+            if stream.last_drive_at is not None:
+                stream.latencies['drive_interval_ms'].append(sent - stream.last_drive_at)
+            stream.last_drive_at = sent
             stream.next_send = sent + 1000 / stream.rate['max_hz']
             stream.hardware_deadline = sent + self.watchdog
             stream.refresh_at = sent + self.watchdog / 2 if stream.remaining() > self.watchdog else stream.deadline
@@ -356,6 +366,7 @@ class BaseServoPlugin:
         finally:
             with self.lock:
                 record.update(rpc_ms=round(monotonic_ms() - sent, 3), returned_ms=wall_ms())
+                stream.latencies['rpc_ms'].append(record['rpc_ms'])
         with self.lock:
             record['accepted'] = result.get('accepted') is True
             if record['accepted']:
@@ -484,6 +495,9 @@ class BaseServoPlugin:
                 active = self.active
                 if not active and (self.session or self.thread or self.subscriptions):
                     raise RuntimeError('pause_or_stop_base_servo_first')
+                # 只允许待确认且尚未申请底盘的实例直接开始空跑。
+                start_dry = (candidate['dry_run'] and self._awaiting_confirmation()
+                             and not self.error and not self.stopping and not self.cancel.is_set())
             try:
                 if active and not self._requires_pause(candidate, raw):
                     self._tune_active(candidate, raw)
@@ -493,8 +507,8 @@ class BaseServoPlugin:
                     with self.lock:
                         self.settings, self.raw = candidate, raw
                         self.navi.update(raw)
-                        if self.running and not self.paused and candidate['dry_run']:
-                            self.paused = True
+                    if start_dry:
+                        self._activate()
             except Exception as exc:
                 # 停车失败保留旧配置和底盘所有权。明确重试 pause/stop 才能交权。
                 with self.lock:

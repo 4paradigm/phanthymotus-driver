@@ -419,6 +419,56 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('ready', self.call('start', input_topic='/test/cmd')['state'])
         self.worker.call.assert_not_called()
 
+    def test_waiting_to_dry_run_starts_once_without_touching_chassis(self):
+        self.call('config', dry_run=False)
+        self.assertTrue(self.call('start', input_topic='/test/cmd')['awaiting_confirmation'])
+        self.gate.claim('cruzr_move_1')
+        self.assertEqual('ready', self.call('config', dry_run=True)['state'])
+        self.ms = 0
+        self.send()
+        self.card._tick()
+        self.assertFalse(self.call('config', dry_run=True)['changed'])
+        info = self.call('info')
+        self.assertFalse(info['armed'])
+        self.assertFalse(info['awaiting_confirmation'])
+        self.assertEqual(1, info['counts']['dry_run_frames'])
+        self.assertEqual(2, self.node.create_subscription.call_count)
+        self.assertEqual('paused', self.call('config', dry_run=False)['state'])
+        self.assertFalse(self.call('info')['armed'])
+        self.assertFalse(self.card.subscriptions)
+        self.assertEqual('cruzr_move_1', self.gate.owner)
+        self.worker.call.assert_not_called()
+
+    def test_waiting_then_explicit_pause_prevents_automatic_dry_run(self):
+        self.call('config', dry_run=False)
+        self.call('start', input_topic='/test/cmd')
+        self.assertEqual('paused', self.call('pause')['state'])
+        self.assertEqual('paused', self.call('config', dry_run=True)['state'])
+        self.node.create_subscription.assert_not_called()
+        self.worker.call.assert_not_called()
+
+    def test_waiting_to_dry_run_rolls_back_partial_subscription(self):
+        self.call('config', dry_run=False)
+        self.call('start', input_topic='/test/cmd')
+        self.node.create_subscription.side_effect = [Mock(), RuntimeError('ROS failed')]
+        self.assertIn('ROS failed', self.call('config', dry_run=True)['error'])
+        self.node.destroy_subscription.assert_called_once()
+        self.assertFalse(self.card.subscriptions)
+        self.assertFalse(self.card.active)
+        self.assertTrue(self.card.paused)
+        self.assertIsNone(self.gate.owner)
+        self.worker.call.assert_not_called()
+
+    def test_moving_to_dry_run_still_stops_and_releases_before_pause(self):
+        self.activate()
+        self.send()
+        self.card._tick()
+        self.assertEqual('paused', self.call('config', dry_run=True)['state'])
+        self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
+        self.assertTrue(self.call('info')['stop_confirmed'])
+        self.assertIsNone(self.gate.owner)
+        self.assertFalse(self.card.subscriptions)
+
     def test_dry_run_never_claims_or_calls_worker_and_ignores_stale_odom(self):
         self.gate.claim('cruzr_move_1')
         self.activate(dry=True)
@@ -555,6 +605,37 @@ class ServoTests(unittest.TestCase):
         stops = sum(name == 'Stop' for _, name, _ in self.writes)
         return self.call('read'), speeds, stops
 
+    def test_latency_stats_include_rejected_samples_and_reset_on_resume(self):
+        self.activate(dry=True)
+        self.send(age=70, stamp_ms=999_999_995)
+        self.ms = 10
+        self.card._tick()
+        self.ms = 100
+        self.send(2, age=510)
+        self.card._tick()
+        info = self.call('info')
+        stats = info['latency_stats']
+        self.assertEqual(1, info['counts']['rejected'])
+        self.assertEqual(5, stats['receive_age_ms']['max'])
+        self.assertEqual(10, stats['wait_ms']['max'])
+        self.assertEqual(dict(count=2, p50=80, p95=510, p99=510, max=510),
+                         stats['observation_age_ms'])
+        self.assertIsNone(stats['rpc_ms']['p99'])
+        self.assertEqual(0, stats['validated_interval_ms']['count'])
+        self.assertEqual(stats, self.call('read')['latency_stats'])
+        self.call('pause')
+        self.assertEqual(0, self.call('resume')['latency_stats']['wait_ms']['count'])
+
+    def test_latency_stats_keep_only_the_latest_window(self):
+        self.activate(dry=True)
+        for seq in range(1, 521):
+            self.ms = seq * 100
+            self.send(seq, x=0, age=520 - seq)
+        stats = self.call('info')['latency_stats']
+        self.assertEqual(512, stats['window_size'])
+        self.assertEqual(dict(count=512, p50=255, p95=486, p99=506, max=511),
+                         stats['observation_age_ms'])
+
     def test_300ms_healthy_lease_ramps_without_renewing_original_ttl(self):
         info, speeds, stops = self.replay(300)
         self.assertAlmostEqual(.30, max(speeds))
@@ -563,6 +644,13 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(len(speeds), info['counts']['accepted'])
         self.assertEqual(len(speeds), info['counts']['drive_calls'])
         self.assertGreater(len(speeds), 10)
+        stats = info['latency_stats']
+        self.assertEqual(9, stats['validated_interval_ms']['count'])
+        # 每 100 ms 收帧，20 ms 轮询结合 50 ms 写入限频，部分帧延后校验。
+        self.assertEqual(120, stats['validated_interval_ms']['p95'])
+        self.assertEqual(40, stats['wait_ms']['max'])
+        self.assertEqual(len(speeds) - 1, stats['drive_interval_ms']['count'])
+        self.assertEqual(len(speeds), stats['rpc_ms']['count'])
         self.assertEqual(1_000_001_100, info['last_drive']['expires_wall_ms'])
         self.assertEqual(300, info['last_command']['observation_age_ms'])
 
@@ -731,6 +819,55 @@ class ServoTests(unittest.TestCase):
         self.assertIn('vy at ', self.card.stream.last['reason'])
         self.assertEqual(1, self.card.stream.counts['rejected'])
         self.assertFalse(self.writes)
+
+    def test_repeated_lateral_rejections_do_not_renew_the_first_limited_step(self):
+        self.activate(max_vy=.11, linear_acceleration=1.)
+        stream = self.card.stream
+        self.send(1, x=0, y=.25)
+        self.card._tick()
+        self.assertAlmostEqual(.10, stream.output[1])
+        self.assertTrue(stream.last['step_clamped'])
+        deadline = stream.deadline
+        for seq, ms in enumerate((50, 100, 150), start=2):
+            self.ms = ms
+            self.send(seq, x=0, y=.25)
+            self.card._tick()
+            self.assertIn('vy at ', stream.last['reason'])
+            self.assertEqual(1, stream.command_seq)
+            self.assertEqual(deadline, stream.deadline)
+            self.assertAlmostEqual(.10, stream.output[1])
+        self.assertEqual(3, stream.counts['rejected'])
+        self.assertEqual(1, stream.counts['applied'])
+        self.ms = 200
+        self.card._tick()
+        self.assertEqual('ttl_expired', stream.stop_reason)
+        self.assertEqual('Stop', self.writes[-1][1])
+        self.assertFalse(any(stream.output))
+
+    def test_lower_lateral_limit_discards_old_frames_then_enforces_new_limit(self):
+        self.activate(max_vy=.15, linear_acceleration=3.)
+        self.send(1, x=0, y=-.14)
+        self.card._tick()
+        self.ms = 50
+        self.send(2, x=0, y=-.14)
+        changed = self.call('config', max_vy=.08)
+        self.assertTrue(changed['armed'])
+        self.assertTrue(changed['navi_restart_required'])
+        stream = self.card.stream
+        self.assertIsNone(stream.pending)
+        self.assertEqual('config_changed', stream.stop_reason)
+        self.ms = 100
+        self.send(3, x=0, y=-.04, stamp_ms=1_000_000_045)
+        self.assertEqual('before_base_servo_config', stream.last['reason'])
+        self.send(4, x=0, y=-.14)
+        self.card._tick()
+        self.assertIn('vy at ', stream.last['reason'])
+        self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
+        self.ms = 200
+        self.send(5, x=0, y=-.08, control_interface=changed['control_interface'])
+        self.card._tick()
+        self.assertAlmostEqual(-.08, self.writes[-1][2]['velocity']['linear_y'])
+        self.assertFalse(self.call('info')['navi_restart_required'])
 
     def test_oversized_input_does_not_arm_or_resume_a_paused_session(self):
         self.call('config', dry_run=False)

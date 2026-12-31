@@ -281,7 +281,7 @@ def _available_network():
 
 
 def _spin_subscriptions(node, snapshots, bound, discovery_s):
-    """Spin a single robot-domain participant until a full rebind is needed."""
+    """Return a new network binding for a DDS rebuild, or None on ROS shutdown."""
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
@@ -359,6 +359,8 @@ def _spin_subscriptions(node, snapshots, bound, discovery_s):
                 snapshots.reset_subscriptions(source)
                 dynamic[source] = subscribe(source)
                 retry_at[source] = now + _RETRY_S
+        # rclpy.ok() became false. Link loss alone keeps the loop waiting above.
+        return None
     finally:
         executor.shutdown()
 

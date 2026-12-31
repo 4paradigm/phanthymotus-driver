@@ -3,13 +3,26 @@ from __future__ import annotations
 
 import math
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import replace
 
 from common.control import ControlSink
 from loco_settings import step_limits
 
 ZERO = (0.,) * 6
+LATENCY_WINDOW = 512
+
+
+def latency_stats(samples):
+    """只对 info 拷出的样本排序。分位数采用最近秩，保留观测超时等长尾。"""
+    stats = {'window_size': LATENCY_WINDOW}
+    for name, values in samples.items():
+        ordered = sorted(values)
+        n = len(ordered)
+        stats[name] = {'count': n, 'max': round(ordered[-1], 3) if n else None}
+        for p in (50, 95, 99):
+            stats[name][f'p{p}'] = round(ordered[math.ceil(n * p / 100) - 1], 3) if n else None
+    return stats
 
 
 def monotonic_ms():
@@ -115,6 +128,10 @@ class VelocityStream:
                               dry_run_frames=0, drive_calls=0, accepted=0, applied=0,
                               expired=0, refused=0, rpc_errors=0, stop_calls=0)
         self.pending = self.last = self.last_drive = None
+        self.latencies = {name: deque(maxlen=LATENCY_WINDOW) for name in (
+            'receive_age_ms', 'wait_ms', 'observation_age_ms', 'validated_interval_ms',
+            'drive_interval_ms', 'rpc_ms')}
+        self.last_validated_at = self.last_drive_at = None
         self.settings_barrier = None
         self.stop_barrier = None
         self.stop_reason = None
@@ -144,6 +161,7 @@ class VelocityStream:
         self.stop_reason = reason
         self.brake = True
         self.last_step = -math.inf
+        self.last_drive_at = None
         self.deadline = self.expires_wall = self.hardware_deadline = 0
         self.output = ZERO
         self.sink.rebase(ZERO)
@@ -227,6 +245,11 @@ class VelocityStream:
             self.last['receive_age_ms'] = stamp - command['stamp_ms']
         if finite(command.get('obs_stamp_ms')):
             self.last['observation_age_ms'] = wall - command['obs_stamp_ms']
+        # 包含被 sink 拒绝的过期帧。仅凭通过校验的帧会低估上游延迟。
+        for name in ('receive_age_ms', 'wait_ms', 'observation_age_ms'):
+            value = self.last.get(name)
+            if finite(value):
+                self.latencies[name].append(value)
         if not result.applied:
             self.counts['rejected'] += 1
             if result.verdict.value == 'dropped' and result.reason.startswith(('expired:', 'observation ')):
@@ -235,6 +258,9 @@ class VelocityStream:
                     self._hold_on_expired_zero(command, received)
             return False
         self.counts['validated'] += 1
+        if self.last_validated_at is not None:
+            self.latencies['validated_interval_ms'].append(now - self.last_validated_at)
+        self.last_validated_at = now
         self.output = _fit_translation(result.values, self.output, self.limits[0])
         if self.output != result.values:
             self.sink.rebase(self.output)

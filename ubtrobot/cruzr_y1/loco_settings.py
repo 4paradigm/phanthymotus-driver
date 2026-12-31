@@ -42,7 +42,8 @@ def _fields(drive: dict) -> dict:
             'x-show-when': {'speed_preset': 'custom'},
             'description': f'自定义平移合速度上限（m/s），大于 0 且不超过 {linear:g}。'},
         'max_vy': {'title': '横移速度上限 (max_vy)', 'type': 'number', 'default': linear, 'minimum': 0, 'maximum': linear,
-                   'description': f'范围 0–{linear:g} m/s，实际值受档位限制。填 0 禁用横移。'},
+                   'description': f'范围 0–{linear:g} m/s，实际值受档位限制。填 0 禁用横移。'
+                                  '按加速度限幅后横移仍超限时，拒绝整帧，不延长上一条指令的有效期。'},
         'wz_limit': {'title': '转向角速度上限 (wz_limit)', 'type': 'number', 'default': angular, 'exclusiveMinimum': 0, 'maximum': angular,
                      'description': f'转向上限（rad/s），大于 0 且不超过 {angular:g}。'},
         'linear_acceleration': {'title': '平移加速度 (linear_acceleration)', 'type': 'number', 'default': 0.3, 'exclusiveMinimum': 0,
