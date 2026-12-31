@@ -221,18 +221,49 @@ odometry sample. Any future extraction must preserve those timing semantics.
 | --- | --- |
 | `stand_up` | Step 1, `confirm=true`: stand once if resting, then verify standing and quiet feedback for 0.5 s. No mode, gait, LIO or velocity writes. |
 | `prepare` | Step 2, `confirm=true`: requires standing. Select navigation mode and navigation-flat gait, then verify stationary feedback and stable LIO. Optional shared LIO start requires deployment permission. No posture or velocity writes. |
-| `move` | `x_m` only, positive forward / negative backward, magnitude 0.1–3 m along the initial body X axis. Lateral motion is unsupported. A nonzero legacy `y_m` is rejected, never silently converted into an X move. |
+| `move` | `x_m` positive forward / negative backward, magnitude 0.1–3 m along the initial body X axis. Optional `yaw_deg` follows a settled move when explicitly enabled (see below). Lateral motion is unsupported. A nonzero legacy `y_m` is rejected, never silently converted into an X move. |
 | `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Heading only, not a return to the starting position. After verified response and settling, IMU and LIO must both finish within 3° of the target. No translation commands or position correction. Independent motion safety limits remain active. |
 | `status` | Current or last action, ID, `speed`, `stage`, `corrections`, `settled`, `pose_source`, measured displacement and IMU angle, `error_m`, `error_deg`, `lio_yaw_deg` and `peak_turn_drift_m`. `stop_pending` means the final zero could not be sent. |
 | `check_rotation` | Read-only snapshot of permissions, base ownership, worker and first feedback blocker. `ready` is not an authorization or a substitute for field safety checks. The actual request rechecks all gates. |
 | `check_lio` | Read-only, including with live motion disabled. Reports `/LIO_ENABLE` discovery (not activation), selected publisher and last raw receipt age for each LIO topic. `no_frames` means no callback since discovery. `lio_ready` requires a continuous, fresh control pose, not just DDS discovery. It does not indicate chassis readiness. |
 | `enable_lio` | Explicit `confirm=true` schedules a bounded readiness check. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
-| `stand_down` | Explicit `confirm=true` only, while idle and stationary after preparation. Send at most one posture command and confirm fresh low posture and quiet feedback for 0.4 s. No write if already resting. Use `stand_up` then `prepare` before moving again. |
+| `stand_down` | Explicit `confirm=true` only, while idle and stationary on flat gait. May follow `stand_up` directly without `prepare`. Send at most one posture command and confirm fresh low posture and quiet feedback for 0.4 s. No write if already resting. Use `stand_up` then `prepare` before moving again. |
 | `stop_move` | Stop or cancel only this card, or retry its failed zero. Never change posture implicitly. Both interrupt hooks call it. `loco.stop_move` also interrupts this worker. |
 
+**Experimental combined move (off by default; [supervised test results](VALIDATION.md)).**
+`allow_move_rotate: true` in full mode exposes `yaw_deg` on `move`, as in
+[Panther #1029](https://github.com/4paradigm/phanthymotus-driver/pull/1029).
+[Q5 #1050](https://github.com/4paradigm/phanthymotus-driver/pull/1050) also
+uses one `move` and base owner. Unlike those controllers, this is **not** a
+final XY/yaw pose goal. On S10 a turn physically moves the chassis. For
+example, `{"action":"move","x_m":0.3,"yaw_deg":30,"speed":"normal","confirm":true}`
+means forward 30 cm, settle, then turn left 30° relative to the heading at
+the waypoint. Allow room for the entire turn and subsequent drift. No lateral
+command, continuous arc, automatic trim or final XY correction is requested.
+
+- Missing or zero `yaw_deg` retains the old straight move. Nonzero requires
+  both 0.1–1 m absolute X and 10–90° absolute yaw. Both are validated before
+  the first write. Use `rotate(angle_deg)` for pure turns. Disabled or
+  restricted deployments never silently execute the straight part alone.
+- `translate` → `handoff` → `rotate`: one ID, one 50 s deadline, one terminal
+  ACP. Translation must settle within 5 cm and satisfy strict turn admission,
+  then a zero write must succeed. `turn_ready_waited` records whether zero was
+  held for stricter feedback within the original settling budget. No relaxed
+  settling sample alone can authorize a yaw write.
+  Await distinct feedback received after that write for at most 350 ms at
+  zero, on the original LIO stream and segment. Movement >1 cm, heading change
+  >0.5°, loss of stationarity or feedback faults abort the handoff. Cancel
+  prevents any further segment. Both turn headings must settle within 3°.
+- `status`/ACP `segments` holds each leg's measurements. On `motion_result`,
+  `target`, `measured`, `unit` refer to the current leg. `move_error_m` is
+  waypoint error, `turn_drift_m` is additional displacement from that point,
+  `net_x_m`, `net_y_m`, `net_imu_deg`, `net_lio_deg` are relative to the original
+  start. `target_met` is not a stop acknowledgement. Combined raw events use
+  `motus.motion_event/2` and include `segment`; single actions retain v1.
+
 **Canvas actions.** Hidden fields may still be posted. Posture actions, `prepare` and `enable_lio`
-ignore old targets and speed; `move` ignores a hidden angle, `rotate` ignores
-old distances. Only the selected action can run; explicit boolean `confirm=true`
+ignore old targets and speed; `move` ignores hidden `angle_deg`, `rotate` ignores
+old distances and `yaw_deg`. Only the selected action can run; explicit boolean `confirm=true`
 is still required. Remove and re-add an old card if the Y input remains visible.
 Repeating the same setup action while running reports the current stage and `current_action_id`
 without a second action or callback. A click within 2 s after termination returns
@@ -286,8 +317,12 @@ is repeated. If the robot is down, `prepare` returns `STAND_UP_REQUIRED`. The su
 on one continuous segment within 1 cm and 0.5°. A service reply alone never
 completes preparation. Timeout, cancellation or lost feedback stops subsequent
 steps. `stand_down` does not require a minimum battery level or a fresh battery
-report, including during posture verification. It shares the live, posture and ownership checks, requires
-fresh LIO when standing, and never preempts a moving chassis. A pending descent
+report, including during posture verification. It shares the live, posture and ownership checks
+and never preempts a moving chassis. On ordinary flat gait it requires fresh
+IMU and MotionInfo, using the all-gait speed history for a calibrated machine;
+it does not start LIO or write mode/gait. The navigation-ready path keeps its
+fresh LIO check. Assist mode, stair gaits and mode/gait changes before the
+write are rejected. A pending descent
 blocks another relative request for up to 15 s if interrupted. `stop_move` cannot
 undo an already sent posture or setting command;
 there is no automatic rollback or stand-down. Use hardware emergency stop

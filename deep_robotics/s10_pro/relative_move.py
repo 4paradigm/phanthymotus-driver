@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 import time
 
-from chassis_settings import NAVIGATION
+from chassis_settings import GAITS, MODES, NAVIGATION
 from common.vendor_runtime import action_schema, tool
 from display_odometry import attitude
 
@@ -80,7 +80,7 @@ def _profile(error, previous, dt, cap, gain, accel, brake, *, latency=0., distan
     return math.copysign(speed, error)
 
 
-def definition():
+def definition(*, allow_move_rotate=False):
     schema = action_schema({
         'stand_up': (['confirm'], '① 起身并确认站稳，不切模式或步态。完成后执行 prepare。'),
         'prepare': (['confirm'], '② 站稳后切导航模式、平地步态并验证 LIO。授权时可按需单次开启共享 LIO，不起身。'),
@@ -90,7 +90,7 @@ def definition():
         'check_rotation': ([], '只读检查实发权限、底盘占用和旋转反馈；不切换模式或发送运动指令。'),
         'check_lio': ([], '只读检查两路 LIO 收帧、位姿有效性和使能服务可见性；不启动 LIO 或运动。'),
         'enable_lio': (['confirm'], '等待原厂 LIO 服务就绪后请求一次，不运动。用 check_lio 核实进度和位姿。'),
-        'stand_down': (['confirm'], '导航平地站稳后确认趴下，不受 Driver 电量门槛限制，等待低姿态反馈；下次先 stand_up 再 prepare。'),
+        'stand_down': (['confirm'], '普通或导航平地站稳后确认趴下，无需先 prepare，不受 Driver 电量门槛限制，等待低姿态反馈。'),
         'stop_move': ([], '仅停车或取消后续步骤，不改变姿态。已发送的起身或趴下命令无法撤回。'),
     }, {
         'x_m': {'type': 'number', 'minimum': -3, 'maximum': 3, 'description': '前正后负（米）'},
@@ -98,6 +98,13 @@ def definition():
         'speed': {'type': 'string', 'enum': list(SPEEDS), 'default': 'normal', 'description': '完整模式转向 slow/normal/fast 分别为 0.25/0.30/0.40 rad/s，试验模式另有限速。'},
         'confirm': {'type': 'boolean', 'description': '确认本次操作。运动前须清空现场；enable_lio 仅请求启动定位。'},
     })
+    if allow_move_rotate:
+        schema['properties']['yaw_deg'] = {
+            'type': 'number', 'minimum': -90, 'maximum': 90, 'default': 0,
+            'description': '0 仅直行；非零时先走 0.1–1 m，停稳后相对当时朝向转 10–90°，左正右负。转向有额外位移，不保证最终位置。'}
+        schema['x-action-params']['move'] = {
+            'params': ['x_m', 'yaw_deg', 'speed', 'confirm'],
+            'description': '沿初始机身 X 前后移动，可选停稳后定角转向。分段验收，不横移、不回正位置。'}
     schema.update({'x-resource': 'base', 'x-is-dangerous': True,
                    'x-completion': {'actions': ['stand_up', 'prepare', 'move', 'rotate', 'stand_down'], 'timeout': 60},
                    'x-hooks': {event: {'action': 'stop_move'} for event in
@@ -107,7 +114,7 @@ def definition():
 
 def action_args(action, args):
     """Canvas hides inactive controls but posts their last values, including old Y fields."""
-    extra = set(args) - {'action', '_tool_name', 'confirm', 'speed', 'x_m', 'y_m', 'angle_deg'}
+    extra = set(args) - {'action', '_tool_name', 'confirm', 'speed', 'x_m', 'y_m', 'angle_deg', 'yaw_deg'}
     if extra:
         raise ValueError(f'{action}: unexpected fields: {", ".join(sorted(extra))}')
     if action in ('stand_up', 'prepare', 'enable_lio', 'stand_down'):
@@ -117,8 +124,8 @@ def action_args(action, args):
         y = args.get('y_m', 0)
         if type(y) not in (int, float) or y != 0:
             raise ValueError('S10 does not support lateral motion; remove legacy y_m')
-    key = 'x_m' if action == 'move' else 'angle_deg'
-    return {k: args[k] for k in (key, 'speed', 'confirm') if k in args}
+        return {k: args[k] for k in ('x_m', 'yaw_deg', 'speed', 'confirm') if k in args}
+    return {k: args[k] for k in ('angle_deg', 'speed', 'confirm') if k in args}
 
 
 def target(action, args):
@@ -141,7 +148,10 @@ def target(action, args):
     x = number('x_m', 3)
     if action != 'move' or abs(x) < .1:
         raise ValueError('move requires x_m, magnitude 0.1–3 m')
-    return x, 0., 0.
+    yaw = number('yaw_deg', 90)
+    if yaw and (abs(x) > 1 or abs(yaw) < 10):
+        raise ValueError('combined move requires |x_m| 0.1–1 and |yaw_deg| 10–90')
+    return x, 0., math.radians(yaw)
 
 
 def _wrap(rad):
@@ -416,10 +426,14 @@ def feedback(motion, trial_bias=None, *, source=None):
     return _observations(nodes, True, trial_bias, source)
 
 
-def _observations(nodes, require_pose, trial_bias, source=None):
+def _observations(nodes, require_pose, trial_bias, source=None, *, all_gaits=False):
     with nodes._motion_lock:
         imu, speed = nodes.relative_imu, nodes.relative_speed
-        history = tuple(nodes.relative_history) if trial_bias is not None else ()
+        history = ()
+        if trial_bias is not None:
+            history = (tuple(nodes.lio_speed_history)[-11:] if all_gaits else tuple(nodes.relative_history))
+            if all_gaits and (not history or history[-1] != speed):
+                raise ValueError('NOT_STATIONARY')
     if not imu or not speed:
         raise ValueError('NO_FEEDBACK')
     imu_stamp, imu_at, payload = imu
@@ -545,6 +559,7 @@ class Preparation:
             raise ValueError('UNKNOWN_POSTURE')
         if state not in (0, 4, 1, 17):
             raise ValueError('UNKNOWN_POSTURE')
+        self.observed_settings = (mode, gait)
         sample = _observations(nodes, False, self.bias if state in (1, 17) else None)
         now = time.monotonic()
         if any(not 0 <= now-arrival <= MAX_AGE for _, arrival in sample.clocks):
@@ -700,7 +715,7 @@ class StandUp(Preparation):
 
 
 class StandDown(Preparation):
-    """Explicit, single posture write from a stationary, prepared base."""
+    """Lower from a stationary flat stance without changing mode or gait."""
     action = 'stand_down'
     success_reason = 'resting_confirmed'
 
@@ -709,14 +724,26 @@ class StandDown(Preparation):
         self.deadline = self.since + 15.
         if self.low:
             self.stage = 'verify_rest'
-        elif self.stage != 'ready':
-            raise ValueError('NOT_NAVIGATION_READY')
+        elif self.stage == 'stand_up':
+            raise ValueError('NOT_STANDING')
         else:
+            self.initial_settings = self.observed_settings
+            mode, gait = self.initial_settings
+            if mode not in (MODES['normal'], MODES['navigation']) or gait not in (
+                    GAITS['basic_flat'], GAITS['navigation_flat']):
+                raise ValueError('UNSUPPORTED_LOWERING_STANCE')
+            self.prepared = self.stage == 'ready'
             self.stage = 'stand_down'
             self._require_still(motion)
 
     def _require_still(self, motion):
-        sample = feedback(motion, self.bias)
+        if self.prepared:
+            # Retain the existing pose guard for a navigation-ready base.
+            sample = feedback(motion, self.bias)
+        else:
+            # Ordinary gait has no navigation history or guaranteed LIO. Use
+            # the all-gait MotionInfo window, not an automatic mode change.
+            sample = _observations(motion.nodes, False, self.bias, all_gaits=True)
         if not sample.stationary() or any(not 0 <= time.monotonic()-at <= MAX_AGE for _, at in sample.clocks):
             raise ValueError('NOT_STATIONARY')
         return sample
@@ -743,7 +770,7 @@ class StandDown(Preparation):
             self.waiting = None
             self.stage = 'resting'
             return True
-        if stage != 'ready':
+        if stage == 'stand_up' or self.observed_settings != self.initial_settings:
             raise ValueError('PREPARATION_STATE_CHANGED')
         obs = self._require_still(motion)
         if self.stable is None:
@@ -988,6 +1015,8 @@ class RelativeController:
             yaw_limit = .18  # do not increase the restricted commissioning tier
         self.yaw_plan = YawRatePlan(self.angle, yaw_limit, rotation_test_only) if self.angle else None
         self.allow_trim = allow_trim and not rotation_test_only and not self.angle
+        self.require_turn_ready = False
+        self.turn_ready_waited = False
         self.corrections = 0
         self.command = ZERO
         self.start = self.previous = self.observed_pose = sample
@@ -1603,6 +1632,13 @@ class RelativeController:
             self.approach_speed = 0.
             self.last_progress, self.best = now, self.remaining
             return ZERO
+        if self.require_turn_ready and not sample.stationary():
+            # The relaxed end-of-move tolerance is not permission to start
+            # yaw. Hold zero within the original settle budget and keep all
+            # position, freshness and stability checks active on every tick.
+            self.turn_ready_waited = True
+            self.settle_wait = 'turn_admission'
+            return ZERO
         self.settled = True
         return None
 
@@ -1789,3 +1825,91 @@ class RelativeController:
         self.command = velocity
         self.response.track(self.command, now)
         return self.command
+
+
+class MoveRotate:
+    """Two independent measurement frames under one chassis lease and deadline."""
+    def __init__(self, move, angle):
+        if move.angle or not .1 <= abs(move.x) <= 1 or not math.radians(10) <= abs(angle) <= math.pi/2:
+            raise ValueError('INVALID_MOVE_ROTATE')
+        self.move, self.angle = move, angle
+        self.turn = None
+        self.handoff_waited = False
+        self.move.allow_trim = False
+        self.move.require_turn_ready = True
+
+    @property
+    def phase(self):
+        return 'translate' if self.turn is None else 'rotate' if self.turn.started else 'handoff'
+
+    def begin_turn(self, sample, now, zero_count):
+        m = self.move
+        if (self.turn is not None or not m.settled or not m.target_met() or not zero_count
+                or m.command != ZERO or sample is not m.observed_pose):
+            raise ValueError('MOVE_NOT_SETTLED')
+        m._validate_feedback(sample, now)
+        if m.deadline-now < abs(self.angle)/SPEEDS[m.speed][1] + SETTLE_TIMEOUT:
+            raise ValueError('INSUFFICIENT_TURN_TIME')
+        turn = RelativeController((0., 0., self.angle), sample, now, trial_bias=m.trial_bias, speed=m.speed)
+        turn.deadline = m.deadline
+        self.turn = turn
+        return turn
+
+    def check_handoff(self, sample, now):
+        # A distinct tick after the zero write must still be stationary at the
+        # waypoint. No automatic restart on a stale pose or external push.
+        c = self.turn
+        c._validate_feedback(sample, now)
+        p = c.start
+        x, y = self.net_xy(sample)
+        if now >= c.deadline or now-c.started_at > .35:
+            raise ValueError('HANDOFF_TIMEOUT')
+        if (math.hypot(self.move.x-x, y) > POSITION_TOLERANCE
+                or math.dist(sample.position[:2], p.position[:2]) > .01
+                or max(abs(_wrap(sample.yaw-p.yaw)), abs(_wrap(sample.position[2]-p.position[2]))) > math.radians(.5)):
+            raise ValueError('HANDOFF_NOT_STATIONARY')
+        if not sample.stationary():
+            if (c.trial_bias is None or not sample.settle_stationary
+                    or not _near_bias(sample.velocity, c.trial_bias, SETTLE_BIAS_TOLERANCE)):
+                raise ValueError('HANDOFF_NOT_STATIONARY')
+            self.handoff_waited = True
+            return False
+        if any(t <= t0 or at <= c.started_at for (t, at), (t0, _) in zip(sample.clocks, p.clocks)):
+            # Keep the original timestamp, pose and deadline. Never count a
+            # delayed pre-zero report as authority for the first yaw write.
+            self.handoff_waited = True
+            return False
+        return True
+
+    def net_xy(self, sample):
+        x, y, yaw = self.move.start.position
+        return _local(sample.position[0]-x, sample.position[1]-y, yaw)
+
+    def summary(self):
+        m, r = self.move, self.turn
+        x, y = self.net_xy((r or m).observed_pose)
+        return {'action': 'move', 'combined': True, 'segment': self.phase, 'handoff_waited': self.handoff_waited,
+                'turn_ready_waited': m.turn_ready_waited,
+                'target_x_m': m.x, 'target_angle_deg': math.degrees(self.angle),
+                'move_x_m': m.dx, 'move_y_m': m.dy, 'move_error_m': math.hypot(m.x-m.dx, m.dy),
+                'move_settled': m.settled, 'turn_settled': bool(r and r.settled),
+                'turn_imu_deg': math.degrees(r.turn) if r else None,
+                'turn_lio_deg': math.degrees(r.heading) if r else None,
+                'turn_drift_m': math.hypot(r.dx, r.dy) if r else None,
+                'net_x_m': x, 'net_y_m': y,
+                'net_imu_deg': math.degrees(m.turn + (r.turn if r else 0.)),
+                'net_lio_deg': math.degrees(m.heading + (r.heading if r else 0.)),
+                'target_met': bool(m.settled and r and r.target_met()),
+                'settled': bool(m.settled and r and r.settled)}
+
+    def result(self):
+        summary = self.summary()
+        angle = summary['target_angle_deg']
+        return {**summary, 'speed': self.move.speed,
+                'requested': {'x_m': self.move.x, 'yaw_deg': angle, 'speed': self.move.speed},
+                'actual': {'x_m': summary['net_x_m'], 'y_m': summary['net_y_m'],
+                           'yaw_deg': summary['net_imu_deg'], 'lio_yaw_deg': summary['net_lio_deg']},
+                'target_error': {'move_position_m': summary['move_error_m'],
+                                 'turn_imu_deg': angle-summary['turn_imu_deg'] if self.turn else None,
+                                 'turn_lio_deg': angle-summary['turn_lio_deg'] if self.turn else None},
+                'segments': {'move': self.move.result(), 'rotate': self.turn.result() if self.turn else None}}

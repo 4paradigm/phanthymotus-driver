@@ -1,8 +1,8 @@
 # S10 Pro · loco_relative_move validation
 
-**Scope:** the hardware results below identify their own revisions. Post-review
-changes have not been validated on hardware. A successful build, TCP write or
-ACP HTTP response is not a motion result.
+**Scope:** each hardware run identifies the image and any source overrides.
+The combined runs used development containers, not unmodified PR images.
+A successful build, TCP write or ACP HTTP response is not a motion result.
 
 ## 020 · 2026-12-31 · official image `release.261231.b454ed4` (`000a8c20`)
 
@@ -199,6 +199,51 @@ both directions of chassis ownership (`loco` vs relative), supervised
 `stop_move` interruption, release and a separate subsequent command. Report
 relative distance error alongside absolute error. Do not import Q5 wheel
 calibration, mixed XY commands or its acceptance limits into this S10 test.
+
+## Experimental combined move · 020 · 2026-12-31 12:12–12:15 CST
+
+Container `ae2901d057f5`, official v28 base with read-only v29 review fixes
+and experimental combined move overrides. Not a PR image acceptance run.
+Normal tier. All seven translations settled, seven final zeros were written,
+four combined actions completed. Errors are onboard estimates; `—` means no
+turn began. Each retry is a separate observation, not a replacement.
+
+| ID prefix | X cm / yaw ° | Waypoint error cm | Turn IMU / LIO ° | Outcome |
+|---|---|---:|---|---|
+| `066911bd` | +20 / +20 | 0.99 | +2.06 / +2.07 | `UNEXPECTED_MOTION` |
+| `1e86c834` | +20 / −20 | 0.89 | −19.82 / −19.98 | completed |
+| `e801c80c` | −30 / +30 | 3.95 | — | `NOT_STATIONARY` |
+| `fb25fc4f` | −30 / +30 | 3.05 | +30.74 / +30.97 | completed |
+| `369a02e2` | +30 / −45 | 1.69 | — | `NOT_STATIONARY` |
+| `8bc525fa` | +30 / −45 | 1.25 | −44.03 / −44.31 | completed |
+| `d0bad1b0` | −50 / +90 | 2.84 | +89.48 / +89.90 | completed |
+
+The first launch reached 0.1252 m/s horizontal speed before yaw confirmation
+(IMU +1.22°, LIO +0.12°); the 0.10 m/s guard stopped it. Last observed turn
+displacement was 10.54 cm. Do not assume this was a false alarm. The other two
+failures were at strict turn admission after settling. The subsequent local
+revision waits at zero within the existing budget; no launch limit changed.
+This run only exercised `stand_down` after preparation.
+
+### Revised handoff · 020 · 2026-12-31 12:28–12:31 CST
+
+Container `083d71bf3e9d`, `release.261231.b454ed4` with read-only `device.py`,
+`relative_move.py`, `loco_servo.py` overrides and robot-local configuration
+(`allow_move_rotate: true`). Not an unmodified Bot image. Normal tier, ID prefixes.
+
+| ID | X cm / yaw ° | Measured X cm at stop | Planar error cm | Turn IMU / LIO ° | Turn displacement cm | Net X / Y cm |
+|---|---|---:|---:|---|---:|---|
+| `b2c773aa` | −50 / +30 | −46.41 | 3.63 | +30.70 / +30.79 | 21.11 | −26.43 / +6.31 |
+| `cf19cb9c` | +30 / −45 | +28.17 | 1.96 | −43.88 / −44.04 | 27.74 | +53.45 / −12.12 |
+| `d301d1d4` | +20 / +20 | +19.99 | 0.41 | +19.60 / +19.70 | 14.83 | +34.33 / +4.16 |
+| `0dc22935` | +20 / −20 | +20.06 | 0.36 | −19.55 / −19.67 | 13.70 | +33.33 / −3.78 |
+
+All four settled both legs and confirmed the final zero write. Neither
+`turn_ready_waited` nor `handoff_waited` was exercised; those paths remain
+simulation-only. Measurements are onboard estimates, not external ground truth.
+`stand_up` → `stand_down` (`a886e701` → `d4c790fd`) completed without an intervening
+`prepare`; then `stand_up`, `prepare`, the four moves and `stand_down` completed.
+All nine IDs had HTTP 200 ACP responses. No fault injection on hardware.
 
 ## Final candidate acceptance checklist
 

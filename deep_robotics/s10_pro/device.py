@@ -1599,12 +1599,23 @@ class S10MotionPlugin:
                  'pose_source': c.start.segment[0], 'x_m': x, 'y_m': y,
                  'lio_yaw_rad': yaw, 'imu_yaw_rad': sample.yaw,
                  'elapsed_s': time.monotonic()-active['accepted_at']}
+        combo = active.get('combo')
+        if combo:
+            # v1 has a single-axis target and no waypoint semantics.
+            event.update(schema='motus.motion_event/2', action='move', combined=True, segment=combo.phase,
+                         target_x_m=combo.move.x, target_yaw_deg=math.degrees(combo.angle))
         if terminal is not None:
             event.update({key: terminal[key] for key in ('state', 'reason', 'stop_confirmed', 'settled')})
         self.nodes.motion_events.append(event)
         active['seq'] += 1
         if getattr(self.nodes, 'motion_result_topic', None):
-            self.nodes.motion_result = self._motion_snapshot(c, event, terminal)
+            view = self._motion_snapshot(c, event, terminal)
+            if combo:
+                view.update(combo.summary())
+                view['x_cm'] = round(100*view['net_x_m'], 2)
+                view['y_cm'] = round(100*view['net_y_m'], 2)
+                view['displacement_cm'] = round(100*math.hypot(view['net_x_m'], view['net_y_m']), 2)
+            self.nodes.motion_result = view
 
     @staticmethod
     def _motion_snapshot(c, event, terminal):
@@ -1665,7 +1676,7 @@ class S10MotionPlugin:
                 self._relative_zero(active)
             except Exception as exc:
                 status, reason = 'error', f'STOP_UNCONFIRMED: {exc}; {reason}'
-        self.relative_result = {**active['relative'].result(), 'action_id': active['action_id'],
+        self.relative_result = {**active.get('combo', active['relative']).result(), 'action_id': active['action_id'],
                                 'state': status, 'reason': reason}
         self.relative_result['elapsed_s'] = time.monotonic()-active['accepted_at']
         if isinstance(active['relative'], relative_move.RelativeController):
@@ -1705,7 +1716,20 @@ class S10MotionPlugin:
                 else:
                     command['next_send'] = now + .1
                 return
+            combo = command.get('combo')
+            if combo and combo.phase == 'handoff' and not combo.check_handoff(sample, now):
+                self._relative_zero(command)
+                command['next_send'] = time.monotonic() + .1
+                return
             velocity = controller.step(sample, now)
+            if velocity is None and combo and combo.phase == 'translate':
+                # Keep the same lease, action ID, source, deadline and ACP gate.
+                # Never issue yaw on the tick that completes translation.
+                self._relative_zero(command)
+                command['relative'] = combo.begin_turn(sample, time.monotonic(), command['zero_count'])
+                self._report_relative(command, 'coasting')
+                command['next_send'] = time.monotonic() + .1
+                return
             if velocity is not None:
                 vx, vy, wz = velocity
                 if vy != 0. or (controller.angle and vx != 0.):
@@ -1910,9 +1934,10 @@ class S10RelativeMovePlugin:
         self.lio_on_start = config.get('lio_enable_on_start') is True
         self.lio_on_prepare = config.get('lio_enable_on_prepare') is True
         self.allow_trim = config.get('allow_translation_trim') is True
+        self.allow_move_rotate = config.get('allow_move_rotate') is True and not self.rotation_test_only
 
     def get_tool(self):
-        definition = relative_move.definition()
+        definition = relative_move.definition(allow_move_rotate=self.allow_move_rotate)
         topic = getattr(self.motion.nodes, 'motion_event_topic', None)
         if topic:
             definition['topic_out'] = [{'topic': topic, 'format': 'data/json',
@@ -2001,10 +2026,12 @@ class S10RelativeMovePlugin:
             with motion._condition:
                 current = motion._active or {}
                 if 'relative' in current:
-                    result = {**current['relative'].result(), 'state': 'running', 'action_id': current['action_id']}
+                    result = {**current.get('combo', current['relative']).result(), 'state': 'running',
+                              'action_id': current['action_id']}
                 else:
                     result = motion.relative_result or {'state': 'idle'}
-                ports = {'topic_out': self.get_tool().get('topic_out', [])} if action == 'info' else {}
+                ports = ({'topic_out': self.get_tool().get('topic_out', []), 'allow_move_rotate': self.allow_move_rotate}
+                         if action == 'info' else {})
                 return {**result, **ports, 'allow_live': self.allow_live,
                         'rotation_test_only': self.rotation_test_only, 'stop_pending': motion.relative_stop_pending}
         if action in {'stop_move', 'stop'}:
@@ -2031,6 +2058,9 @@ class S10RelativeMovePlugin:
                 action != 'rotate' or abs(goal[2]) > math.radians(relative_move.TEST_ANGLE_DEG)):
             return {'ok': False, 'code': 'ROTATION_TEST_ONLY',
                     'error': 'Commissioning only permits rotate with magnitude 5–15 degrees'}
+        combined = action == 'move' and goal[2] != 0.
+        if combined and not self.allow_move_rotate:
+            return {'ok': False, 'code': 'COMBINED_MOVE_DISABLED'}
         if not preparing:
             error = _confirmation_error(action, args)
             if error:
@@ -2056,7 +2086,7 @@ class S10RelativeMovePlugin:
                         return {'ok': False, 'code': 'LIO_REQUEST_PENDING'}
                     if preparing:
                         remaining = motion.prepare_retry_at - time.monotonic()
-                        next_step = (action == 'prepare' and motion.last_setup_action == 'stand_up'
+                        next_step = (action in ('prepare', 'stand_down') and motion.last_setup_action == 'stand_up'
                                      and motion.prepare_outcome == ('completed', 'standing_confirmed'))
                         if remaining > 0 and not next_step:
                             last_state, last_reason = motion.prepare_outcome
@@ -2072,7 +2102,10 @@ class S10RelativeMovePlugin:
                             controller = relative_move.Preparation(
                                 motion, self.trial_bias, self.lio_enable if self.lio_on_prepare else None)
                     else:
-                        controller = self._new_controller(goal, args.get('speed', 'normal'))
+                        first = (goal[0], 0., 0.) if combined else goal
+                        controller = self._new_controller(first, args.get('speed', 'normal'))
+                        if combined:
+                            combo = relative_move.MoveRotate(controller, goal[2])
                 except (ValueError, RuntimeError) as exc:
                     return {'ok': False, 'code': 'NOT_READY', 'error': str(exc)}
                 action_id = f's10_relative_{uuid4().hex}'
@@ -2080,6 +2113,8 @@ class S10RelativeMovePlugin:
                 motion.relative_gate.open(action_id)
                 motion._active = {'relative': controller, 'action_id': action_id, 'accepted_at': accepted,
                                   'zero_count': 0, 'seq': 0, 'next_send': accepted + .1}
+                if combined:
+                    motion._active['combo'] = combo
                 motion._report_relative(motion._active, 'start')
                 motion._condition.notify_all()
                 return {'state': 'accepted', 'action_id': AdmittedAction(action_id)}

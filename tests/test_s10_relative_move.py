@@ -1780,6 +1780,64 @@ def test_explicit_stand_down_sends_once_and_confirms_low_posture(prep, level, ag
     assert prep.events[0][2]['action'] == 'stand_down'
 
 
+@pytest.mark.parametrize('mode', [0, 1])
+def test_stand_down_immediately_after_stand_up_no_prepare_or_lio(prep, mode):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+    prep.nodes.body_height_m = .38
+    prep.nodes.relative_battery = None
+    prep.nodes._display_pose.control_sample = lambda **kw: pytest.fail('must not require LIO')
+    prep.native.basic['ControlUsageMode'] = mode
+    prep.motion.prepare_retry_at = time.monotonic()+2
+    prep.motion.last_setup_action = 'stand_up'
+    prep.motion.prepare_outcome = ('completed', 'standing_confirmed')
+    assert prep.card.dispatch('stand_down', {'confirm': True})['state'] == 'accepted'
+    advance_preparation(prep, 1)
+    assert prep.native.writes == [(0x00100001, 0x00200002, {'MotionParam': 4})]
+    prep.nodes.motion_state = prep.nodes.gait_state = 0
+    prep.nodes.body_height_m = .08
+    end = time.monotonic()+1.5
+    while not prep.done.wait(.025) and time.monotonic()<end:
+        refresh(prep.nodes)
+        prep.nodes.body_height_received_at = time.monotonic()
+    assert len(prep.native.writes) == len(prep.events) == 1
+    assert prep.events[0][2]['reason'] == 'resting_confirmed'
+
+
+@pytest.mark.parametrize('fault', ['none', 'motion', 'short_history', 'mode_change', 'stairs', 'assist', 'hes', 'charge'])
+def test_ordinary_lowering_calibrated_feedback_guards(prep, fault):
+    bias = (-.011895, -.038023)
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+    prep.nodes.body_height_m = .38
+    prep.card.trial_bias = bias
+    refresh(prep.nodes, velocity=(*bias, .002))
+    stamp, at, velocity = prep.nodes.relative_speed
+    history = [(stamp-i*50, at-i*.05, velocity) for i in reversed(range(11))]
+    if fault=='motion':
+        history[3] = (*history[3][:2], (.09,0.,0.))
+    if fault=='stairs':
+        prep.nodes.gait_state = 4099
+    if fault=='assist':
+        prep.native.basic['ControlUsageMode'] = 2
+    if fault in ('hes','charge'):
+        prep.native.basic['HES' if fault=='hes' else 'Charge'] = 1
+    prep.nodes.lio_speed_history = history[1:] if fault=='short_history' else history
+    with prep.motion._condition:
+        result = prep.card.dispatch('stand_down', {'confirm': True})
+        if fault in ('none', 'mode_change'):
+            assert result['state']=='accepted'
+            if fault=='mode_change':
+                prep.native.basic['ControlUsageMode'] = 1
+                time.sleep(.003)
+                refresh(prep.nodes, velocity=velocity)
+                prep.motion._relative_tick(prep.motion._active)
+                assert prep.events[0][2]['reason']=='PREPARATION_STATE_CHANGED'
+            else:
+                prep.card.dispatch('stop_move', {})
+        else:
+            assert 'error' in result and prep.motion._active is None
+        assert not prep.native.writes
+
+
 def test_stand_down_cancel_never_replays_or_stands_up(prep):
     prep.nodes.motion_state, prep.nodes.gait_state = 17, 12290
     prep.native.basic['ControlUsageMode'] = 1
@@ -2292,6 +2350,152 @@ def test_response_guard_stops_worker_and_reports_once(rig, reverse):
     assert not result['motion_response']['observed']
     assert rig.native.writes[0]['X'] < 0 and not any(rig.native.writes[-1].values())
     assert all(not item['Y'] for item in rig.native.writes)
+
+
+@pytest.mark.parametrize('patch', [dict(x_m=0), dict(x_m=1.01), dict(yaw_deg=True),
+                                   dict(yaw_deg=9), dict(yaw_deg=91), dict(yaw_deg=float('nan')),
+                                   dict(y_m=.1), dict(confirm=False), dict(speed='turbo')])
+def test_combined_rejects_invalid_second_stage_before_translation(rig, patch):
+    rig.card.allow_move_rotate = True
+    args = dict(x_m=.2, yaw_deg=20, confirm=True)
+    assert rig.card.dispatch('move', {**args, **patch})['code']=='INVALID_ARGUMENT'
+    assert not rig.native.writes and not rig.motion._active
+
+
+def test_combined_schema_is_opt_in_and_legacy_canvas_safe(rig, device):
+    rm = device.relative_move
+    args = dict(x_m=.3, confirm=True, angle_deg=45)
+    assert rm.target('move', args)==(.3,0.,0.)
+    assert rm.target('move', dict(args,yaw_deg=0))==(.3,0.,0.)
+    assert rm.target('rotate', dict(args,yaw_deg=30))==(0.,0.,math.radians(45))
+    assert 'yaw_deg' not in rig.card.get_tool()['inputSchema']['properties']
+    assert rig.card.dispatch('move', dict(args,yaw_deg=30))['code']=='COMBINED_MOVE_DISABLED'
+    for trial in (True,False):
+        card = device.S10RelativeMovePlugin(rig.motion,rig.servo,dict(allow_live=True,
+            rotation_test_only=trial,allow_move_rotate=True))
+        schema = card.get_tool()['inputSchema']
+        if trial:
+            assert 'yaw_deg' not in schema['properties']
+            assert card.dispatch('move',dict(args,yaw_deg=30))['code']=='ROTATION_TEST_ONLY'
+        else:
+            assert schema['x-action-params']['move']['params']==['x_m','yaw_deg','speed','confirm']
+            assert schema['properties']['yaw_deg']['default']==0
+            assert card.dispatch('info',{})['allow_move_rotate']
+    assert not rig.native.writes
+
+
+@pytest.mark.parametrize('case', ['forward_left','reverse_right','late_pose','bias_wait','bias_timeout',
+                                  'cancel','cancel_turn','push','stale',
+                                  'segment','lost','deadline','zero_failed','move_error','turn_error'])
+def test_combined_worker_one_owner_and_terminal(rig, device, monkeypatch, case):
+    rm = device.relative_move
+    sign = -1 if case=='reverse_right' else 1
+    rig.nodes.motion_event_topic = '/test/events'
+    rig.nodes.motion_result_topic = '/test/result'
+    rig.nodes.motion_events = deque(maxlen=64)
+    rig.card.allow_move_rotate = rig.card.allow_trim = True
+    start = time.monotonic()
+    now = start
+    obs = sample(rm, now)
+    def feedback(motion, bias, *, source=None):
+        if now > start:
+            assert source == 'LIO'
+        if obs is None:
+            raise ValueError('NO_CONTINUOUS_LIO')
+        return obs
+    with rig.motion._condition, monkeypatch.context() as patch:
+        patch.setattr(device, 'time', SimpleNamespace(monotonic=lambda:now))
+        patch.setattr(rm, 'feedback', feedback)
+        receipt = rig.card.dispatch('move', dict(x_m=sign*.2,yaw_deg=sign*10,confirm=True))
+        assert receipt['state']=='accepted'
+        active = rig.motion._active
+        combo = active['combo']
+        assert not combo.move.allow_trim and combo.phase=='translate'
+        if case.startswith('bias_'):
+            combo.move.trial_bias = (-.012, -.038)
+        for i in range(1,60):
+            now = start+i*.1
+            x = sign*min(.19,.04*(i-1))
+            obs = sample(rm,now,x=x,velocity=(sign*.1 if 1<i<=6 else 0.,0.,0.))
+            if case.startswith('bias_') and i>6:
+                ready = combo.move.turn_ready_waited and case=='bias_wait'
+                obs = replace(obs, velocity=(-.012 if ready else -.002, -.038, 0.),
+                              trial_stationary=ready, settle_stationary=True)
+            if case=='move_error' and i==3:
+                obs = replace(obs,position=(x,.06,0.))
+            if case=='zero_failed' and i==6:
+                rig.native.fail_zero=True
+            if case=='deadline':
+                combo.move.deadline=start+2.2
+            rig.motion._relative_tick(active)
+            if rig.events or combo.phase=='handoff':
+                break
+        if not rig.events:
+            assert combo.phase=='handoff' and combo.move.settled and not combo.turn.started
+            assert combo.turn.deadline==combo.move.deadline
+            assert rig.card.dispatch('status',{})['segment']=='handoff'
+            assert rig.motion.dispatch('move',dict(duration=2))['code']=='BASE_BUSY'
+            assert rig.card.dispatch('rotate',dict(angle_deg=20,confirm=True))['code']=='BASE_BUSY'
+            assert not any(rig.native.writes[-1].values())
+            if case=='cancel':
+                rig.card.dispatch('stop_move',{})
+            else:
+                for j in range(20):
+                    now=start+(i+j+1)*.1
+                    if case in ('late_pose','bias_wait') and j==0:
+                        obs=combo.turn.start
+                        if case=='bias_wait':
+                            obs=replace(sample(rm,now,x=x), velocity=(-.002,-.038,0.),
+                                        trial_stationary=False,settle_stationary=True)
+                        rig.motion._relative_tick(active)
+                        assert not any(rig.native.writes[-1].values()) and combo.phase=='handoff'
+                        i+=1
+                        now+=.1
+                    yaw=sign*min(.174,j*.03)
+                    obs=sample(rm,now,x=x+min(.08,.012*j),yaw=yaw,
+                               velocity=(0.,0.,.3*sign if 0<j<=6 else 0.))
+                    if case=='stale':
+                        obs=combo.turn.start
+                    if case=='push':
+                        obs=replace(obs,position=(x+.015,0.,0.))
+                    if case=='segment':
+                        obs=replace(obs,segment=('new',))
+                    if case=='lost' or (case=='turn_error' and j==3):
+                        obs=None
+                    rig.motion._relative_tick(active)
+                    if case=='cancel_turn' and j==1:
+                        rig.card.dispatch('stop_move',{})
+                    if rig.events:
+                        break
+        assert rig.motion._active is None and len(rig.events)==1
+        aid,state,result,_=rig.events[0]
+        assert aid==receipt['action_id'] and result['combined'] and result['action']=='move'
+        events=list(rig.nodes.motion_events)
+        assert [p['seq'] for p in events]==list(range(len(events)))
+        assert all(p['action_id']==aid and p['schema']=='motus.motion_event/2' for p in events)
+        assert sum(p['phase']=='terminal' for p in events)==1
+        assert all(not w['Y'] for w in rig.native.writes)
+        if case=='bias_timeout':
+            assert state=='error' and result['reason']=='SETTLE_TIMEOUT' and result['turn_ready_waited']
+            assert not any(w['Yaw'] for w in rig.native.writes)
+            return
+        if case in ('forward_left','reverse_right','late_pose','bias_wait'):
+            assert result['turn_ready_waited']==(case=='bias_wait')
+            assert result['handoff_waited']==(case in ('late_pose','bias_wait'))
+            assert state=='completed' and result['settled'] and result['target_met'] and result['stop_confirmed']
+            assert result['move_error_m']==pytest.approx(.01) and result['turn_drift_m']==pytest.approx(.08)
+            assert result['net_x_m']==pytest.approx(sign*.19+.08)
+            assert result['turn_imu_deg']==pytest.approx(math.degrees(sign*.174))
+            assert any(sign*w['Yaw']>0 for w in rig.native.writes)
+            assert all(not(w['X'] and w['Yaw']) for w in rig.native.writes)
+            assert rig.nodes.motion_result['segment']=='rotate' and rig.nodes.motion_result['settled']
+        else:
+            assert state==('cancelled' if case.startswith('cancel') else 'error')
+            assert not result['settled'] and not result['target_met']
+            if case not in ('cancel_turn','turn_error'):
+                assert not any(w['Yaw'] for w in rig.native.writes)
+            if case=='zero_failed':
+                assert not result['stop_confirmed']
 
 
 def test_closed_loop_worker_reports_once_after_settling(rig):

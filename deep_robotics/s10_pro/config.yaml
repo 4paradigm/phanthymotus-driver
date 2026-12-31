@@ -100,6 +100,8 @@ loco_relative_move:
   # Opt in only after commissioning. Up to two slow translation trims after settling;
   # never repositions the robot during or after a rotate request.
   allow_translation_trim: false
+  # Experimental: expose move(x_m, yaw_deg) only in full mode; turn adds displacement.
+  allow_move_rotate: false
   # Optional robot-local [vx, vy] standing offset, verified against an external reference.
   rotation_test_bias_m_s: null
   # Independent full-mode calibration, not inherited from the rotation trial.
