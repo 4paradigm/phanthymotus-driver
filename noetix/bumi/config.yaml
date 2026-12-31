@@ -4,6 +4,18 @@ ros_namespace: ""   # 留空则自动使用 hostname
 plugins:
   state:
     enabled: true
+    posture:
+      # Measured on Bumi-EDU: steady standing tilt is ~0.3-3.3 deg; ankle_roll URDF
+      # limit is +-9.7 deg, so 15 deg warns promptly on lateral lean without false alarms.
+      tilt_warn_deg: 15.0
+      fall_deg: 50.0
+      knee_folded_rad: 1.5
+      knee_extended_rad: 0.6
+      # Max support-leg torque (hip pitch/roll, knee, ankle pitch): ~11-13 N*m in static
+      # standing vs ~3.6 N*m when lying idle.
+      loaded_tau_nm: 6.0
+      debounce_sec: 0.25
+      stale_sec: 1.0
   loco:
     enabled: true
   # 底盘的流式控制卡片（motus.control/1 的 twist）。和上面的 loco 是同一个身体的

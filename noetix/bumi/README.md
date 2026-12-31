@@ -319,6 +319,18 @@ ffmpeg is sending.
 
 ## New cards
 
+### `posture`
+
+Passive, read-only posture, leg-load and tilt/fall alarm sensor exposed by `StatePlugin` (`posture.py`). The card declares no action parameters and publishes JSON telemetry at **10 Hz** on `/<namespace>/state/posture` (`data/json`); `info` returns the authoritative `topic_out` together with the latest snapshot.
+
+Published fields:
+
+- `status`: `"ok"` | `"tilted"` | `"fallen"` | `"unknown"` — 3D vertical tilt angle $\arccos(\cos(\text{roll})\cos(\text{pitch}))$ evaluated against `tilt_warn_deg` (default `15.0°`) and `fall_deg` (default `50.0°`), with a symmetric `debounce_sec` (`0.25 s`) persistence window on both alarm onset and recovery so transient single-frame jitter does not flicker the state.
+- `posture`: `"standing"` | `"crouched"` | `"squat"` | `"lying"` | `"unknown"` — `"lying"` whenever `status == "fallen"`, otherwise classified from mean knee pitch (`l_knee_pitch_joint`, `r_knee_pitch_joint`) using `knee_extended_rad` (`0.6 rad`) and `knee_folded_rad` (`1.5 rad`).
+- `loaded`: `bool` — `true` when `status != "fallen"` and `leg_tau_nm > loaded_tau_nm` (default `6.0 N·m`). Bumi has no foot-pad force sensor and stands nearly straight-legged (`knee_rad ~ 0.17–0.18 rad`, `knee_tau_nm ~ 0.3–1.2 N·m`), while static stance weight is carried primarily by hip roll (`~12.9 N·m`) and ankle pitch (`~3.9 N·m`); `leg_tau_nm` tracks the peak `|tau|` across the eight primary support-leg joints (`l/r_leg_pitch`, `l/r_leg_roll`, `l/r_knee_pitch`, `l/r_ankle_pitch`), where prone idle measures `~3.6 N·m` and upright standing measures `~10.7–13.0 N·m`.
+- `roll_deg`, `pitch_deg`, `tilt_deg`, `knee_rad`, `hip_pitch_rad`, `knee_tau_nm`, `leg_tau_nm`: rounded numeric telemetry (`null` before the first sample).
+- `fresh` (`bool`) and `timestamp_ms` (`int`): when no sample has arrived within `stale_sec` (`1.0 s`), `fresh` and `loaded` become `false` and `status` / `posture` revert to `"unknown"`.
+
 ### `motion_state`
 
 Passive, read-only whole-body motion telemetry from `HighController`. The card has no action parameters or execute button. Its single JSON output combines the former summary and joint views:
