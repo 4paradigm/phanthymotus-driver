@@ -197,14 +197,32 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
         self.assertFalse(plugin.motion_active())
 
-    def test_rotate_only_suppresses_linear_velocity(self):
+    def test_rotate_only_pins_linear_axes_in_descriptor(self):
         plugin = self._make_plugin({"dry_run": False, "rotate_only": True})
         started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         desc = started["control_interface"]
+        self.assertEqual(desc["limits"]["lower"][0], 0.0)
+        self.assertEqual(desc["limits"]["upper"][0], 0.0)
+        self.assertEqual(desc["limits"]["lower"][1], 0.0)
+        self.assertEqual(desc["limits"]["upper"][1], 0.0)
+
+        # Non-zero translation is rejected by ControlSink rather than silently zeroed.
         plugin.handle_command(make_cmd([0.20, 0.0, 0.0, 0.0, 0.0, 0.50], ts=self.clock(), seq=1, descriptor=desc))
+        self.assertEqual(self.published, [])
+        self.assertEqual(plugin.dispatch("info", {})["last"]["verdict"], "REJECTED")
+
+        # Pure yaw command passes cleanly.
+        self.clock.advance(0.05)
+        plugin.handle_command(make_cmd([0.0, 0.0, 0.0, 0.0, 0.0, 0.50], ts=self.clock(), seq=2, descriptor=desc))
         self.assertEqual(self.published[-1], (0.0, 0.0, 0.50))
+
+        # Explicit zero-velocity stop must be recorded in info().last.
+        self.clock.advance(0.05)
+        plugin.handle_command(make_cmd([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=3, descriptor=desc))
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.0))
+        self.assertEqual(plugin.dispatch("info", {})["last"]["verdict"], "APPLIED")
+
         info = plugin.dispatch("info", {})
-        self.assertEqual(info["suppressed_translations"], 1)
         # In rotate_only mode, moving yaw floor lifts to standstill min_wz (0.50),
         # and ControlSink's own descriptor is reconfigured in lockstep.
         self.assertAlmostEqual(info["control_interface"]["limits"]["min_magnitude_moving"][5], 0.50)
@@ -879,7 +897,7 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         plugin._publish_live_once(plugin._epoch)
         self.assertEqual(len(self.published), before)
 
-        # Commands generated before pause/resume must be rejected after resume.
+        # Commands generated before pause/resume must be rejected by ControlSink.
         stale_ts = self.clock()
         plugin.dispatch("pause", {})
         self.clock.advance(0.1)
@@ -889,7 +907,7 @@ class TestT800LocoServoPlugin(unittest.TestCase):
             make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=stale_ts, seq=4, ttl_ms=500, descriptor=desc)
         )
         self.assertEqual(len(self.published), before)
-        self.assertEqual(plugin.dispatch("info", {})["last"]["verdict"], "REFUSED")
+        self.assertIn(plugin.dispatch("info", {})["last"]["verdict"], ("DROPPED", "REJECTED"))
 
     def test_real_system_clock_ttl_does_not_immediately_brake(self):
         # Use real monotonic + wall clocks (clock=None) to prove ControlSink's
@@ -926,19 +944,19 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._make_plugin({"dry_run": "false"})
 
-        # Disabling rotate_only after suppressed forward commands must not drive
-        # forward when the next command asks to move backward.
+        # Rejected linear commands during rotate_only must not advance ControlSink's
+        # linear baseline, so disabling rotate_only and commanding backward moves backward.
         live = self._make_plugin({"dry_run": False, "rotate_only": True, "max_vy": 0.30})
         started = live.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         desc = started["control_interface"]
         live.handle_command(
             make_cmd([0.40, 0.10, 0.0, 0.0, 0.0, 0.50], ts=self.clock(), seq=1, descriptor=desc)
         )
-        self.assertEqual(self.published[-1], (0.0, 0.0, 0.50))
+        self.assertEqual(self.published, [])
         live.dispatch("config", {"rotate_only": False})
         self.clock.advance(0.05)
         live.handle_command(
-            make_cmd([-0.40, -0.10, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2, descriptor=desc)
+            make_cmd([-0.40, -0.10, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2, descriptor=live.dispatch("info", {})["control_interface"])
         )
         vx, vy, _ = self.published[-1]
         self.assertLessEqual(vx, 0.0)

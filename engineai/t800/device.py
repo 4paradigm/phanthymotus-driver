@@ -2002,6 +2002,8 @@ class OdometerPlugin:
 
     def _publish_motus_odom(self, snapshot: dict) -> None:
         if snapshot.get("state") != "running" or snapshot.get("stale", True):
+            with self._lock:
+                self._motus_burst.clear()
             return
         with self._lock:
             if self._motus_latest_rejected or self._motus_latest is None:

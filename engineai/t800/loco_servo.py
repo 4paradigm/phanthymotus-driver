@@ -118,8 +118,12 @@ def build_descriptor(
     """Authoritative motus.control/1 descriptor for EngineAI T800 base twist."""
     if not math.isfinite(expected_hz) or expected_hz <= 0.0:
         raise ValueError(f"expected_hz must be positive, got {expected_hz}")
-    vy_bound = float(max_vy)
+    vx_fwd = 0.0 if rotate_only else float(max_vx_forward)
+    vx_bwd = 0.0 if rotate_only else float(max_vx_backward)
+    vy_bound = 0.0 if rotate_only else float(max_vy)
+    vx_step = _step_limit(VX_ACCEL_MPS2, expected_hz, min_vx) if (vx_fwd > 0.0 or vx_bwd > 0.0) else PINNED_ACCEL
     vy_step = _step_limit(VY_ACCEL_MPS2, expected_hz, DEFAULT_MIN_VY) if vy_bound > 0.0 else PINNED_ACCEL
+    min_vx_eff = 0.0 if rotate_only else float(min_vx)
     wz_moving = float(min_wz) if rotate_only else min(DEFAULT_MIN_WZ_MOVING, float(min_wz))
     return {
         "control_interface": "motus.control/1",
@@ -128,19 +132,19 @@ def build_descriptor(
         "joint_names": list(AXIS_NAMES),
         "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
         "limits": {
-            "lower": [-float(max_vx_backward), -vy_bound, 0.0, 0.0, 0.0, -float(max_wz)],
-            "upper": [float(max_vx_forward), vy_bound, 0.0, 0.0, 0.0, float(max_wz)],
+            "lower": [-vx_bwd, -vy_bound, 0.0, 0.0, 0.0, -float(max_wz)],
+            "upper": [vx_fwd, vy_bound, 0.0, 0.0, 0.0, float(max_wz)],
             "max_delta_per_step": [
-                _step_limit(VX_ACCEL_MPS2, expected_hz, min_vx),
+                vx_step,
                 vy_step,
                 PINNED_ACCEL,
                 PINNED_ACCEL,
                 PINNED_ACCEL,
                 _step_limit(WZ_ACCEL_RADPS2, expected_hz, min_wz),
             ],
-            "min_magnitude": [float(min_vx), DEFAULT_MIN_VY, 0.0, 0.0, 0.0, float(min_wz)],
+            "min_magnitude": [min_vx_eff, DEFAULT_MIN_VY, 0.0, 0.0, 0.0, float(min_wz)],
             "min_magnitude_moving": [
-                min(DEFAULT_MIN_VX_MOVING, float(min_vx)),
+                min(DEFAULT_MIN_VX_MOVING, min_vx_eff),
                 DEFAULT_MIN_VY_MOVING,
                 0.0,
                 0.0,
@@ -337,14 +341,13 @@ class T800LocoServoPlugin:
         self._holds = 0
         self._refused = 0
         self._publish_errors = 0
-        self._suppressed_translations = 0
         self._last_command: dict | None = None
         self._last_twist: tuple[float, float, float] | None = None
         self._active_motion = False
         self._watchdog_held = False
         self._apply_rejected_posture = ""
         self._apply_publish_error = ""
-        self._apply_rebase_values: tuple[float, ...] | None = None
+        self._apply_zero_brake = False
         self._pub_err_streak = 0
         self._stop_err_streak = 0
         self._release_failed = False
@@ -653,6 +656,7 @@ class T800LocoServoPlugin:
                 if sink is not None:
                     sink.reconfigure(reconfigured_desc)
         if enabled_live:
+            self._advance_sink_min_stamp()
             self._rebase_zero()
             print("[loco_servo] live control enabled (dry_run=False)", flush=True)
         if need_brake:
@@ -693,7 +697,6 @@ class T800LocoServoPlugin:
                 "holds": self._holds,
                 "refused": self._refused,
                 "publish_errors": self._publish_errors,
-                "suppressed_translations": self._suppressed_translations,
                 "last_twist": list(self._last_twist) if self._last_twist else None,
                 "motion_state": motion_snapshot,
                 "posture_problem": posture_problem,
@@ -789,9 +792,13 @@ class T800LocoServoPlugin:
             if self._lifecycle_token != token:
                 return {"state": "idle", "message": "启动已被中断"}
             if self._running and topic == self._input_topic:
+                unpaused = False
                 if self._paused:
                     self._paused = False
                     self._session_stamp_ms = self._wall_ms()
+                    unpaused = True
+                if unpaused:
+                    self._advance_sink_min_stamp()
                 return self._start_reply()
             self._lifecycle_token += 1
             token = self._lifecycle_token
@@ -835,11 +842,13 @@ class T800LocoServoPlugin:
                         "error": "motion output is active or still settling",
                         "blocking_outputs": blockers,
                     }
+            self._session_stamp_ms = self._wall_ms()
             sink_kwargs: dict = {
                 "apply": self._apply,
                 "on_watchdog": self._on_watchdog,
                 "on_abort": self._on_abort,
                 "hold_on_command_expiry": True,
+                "min_stamp_ms": self._session_stamp_ms,
             }
             if self._custom_clock is not None:
                 clock_ms = lambda: int(self._custom_clock() * 1000)
@@ -862,6 +871,7 @@ class T800LocoServoPlugin:
             if not cancelled:
                 self._epoch += 1
                 self._session_stamp_ms = self._wall_ms()
+                sink.advance_min_stamp_ms(self._session_stamp_ms)
                 self._input_topic = topic
                 self._paused = False
                 self._watchdog_held = False
@@ -940,6 +950,7 @@ class T800LocoServoPlugin:
             self._hold(force_live=hold_live, _pre_reserved=hold_live)
             self._rebase_zero()
         elif resumed:
+            self._advance_sink_min_stamp()
             print("[loco_servo] resumed: fresh valid commands may move the chassis", flush=True)
         return self._status_summary()
 
@@ -1082,7 +1093,6 @@ class T800LocoServoPlugin:
             sink = self._sink
             dry_run = self._dry_run
             epoch = self._epoch
-            session_stamp_ms = self._session_stamp_ms
             if (
                 self._shutdown
                 or not self._running
@@ -1094,22 +1104,6 @@ class T800LocoServoPlugin:
                 or (session_id is not None and self._session_id != session_id)
             ):
                 return
-        raw_stamp = command.get("stamp_ms") if isinstance(command, dict) else None
-        if (
-            session_stamp_ms > 0
-            and isinstance(raw_stamp, (int, float))
-            and not isinstance(raw_stamp, bool)
-            and raw_stamp < session_stamp_ms
-        ):
-            with self._lock:
-                if self._epoch == epoch and (session_id is None or self._session_id == session_id):
-                    self._refused += 1
-                    self._last_command = {
-                        "verdict": "REFUSED",
-                        "reason": "command predates current start/resume/live session",
-                        "at": time.time(),
-                    }
-            return
         if not dry_run:
             problem = self._posture_problem()
             if problem:
@@ -1146,7 +1140,7 @@ class T800LocoServoPlugin:
                     return
                 self._apply_rejected_posture = ""
                 self._apply_publish_error = ""
-                self._apply_rebase_values = None
+                self._apply_zero_brake = False
                 self._submit_epoch = epoch
             try:
                 outcome = sink.submit(command)
@@ -1154,10 +1148,14 @@ class T800LocoServoPlugin:
                 with self._lock:
                     self._submit_epoch = None
             need_rebase = False
-            rebase_values: tuple[float, ...] | None = None
             with self._lock:
                 if (
-                    (self._epoch != epoch and not self._apply_rejected_posture and not self._apply_publish_error)
+                    (
+                        self._epoch != epoch
+                        and not self._apply_rejected_posture
+                        and not self._apply_publish_error
+                        and not self._apply_zero_brake
+                    )
                     or (session_id is not None and self._session_id != session_id)
                 ):
                     return
@@ -1184,7 +1182,6 @@ class T800LocoServoPlugin:
                     if not outcome.applied:
                         self._refused += 1
                     else:
-                        rebase_values = self._apply_rebase_values
                         expires_at_ms = getattr(outcome, "expires_at_ms", None)
                         if (
                             self._live_twist is not None
@@ -1196,11 +1193,6 @@ class T800LocoServoPlugin:
                             self._live_deadline = min(self._live_deadline, float(expires_at_ms) / 1000.0)
             if need_rebase:
                 self._rebase_zero()
-            elif rebase_values is not None:
-                try:
-                    sink.rebase(rebase_values)
-                except Exception:
-                    pass
 
     def _tick(self, *, session_id: int | None = None) -> None:
         with self._lock:
@@ -1225,6 +1217,14 @@ class T800LocoServoPlugin:
             finally:
                 with self._lock:
                     self._submit_epoch = None
+
+    def _advance_sink_min_stamp(self) -> None:
+        with self._submit_lock:
+            with self._lock:
+                sink = self._sink
+                stamp_ms = self._session_stamp_ms
+            if sink is not None and stamp_ms > 0:
+                sink.advance_min_stamp_ms(stamp_ms)
 
     def _rebase_zero(self) -> None:
         with self._submit_lock:
@@ -1376,16 +1376,9 @@ class T800LocoServoPlugin:
             ):
                 return
             dry_run = self._dry_run
-            rotate_only = self._rotate_only
             duration_s = self._cmd_duration_s
 
         vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
-        if rotate_only and (abs(vx) > 1e-6 or abs(vy) > 1e-6):
-            vx, vy = 0.0, 0.0
-            with self._lock:
-                self._suppressed_translations += 1
-                self._apply_rebase_values = (0.0, 0.0, 0.0, 0.0, 0.0, wz)
-
         if dry_run:
             with self._lock:
                 self._applied += 1
@@ -1405,6 +1398,8 @@ class T800LocoServoPlugin:
             return
 
         if _is_zero_twist(vx, vy, wz):
+            with self._lock:
+                self._apply_zero_brake = True
             self._hold(expected_epoch=epoch)
             return
 

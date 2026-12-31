@@ -842,6 +842,16 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertAlmostEqual(-0.5, after_frame_change["twist"][0], places=5)
         self.assertEqual(1, after_frame_change["vendor"]["samples"])
 
+        # Skipped stale publish must clear buffered samples so pre-stall velocities
+        # are not averaged with post-recovery readings.
+        plugin._on_odometry(odometry_message(x=0.05, linear=(0.9, 0.0, 0.0), stamp=1.5, frame_id="odom_b"))
+        plugin._publish_motus_odom({"state": "stale", "stale": True})
+        plugin._on_odometry(odometry_message(x=0.10, linear=(0.1, 0.0, 0.0), stamp=1.6, frame_id="odom_b"))
+        plugin._publish()
+        after_stale = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+        self.assertAlmostEqual(0.1, after_stale["twist"][0], places=5)
+        self.assertEqual(1, after_stale["vendor"]["samples"])
+
     def test_safety_soft_stop_halts_loco_servo(self):
         import loco_servo
 

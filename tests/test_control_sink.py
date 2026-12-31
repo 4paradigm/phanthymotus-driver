@@ -1337,3 +1337,19 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_advance_min_stamp_ms_rejects_pre_resume_commands():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, min_stamp_ms=clock.now)
+    assert sink.submit(message(clock, [0.05, 0.0], seq=1)).applied
+
+    stale_msg = message(clock, [0.05, 0.0], seq=2)
+    clock.advance(50)
+    sink.advance_min_stamp_ms(clock.now)
+    outcome = sink.submit(stale_msg)
+    assert not outcome.applied
+    assert "predates" in outcome.reason or "before" in outcome.reason or "stamp" in outcome.reason
+
+    # Fresh command after the raised floor succeeds.
+    assert sink.submit(message(clock, [0.05, 0.0], seq=3)).applied
