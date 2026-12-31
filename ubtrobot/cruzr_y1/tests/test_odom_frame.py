@@ -20,7 +20,7 @@ def sample(yaw=math.pi / 2):
     }
 
 
-def card_for(raw, frame='odom'):
+def card_for(raw, frame=None):
     config = {} if frame is None else {'ros_twist_frame': frame}
     return LocoStatePlugin(config, 'test', MappingWorker({'chassis.odometry': raw}), None)
 
@@ -35,6 +35,15 @@ class Y1OdometryTests(unittest.TestCase):
         feedback = state._read()
         self.assertAlmostEqual(.2, feedback['twist'][0])
         self.assertAlmostEqual(.1, feedback['twist'][1])
+
+    def test_missing_frame_setting_matches_explicit_odom_on_rotated_chassis(self):
+        raw = sample(-math.pi / 2)
+        default = card_for(raw)._read()
+        explicit = card_for(raw, 'odom')._read()
+        self.assertEqual(default['twist'], explicit['twist'])
+        self.assertAlmostEqual(default['twist'][0], -.2)
+        self.assertAlmostEqual(default['twist'][1], -.1)
+        self.assertEqual(default['vendor']['twist_conversion']['input_frame'], 'odom')
 
     def test_same_sample_heading_rotates_xy_once_preserving_vendor_and_display_pose(self):
         raw = sample()
@@ -71,7 +80,7 @@ class Y1OdometryTests(unittest.TestCase):
                 self.assertAlmostEqual(vy, twist[1])
 
     def test_no_rotation_for_body_or_another_backend(self):
-        for source, setting in [('ros-adapter', None), ('ros-adapter', 'body'), ('sdk', 'odom')]:
+        for source, setting in [('ros-adapter', 'body'), ('sdk', None), ('sdk', 'odom')]:
             with self.subTest(source=source, setting=setting):
                 result = card_for(dict(sample(), source=source), setting)._read()
                 self.assertEqual(result['twist'], [-.1, .2, None, None, None, -.3])

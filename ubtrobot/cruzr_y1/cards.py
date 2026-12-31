@@ -75,9 +75,9 @@ class LocoStatePlugin(_JsonSensorPlugin):
     def __init__(self, config, namespace, worker, ros2):
         super().__init__(config, namespace, worker, ros2)
         # Y1 030's factory ROS /odom linear velocity follows the odom axes
-        # despite child_frame_id=base_link. Other firmware can already give
-        # body twist. Select once per deployment, never from the motion itself.
-        self._ros_twist_frame = config.get("ros_twist_frame", "body")
+        # despite child_frame_id=base_link. Firmware reporting body twist
+        # must select "body" explicitly. Non-ROS sources already use body axes.
+        self._ros_twist_frame = config.get("ros_twist_frame", "odom")
         if self._ros_twist_frame not in ("body", "odom"):
             raise ValueError("loco_state.ros_twist_frame must be body or odom")
         self._topic = f"/{namespace}/state/odom"

@@ -55,7 +55,8 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 - 启动项目、配置重放、空跑不会切换模式。实控 `resume` 先取得控制权，检查原厂工作流、导航和建图均空闲，未充电，系统和底盘无急停，底盘静止且无故障。推行、急停、未知状态均拒绝，驱动不会复位急停。
 - 已自主时不发送切换指令。驻车时按[优必选底盘接口说明](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/hardware-control/chassis/)调用一次全零速度的 `Drive`，看门狗不超过 100 ms。只有原厂状态时间戳推进、模式变为自主且安全检查仍通过，才创建新订阅。该准备请求独立于 Navi 指令计数。
 - `mode_transition` 记录本次准入结果。`already_autonomous` 表示已自主，`parked_to_autonomous` 表示已确认切换。它不代表实时底盘状态。核对 `loco_state` 的 `chassis_mode` 和 `chassis_moving`。暂停或停止不会自动恢复机械驻车。
-- `mode_check_required=true` 时保持占用且不接收速度。请求超时仍有可能已经解除驻车。先由现场人员核实安全和实际模式，再用 `pause` 或 `stop` 重新读取状态。结果仍不明确时不会释放控制权，也不会重发切换请求。不要用其他运动卡尝试解锁。
+- `mode_check_required=true` 时保持占用且不接收速度。请求超时仍有可能已经解除驻车。先由现场人员核实安全和实际模式，再用 `pause` 或 `stop` 只读复核，不重发切换请求。切换写入结果未明且底盘仍回报同一健康静止快照时，单次操作最多读取 3 次，每次间隔 40 ms。只有读到更新的健康静止状态（驻车或自主）才能交还控制权。明确的固件拒绝不需要等待切换时间戳推进。
+- 复核成功后，`info.mode_transition=stationary_rechecked`，`mode_recheck.mode` 和 `attempts` 记录复核时的底盘模式和读取次数。时间戳始终不变会报 `chassis_timestamp_unchanged`，时间倒退会报 `chassis_timestamp_regressed`。状态异常、失联或未更新时仍保留控制权，先排查原厂状态源，恢复后再复核。不要用其他运动卡尝试解锁。
 
 #### 运行中调参和控制权交接
 
@@ -112,7 +113,8 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 
 画布通过「详情」调用 `info`，仅展示摘要。诊断接口兼容 `read` 别名。核对 ROS 节点 `cruzr_base_servo` 和实控时的 `owner=cruzr_servo`。
 
-- `counts.received / validated / dry_run_frames` 分别统计本次会话接收、校验通过和空跑校验通过的帧数。`coalesced` 统计被更新运动帧替换的数量。
+- `stream_scope` 标记速度流数据的归属。尚无记录为 `none`，当前会话为 `current`，暂停、停止或出错退出后保留的计数、指令、回执和延迟统计为 `history`。历史记录下 `output=null`、`lease_remaining_ms=0`。确认停车和交权应分别查看 `stop_confirmed` 和 `chassis_reserved`，仅凭历史标识无法判断是否已停稳。
+- `counts.received / validated / dry_run_frames` 分别统计对应会话接收、校验通过和空跑校验通过的帧数。`coalesced` 统计被更新运动帧替换的数量。
 - `drive_calls` 统计发往 worker 的速度请求，包含刷新。`accepted` 只计成功回执，`applied` 只计成功的新运动帧。`rejected / expired / refused / rpc_errors` 分别跟踪输入拒绝、时效问题、后端拒绝和调用异常。时效拒绝也可能计入输入拒绝。`stop_calls` 是停车请求次数。
 - `latency_stats` 在每次新建订阅后重新计数，每项各保留最近 512 个样本。查询时按最近秩计算 `p50 / p95 / p99`，同时给出 `count` 和 `max`。各时长单位为 ms，空窗口的分位数和最大值为 null。统计不参与限速、续发或停车判断。
   - `receive_age_ms` 为收到指令时的指令年龄，`observation_age_ms` 为校验时的观测年龄。两者依赖时间戳，时钟偏差可能造成负值。`wait_ms` 是收帧到校验的本地排队时间。这三项包含提交校验后被拒绝的过期帧，不包含被覆盖的待处理帧。
@@ -121,7 +123,7 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 - `measured` 是最近一条有效的 `motus.odom/1` 机身速度，未知轴为 null。缺少有效反馈或样本超过 500 ms 时整项为 null。按时间戳对齐时检查 `clock_verified`。空跑拟输出、厂商接受和实车运动是三项独立证据。
 - 原厂 ROS 里程计未验证时钟同步时，`loco_state` 始终以外挂板读取进程首次收帧时间发布 `stamp_ms`（`vendor.stamp_source=received`），即使两端时差小于 2 秒。`vendor.timing` 保留原始 ROS 时间、首收时间及偏差，`vendor.stamp_reason` 说明选择原因。首收时间无法反映上游采集和传输耗时。
 - 里程计 500 ms 有效期同时受选用的时间戳和本机首收时间约束。读缓存、查询底盘状态或再次收到同一帧都不能延长有效期。速度指令和看门狗沿用原有时限。
-- 030 的原厂 `/odom` 平移速度在多次不同航向的测试中与里程计坐标下的位移方向一致。随附配置选用 `plugins.loco_state.ros_twist_frame: odom`，只对原厂 ROS `odom → base_link` 反馈按同帧姿态反向旋转一次，保留原始数据和角速度。错误坐标系、缺失速度或无效姿态会阻止该帧输出。其他已报告机身速度的固件选 `body`，旧配置缺省也沿用 `body`。通过 `loco_state.info.twist_conversion` 核对。
+- 030 的原厂 `/odom` 平移速度在多次不同航向的测试中与里程计坐标下的位移方向一致。随附配置和缺省值均为 `plugins.loco_state.ros_twist_frame: odom`，只对原厂 ROS `odom → base_link` 反馈按同帧姿态反向旋转一次，保留原始数据和角速度。错误坐标系、缺失速度或无效姿态会阻止该帧输出。升级旧配置时，若固件已经按机身坐标报告 ROS 速度，须显式选择 `body`。非 ROS 输入仍按机身坐标处理。通过 `loco_state.info.twist_conversion` 核对。
 - 在 `loco_state.info.odom_clock`、相机 `metadata.timing`、雷达 `latest.timing` 查看 `stamp_skew_ms`（接收减源时间）。`source_offset_large` 表示绝对偏差超过 2 秒，`source_unverified` 表示偏差小但未校时，`receipt_only` 表示仅知道接收时间。跨板接收时延包含在偏差中。驱动保留原始 ROS 时间，不校准板卡时钟。匹配 030 标定的头部相机另行估算采集时间到 `host_realtime` 的映射，见下文「030 号头部相机动态外参」。
 
 `base_servo` 与定距移动和原厂导航共用 Y1 的 `MotionGate`。实控订阅前需确认原厂导航空闲、底盘静止且处于正常自主模式。worker 按伺服会话和递增序号拒绝该会话中迟到的速度写入。主进程和 worker 需要使用同一版镜像。此机制仅约束本驱动链路，其他控制终端仍需现场协调。

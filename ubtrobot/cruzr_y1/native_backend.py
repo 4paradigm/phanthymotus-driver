@@ -221,15 +221,30 @@ class NativeBackend:
         if self._park_request and self._park_request[0] == session:
             self._park_request = None
         self._last_chassis_write = max(arrival, self._last_chassis_write)
-        status = self.call('chassis.status', {})
-        _stationary(status, (PARKED, AUTO))
-        stamp = _mode_stamp(status)
-        if pending and stamp <= pending[1]:
-            raise RuntimeError('base_servo_autonomous_mode_unconfirmed')
+        # A delayed status update may follow a lost Drive reply. Poll only
+        # unchanged, healthy snapshots, within the servo client's 1 s timeout.
+        # Elapsed time and repeated reads alone cannot confirm that write.
+        for attempt in range(1, 4):
+            if attempt > 1:
+                time.sleep(.04)
+            reply = self.rpc.call('navigation', CHASSIS, 'ObserveStatus', timeout=.15)
+            status = reply.get('current')
+            if not isinstance(status, dict):
+                raise RuntimeError('chassis_status_stale')
+            _stationary(status, (PARKED, AUTO))
+            stamp = _mode_stamp(status)
+            if not pending or stamp > pending[1]:
+                break
+            if stamp < pending[1]:
+                raise RuntimeError('base_servo_autonomous_mode_unconfirmed: chassis_timestamp_regressed')
+        else:
+            raise RuntimeError('base_servo_autonomous_mode_unconfirmed: chassis_timestamp_unchanged'
+                               ' (3 次只读核验，底盘状态未更新，保留控制权)')
         if self._servo_session == session:
             self._servo_session = None
         self._unpark_pending = None
-        return {'stationary': True, 'servo_session': session, 'chassis': status}
+        return {'stationary': True, 'servo_session': session, 'chassis': status,
+                'attempts': attempt}
 
     def _chassis_write(self, method, params, arrival):
         # HTTP 超时不取消后台 RPC。只串行化底盘写操作，读数和相机不等这个锁。

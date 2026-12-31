@@ -13,6 +13,7 @@ from cards import LocoStatePlugin, MotionGate
 from common.odom import build_sample
 from common.vendor_runtime import DriverBundle
 from external_ros import SnapshotBackend
+from firmware_rpc import FirmwareError
 from base_servo import BaseServoPlugin, OWNER
 from native_backend import NativeBackend
 
@@ -20,7 +21,7 @@ from native_backend import NativeBackend
 class ServoTests(unittest.TestCase):
     def setUp(self):
         self.ms = -1000
-        clock = SimpleNamespace(monotonic=lambda: (self.ms + 1_000_000) / 1000,
+        clock = SimpleNamespace(sleep=Mock(), monotonic=lambda: (self.ms + 1_000_000) / 1000,
                                 time=lambda: (self.ms + 1_000_000_000) / 1000)
         for name in ('loco_stream', 'native_backend', 'common.control.sink'):
             self.enter(patch(name + '.time', clock))
@@ -277,6 +278,8 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(OWNER, self.gate.owner)
         self.status['moving'] = False
         self.assertTrue(self.call('pause')['terminal_confirmed'])
+        self.assertEqual({'mode': 'CHASSIS_MODE_AUTONOMOUS', 'attempts': 1},
+                         self.call('info')['mode_recheck'])
         self.assertIsNone(self.gate.owner)
         self.assertEqual(1, len(self.writes))
         self.node.create_subscription.assert_not_called()
@@ -299,11 +302,81 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
         with self.assertRaisesRegex(ValueError, 'stop_unconfirmed'):
             self.gate.claim_explicit('other', 'base_drive.move')
-        self.assertEqual('error', self.call('pause')['state'])
+        self.rpc.call.reset_mock()
+        failed = self.call('pause')
+        self.assertIn('chassis_timestamp_unchanged', failed['error'])
+        self.assertFalse(failed['terminal_confirmed'])
+        self.assertEqual(['ObserveStatus'] * 3, [c.args[2] for c in self.rpc.call.call_args_list])
         self.assertEqual(OWNER, self.gate.owner)
         self.status['timestamp'] = '1798103713472487935'
         self.assertTrue(self.call('pause')['terminal_confirmed'])
         self.assertEqual(1, len(self.writes))
+
+    def test_definitive_firmware_refusal_can_confirm_unchanged_park_without_retry(self):
+        def refused():
+            raise FirmwareError('refused')
+        topic = self.parked_canvas(on_drive=refused)
+        self.assertIn('refused', self.call('resume', input_topic=topic)['error'])
+        self.rpc.call.reset_mock()
+        self.assertTrue(self.call('pause')['terminal_confirmed'])
+        self.assertEqual(['ObserveStatus'], [c.args[2] for c in self.rpc.call.call_args_list])
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual(1, len(self.writes))
+
+    def test_recheck_waits_for_delayed_parked_status_without_resending_drive(self):
+        def lost():
+            raise TimeoutError('no_reply')
+        topic = self.parked_canvas(on_drive=lost)
+        self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
+        self.rpc.call.reset_mock()
+        fresh = dict(self.status, timestamp='1798103713472487935')
+        self.rpc.call.side_effect = [{'current': self.status}, {'current': fresh}]
+        self.assertTrue(self.call('stop')['terminal_confirmed'])
+        self.assertEqual(['ObserveStatus'] * 2, [c.args[2] for c in self.rpc.call.call_args_list])
+        info = self.call('info')
+        self.assertEqual({'mode': 'CHASSIS_MODE_PARKED', 'attempts': 2}, info['mode_recheck'])
+        self.assertFalse(info['mode_check_required'])
+        self.assertEqual('stationary_rechecked', info['mode_transition'])
+        self.assertTrue(info['stop_confirmed'])
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual(1, len(self.writes))
+        self.node.create_subscription.assert_not_called()
+        self.assertIsNone(self.call('start', input_topic=topic)['mode_recheck'])
+
+    def test_unsafe_or_regressed_snapshot_ends_recheck_without_handover(self):
+        def lost():
+            raise TimeoutError('no_reply')
+        topic = self.parked_canvas(on_drive=lost)
+        self.assertEqual('error', self.call('resume', input_topic=topic)['state'])
+        fresh = dict(self.status, timestamp='1798103713472487935')
+        for changes in (dict(timestamp='1'), dict(timestamp=None), dict(estop=True),
+                        dict(moving=True), dict(fault=True), dict(mode='CHASSIS_MODE_FREE_DRIVE')):
+            with self.subTest(changes=changes):
+                self.rpc.call.reset_mock()
+                self.rpc.call.side_effect = [{'current': self.status}, {'current': dict(fresh, **changes)},
+                                             {'current': fresh}]
+                fail = self.call('pause')
+                self.assertFalse(fail['terminal_confirmed'])
+                self.assertEqual(2, self.rpc.call.call_count)
+                self.assertTrue(self.call('info')['mode_check_required'])
+                self.assertEqual(OWNER, self.gate.owner)
+        self.assertEqual(1, len(self.writes))
+        self.assertTrue(self.call('pause')['terminal_confirmed'])
+        self.assertIsNone(self.gate.owner)
+
+    def test_recheck_does_not_reuse_previous_stop_confirmation(self):
+        self.activate()
+        self.send()
+        self.card._tick()
+        self.assertTrue(self.call('pause')['terminal_confirmed'])
+        self.assertTrue(self.call('info')['stop_confirmed'])
+        self.status['mode'] = 'CHASSIS_MODE_PARKED'
+        self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
+        info = self.call('info')
+        self.assertTrue(info['mode_check_required'])
+        self.assertIsNone(info['stop_confirmed'])
+        self.assertEqual('history', info['stream_scope'])
+        self.assertEqual(OWNER, self.gate.owner)
 
     def test_new_autonomous_session_cannot_skip_interlocks_after_failed_prepare(self):
         topic = self.parked_canvas(charging=True)
@@ -543,7 +616,9 @@ class ServoTests(unittest.TestCase):
 
     def _check_reader_stamp_and_feedback(self, receipt, source):
         reader = SnapshotBackend(clock=lambda: 1000. + self.ms / 1000)
-        sample = {'header': {'stamp': {'sec': source//10**9, 'nanosec': source%10**9}},
+        sample = {'header': {'frame_id': 'odom', 'stamp': {'sec': source//10**9, 'nanosec': source%10**9}},
+                  'child_frame_id': 'base_link',
+                  'pose': {'pose': {'orientation': {'x': 0., 'y': 0., 'z': 0., 'w': 1.}}},
                   'twist': {'twist': {'linear': {'x': .05, 'y': -.01}, 'angular': {'z': 0.}}}}
         with patch('external_ros.time.time_ns', return_value=receipt*10**6):
             reader.receive('odom', sample)
@@ -1182,6 +1257,33 @@ class ServoTests(unittest.TestCase):
         self.assertIsNone(self.gate.owner)
         self.assertFalse(self.writes)
 
+    def test_inactive_stream_is_marked_as_history_until_next_activation(self):
+        self.assertEqual('none', self.call('info')['stream_scope'])
+        self.activate()
+        self.send()
+        self.card._tick()
+        current = self.call('info')
+        self.assertEqual('current', current['stream_scope'])
+        self.assertGreater(current['lease_remaining_ms'], 0)
+        for action in ('pause', 'stop'):
+            self.assertTrue(self.call(action)['terminal_confirmed'])
+            history = self.call('read')
+            self.assertEqual('history', history['stream_scope'])
+            self.assertIn('上次会话记录', history['description'])
+            self.assertEqual(current['last_drive'], history['last_drive'])
+            self.assertEqual(current['last_command'], history['last_command'])
+            self.assertEqual(1, history['counts']['applied'])
+            self.assertEqual(0, history['lease_remaining_ms'])
+            self.assertIsNone(history['output'])
+            self.assertFalse(history['chassis_reserved'])
+        waiting = self.call('start', input_topic='/test/cmd')
+        self.assertEqual('none', waiting['stream_scope'])
+        self.assertIsNone(waiting['last_command'])
+        resumed = self.call('resume', confirm_motion=True)
+        self.assertEqual('current', resumed['stream_scope'])
+        self.assertEqual(0, resumed['counts']['applied'])
+        self.assertIsNone(resumed['last_drive'])
+
     def test_stop_unconfirmed_retains_ownership_and_requires_retry(self):
         self.activate()
         self.send()
@@ -1189,7 +1291,11 @@ class ServoTests(unittest.TestCase):
         self.status['moving'] = True
         self.assertEqual('error', self.call('stop')['state'])
         self.assertEqual(OWNER, self.gate.owner)
-        self.assertFalse(self.call('info')['stop_confirmed'])
+        info = self.call('info')
+        self.assertFalse(info['stop_confirmed'])
+        self.assertTrue(info['chassis_reserved'])
+        self.assertEqual('history', info['stream_scope'])
+        self.assertEqual(0, info['lease_remaining_ms'])
         self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
         self.status['moving'] = False
         self.assertEqual('idle', self.call('stop')['state'])

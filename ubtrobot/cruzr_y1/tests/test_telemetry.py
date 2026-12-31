@@ -11,6 +11,13 @@ from device import ImuSensorPlugin, CameraPlugin
 from test_adapters import MappingWorker
 
 
+def _ros_odom(**fields):
+    return {'source': 'ros-adapter', 'header': {'frame_id': 'odom'}, 'child_frame_id': 'base_link',
+            'pose': {'pose': {'orientation': {'x': 0., 'y': 0., 'z': 0., 'w': 1.}}},
+            'twist': {'twist': {'linear': {'x': .3, 'y': 0.}, 'angular': {'z': 0.}}},
+            **fields}
+
+
 class TimingTests(unittest.TestCase):
     def test_source_skew_is_not_transport_age_and_polling_cannot_renew_it(self):
         source = 1_777_334_109_142_199_520
@@ -72,8 +79,7 @@ class TimingTests(unittest.TestCase):
 
     def test_pose_keeps_independent_time_and_never_replaces_navi_twist(self):
         backend = SnapshotBackend()
-        backend.receive('odom', {'header': {'stamp': {'sec': 100, 'nanosec': 10}, 'frame_id': 'odom'},
-                                'pose': {'pose': {}}, 'twist': {'twist': {'linear': {'x': .3}}}})
+        backend.receive('odom', _ros_odom(header={'stamp': {'sec': 100, 'nanosec': 10}, 'frame_id': 'odom'}))
         backend.receive('pose', {'header': {'stamp': {'sec': 90, 'nanosec': 20}, 'frame_id': 'map'},
                                 'pose': {'position': {'x': 4}}})
         raw = asyncio.run(backend.dispatch('chassis.odometry', {}))
@@ -118,8 +124,7 @@ class TimingTests(unittest.TestCase):
                     source_ns = (receipt + offset) * 1_000_000
                     timing = source_timing({'source_stamp_ns': source_ns},
                                            receipt * 1_000_000, receipt_monotonic_s=10.)
-                    worker.replies['chassis.odometry'] = {
-                        'timestamp': seq, 'source': 'ros-adapter', 'timing': timing}
+                    worker.replies['chassis.odometry'] = _ros_odom(timestamp=seq, timing=timing)
                     clock.time_ns.return_value = (receipt + 125) * 1_000_000
                     clock.monotonic.return_value = 10.125
                     card._last = sample = card._read()
@@ -134,7 +139,7 @@ class TimingTests(unittest.TestCase):
         receipt = 1_798_192_800_000
         timing = source_timing({'source_stamp_ns': (receipt + 900) * 1_000_000},
                                receipt * 1_000_000, receipt_monotonic_s=10.)
-        worker = MappingWorker({'chassis.odometry': {'source': 'ros-adapter', 'timing': timing}})
+        worker = MappingWorker({'chassis.odometry': _ros_odom(timing=timing)})
         card = LocoStatePlugin({}, 'test', worker, None)
         card._publisher = Mock()
         with patch('cards.time') as clock, patch('device._JsonSensorPlugin._make_message'):
@@ -160,7 +165,7 @@ class TimingTests(unittest.TestCase):
                     timing = source_timing({'source_stamp_ns': (receipt - age) * 1_000_000},
                                            receipt * 1_000_000, receipt_monotonic_s=10.)
                     timing['clock_mapping'] = {'verified': True}
-                    worker = MappingWorker({'chassis.odometry': {'source': 'ros-adapter', 'timing': timing}})
+                    worker = MappingWorker({'chassis.odometry': _ros_odom(timing=timing)})
                     card = LocoStatePlugin({}, 'test', worker, None)
                     if age == 35:
                         sample = card._read()
@@ -217,14 +222,13 @@ class TimingTests(unittest.TestCase):
                     clock.monotonic.return_value += .55
                     clock.time_ns.return_value += 550_000_000
                     return {}
-                return {'source': 'ros-adapter',
-                        'timing': source_timing({}, clock.time_ns(), receipt_monotonic_s=clock.monotonic())}
+                return _ros_odom(timing=source_timing({}, clock.time_ns(), receipt_monotonic_s=clock.monotonic()))
             worker.call.side_effect = call
             self.assertEqual(first // 1_000_000 + 550, card._read()['stamp_ms'])
 
     def test_odom_info_expires_from_reader_receipt(self):
         start = 1_798_192_800_000_000_000
-        raw = {'source': 'ros-adapter', 'timing': source_timing({}, start, receipt_monotonic_s=10.)}
+        raw = _ros_odom(timing=source_timing({}, start, receipt_monotonic_s=10.))
         card = LocoStatePlugin({}, 'test', MappingWorker({'chassis.odometry': raw}), None)
         with patch('cards.time') as clock, patch('device.time', clock):
             clock.monotonic.return_value = 10.4
@@ -237,8 +241,7 @@ class TimingTests(unittest.TestCase):
             self.assertEqual('stale', card._state()['state'])
 
     def test_delayed_status_cannot_renew_odom_even_if_wall_clock_stands_still(self):
-        raw = {'source': 'ros-adapter', 'timestamp': 1,
-               'timing': {**source_timing({}, 1_798_192_800_000_000_000), 'receipt_monotonic_s': 10.}}
+        raw = _ros_odom(timestamp=1, timing=source_timing({}, 1_798_192_800_000_000_000, receipt_monotonic_s=10.))
         worker = Mock()
         card = LocoStatePlugin({}, 'test', worker, None)
         with patch('cards.time') as clock:
@@ -257,7 +260,7 @@ class TimingTests(unittest.TestCase):
 
     def test_cached_odom_without_original_receipt_is_not_retimestamped(self):
         for meta in ({}, {'timing': {}}, {'timing': {'receipt_stamp_ns': 0}}):
-            worker = MappingWorker({'chassis.odometry': {'source': 'ros-adapter', **meta}})
+            worker = MappingWorker({'chassis.odometry': _ros_odom(**meta)})
             with self.subTest(meta=meta), self.assertRaisesRegex(ValueError, 'odom_reader_receipt'):
                 LocoStatePlugin({}, 'test', worker, None)._read()
 

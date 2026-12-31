@@ -51,6 +51,7 @@ class BaseServoPlugin:
         self.seq = 0
         self.stop_confirmed = None
         self.mode_transition = None
+        self.mode_recheck = None
         self.unpark_unconfirmed = False
         self.tuning = False
         self.navi = NaviContract(self.raw)
@@ -93,9 +94,11 @@ class BaseServoPlugin:
             last = stream.last if stream else None
             summary = f"Y1 底盘连续速度控制 · {mode}。"
             if self.unpark_unconfirmed:
-                summary += '驻车切换尚未确认，未接收速度指令。'
+                summary += '驻车切换尚未确认，保留控制权且不接收速度。核实现场安全后用 pause 或 stop 只读复核。'
             elif armed and self.mode_transition == 'parked_to_autonomous':
                 summary += '已从驻车切换到自主模式。'
+            if stream and not self.active:
+                summary += '计数、最近指令、回执和延迟统计为上次会话记录。'
             if stream and self.active:
                 counts = stream.counts
                 x, y, *_, yaw = stream.output
@@ -132,8 +135,9 @@ class BaseServoPlugin:
                 'vx_limit': limits[0], 'vy_limit': limits[1],
                 'hardware_watchdog_ms': self.watchdog,
                 'chassis_reserved': self.session is not None,
+                'stream_scope': 'none' if stream is None else 'current' if self.active else 'history',
                 'last': last,
-                'lease_remaining_ms': max(0., stream.remaining()) if stream and stream.deadline else 0.,
+                'lease_remaining_ms': max(0., stream.remaining()) if self.active and stream and stream.deadline else 0.,
                 'input_queue': {
                     'pending': int(bool(stream and stream.pending)),
                     'coalesced': stream.counts['coalesced'] if stream else 0,
@@ -142,6 +146,7 @@ class BaseServoPlugin:
                 'error': self.error, 'config_error': self.config_error,
                 'armed': armed, 'awaiting_confirmation': waiting,
                 'mode_transition': self.mode_transition,
+                'mode_recheck': self.mode_recheck,
                 'mode_check_required': self.unpark_unconfirmed,
                 'control_interface': self.raw, 'input_topic': self.topic,
                 'topic_in': [port],
@@ -251,6 +256,8 @@ class BaseServoPlugin:
                     raise RuntimeError('base_servo_start_cancelled')
                 self.unpark_unconfirmed = True
                 self.mode_transition = 'pending'
+                # A previous pause cannot confirm the outcome of this new request.
+                self.stop_confirmed = None
             result = self.worker.call('chassis.servo_unpark', confirm_motion=True,
                                       servo_session=session, watchdog_ms=min(self.watchdog, 100))
         if (result.get('admitted') is not True or result.get('servo_session') != session
@@ -272,6 +279,7 @@ class BaseServoPlugin:
             self.session, self.seq = uuid.uuid4().hex, 0
         try:
             self.mode_transition = None
+            self.mode_recheck = None
             if self.session:
                 self._admit()
             stream = VelocityStream(self.raw, self.settings, self.navi)
@@ -318,9 +326,11 @@ class BaseServoPlugin:
             result = self.worker.call('chassis.servo_reconcile', servo_session=self.session)
             if result.get('stationary') is not True or result.get('servo_session') != self.session:
                 raise RuntimeError('base_servo_mode_recheck_failed')
-            self.unpark_unconfirmed = False
-            self.mode_transition = 'stationary_rechecked'
-            self.stop_confirmed = True
+            with self.lock:
+                self.mode_recheck = {'mode': result['chassis']['mode'], 'attempts': result.get('attempts', 1)}
+                self.unpark_unconfirmed = False
+                self.mode_transition = 'stationary_rechecked'
+                self.stop_confirmed = True
         with self.lock:
             needed = self.stop_confirmed is False
             if needed:
@@ -574,6 +584,7 @@ class BaseServoPlugin:
                     self.canvas_instance = instance if isinstance(instance, str) and instance.strip() else None
                     self.topic, self.running, self.paused = topic, True, False
                     self.mode_transition = None
+                    self.mode_recheck = None
                     self.stream = self.feedback = self.stop_confirmed = None
                     # 普通画布 start 不携带本次人工确认。实控只由独立 resume 激活。
                     if self.settings['dry_run']:
