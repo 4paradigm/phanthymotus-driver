@@ -1046,6 +1046,10 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     monkeypatch.delenv("S10_DRMAP_MODE", raising=False)
     monkeypatch.delenv("S10_DRMAP_PASSWORD", raising=False)
 
+    # drmap accepts POSIX paths even when the test runner uses a drive letter.
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path.as_posix()[len(tmp_path.drive):]
+
     # AOS (103) can host the driver while NOS (106) continues to own drmap.
     monkeypatch.setattr(
         S10ControlledSpatialPlugin,
@@ -1055,7 +1059,7 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     monkeypatch.setattr("spatial.shutil.which", lambda command: "/usr/bin/drmap" if command == "drmap" else "/usr/bin/ssh")
     plugin = S10ControlledSpatialPlugin({
         "basic_server": {"host": "10.21.33.103"},
-        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": str(tmp_path)},
+        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": directory},
     })
     assert plugin.mode == "ssh"
     assert plugin.dispatch("info", {})["deployment"] == "aos"
@@ -1065,7 +1069,7 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     monkeypatch.setattr(S10ControlledSpatialPlugin, "_is_local_address", staticmethod(lambda _address: False))
     plugin = S10ControlledSpatialPlugin({
         "basic_server": {"host": "10.21.33.103"},
-        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": str(tmp_path)},
+        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": directory},
     })
     assert plugin.mode == "ssh"
     assert plugin.dispatch("info", {})["deployment"] == "external"
@@ -1076,7 +1080,7 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     monkeypatch.setattr(S10ControlledSpatialPlugin, "_is_local_address", staticmethod(lambda _address: True))
     plugin = S10ControlledSpatialPlugin({
         "basic_server": {"host": "10.21.33.103"},
-        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": str(tmp_path)},
+        "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": directory},
     })
     assert plugin.mode == "local"
 
@@ -1085,7 +1089,7 @@ def test_controlled_spatial_auto_detects_aos_and_external_execution(monkeypatch,
     with pytest.raises(ValueError, match="ssh client is required"):
         S10ControlledSpatialPlugin({
             "basic_server": {"host": "10.21.33.103"},
-            "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": str(tmp_path)},
+            "controlled_spatial": {"mode": "auto", "ssh_host": "10.21.33.106", "directory": directory},
         })
 
 
@@ -1250,6 +1254,7 @@ def test_navigation_actions_use_s10_pro_native_commands(monkeypatch):
     result = plugin.dispatch("goal", {"x": 1.2, "y": -0.4, "yaw_degrees": math.degrees(0.5), "confirm": True})
     assert result["state"] == "accepted"
     assert result["action_id"].startswith("s10_navigation_")
+    plugin.response_sent(result["action_id"])
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and not terminals:
         time.sleep(0.01)
@@ -1347,7 +1352,7 @@ def test_navigation_cancel_reports_one_terminal_callback(monkeypatch):
                 started.set()
                 assert release.wait(1)
                 return {"state": "finished"}
-            return {"state": "cancel_sent"}
+            return {"ErrorCode": 0x2302}
 
     native = BlockingNative({"navigation_task_timeout": 2})
     plugin = device.S10NavigationPlugin(native)
@@ -1357,7 +1362,12 @@ def test_navigation_cancel_reports_one_terminal_callback(monkeypatch):
     assert started.wait(1)
     conflict = plugin.dispatch("goal", {"x": 3, "y": 4, "yaw_degrees": 0, "confirm": True})
     assert conflict["code"] == "ACTION_IN_PROGRESS"
-    assert plugin.dispatch("cancel", {}) == {"state": "cancel_sent"}
+    from common.vendor_runtime import marked_strings
+    assert not marked_strings(conflict)
+    assert plugin.dispatch("cancel", {})["status"] == "cancelled"
+    assert terminals == []
+    plugin.response_sent(accepted["action_id"])
+    plugin.response_sent(accepted["action_id"])
     release.set()
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and not terminals:
@@ -1373,18 +1383,42 @@ def test_navigation_request_timeout_reports_acp_error(monkeypatch):
     class FailingNative(FakeNative):
         def request(self, *args, **kwargs):
             self.calls.append((args, kwargs))
+            if args[1] == 0x00100004:
+                return {"ErrorCode": 0}
             raise TimeoutError("navigation task timed out")
 
     plugin = device.S10NavigationPlugin(FailingNative({"navigation_task_timeout": 1}))
     terminals = []
     plugin._acp_callback = lambda action_id, status, result: terminals.append((action_id, status, result))
     accepted = plugin.dispatch("goal", {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True})
+    plugin.response_sent(accepted["action_id"])
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and not terminals:
         time.sleep(0.01)
     assert terminals == [(accepted["action_id"], "error", {
         "state": "error", "message": "navigation task timed out",
     })]
+    assert plugin.native.calls[-1][0][1] == 0x00100004
+
+
+def test_navigation_stale_worker_cannot_cancel_new_goal(monkeypatch):
+    device = _load_device(monkeypatch)
+    nav = device.S10NavigationPlugin(FakeNative({}))
+    nav._active_goal = "new"
+    nav._abort_goal("old", "late timeout")
+    assert nav._active_goal == "new" and not nav.native.calls
+
+
+def test_navigation_failed_cancel_is_not_success(monkeypatch):
+    device = _load_device(monkeypatch)
+    nav = device.S10NavigationPlugin(FakeNative({}))
+    nav._active_goal = pending = device._NavigationActionId(nav)
+    nav.response_sent(pending)
+    nav.native.request = lambda *args: {"PatrolDevice": {"Items": {"ErrorCode": 0xA402}}}
+    events = []
+    nav._acp_callback = lambda *args: events.append(args)
+    assert nav.stop()["reason"] == "navigation_cancel_failed"
+    assert len(events) == 1 and events[0][:2] == (pending, "error")
 
 
 def test_navigation_cancel_timeout_releases_action_and_reports_error(monkeypatch):
@@ -1407,6 +1441,7 @@ def test_navigation_cancel_timeout_releases_action_and_reports_error(monkeypatch
     plugin._acp_callback = lambda *event: terminals.append(event)
     accepted = plugin.dispatch("goal", {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True})
     assert started.wait(1)
+    plugin.response_sent(accepted["action_id"])
     result = plugin.dispatch("cancel", {})
     assert result["state"] == "error"
     assert terminals == [(accepted["action_id"], "error", {
@@ -1647,28 +1682,52 @@ def test_controlled_spatial_uses_fixed_drmap_commands_and_confirmation(monkeypat
 
     calls = []
 
+    inventory = {"maps": []}
+
     def run(argv, **kwargs):
         calls.append((argv, kwargs))
-        return SimpleNamespace(returncode=0, stdout='{"maps": []}', stderr='')
+        if "drmap map disk" in argv[-1]:
+            return SimpleNamespace(returncode=0, stdout="42 GB free", stderr="")
+        if "drmap map activate office" in argv[-1]:
+            inventory.update(active_map="office", maps=[{"name": "office", "is_active": True, "is_valid": True}])
+        if "drmap mapping stop" in argv[-1]:
+            activate = "--no-activate" not in calls[-2][0][-1]
+            name = f"office-{len(calls)}"
+            if activate:
+                inventory["active_map"] = name
+                for item in inventory["maps"]:
+                    item["is_active"] = False
+            inventory["maps"].append({"name": name, "is_valid": True, "is_active": activate})
+        return SimpleNamespace(returncode=0, stdout=json.dumps(inventory), stderr="")
 
     monkeypatch.setattr(subprocess, "run", run)
     plugin = S10ControlledSpatialPlugin({"basic_server": {"host": "10.21.33.103"},
                                          "controlled_spatial": {"mode": "ssh", "ssh_host": "10.21.33.106"}})
     assert plugin.get_tool()["inputSchema"]["x-resource"] == "map"
-    assert plugin.dispatch("start", {}) == {"state": "ready"}
+    assert plugin.dispatch("start", {}) == {"state": "ready", "active_map": None}
+    assert "drmap --format json map list" in calls.pop()[0][-1]
     assert plugin.dispatch("stop", {}) == {"state": "idle"}
     assert plugin.dispatch("unknown", {}) is None
-    assert plugin.dispatch("mapping_start", {})["code"] == "INVALID_ARGUMENT"
-    assert calls == []
+    started = plugin.dispatch("mapping_start", {"map_name": "survey"})
+    assert started["status"] == "mapping"
+    assert "drmap mapping start survey" in calls[-1][0][-1]
+    stopped = plugin.dispatch("mapping_stop", {})
+    assert stopped["status"] == "stopped"
+    assert "drmap mapping stop" in calls[-2][0][-1]
+    before_list = len(calls)
     listed = plugin.dispatch("map_list", {})
-    assert listed["data"] == {"maps": []}
-    command = calls[-1][0]
+    assert len(listed["data"]["maps"]) == 1
+    assert listed["data"]["maps"][0]["is_valid"] is True
+    assert listed["map_disk"] == "42 GB free"
+    (command, _), (disk_command, _) = calls[before_list:]
     assert command[:3] == ["ssh", "-o", "BatchMode=yes"]
     assert "StrictHostKeyChecking=yes" in command
     assert any(value.startswith("UserKnownHostsFile=") for value in command)
     assert "GlobalKnownHostsFile=/dev/null" in command
     assert "user@10.21.33.106" in command
     assert "drmap --format json map list" in command[-1]
+    assert disk_command[:-1] == command[:-1]
+    assert "drmap map disk" in disk_command[-1]
     assert plugin.dispatch("map_disk", {})["ok"] is True
     assert "drmap map disk" in calls[-1][0][-1]
     assert plugin.dispatch("mapping_status", {})["ok"] is True
@@ -1678,20 +1737,21 @@ def test_controlled_spatial_uses_fixed_drmap_commands_and_confirmation(monkeypat
     assert "cat /tmp/mapping_path.env" in calls[-1][0][-1]
     assert plugin.dispatch("map_activate", {"map_name": "office"})["code"] == "INVALID_ARGUMENT"
     assert plugin.dispatch("map_activate", {"confirm": True, "map_name": "office"})["ok"] is True
-    assert "drmap map activate office" in calls[-1][0][-1]
-    assert plugin.dispatch("map_apply", {"confirm": True, "map_name": "office"})["ok"] is True
-    assert "drmap map apply office && systemctl restart localization.service" in calls[-1][0][-1]
+    assert "drmap map activate office" in calls[-2][0][-1]
+    assert plugin.select_map("office")["ok"] is True
+    assert "drmap map apply office && systemctl restart localization.service" in calls[-2][0][-1]
     assert plugin.dispatch("mapping_start", {"confirm": True})["ok"] is True
     assert "drmap mapping start" in calls[-1][0][-1]
+    assert plugin.dispatch("mapping_stop", {"confirm": True})["ok"] is True
     assert plugin.dispatch("mapping_start", {
         "confirm": True, "map_name": "office north", "no_activate": True, "no_rviz": True,
     })["ok"] is True
     assert "drmap mapping start 'office north' --no-activate --no-rviz" in calls[-1][0][-1]
+    assert plugin.dispatch("mapping_stop", {"confirm": True})["ok"] is True
+    assert "drmap mapping stop" in calls[-2][0][-1]
     assert plugin.dispatch("mapping_start", {
         "confirm": True, "map_name": "bad\nname",
     })["code"] == "INVALID_ARGUMENT"
-    assert plugin.dispatch("mapping_stop", {"confirm": True})["ok"] is True
-    assert "drmap mapping stop" in calls[-1][0][-1]
 
 
 def test_controlled_spatial_reports_invalid_json_and_remote_failures(monkeypatch):
@@ -1704,7 +1764,7 @@ def test_controlled_spatial_reports_invalid_json_and_remote_failures(monkeypatch
     plugin = S10ControlledSpatialPlugin({"basic_server": {"host": "10.21.33.103"},
                                          "controlled_spatial": {"mode": "ssh"}})
     assert plugin.dispatch("map_list", {})["code"] == "INVALID_JSON_OUTPUT"
-    assert plugin.dispatch("mapping_start", {"confirm": True})["code"] == "DRMAP_FAILED"
+    assert plugin.dispatch("mapping_start", {"confirm": True})["code"] == "MAP_UNAVAILABLE"
 
 
 def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatch, tmp_path):
@@ -1712,9 +1772,12 @@ def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatc
     from spatial import S10ControlledSpatialPlugin
 
     class Navigation:
+        def is_moving(self):
+            return False
+
         def dispatch(self, action, args):
             if action == "pose":
-                return {"PatrolDevice": {"Items": {"PosX": 1.25, "PosY": -0.5,
+                return {"PatrolDevice": {"Items": {"Location": 0, "Relocation": 1, "PosX": 1.25, "PosY": -0.5,
                                                      "PosZ": 0, "YawDegrees": 90}}}
             return {"state": "accepted", "action": action, "args": args}
 
@@ -1723,18 +1786,921 @@ def test_controlled_spatial_tags_match_g1_contract_and_persist_by_map(monkeypatc
     tags_file = tmp_path / "tags.json"
     plugin = S10ControlledSpatialPlugin({"basic_server": {"host": "10.21.33.103"},
         "controlled_spatial": {"mode": "ssh", "tags_file": str(tags_file)}}, Navigation())
-    plugin._tags["active_map"] = "office"
+    monkeypatch.setattr(plugin, "_map_inventory", lambda: {
+        "active_map": "office", "maps": [{"name": "office", "is_valid": True, "is_active": True}]})
     tagged = plugin.dispatch("tag_place", {"name": "dock", "description": "charging bay"})
     assert tagged["ok"] is True
     assert tagged["tag"]["x"] == 1.25
     listed = plugin.dispatch("list_tags", {})
     assert listed["map"] == "office" and listed["tags"][0]["name"] == "dock"
     nav = plugin.dispatch("navigate_to_tag", {"tag_name": "dock", "speed": 0.5,
-                                                "mode": 1, "confirm": True})
+                                                "mode": 0, "confirm": True})
     assert nav["args"]["x"] == 1.25
     assert nav["args"]["yaw_degrees"] == 90
-    assert nav["args"]["avoid_obstacles"] is False
+    assert nav["args"]["avoid_obstacles"] is True
+    assert nav["args"]["autonomous"] is True
+    assert nav["status"] == "navigating" and nav["target"] == "dock"
+    assert nav["pose"]["yaw"] == pytest.approx(math.pi / 2)
     assert tags_file.exists()
+
+
+@pytest.fixture
+def spatial_card(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(DRIVER))
+    from spatial import S10ControlledSpatialPlugin
+
+    tags_file = tmp_path / "tags.json"
+    monkeypatch.setenv("S10_DRMAP_TAGS_FILE", str(tags_file))
+    monkeypatch.setenv("S10_DRMAP_MODE", "ssh")
+    monkeypatch.setattr(S10ControlledSpatialPlugin, "_is_local_address", staticmethod(lambda _: False))
+    monkeypatch.setattr("spatial.shutil.which", lambda _: "/usr/bin/ssh")
+    inventory = {"active_map": "office", "maps": [{"name": "office", "is_valid": True, "is_active": True}]}
+
+    def run(self, command, **kwargs):
+        if "drmap mapping stop" in command:
+            inventory["maps"].append({"name": "survey-1234", "is_valid": True})
+        if "drmap map activate survey-1234" in command:
+            inventory["active_map"] = "survey-1234"
+            for item in inventory["maps"]:
+                item["is_active"] = item["name"] == inventory["active_map"]
+        return {"ok": True, "data": inventory}
+
+    monkeypatch.setattr(S10ControlledSpatialPlugin, "_run_command", run)
+
+    class Navigation:
+        def __init__(self):
+            self.pose = {"Location": 0, "Relocation": 1, "PosX": 1, "PosY": 2, "YawDegrees": 90}
+            self.goals = []
+
+        def is_moving(self):
+            return False
+
+        def stop(self):
+            self.stopped = True
+
+        def dispatch(self, action, args):
+            if action == "pose":
+                return {"PatrolDevice": {"Items": self.pose}}
+            assert action == "goal"
+            self.goals.append(args)
+            return {"state": "accepted", "action_id": "fake-goal", "args": args}
+
+    return lambda: S10ControlledSpatialPlugin({}, Navigation())
+
+
+def test_controlled_spatial_tianyi_menu_and_legacy_aliases(spatial_card):
+    card = spatial_card()
+    schema = card.get_tool()["inputSchema"]
+    actions = schema["properties"]["action"]["enum"]
+    assert actions[:12] == [
+        "start_mapping", "stop_mapping", "tag_place", "untag_place", "list_tags",
+        "list_maps", "delete_map", "navigate_to_tag", "navigate_to_pose",
+        "stop_nav", "get_pose", "get_localization_quality",
+    ]
+    assert not set(actions).intersection({"mapping_start", "mapping_stop", "map_list",
+                                          "map_apply", "map_delete", "cancel", "pose"})
+    assert set(actions) == set(schema["x-action-params"])
+    params = {p for item in schema["x-action-params"].values() for p in item["params"]}
+    # Legacy native goal/localize fields remain declared outside the canvas menu.
+    assert params == set(schema["properties"]) - {"action", "z", "yaw_degrees", "point_type"}
+    assert {"z", "yaw_degrees", "point_type"} <= set(schema["properties"])
+    action_params = schema["x-action-params"]
+    assert action_params["start_mapping"]["params"] == ["map_name"]
+    assert action_params["stop_mapping"]["params"] == []
+    assert action_params["tag_place"]["params"] == ["name", "description"]
+    assert not {"no_activate", "no_rviz", "overwrite"}.intersection(schema["properties"])
+    assert action_params["stop_nav"]["params"] == []
+    assert "confirm" not in action_params["start_mapping"]["params"]
+    assert "confirm" not in action_params["stop_mapping"]["params"]
+    for legacy, canonical in card.LEGACY_ACTIONS.items():
+        if canonical in card.CONFIRM_ACTIONS:
+            for action in (legacy, canonical):
+                assert card.dispatch(action, {"confirm": False})["code"] == "INVALID_ARGUMENT"
+    listed = card.dispatch("list_maps", {})
+    assert listed["active_map"] == "office"
+    assert listed["maps"] == card.dispatch("map_list", {})["data"]["maps"]
+    assert card.select_map("office")["status"] == "loaded"
+    start = card.dispatch("start_mapping", {"map_name": "survey", "no_activate": True})
+    assert start["status"] == "mapping"
+    assert card.dispatch("get_pose", {})["code"] == "MAPPING_ACTIVE"
+    stop = card.dispatch("stop_mapping", {})
+    assert stop["status"] == "stopped" and stop["map_name"] == "survey-1234"
+    assert stop["saved"] is True and stop["activated"] is False
+
+
+def test_spatial_map_summary_precedes_details(spatial_card, monkeypatch):
+    card = spatial_card()
+    inventory = {"active_map": "old", "maps": [{"name": "old", "is_valid": True, "is_active": True}]}
+    monkeypatch.setattr(card, "_run_drmap", lambda *args: {"ok": True, "data": inventory, "stdout": "x" * 5000})
+    assert card.dispatch("start_mapping", {})["ok"]
+    inventory["maps"][0]["is_active"] = False
+    inventory["active_map"] = "survey-1234"
+    inventory["maps"].append({"name": "survey-1234", "is_valid": True, "is_active": True})
+    stop = card.dispatch("stop_mapping", {})
+    assert stop["ok"] and stop["saved"] and stop["activated"] and "stdout" not in stop
+    listed = card.dispatch("list_maps", {})
+    assert listed["map_count"] == 2 and "stdout" not in listed
+    assert listed["map_summary"] == [{"name": "survey-1234", "status": "当前使用"},
+                                     {"name": "old", "status": "已保存"}]
+    assert list(listed).index("map_summary") < list(listed).index("maps")
+
+
+def test_spatial_tag_preview(spatial_card):
+    card = spatial_card()
+    assert card.dispatch("list_tags", {})["tag_names"] == []
+    for name in ("B", "A"):
+        assert card.dispatch("tag_place", {"name": name, "description": "x" * 80})["ok"]
+    result = card.dispatch("list_tags", {})
+    assert list(result)[:3] == ["ok", "tag_count", "tag_names"]
+    assert result["tag_count"] == 2 and result["tag_names"] == ["A", "B"]
+    assert [entry["name"] for entry in result["tag_summary"]] == ["A", "B"]
+    assert all(set(entry) == {"name", "distance", "bearing"} for entry in result["tag_summary"])
+    assert result["tags"][1]["x"] == 1
+    card.navigation.pose = {}
+    assert card.dispatch("list_tags", {})["tag_summary"] == [{"name": "A"}, {"name": "B"}]
+
+
+def test_controlled_spatial_pose_and_relative_tags(spatial_card):
+    card = spatial_card()
+    raw = card.navigation.pose
+    raw.update(Confidence=0.98)
+    assert card.dispatch("pose", {})["PatrolDevice"]["Items"] == raw
+    pose = card.dispatch("get_pose", {})
+    assert pose["pose"] == {"x": 1, "y": 2, "yaw": math.pi / 2}
+    assert pose["map"] == "office" and pose["map_status"] == "localized"
+    assert card.dispatch("get_localization_quality", {})["quality"] == 98
+    tag = card.dispatch("tag_place", {"name": "dock"})
+    assert tag["status"] == "tagged" and tag["name"] == "dock" and tag["pose"] == pose["pose"]
+    raw.update(PosX=0)
+    entry, = card.dispatch("list_tags", {})["tags"]
+    assert entry["yaw"] == math.pi / 2 and entry["distance"] == 1 and entry["bearing"] == "right"
+    raw.update(Location=1)
+    for action in ("get_pose", "get_localization_quality"):
+        assert card.dispatch(action, {})["code"] == "POSE_UNAVAILABLE"
+    entry, = card.dispatch("list_tags", {})["tags"]
+    assert "bearing" not in entry and "distance" not in entry
+    assert card.dispatch("untag_place", {"name": "dock", "confirm": True})["status"] == "deleted"
+
+
+@pytest.mark.parametrize("value", [None, True, math.nan, -0.1, 1.1])
+def test_controlled_spatial_quality_requires_valid_confidence(spatial_card, value):
+    card = spatial_card()
+    card.navigation.pose.update(Confidence=value)
+    assert card.dispatch("get_localization_quality", {})["code"] == "QUALITY_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("ratio,level", [(0.1, 1), (0.5, 1), (0.6, 0), (0.7, 2), (1, 2)])
+def test_controlled_spatial_free_navigation_wire_arguments(spatial_card, monkeypatch, ratio, level):
+    monkeypatch.setenv("S10_MOTION_ENABLED", "0")  # The servo switch does not select the tag backend.
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "gate"})["ok"]
+    native = FakeNative({})
+    card.navigation = device.S10NavigationPlugin(native)
+    items = []
+
+    def request(message_type, command, *args, **kwargs):
+        if command == 0x00200001:
+            return {"PatrolDevice": {"Items": {"Location": 0, "Relocation": 1,
+                                                "PosX": 0, "PosY": 0, "Yaw": 0}}}
+        assert command == 0x00100002
+        items.extend(args[0]["Item"])
+        return {"PatrolDevice": {"Items": {"ErrorCode": 0x2300}}}
+
+    native.request = request
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+    for action, target in (("navigate_to_tag", {"tag_name": "gate"}),
+                           ("navigate_to_pose", {"x": 1, "y": 2, "yaw": math.pi / 2})):
+        result = card.dispatch(action, {**target, "speed": ratio, "confirm": True})
+        assert result["status"] == "navigating" and result["action_id"] and result["action"] == action
+    assert len(items) == 2
+    for item, expected_level in zip(items, (1, level)):
+        assert (item["PosX"], item["PosY"], item["AngleYaw"]) == (1, 2, pytest.approx(math.pi / 2))
+        assert (item["NavMode"], item["ObsMode"], item["Speed"]) == (1, 0, expected_level)
+        assert (item["Gait"], item["PointInfo"], item["Manner"]) == (0x3002, 1, 0)
+
+
+@pytest.mark.parametrize("servo", ["0", "1"])
+def test_tag_navigation_canvas_dispatches_one_native_goal(spatial_card, monkeypatch, servo):
+    monkeypatch.setenv("S10_MOTION_ENABLED", servo)
+    card = spatial_card()
+    card.navigation.tag_navigation_io = object()  # A leftover preview adapter must not intercept goals.
+    card.navigation.pose.update(PosZ=0.25)
+    assert card.dispatch("tag_place", {"name": "gate"})["ok"]
+    card.navigation.pose.update(PosX=0, PosY=0, PosZ=0, YawDegrees=0)
+    assert card.dispatch("navigate_to_tag", {"tag_name": "gate", "confirm": False})["code"] == "INVALID_ARGUMENT"
+    result = card.dispatch("navigate_to_tag", {"tag_name": "gate"})
+    assert result["state"] == "accepted" and result["native_speed"] == 1
+    assert card.navigation.goals == [dict(x=1, y=2, z=0.25, yaw_degrees=90, speed=1,
+                                          autonomous=True, avoid_obstacles=True, confirm=True)]
+
+
+@pytest.mark.parametrize("heading,x,y,goal_heading,reverse", [
+    (0, -0.5, 0, 0, True), (0, -1.3, 0, 0, True),
+    (0, -0.499, 0, 0, False), (0, -1.301, 0, 0, False),
+    (0, 0, 0, 0, False), (0, 1, 0, 0, False), (90, 0, -1, 90, True),
+    # Vary one constraint at a time: rear cone, lateral distance, terminal heading.
+    (10, -0.6, 0, 10, True), (-10.01, -0.6, 0, -10.01, False),
+    (0, -1, 0.12, 0, True), (0, -1, -0.121, 0, False),
+    (0, -1, 0, -15, True), (0, -1, 0, 15.01, False),
+    (179, 1, 0, -179, True), (-179, 1, 0, 179, True),
+])
+def test_tag_navigation_reverse_geometry(spatial_card, monkeypatch, heading, x, y, goal_heading, reverse):
+    card = spatial_card()
+    monkeypatch.setattr("spatial.time.sleep", lambda _: None)
+    card.navigation.pose.update(PosX=x, PosY=y, YawDegrees=goal_heading)
+    assert card.dispatch("tag_place", {"name": "B"})["ok"]
+    card.navigation.pose.update(PosX=0, PosY=0, YawDegrees=heading)
+    result = card.dispatch("navigate_to_tag", {"tag_name": "B", "speed": 1, "confirm": True})
+    assert result["state"] == "accepted"
+    assert result["native_navigation"] == ("straight_reverse" if reverse else "autonomous")
+    expected = dict(x=x, y=y, z=0, yaw_degrees=goal_heading, speed=1,
+                    autonomous=not reverse, avoid_obstacles=True, confirm=True)
+    if reverse:
+        expected["reverse"] = True
+    assert card.navigation.goals == [expected]
+
+
+@pytest.mark.parametrize("action,code,terminal", [
+    ("navigate_to_tag", 0x2300, "completed"), ("navigate_to_tag", 0xA313, "error"),
+    ("navigate_to_tag", 0x2302, "cancelled"), ("navigate_to_pose", 0x2300, "completed"),
+    ("route", 0x2300, "completed"),
+])
+def test_tag_navigation_reverse_wire_and_no_retry(spatial_card, monkeypatch, action, code, terminal):
+    # A short reverse leg must not change pose or route commands.
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    x, y, yaw = 0.16, -1.16, 89.5
+    card.navigation.pose.update(PosX=x, PosY=y, YawDegrees=yaw)
+    assert card.dispatch("tag_place", {"name": "B"})["ok"]
+    native = FakeNative({})
+    nav = card.navigation = device.S10NavigationPlugin(native)
+    sent, terminals = [], []
+
+    def request(message_type, command, items=None, **kwargs):
+        if command == 0x00200001:
+            return {"PatrolDevice": {"Items": {"Location": 0, "Relocation": 2,
+                    "PosX": 0, "PosY": 0, "Yaw": math.radians(103)}}}
+        assert (message_type, command) == (0x00100003, 0x00100002)
+        sent.append(items["Item"])
+        return {"PatrolDevice": {"Items": {"ErrorCode": code}}}
+
+    native.request = request
+    nav._acp_callback = lambda aid, status, result: terminals.append(status)
+    monkeypatch.setattr("spatial.time.sleep", lambda _: None)
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+    args = {
+        "navigate_to_tag": dict(tag_name="B", speed=0.3),
+        "navigate_to_pose": dict(x=x, y=y, yaw=math.radians(yaw), speed=0.3),
+        "route": dict(waypoints=[dict(x=x, y=y, yaw_degrees=yaw)], speed=1, autonomous=True),
+    }[action]
+    result = card.dispatch(action, dict(args, confirm=True))
+    assert result["state"] == "accepted"
+    card.response_sent(result["action_id"])
+    assert terminals == [terminal]
+    [[item]] = sent
+    assert (item["PosX"], item["PosY"], item["AngleYaw"]) == (x, y, pytest.approx(math.radians(yaw)))
+    assert (item["Manner"], item["NavMode"]) == ((1, 0) if action == "navigate_to_tag" else (0, 1))
+    assert (item["ObsMode"], item["Speed"], item["Gait"]) == (0, 1, 12290)
+
+
+def test_tag_navigation_reverse_rejection_does_not_retry(spatial_card, monkeypatch):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "B"})["ok"]
+    card.navigation.pose.update(PosY=3)
+    dispatch = card.navigation.dispatch
+
+    def reject(action, args):
+        result = dispatch(action, args)
+        return {"ok": False, "code": "ACTION_IN_PROGRESS"} if action == "goal" else result
+
+    monkeypatch.setattr(card.navigation, "dispatch", reject)
+    monkeypatch.setattr("spatial.time.sleep", lambda _: None)
+    result = card.dispatch("navigate_to_tag", {"tag_name": "B", "confirm": True})
+    assert result["code"] == "ACTION_IN_PROGRESS"
+    [goal] = card.navigation.goals
+    assert goal["reverse"] is True and goal["autonomous"] is False
+
+
+def _stationary_line_snapshot():
+    now = time.monotonic()
+    motion = {"LinearX": -.014, "LinearY": -.038, "AngularZ": .005}
+    basic = {"MotionState": 17, "Gait": 12290, "ControlUsageMode": 1,
+             "HES": 0, "Charge": 0, "OTAStatus": 0}
+    return {"connected": True, "report_received_at": {"1048577:15728640": now, "1048676:15728640": now},
+            "reports": {"1048577:15728640": {"PatrolDevice": {"Items": {"MotionStatus": motion}}},
+                        "1048676:15728640": {"PatrolDevice": {"Items": {"BasicStatus": basic}}}}}
+
+
+@pytest.mark.parametrize("distance,entry,finish,reverse,eligible", [
+    (1.71, 29.73, 28.67, True, True), (1.60, 30.90, 27.50, True, True),
+    (1.63, -26.45, -31.75, False, True), (1.05, 0, 0, False, True),
+    (.5, 40, -40, True, True), (1.9, -40, 40, False, True),
+    (1.9001, 0, 0, True, False), (.4999, 0, 0, False, False),
+    (1.5, 40.0001, 0, True, False), (1.5, 0, -40.0001, False, False),
+    (1.5, 50, -50, True, False), (.83, -2, 60, True, False),
+    (.83, -60, 2, False, False), (1, 90, -90, False, False),
+])
+def test_tag_line_preview_and_dispatch(spatial_card, monkeypatch, distance, entry, finish, reverse, eligible):
+    monkeypatch.setenv("S10_TAG_LINE_MAP", "office")
+    monkeypatch.setattr("spatial.time.sleep", lambda _: None)
+    card = spatial_card()
+    card.navigation.native = SimpleNamespace(snapshot=_stationary_line_snapshot)
+    # Cross the wrap boundary and translate away from the coordinate origin.
+    heading = 179
+    bearing = math.radians(heading + entry + (180 if reverse else 0))
+    x, y = 2 + distance * math.cos(bearing), 3 + distance * math.sin(bearing)
+    end = math.remainder(heading + entry + finish, 360)
+    card.navigation.pose.update(PosX=x, PosY=y, YawDegrees=end)
+    assert card.dispatch("tag_place", {"name": "goal"})["ok"]
+    card.navigation.pose.update(PosX=2, PosY=3, YawDegrees=heading)
+    dispatch = card.navigation.dispatch
+
+    def with_status(action, args):
+        if action == "status":
+            return {"PatrolDevice": {"Items": {"Status": 0, "RemainingCnt": 0, "ErrorCode": 0x2300}}}
+        return dispatch(action, args)
+
+    monkeypatch.setattr(card.navigation, "dispatch", with_status)
+    preview = card.dispatch("list_tags", {})["tags"][0]["line_preview"]
+    assert preview["eligible"] is eligible and not card.navigation.goals
+    result = card.dispatch("navigate_to_tag", {"tag_name": "goal", "speed": 1, "confirm": True})
+    if not eligible:
+        assert result["code"] == "LINE_NOT_ELIGIBLE" and not card.navigation.goals
+        return
+    assert result["line_plan"] == preview
+    assert result["native_navigation"] == ("straight_reverse" if reverse else "straight_forward")
+    assert (preview["entry_turn_deg"], preview["exit_turn_deg"]) == pytest.approx((entry, finish))
+    assert card.navigation.goals == [dict(x=x, y=y, z=0, yaw_degrees=end, speed=1, reverse=reverse,
+                                          autonomous=False, avoid_obstacles=True, confirm=True)]
+
+
+@pytest.mark.parametrize("reverse,code,terminal", [
+    (True, 0x2300, "completed"), (True, 0xA313, "error"), (True, 0x2302, "cancelled"),
+    (False, 0x2300, "completed"),
+])
+def test_tag_line_wire_one_goal(spatial_card, monkeypatch, reverse, code, terminal):
+    monkeypatch.setenv("S10_TAG_LINE_MAP", "office")
+    monkeypatch.setattr("spatial.time.sleep", lambda _: None)
+    card = spatial_card()
+    device = _load_device(monkeypatch)
+    sign = -1 if reverse else 1
+    card.navigation.pose.update(PosX=sign * 1.48, PosY=sign * .85, YawDegrees=58)
+    assert card.dispatch("tag_place", {"name": "target"})["ok"]
+    native = FakeNative({})
+    native.snapshot = _stationary_line_snapshot
+    card.navigation = device.S10NavigationPlugin(native)
+    sent, terminals = [], []
+
+    def request(message_type, command, items=None, **kwargs):
+        if command == 0x00200001:
+            return {"PatrolDevice": {"Items": {"Location": 0, "Relocation": 2,
+                                                "PosX": 0, "PosY": 0, "Yaw": 0}}}
+        if command == 0x00100001:
+            return {"PatrolDevice": {"Items": {"Status": 0, "RemainingCnt": 0, "ErrorCode": 0}}}
+        assert (message_type, command) == (0x00100003, 0x00100002)
+        sent.append(items["Item"])
+        return {"PatrolDevice": {"Items": {"ErrorCode": code}}}
+
+    native.request = request
+    card.navigation._acp_callback = lambda aid, status, result: terminals.append(status)
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+    result = card.dispatch("navigate_to_tag", {"tag_name": "target", "confirm": True})
+    assert result["state"] == "accepted"
+    card.response_sent(result["action_id"])
+    assert terminals == [terminal]
+    [[item]] = sent
+    assert (item["Manner"], item["NavMode"], item["ObsMode"]) == (int(reverse), 0, 0)
+    assert (item["Speed"], item["Gait"], item["PointInfo"]) == (1, 12290, 1)
+    assert (item["PosX"], item["PosY"], item["AngleYaw"]) == (sign * 1.48, sign * .85, math.radians(58))
+
+
+@pytest.mark.parametrize("state", [
+    {"Status": 3, "RemainingCnt": 0, "ErrorCode": 0},
+    {"Status": 0, "RemainingCnt": 1, "ErrorCode": 0},
+    {"Status": 0, "RemainingCnt": 0, "ErrorCode": 0xA313},
+    {"Status": False, "RemainingCnt": 0, "ErrorCode": 0}, {}, None,
+])
+def test_tag_line_refuses_unknown_or_busy_navigation(spatial_card, monkeypatch, state):
+    monkeypatch.setenv("S10_TAG_LINE_MAP", "office")
+    monkeypatch.setattr("spatial.time.sleep", lambda _: None)
+    card = spatial_card()
+    card.navigation.native = SimpleNamespace(snapshot=_stationary_line_snapshot)
+    assert card.dispatch("tag_place", {"name": "target"})["ok"]
+    card.navigation.pose.update(PosY=3)
+    dispatch = card.navigation.dispatch
+
+    def with_status(action, args):
+        if action == "status":
+            if state is None:
+                raise TimeoutError()
+            return {"PatrolDevice": {"Items": state}}
+        return dispatch(action, args)
+
+    monkeypatch.setattr(card.navigation, "dispatch", with_status)
+    assert card.dispatch("navigate_to_tag", {"tag_name": "target"})["code"] == "NAV_NOT_IDLE"
+    assert not card.navigation.goals
+
+
+def test_tag_line_preview_never_arms_a_later_goal(spatial_card, monkeypatch):
+    monkeypatch.setenv("S10_TAG_LINE_MAP", "office")
+    card = spatial_card()
+    card.navigation.native = SimpleNamespace(snapshot=_stationary_line_snapshot)
+    assert card.dispatch("tag_place", {"name": "target"})["ok"]
+    card.navigation.pose.update(PosY=3.899)
+    assert card.dispatch("list_tags", {})["tags"][0]["line_preview"]["eligible"]
+    changes = iter([3.901, 3.899])
+    monkeypatch.setattr("spatial.time.sleep", lambda _: card.navigation.pose.update(PosY=next(changes)))
+    assert card.dispatch("navigate_to_tag", {"tag_name": "target"})["code"] == "LINE_NOT_ELIGIBLE"
+    assert not card.navigation.goals
+
+
+@pytest.mark.parametrize("fault", [
+    "lost", "frozen", "stale", "rolling", "sideways", "spinning", "estop", "charging",
+    "wrong_gait", "normal_mode", "changed_map", "last_pose", "last_motion", "stop",
+])
+def test_tag_line_must_remain_ready_through_dispatch(spatial_card, monkeypatch, fault):
+    monkeypatch.setenv("S10_TAG_LINE_MAP", "office")
+    monkeypatch.setattr("spatial.time.sleep", lambda _: None)
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "target"})["ok"]
+    card.navigation.pose.update(PosY=3)
+    initial = _stationary_line_snapshot()
+    values = {"rolling": ("LinearX", .08), "sideways": ("LinearY", -.12), "spinning": ("AngularZ", .09)}
+    settings = {"estop": ("HES", 1), "charging": ("Charge", 1), "wrong_gait": ("Gait", 4097),
+                "normal_mode": ("ControlUsageMode", 0)}
+    dispatch = card.navigation.dispatch
+    last_check = False
+
+    def snapshot():
+        snap = _stationary_line_snapshot()
+        if fault == "frozen":
+            return initial
+        if fault == "lost":
+            snap["connected"] = False
+        if fault == "stale":
+            snap["report_received_at"]["1048577:15728640"] -= 1
+        if fault in values or (fault == "last_motion" and last_check):
+            key, value = values.get(fault, ("LinearX", .10))
+            snap["reports"]["1048577:15728640"]["PatrolDevice"]["Items"]["MotionStatus"][key] = value
+        if fault in settings:
+            key, value = settings[fault]
+            snap["reports"]["1048676:15728640"]["PatrolDevice"]["Items"]["BasicStatus"][key] = value
+        return snap
+
+    def with_status(action, args):
+        nonlocal last_check
+        if action == "status":
+            last_check = True
+            if fault == "last_pose":
+                card.navigation.pose.update(PosY=3.2)
+            if fault == "stop":
+                card.stop()
+            return {"PatrolDevice": {"Items": {"Status": 0, "RemainingCnt": 0, "ErrorCode": 0}}}
+        return dispatch(action, args)
+
+    card.navigation.native = SimpleNamespace(snapshot=snapshot)
+    monkeypatch.setattr(card.navigation, "dispatch", with_status)
+    if fault == "changed_map":
+        inventory = iter([card._map_inventory(), None])
+        monkeypatch.setattr(card, "_map_inventory", lambda: next(inventory))
+    reply = card.dispatch("navigate_to_tag", {"tag_name": "target"})
+    assert reply["code"] == {"changed_map": "MAP_CHANGED", "stop": "CANCELLED"}.get(fault, "UNSTABLE_START")
+    assert not card.navigation.goals
+
+
+def test_tag_line_exact_map_and_no_per_call_override(spatial_card, monkeypatch):
+    monkeypatch.setenv("S10_TAG_LINE_MAP", "office-other")
+    monkeypatch.setattr("spatial.time.sleep", lambda _: None)
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "target"})["ok"]
+    card.navigation.pose.update(PosY=3.7)
+    assert "line_preview" not in card.dispatch("list_tags", {})["tags"][0]
+    for key in ("reverse", "line_map", "line_plan", "autonomous"):
+        assert card.dispatch("navigate_to_tag", {"tag_name": "target", key: True})["code"] == "INVALID_ARGUMENT"
+    assert not card.navigation.goals
+    assert card.dispatch("navigate_to_tag", {"tag_name": "target"})["native_navigation"] == "autonomous"
+
+
+@pytest.mark.parametrize("last_y,code", [(2.51, None), (2.60, "UNSTABLE_START"), (None, "CANCELLED")])
+def test_tag_navigation_reverse_waits_for_final_sample(spatial_card, monkeypatch, last_y, code):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "B"})["ok"]
+    first_y = 2.51 if code else 2.49
+    card.navigation.pose.update(PosY=first_y)
+    readings = iter([first_y, last_y])
+
+    def settle(_):
+        y = next(readings)
+        if y is None:
+            card.stop()
+        else:
+            card.navigation.pose.update(PosY=y)
+
+    monkeypatch.setattr("spatial.time.sleep", settle)
+    result = card.dispatch("navigate_to_tag", {"tag_name": "B", "confirm": True})
+    if code:
+        assert result["code"] == code and not card.navigation.goals
+    else:
+        [goal] = card.navigation.goals
+        assert goal["reverse"] is True
+
+
+@pytest.mark.parametrize("change", [{"PosX": 1.06}, {"YawDegrees": 95}, {"Location": 1}, {"Relocation": 0}])
+def test_tag_navigation_rejects_unstable_start(spatial_card, monkeypatch, change):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "gate"})["ok"]
+    monkeypatch.setattr("spatial.time.sleep", lambda _: card.navigation.pose.update(change))
+    result = card.dispatch("navigate_to_tag", {"tag_name": "gate", "confirm": True})
+    assert result["code"] == "UNSTABLE_START" and not card.navigation.goals
+
+
+def test_tag_navigation_stop_during_settle_prevents_dispatch(spatial_card, monkeypatch):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "gate"})["ok"]
+    monkeypatch.setattr("spatial.time.sleep", lambda _: card.stop())
+    result = card.dispatch("navigate_to_tag", {"tag_name": "gate", "confirm": True})
+    assert result["code"] == "CANCELLED" and not card.navigation.goals
+
+
+@pytest.mark.parametrize("point_type", [0, 1, 2, 3, 4, "0", "1", "", None, False, True])
+def test_spatial_navigation_isolates_native_point_type(spatial_card, point_type):
+    card = spatial_card()
+    card.dispatch("tag_place", {"name": "dock"})
+    for action, target in (("navigate_to_tag", {"tag_name": "dock"}),
+                           ("navigate_to_pose", {"x": 1, "y": 2})):
+        args = dict(target, speed=0.3, mode=0, confirm=True)
+        expected = card.dispatch(action, args)["args"]
+        result = card.dispatch(action, dict(args, gait="navigation_flat", point_type=point_type))
+        assert result["args"] == expected
+        assert expected["speed"] == 1 and expected["avoid_obstacles"] is True
+        assert not {"gait", "point_type"}.intersection(expected)
+
+
+@pytest.mark.parametrize("legacy", [
+    {}, {"map_name": ""}, {"map_name": "office"}, {"name": ""}, {"name": "A"},
+    {"map_name": "office", "name": "A"},
+])
+def test_spatial_navigation_accepts_only_matching_canvas_context(spatial_card, legacy):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "A"})["ok"]
+    result = card.dispatch("navigate_to_tag", {
+        "tag_name": "A", "speed": 0.3, "mode": 0, "confirm": True, **legacy,
+    })
+    assert result["status"] == "navigating"
+    assert result["target"] == "A"
+    assert card.navigation.goals[0]["x"] == 1
+
+
+@pytest.mark.parametrize("legacy", [{"map_name": "other"}, {"name": "B"}])
+def test_spatial_navigation_rejects_conflicting_canvas_context(spatial_card, legacy):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "A"})["ok"]
+    result = card.dispatch("navigate_to_tag", {
+        "tag_name": "A", "speed": 0.3, "mode": 0, "confirm": True, **legacy,
+    })
+    assert result["code"] == "INVALID_ARGUMENT"
+    assert card.navigation.goals == []
+
+
+def test_spatial_mapping_rejects_existing_map_name(spatial_card, monkeypatch):
+    card = spatial_card()
+    calls = []
+    inventory = {"active_map": "office", "maps": [
+        {"name": "office", "is_valid": True, "is_active": True},
+    ]}
+
+    def run(args):
+        calls.append(args)
+        return {"ok": True, "data": inventory}
+
+    monkeypatch.setattr(card, "_run_drmap", run)
+    result = card.dispatch("start_mapping", {"map_name": "office", "no_activate": True})
+    assert result["code"] == "MAP_EXISTS"
+    assert calls == [["--format", "json", "map", "list"]]
+
+
+@pytest.mark.parametrize("mode", [0, 0.0, "0", "0.0"])
+def test_spatial_canvas_free_mode(spatial_card, mode):
+    card = spatial_card()
+    card.dispatch("tag_place", {"name": "a"})
+    for action, target in (("navigate_to_tag", {"tag_name": "a"}),
+                           ("navigate_to_pose", {"x": 1, "y": 2})):
+        args = dict(target, speed=0.3, confirm=True)
+        expected = card.dispatch(action, args)["args"]
+        result = card.dispatch(action, dict(args, mode=mode, point_type="0", gait="navigation_flat"))
+        assert result["args"] == expected
+        assert expected["avoid_obstacles"] is True and expected["speed"] == 1
+
+
+@pytest.mark.parametrize("invalid", [{"mode": "1"}, {"mode": 0.1}, {"mode": ""}, {"mode": None},
+                                      {"mode": True}, {"mode": "0", "avoid_obstacles": False},
+                                      {"gait": "navigation_stairs"}, {"point_type": 0, "avoid_obstacles": False},
+                                      {"point_type": "1", "gait": "navigation_stairs"},
+                                      {"map_name": "other", "name": "old", "gait": "navigation_flat", "point_type": 1},
+                                      {"mode": 1}, {"mode": 2}, {"mode": False}, {"speed": True},
+                                      {"speed": 0}, {"speed": 1.1}, {"precise": True},
+                                      {"ignore_dynamic_obstacles": True}, {"avoid_obstacles": False}])
+def test_controlled_spatial_unsupported_options_never_move(spatial_card, invalid):
+    card = spatial_card()
+    card.dispatch("tag_place", {"name": "dock"})
+    for action, target in (("navigate_to_tag", {"tag_name": "dock"}),
+                           ("navigate_to_pose", {"x": 1, "y": 2})):
+        assert card.dispatch(action, {**target, **invalid, "confirm": True})["code"] == "INVALID_ARGUMENT"
+    assert card.navigation.goals == []
+
+
+def test_controlled_spatial_native_speed_and_stop_response(spatial_card):
+    card = spatial_card()
+    goal = {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True}
+    assert card.dispatch("goal", dict(goal, speed=0.5))["code"] == "INVALID_ARGUMENT"
+    assert card.dispatch("goal", dict(goal, speed=1))["args"]["speed"] == 1
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("code, status", [
+    (0, "cancel_requested"), ("0", "cancel_requested"), ("0x0", "cancel_requested"),
+    (0x2300, "completed"), ("0x2302", "cancelled"), ("8962", "cancelled"),
+    (1, None), (None, None), ("invalid", None), (TimeoutError("timeout"), None),
+])
+def test_spatial_cancel_response(spatial_card, monkeypatch, active, code, status):
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    nav = card.navigation = device.S10NavigationPlugin(FakeNative({}))
+    events = []
+    nav._acp_callback = lambda *args: events.append(args)
+    if active:
+        nav._active_goal = pending = device._NavigationActionId(nav)
+
+    def request(*args):
+        assert args == (0x00100003, 0x00100004)
+        if isinstance(code, Exception):
+            raise code
+        return {"PatrolDevice": {"Items": {} if code is None else {"ErrorCode": code}}}
+
+    nav.native.request = request
+    reply = card.dispatch("stop_nav", {"confirm": True})
+    if status:
+        assert reply["status"] == status
+    else:
+        assert reply["code"] == "CANCEL_FAILED" and reply["ok"] is False
+    assert not events
+    if active:
+        nav.response_sent(pending)
+        expected = "completed" if status == "completed" else "cancelled" if status else "error"
+        assert len(events) == 1 and events[0][:2] == (pending, expected)
+
+
+def test_controlled_spatial_delete_only_removes_verified_map_tags(spatial_card, monkeypatch):
+    card = spatial_card()
+    inventory = card._map_inventory()
+    card.dispatch("tag_place", {"name": "dock"})
+    inventory["maps"][0]["is_active"] = False
+    inventory["maps"].append({"name": "other", "is_valid": True, "is_active": True})
+    inventory["active_map"] = "other"
+    card.dispatch("tag_place", {"name": "dock"})
+    args = {"map_name": "office", "confirm": True}
+    assert card.dispatch("delete_map", args)["code"] == "MAP_NOT_VERIFIED"
+    assert "office" in card._tags["maps"]
+    run = card._run_drmap
+
+    def delete(argv):
+        if argv == ["map", "delete", "office"]:
+            inventory["maps"].pop(0)
+            return {"ok": True}
+        return run(argv)
+
+    monkeypatch.setattr(card, "_run_drmap", delete)
+    assert card.dispatch("delete_map", args)["status"] == "deleted"
+    assert list(spatial_card()._tags["maps"]) == ["other"]
+    assert json.loads(Path(card.tags_file).read_text())["active_map"] == "other"
+
+
+def test_controlled_spatial_no_activate_keeps_previous_tags(spatial_card):
+    card = spatial_card()
+    assert card.select_map("office")["ok"]
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    before = card.dispatch("list_tags", {})
+    assert before["map"] == "office" and before["tags"][0]["name"] == "dock"
+    assert card.dispatch("mapping_start", {
+        "map_name": "survey", "no_activate": True, "confirm": True,
+    })["ok"]
+    # No matching live SLAM sample is available, so the old localized pose must not be reused.
+    assert card.dispatch("tag_place", {"name": "blocked"})["code"] == "POSE_UNAVAILABLE"
+    pending = card.dispatch("list_tags", {})
+    assert pending["pending"] is True and pending["tag_names"] == [] and pending["tags"] == []
+    stopped = card.dispatch("mapping_stop", {"confirm": True})
+    assert stopped["ok"] and stopped["new_maps"] == ["survey-1234"]
+    assert stopped["active_map"] == "office"
+    assert card.dispatch("list_tags", {}) == before
+    assert spatial_card().dispatch("list_tags", {}) == before
+    assert card.dispatch("map_activate", {"map_name": "survey-1234", "confirm": True})["ok"]
+    assert spatial_card().dispatch("list_tags", {}) == {
+        "ok": True, "map": "survey-1234", "tags": [], "tag_count": 0, "tag_names": [], "tag_summary": [],
+    }
+
+
+def test_controlled_spatial_pose_schema_exposes_radians(spatial_card):
+    card = spatial_card()
+    schema = card.get_tool()["inputSchema"]
+    params = schema["x-action-params"]["navigate_to_pose"]["params"]
+    assert "yaw" in params and schema["properties"]["yaw"]["type"] == "number"
+    result = card.dispatch("navigate_to_pose", {"x": 1, "y": 2, "yaw": math.pi / 2, "confirm": True})
+    assert result["args"]["yaw_degrees"] == pytest.approx(90)
+
+
+def test_controlled_spatial_navigation_aliases_wait_for_completion(spatial_card):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    actions = card.get_tool()["inputSchema"]["x-completion"]["actions"]
+    for action, args in (("navigate_to_tag", {"tag_name": "dock"}),
+                         ("navigate_to_pose", {"x": 1, "y": 2, "yaw": 0})):
+        result = card.dispatch(action, {**args, "confirm": True})
+        assert result["state"] == "accepted" and result["action_id"]
+        assert action in actions
+    assert {"goal", "route"} <= set(actions)
+    assert "status" not in actions and "cancel" not in actions
+
+
+def test_controlled_spatial_external_switch_and_restart(spatial_card):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    inventory = card._map_inventory()
+    inventory.update(active_map="lobby", maps=[{"name": "lobby", "is_valid": True, "is_active": True}])
+    assert card.dispatch("navigate_to_tag", {"tag_name": "dock", "confirm": True})["code"] == "NOT_FOUND"
+    assert card.navigation.goals == []
+    card.navigation.pose["PosX"] = 3
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    assert spatial_card().dispatch("list_tags", {})["tags"][0]["x"] == 3
+    inventory.update(active_map="office", maps=[{"name": "office", "is_valid": True, "is_active": True}])
+    assert spatial_card().dispatch("list_tags", {})["tags"][0]["x"] == 1
+    inventory["maps"][0]["is_valid"] = False
+    assert card.dispatch("list_tags", {})["code"] == "MAP_UNAVAILABLE"
+    assert card.dispatch("navigate_to_tag", {"tag_name": "dock", "confirm": True})["code"] == "MAP_UNAVAILABLE"
+    assert card.navigation.goals == []
+
+
+@pytest.mark.parametrize("fields", [
+    {"Location": 1, "Confidence": 0.99}, {"Location": None}, {"Location": False},
+    {"Relocation": 0}, {"Relocation": 3}, {"Relocation": 4},
+    {"PosX": math.nan}, {"PosY": math.inf}, {"YawDegrees": None},
+])
+def test_controlled_spatial_rejects_bad_localization(spatial_card, fields):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    card.navigation.pose.update(fields)
+    for action in ("tag_place", "navigate_to_tag", "navigate_to_pose", "goal", "route"):
+        result = card.dispatch(action, {"name": "bad", "tag_name": "dock", "confirm": True})
+        assert result["code"] == "POSE_UNAVAILABLE"
+    assert card.navigation.goals == []
+    assert [t["name"] for t in card.dispatch("list_tags", {})["tags"]] == ["dock"]
+
+
+def test_controlled_spatial_tag_writes_are_transactional(spatial_card, monkeypatch):
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["ok"]
+    card.navigation.pose.update(PosX=3, Relocation=2)
+    assert card.dispatch("tag_place", {"name": "dock"})["code"] == "TAG_EXISTS"
+    assert card.dispatch("tag_place", {"name": "dock", "overwrite": True})["tag"]["x"] == 3
+    before = card.dispatch("list_tags", {})
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    assert card.dispatch("tag_place", {"name": "new"})["code"] == "PERSISTENCE_FAILED"
+    assert card.dispatch("untag_place", {"name": "dock", "confirm": True})["code"] == "PERSISTENCE_FAILED"
+    reloaded = spatial_card()
+    reloaded.navigation.pose.update(card.navigation.pose)
+    assert card.dispatch("list_tags", {}) == before == reloaded.dispatch("list_tags", {})
+    assert card.dispatch("navigate_to_tag", {"tag_name": "new", "confirm": True})["code"] == "NOT_FOUND"
+
+
+def test_controlled_spatial_corrupt_storage_is_preserved(spatial_card):
+    path = Path(spatial_card().tags_file)
+    path.write_text("{", encoding="utf-8")
+    card = spatial_card()
+    assert card.dispatch("tag_place", {"name": "dock"})["code"] == "PERSISTENCE_FAILED"
+    assert card.dispatch("list_tags", {})["code"] == "PERSISTENCE_FAILED"
+    assert path.read_text(encoding="utf-8") == "{"
+
+
+def test_controlled_spatial_stale_map_not_reported_as_success(spatial_card, monkeypatch):
+    card = spatial_card()
+    inventory = card._map_inventory()
+    monkeypatch.setattr(card, "_map_inventory", lambda: inventory)
+    monkeypatch.setattr(card, "_run_drmap", lambda args: {"ok": True})
+    assert card.select_map("other")["code"] == "MAP_NOT_VERIFIED"
+    assert card.dispatch("mapping_start", {"confirm": True})["ok"]
+    assert card.dispatch("mapping_stop", {"confirm": True})["code"] == "MAP_NOT_VERIFIED"
+    assert card.dispatch("delete_map", {"map_name": "office", "confirm": True})["code"] == "MAP_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("action", ["cancel", "stop_nav"])
+def test_controlled_spatial_cancel_defaults_to_true_and_rejects_invalid_confirmation(spatial_card, action):
+    card = spatial_card()
+    calls = []
+
+    def dispatch(name, args):
+        assert args["confirm"] is True
+        calls.append(name)
+        return {"state": "cancel_sent"}
+
+    card.navigation.dispatch = dispatch
+    epoch = card._cancel_epoch
+    for args in ({"confirm": False}, {"confirm": 1}, {"confirm": "true"}, {"confirm": None}):
+        assert card.dispatch(action, args)["code"] == "INVALID_ARGUMENT"
+    assert calls == [] and card._cancel_epoch == epoch
+    with card._spatial_lock:
+        for count, args in enumerate(({}, {"confirm": True}), 1):
+            assert card.dispatch(action, args) == {"state": "cancel_sent"}
+            assert calls == ["cancel"] * count and card._cancel_epoch == epoch + count
+
+
+def test_controlled_spatial_interrupt_hook_can_cancel(spatial_card):
+    card = spatial_card()
+    hook = card.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_motion"]
+    card.navigation.dispatch = lambda action, args: {"action": action}
+    assert hook == {"action": "stop_nav", "params": {"confirm": True}}
+    assert card.dispatch(hook["action"], hook.get("params", {})) == {"action": "cancel"}
+
+
+@pytest.mark.parametrize("code, expected", [(0x2300, "completed"), (0xA313, "error"), (0x2302, "cancelled")])
+@pytest.mark.parametrize("goal", [{"action": "navigate_to_pose", "x": 1, "y": 2, "yaw": 0},
+                                  {"action": "navigate_to_tag", "tag_name": "gate"}])
+def test_controlled_spatial_fast_completion_waits_for_mcp_reply(monkeypatch, spatial_card, code, expected, goal):
+    import io
+    from common.vendor_runtime import DriverBundle, make_handler
+
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    if goal["action"] == "navigate_to_tag":
+        assert card.dispatch("tag_place", {"name": "gate"})["ok"]
+    native = FakeNative({})
+    nav = card.navigation = device.S10NavigationPlugin(native)
+    bundle = DriverBundle([card])
+    events = []
+
+    def request(message_type, command, *args, **kwargs):
+        if command == 0x00200001:
+            return {"PatrolDevice": {"Items": {"Location": 0, "Relocation": 1,
+                                                "PosX": 1, "PosY": 2, "Yaw": 0}}}
+        assert command == 0x00100002
+        return {"PatrolDevice": {"Items": {"ErrorCode": code}}}
+
+    native.request = request
+    nav._acp_callback = lambda aid, status, result: events.append((status, str(aid)))
+    # Force the terminal result before dispatch returns, without a timing-dependent sleep.
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+    handler_cls = make_handler(lambda: bundle, "s10", "s10")
+    handler = handler_cls.__new__(handler_cls)
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "controlled_spatial", "arguments": {**goal, "confirm": True}}}
+    body = json.dumps(rpc).encode()
+    handler.path = "/mcp"
+    handler.rfile = io.BytesIO(body)
+    handler.headers = {"Content-Length": str(len(body))}
+
+    def sent(status, payload):
+        assert status == 200
+        reply = json.loads(payload["result"]["content"][0]["text"])
+        assert reply["state"] == "accepted"
+        events.append(("sent", reply["action_id"]))
+
+    handler.send_json = sent
+    handler.do_POST()
+    assert [event[0] for event in events] == ["sent", expected]
+    assert events[0][1] == events[1][1]
+
+
+def test_controlled_spatial_stop_during_map_lookup(spatial_card, monkeypatch):
+    card = spatial_card()
+    inventory = card._map_inventory()
+
+    def lookup():
+        assert card.dispatch("stop", {})["state"] == "idle"
+        return inventory
+
+    monkeypatch.setattr(card, "_map_inventory", lookup)
+    result = card.dispatch("navigate_to_pose", {"x": 1, "y": 2, "confirm": True})
+    assert result["code"] == "CANCELLED"
+    assert card.navigation.stopped and not card.navigation.goals
+
+
+def test_controlled_spatial_stop_cancels_owned_goal_once(monkeypatch, spatial_card):
+    device = _load_device(monkeypatch)
+    card = spatial_card()
+    nav = card.navigation = device.S10NavigationPlugin(FakeNative({}))
+    nav.native.request = lambda *args: {"ErrorCode": 0x2302}
+    nav._active_goal = pending = device._NavigationActionId(nav)
+    nav.response_sent(pending)
+    events = []
+    monkeypatch.setattr(device, "_notify_acp_async", lambda *args: events.append(args))
+    assert card.dispatch("stop", {}) == {"state": "idle"}
+    card.stop()
+    assert not nav.is_moving()
+    assert len(events) == 1 and events[0][:2] == (pending, "cancelled")
+    assert events[0][-1] == "controlled_spatial"
 
 
 def test_controlled_spatial_sanitizes_and_bounds_remote_output(monkeypatch):
@@ -1745,7 +2711,8 @@ def test_controlled_spatial_sanitizes_and_bounds_remote_output(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: result)
     plugin = S10ControlledSpatialPlugin({"basic_server": {"host": "10.21.33.103"},
                                          "controlled_spatial": {"mode": "ssh", "ssh_host": "10.21.33.106"}})
-    response = plugin.dispatch("mapping_start", {"confirm": True})
+    response = plugin.dispatch("map_disk", {})
+    assert response["code"] == "DRMAP_FAILED"
     assert "\x1b" not in response["stdout"]
     assert "\\x1b" in response["stdout"]
     assert "\\x00" in response["stderr"]
