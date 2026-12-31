@@ -160,12 +160,31 @@ def test_list_usb_targets_and_open_reordered_device_by_exact_serial(vendor):
     devices = sdk.enumerate()
     assert {d.serial_number for d in devices} == {"A", "B"}
     assert all("MV-DB02SNU" in d.name for d in devices)
+    assert all(d.usb_type == "unknown" for d in devices)  # Older binding without USB information.
     assert not vendor.calls
     vendor.devices.reverse()
     stream = sdk.open("B")
     stream.close()
     stream.close()
     assert vendor.calls == [("open", b"B"), "start", "stop", "close"]
+
+
+def test_enumeration_maps_usb_descriptors_by_symbol_and_serial(monkeypatch):
+    sdk = HikrobotSDK(SETTINGS)
+    defs = SimpleNamespace(DeviceType_USB=2, UsbProtocol_USB2=42, UsbProtocol_USB3=43)
+
+    def entry(protocol, kind=2):
+        usb = SimpleNamespace(enUsbProtocol=protocol)
+        return SimpleNamespace(enDeviceType=kind, SpecialInfo=SimpleNamespace(stUsbInfo=usb))
+
+    entries = {"B": entry(43), "A": entry(42), "C": entry(99), "D": entry(43, kind=1),
+               "E": SimpleNamespace(enDeviceType=2), "F": entry(None)}
+    monkeypatch.setattr(sdk, "_scan", lambda: (None, defs, entries))
+    assert [(d.serial_number, d.describe()["usb_type"]) for d in sdk.enumerate()] == [
+        ("A", "2.0"), ("B", "3.0"), ("C", "unknown"), ("D", "unknown"),
+        ("E", "unknown"), ("F", "unknown")]
+    del defs.UsbProtocol_USB2
+    assert [d.usb_type for d in sdk.enumerate()] == ["unknown", "3.0"] + ["unknown"] * 4
 
 
 def test_unavailable_vendor_package_is_diagnostic(monkeypatch):

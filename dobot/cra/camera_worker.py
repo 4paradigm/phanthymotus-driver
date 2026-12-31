@@ -135,7 +135,6 @@ class _Worker:
         code = "ENUM_FAILED" if op == "enumerate" else op.upper() + "_FAILED"
         if self._transport_error is not None:
             # A broken or timed-out reader cannot acknowledge another request.
-            # close() still runs finish() and reports the original failure.
             raise CameraError(code, self._transport_error)
         try:
             _send(self._sock, dict(op=op, **args))
@@ -160,24 +159,42 @@ class _Worker:
             self._transport_error = self._failure_message(exc)
             raise CameraError(code, self._transport_error) from exc
 
-    def finish(self):
+    def finish(self, primary=None):
         self._reader.close()
         self._sock.close()
         try:
-            self._process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait()
+            try:
+                self._process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # The worker may have exited between wait and kill. Confirm below.
+        if self._process.poll() is None:
+            cleanup = CameraError("CLOSE_FAILED", "未能确认海康相机进程已退出")
+            if isinstance(primary, CameraError):
+                # A failed open must also prevent retry while its owner may be alive.
+                failure = CameraError(primary.code, f"{primary}。{cleanup}")
+                failure.close_error = primary.close_error or cleanup
+                raise failure from primary
+            raise cleanup
 
     def read(self, timeout_ms):
         return self._call("read", timeout_ms=timeout_ms)["frames"]
 
     def close(self):
-        if not self._reader.closed:
-            try:
+        sdk_error = None
+        try:
+            if not self._reader.closed and self._transport_error is None and self._process.poll() is None:
                 self._call("close")
-            finally:
-                self.finish()
+        except CameraError as exc:
+            # Only a lost transport can be resolved by reaping the sole handle
+            # owner. A real SDK STOP/CLOSE rejection must reach the session.
+            if self._transport_error is None:
+                sdk_error = exc
+                raise
+        finally:
+            self.finish(sdk_error)
 
 
 class HikrobotSDK:
@@ -198,8 +215,8 @@ class HikrobotSDK:
             channels = worker._call("open", settings=self.settings, serial=serial_number)["channels"]
             worker.channels = frozenset(channels) if channels else None
             return worker
-        except BaseException:
-            worker.finish()
+        except BaseException as exc:
+            worker.finish(exc)
             raise
 
 

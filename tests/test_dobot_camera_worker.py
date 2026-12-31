@@ -3,12 +3,16 @@
 from contextlib import closing
 import os
 import signal
+import subprocess
 import sys
-from unittest.mock import patch
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
 from dobot.cra import camera_worker
+from dobot.cra.camera import ExtCameraPlugin
 from dobot.cra.camera_codec import RawFrame
 from dobot.cra.hikrobot_camera import CameraError, Device
 
@@ -194,10 +198,8 @@ def test_lost_worker_is_reaped(sdk, monkeypatch, capfd, request_ms, detail):
         assert error.value.code == "READ_FAILED"
         assert "private" not in str(error.value)
     finally:
-        with pytest.raises(CameraError, match=detail) as cleanup:
-            stream.close()
-        assert cleanup.value.code == "CLOSE_FAILED"
-    assert "private" not in str(cleanup.value) and "private" not in capfd.readouterr().err
+        stream.close()  # A confirmed process exit must not mask READ_FAILED.
+    assert "private" not in capfd.readouterr().err
     assert stream._reader.closed and stream._sock.fileno() == -1
     if request_ms == 11:
         assert stream._process.returncode == 17
@@ -205,6 +207,105 @@ def test_lost_worker_is_reaped(sdk, monkeypatch, capfd, request_ms, detail):
         assert stream._process.returncode == -signal.SIGTERM
     else:
         assert stream._process.returncode < 0  # Hung subprocess was terminated and reaped.
+
+
+@pytest.mark.parametrize("action,status", [
+    ("os._exit(17)", 17),
+    ("time.sleep(30)", -signal.SIGKILL),
+], ids=["exit-during-close", "timeout-during-close"])
+def test_close_transport_failure_is_resolved_by_reaping(sdk, tmp_path, action, status):
+    binding = tmp_path / "python/Mv3dRgbdImport/Mv3dRgbdApi.py"
+    binding.write_text(_API + f"""
+class Mv3dRgbd(Mv3dRgbd):
+    def MV3D_RGBD_CloseDevice(self):
+        super().MV3D_RGBD_CloseDevice()
+        {action}
+        return 0
+""")
+    stream = sdk.open("A")
+    stream._sock.settimeout(.2)
+    stream.close()
+    stream.close()
+    assert stream._process.returncode == status
+    assert (tmp_path / "closed").read_text().splitlines() == [str(stream._process.pid)]
+
+
+def test_close_skips_request_to_an_already_exited_owner(sdk):
+    stream = sdk.open("A")
+    stream._process.terminate()
+    stream._process.wait(timeout=2)
+    with patch.object(stream, "_call") as call:
+        stream.close()
+        call.assert_not_called()
+    assert stream._reader.closed and stream._sock.fileno() == -1
+
+
+@pytest.mark.parametrize("operation", ["open", "close"])
+def test_unconfirmed_worker_exit_still_blocks_reopen(sdk, operation):
+    # No real child: its socket peer disappears, but wait and kill cannot confirm exit.
+    owner = Mock()
+    owner.poll.return_value = None
+    owner.wait.side_effect = subprocess.TimeoutExpired("worker", 1)
+    with patch.object(camera_worker.subprocess, "Popen", return_value=owner):
+        if operation == "open":
+            with pytest.raises(CameraError, match="未能确认") as failure:
+                sdk.open("A")
+            assert failure.value.code == "OPEN_FAILED"
+            assert failure.value.close_error.code == "CLOSE_FAILED"
+        else:
+            stream = camera_worker._Worker()
+            with pytest.raises(CameraError, match="未能确认") as failure:
+                stream.close()
+            assert failure.value.code == "CLOSE_FAILED"
+            assert stream._reader.closed and stream._sock.fileno() == -1
+    owner.kill.assert_called_once()
+    assert all(call.kwargs.get("timeout") for call in owner.wait.call_args_list)
+
+
+@pytest.mark.parametrize("request_ms,status", [(11, 17), (12, -signal.SIGKILL)])
+def test_card_recovers_from_lost_child_with_empty_config(sdk, tmp_path, request_ms, status):
+    package = tmp_path / "python/Mv3dRgbdImport"
+    (package / "Mv3dRgbdDefine.py").write_text(_DEFINITIONS + """
+UsbProtocol_USB2, UsbProtocol_USB3 = 1, 2
+Device.enDeviceType = DeviceType_USB
+Device.SpecialInfo = SimpleNamespace(stUsbInfo=SimpleNamespace(enUsbProtocol=UsbProtocol_USB3))
+""")
+    published = Event()
+    publisher = SimpleNamespace(publish=lambda data: published.set(), close=lambda: None)
+    card = ExtCameraPlugin({"ext_camera": None}, "offline", None, retry_s=.05,
+                           publisher_factory=lambda *_: publisher)
+    workers, previous_status = [], []
+    real_open = card._sdk.open
+
+    def open_one_failure(serial):
+        if workers:
+            previous_status.append(workers[-1]._process.returncode)
+        stream = real_open(serial)
+        if not workers:
+            # Use the child fixture's first-fetch fault. Leave startup and
+            # subsequent workers on the real deadlines and normal read path.
+            stream._sock.settimeout(.2)
+            read = stream.read
+            stream.read = lambda _: read(request_ms)
+        workers.append(stream)
+        return stream
+
+    args = {"instance_id": "card", "device_path": "hikrobot://A"}
+    with patch.object(card._sdk, "open", side_effect=open_one_failure):
+        try:
+            card.start()
+            card._catalog.wait(3)
+            assert card.dispatch("start", args)["usb_type"] == "3.0"
+            assert published.wait(6)
+            assert previous_status == [status]  # Reaped before opening the replacement.
+            reply = card.dispatch("info", args)
+            assert reply["serial_number"] == "A" and reply["error_code"] is None
+            assert reply["available_devices"][0]["usb_type"] == reply["usb_type"] == "3.0"
+            assert card.dispatch("stop", args)["state"] == "idle"
+            assert not card._blocked and not card._sessions
+        finally:
+            card.stop()
+    assert [w._process.returncode for w in workers] == [status, 0]
 
 
 def test_missing_runtime_is_diagnostic(tmp_path, monkeypatch):

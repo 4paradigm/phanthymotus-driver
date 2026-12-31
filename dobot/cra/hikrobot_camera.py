@@ -40,7 +40,7 @@ class CameraError(Exception):
 class Device:
     serial_number: str
     name: str = "Hikrobot " + MODEL
-    usb_type: str | None = None
+    usb_type: str = "unknown"
 
     @property
     def path(self):
@@ -87,6 +87,22 @@ def _check(defs, rc, operation):
 
 def _text(field):
     return bytes(field).split(b"\0", 1)[0].decode("utf-8", errors="strict").strip()
+
+
+def _usb_type(defs, entry):
+    """Report the SDK's protocol descriptor, never infer link speed from the model."""
+    if getattr(entry, "enDeviceType", None) != defs.DeviceType_USB:
+        return "unknown"
+    try:
+        protocol = entry.SpecialInfo.stUsbInfo.enUsbProtocol
+    except AttributeError:
+        return "unknown"
+    if protocol is not None:
+        if protocol == getattr(defs, "UsbProtocol_USB2", None):
+            return "2.0"
+        if protocol == getattr(defs, "UsbProtocol_USB3", None):
+            return "3.0"
+    return "unknown"
 
 
 def _close_device(defs, camera, primary=None):
@@ -149,7 +165,8 @@ class HikrobotSDK:
         return api, defs, {sn: entry for sn, entry in found if counts[sn] == 1}
 
     def enumerate(self):
-        return [Device(sn) for sn in sorted(self._scan()[2])]
+        _, defs, entries = self._scan()
+        return [Device(sn, usb_type=_usb_type(defs, entry)) for sn, entry in sorted(entries.items())]
 
     def open(self, serial_number):
         # Re-resolve the serial on every open. USB indexes can change on reconnect.

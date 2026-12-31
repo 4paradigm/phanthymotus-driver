@@ -123,7 +123,7 @@ class ExtCameraPlugin:
 
     def __init__(self, config, namespace, executor, *, sdk=None, publisher_factory=None,
                  clock=time.monotonic, startup_s=10., stale_s=3., retry_s=2., stop_s=2.):
-        self._sdk = sdk if sdk is not None else HikrobotSDK(config.get("ext_camera", {}))
+        self._sdk = sdk if sdk is not None else HikrobotSDK(config.get("ext_camera") or {})
         self._catalog = _Catalog(self._sdk)
         self._namespace = namespace.strip("/") or "dobot_cra"
         self._make_publisher = publisher_factory or (lambda *args: _Publisher(executor, *args))
@@ -202,14 +202,17 @@ class ExtCameraPlugin:
         serial = device.serial_number if device else None
         topic = self._topic(key, channel)
         devices, discovery = self._available()
+        # The same serial may report a different USB protocol after a rescan.
+        current = devices.get(device.path) if device else None
         route = self._routes.get(key)
         error = self._errors.get(key)
         if device and device.path in self._blocked and key not in self._retiring:
             error = self._blocked[device.path][1]
         if not key:
-            # A confirmed release failure takes priority over pending stops.
+            # Report a failed stop after its worker drains, just as the
+            # instance does. Other serials may still be stopping.
             error = next((self._blocked[d.path][1] for d, _ in self._configs.values()
-                          if d and d.path in self._blocked), None)
+                          if d and d.path in self._blocked and d.serial_number not in self._sessions), None)
             if not error and self._retiring:
                 error = self._errors[next(iter(self._retiring))]
         status = {"state": "idle", "fresh": False, "frames_published": 0,
@@ -231,7 +234,7 @@ class ExtCameraPlugin:
             "generation": self._generation.get(key, 0),
             "channel": channel, "device_path": device.path if device else "",
             "serial_number": serial, "device_name": device.name if device else None,
-            "usb_type": device.usb_type if device else None,
+            "usb_type": current.usb_type if current else None,
             "available_devices": [d.describe() for d in devices.values()],
             "discovery_error": discovery.code if discovery else (None if devices else "NO_DEVICE"),
             "discovery_message": str(discovery) if discovery else (None if devices else "未检测到可用海康相机"),

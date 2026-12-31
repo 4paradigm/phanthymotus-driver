@@ -140,6 +140,39 @@ def test_direct_dispatch_returns_plain_json_without_mcp_wrapping(rig):
     assert invoke("stop")["state"] == "idle"
 
 
+@pytest.mark.parametrize("config,expected", [
+    ({}, {}),
+    ({"ext_camera": None}, {}),  # YAML section with no body.
+    ({"ext_camera": {}}, {}),
+    ({"ext_camera": {"depth_scale_m": .001, "depth_invalid_values": [0]}},
+     {"depth_scale_m": .001, "depth_invalid_values": [0]}),
+])
+def test_camera_settings_accept_empty_yaml_and_keep_explicit_profile(config, expected):
+    plugin = ExtCameraPlugin(config, "arm", None)
+    assert plugin._sdk.settings == expected
+
+
+def test_usb_protocol_tracks_latest_enumeration_for_the_bound_serial(rig):
+    def refresh(*devices):
+        rig.sdk.devices = list(devices)
+        rig.plugin._catalog._expires = 0
+        rig.plugin.get_tools()
+        rig.plugin._catalog.wait(1)
+        return rig.call()
+
+    a, b = Device("A-1", usb_type="2.0"), Device("B 2", usb_type="3.0")
+    unbound = refresh(a, b)
+    assert unbound["usb_type"] is None
+    assert [d["usb_type"] for d in unbound["available_devices"]] == ["2.0", "3.0"]
+    assert rig.call("config", device_path=a.path)["usb_type"] == "2.0"
+    assert refresh(b)["usb_type"] is None
+    assert refresh(b, Device("A-1", usb_type="3.0"))["usb_type"] == "3.0"
+    assert rig.call("start")["usb_type"] == "3.0"
+    wait(lambda: rig.sdk.opens == ["A-1"])
+    assert rig.call("stop")["usb_type"] == "3.0"
+    assert refresh(Device("A-1"))["usb_type"] == "unknown"
+
+
 def test_card_fields_binding_replay_and_no_open_on_save(rig):
     r = rig
     wait(lambda: len(r.call()["available_devices"]) == 2)
@@ -1132,10 +1165,14 @@ def test_failed_serial_skipped_while_encoder_drains_without_early_scan(rig, monk
         assert rig.call("start", "auto")["serial_number"] == "B 2"
         wait(lambda: rig.sdk.opens == ["A-1", "B 2"])
         assert worker.is_alive() and rig.sdk.scans == scans
+        rig.plugin._stop_s = .05
+        assert rig.call("stop")["error_code"] == "STOP_TIMEOUT"
+        assert rig.call("info", "")["state"] == rig.call()["state"] == "stopping"
     finally:
         release.set()
     worker.join(1)
-    assert not worker.is_alive() and rig.call("stop")["error_code"] == "CLOSE_FAILED"
+    assert not worker.is_alive() and rig.call("info", "")["error_code"] == "CLOSE_FAILED"
+    assert rig.call("stop")["error_code"] == "CLOSE_FAILED"
     assert not rig.pubs[0].data
 
 
