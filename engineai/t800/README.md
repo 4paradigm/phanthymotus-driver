@@ -41,6 +41,8 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
 | `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
+| `point2point_teach` | actuator | 无 VR 单臂/双臂/上半身重力补偿拖动点位示教、实测点位记录、预览与有序回放 |
+| `trajectory_teach` | actuator | 无 VR 单臂/双臂/上半身重力补偿拖动连续轨迹录制、裁剪、预览、自动回起点与可暂停调速回放 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
 | `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi` 头部端口（`head_cmd`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`；明确的运动指令会先暂停它） |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
@@ -338,6 +340,48 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
 - `ik_timeout_count` 按过期请求计数。`ik_timeout_ms` 是最近一次检测到过期时的输入帧年龄。
   `last_ik_timeout` 记录该帧序号、检测阶段和可用的计时数据。
 - `joint_gap_count` 统计进入短暂关节反馈中断处理的次数。
+
+## 无 VR 单臂/双臂/上半身重力补偿示教（`point2point_teach` / `trajectory_teach`）
+
+两张卡片共享同一套基于 `resource/serial_t800.urdf` 的解析重力补偿拖动控制器与 SQLite 存储（默认 `/opt/phanthy-motus/data/t800_teach/teach.db`，可通过 `T800_TEACH_DB` 或 `plugins.arm_teach.db_path` 覆盖），支持按 `side` 选择示教部位：`left`（左臂 `J13–J17`，5 轴）、`right`（右臂 `J18–J22`，5 轴）、`arms`（双臂 `J13–J22`，10 轴）或 `upper_body`（上半身 `J12–J24`，13 轴：腰 + 双臂 + 头）。
+
+### 前置条件与拖动原理
+
+- 两张卡片默认启用但处于安全空跑模式（`dry_run: true`，与同驱动 `head_servo.dry_run` / `teleop_control.mode="shadow"` 一致的 fail-closed 默认）：容器启动与 `start` 不下发任何关节指令，`info`/`status`/`list`/`preview`/空闲态 `record_point`/`save_sequence`/`delete` 可正常只读或规划；执行物理动作（`begin_drag`/`start_recording`/`play`/`resume`）前，需先在画布卡片配置或 `start`/`config` 动作中携带 `confirm=true` 将对应卡片从 `dry_run=true` 切换为 `dry_run=false`（与 `head_servo` 一致），且单次运动调用仍须显式传入 `confirm=true`。切换回 `dry_run=true` 免确认，并立即停止与释放该卡活动覆盖。
+- 机器人必须处于 `lower_body_balance` 状态，所选部位全部电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`（上述 4 项均严格 fail-closed）；电源检查（`/hardware/power_info`）为 best-effort——因实测 T800 在 `lower_body_balance` 下 BMS 话题会周期性停更 20–30 s，仅在遥测新鲜时拦截欠使能或故障码，避免误中断。两张卡片与 `device.py` 旧卡片保持一致不单独声明 `x-resource`（避免部分声明带来的调度滞留），硬件互斥由 `MotionInterruptGroup`、选择 `upper_body` 时的 `joint_plan` 头部锁以及 `head_servo` 的 `motion_active()` 统一保障。
+- 进入拖动时，驱动以 100 Hz 向 `/motion/joint_override_command` 下发 `kp=0`、阻尼（双臂/头 `kd=3.0`、腰 `kd=5.0`）与基于实测位姿和 IMU 倾角实时计算的前馈重力矩 `feed_forward_torque = scale * tau_g(q)`（默认 `scale=0.90`，距硬限位 `0.10 rad` 内外向力矩清零，逐轴上限：腰 `6 N·m`、双臂 `[18, 18, 8, 8, 4] N·m`、头 `[4, 2] N·m`）。在线采点（`record_point`）与结束录轨（`stop_recording`）时，若实机机械限位轻微越过 URDF 软限位（`≤ 3.5°`，如上海 008 直臂自然下垂肘部实测 `+15.87°` vs 软限位 `+13.29°`），驱动会将其钳回软限位并在返回结果中通过 `clamped_joints` 显式披露原实测角与钳位角；超出 `3.5°` 的越限仍原样拒绝。
+- 回放时对齐官方 `motion_recorder` 上半身增益（腰 `kp=200, kd=3`；左臂 `[30, 30, 15, 30, 15], kd=1`；右臂 `[40, 40, 20, 40, 20], kd=1`；头 `[100, 100], kd=3`）并叠加重力前馈，回放完成报告全程跟踪误差峰值 `max_error_deg` 与终点稳态误差 `end_error_deg`；正常回放结束默认执行 `1.2 s` 余弦平滑权重淡出交权（`release_ramp_sec`）。注意 `stop_motion` 触发**设备级** `MotionInterruptGroup` 中断（除立即连续发送 5 帧 `weight=0.0` 释放示教覆盖外，还会同步停止同机正在运行的其他注册输出，包括 `speaker`、`head_servo` 等）；仅需结束本卡拖动请优先使用 `end_drag` / `stop_recording` 或 `stop`。
+- 关键安全参数与来源（`config.yaml` 中 `plugins.arm_teach` 可覆盖）：
+
+| 参数 | 默认值 | 来源 | 说明 |
+| --- | --- | --- | --- |
+| `gravity_scale` | `0.9` | 实测标定 | 上海 008 号 T800 `lower_body_balance` 实测（举臂 8 s 悬停漂移 `0.0°`） |
+| `control_rate_hz` | `100.0` | 官方基线 | 对齐 `motion_recorder.playback_rate_hz` 与 `control.override_rate_hz` |
+| `record_hz` | `50.0` | 工程估计 | 20 ms 采样周期，满足 C1 PCHIP 平滑插值 |
+| `return_speed_pct` | `15.0` | 工程估计 | 自动回起点的低速比例 |
+| `approach_tolerance_deg` | `8.0` | 实测标定 | 自动回起点到位容差上限（上海 008 `d5` 实测 `kp=15` 的 `J15_SHOULDER_YAW_L` 静摩擦死区 `> 5°`），`preview` 会透出本次生效值；`resume` 暂停防漂移校验仍维持严格 `≤ 5.0°` |
+| `entry_blend_sec` | `0.0` | 工程估计 | `recorded` 模式回起点残余偏差的可选余弦入口平滑时长；默认关闭（`0.0`）保持与真机已验路径一致，后续真机标定后可按需开启（如 `0.5`） |
+| `release_ramp_sec` | `1.2` | 工程估计 | 正常回放结束余弦权重淡出时长，已在 008 号 `US1` 验证消除交权回弹 |
+| `max_tracking_error_deg` | `15.0` | 工程估计 | 卡死/受阻中止阈值（约 008 号 6 轮实测最大误差 `1.27°–4.41°` 的 3.4 倍、约 `kp=15` 静摩擦 `~6°` 的 2.5 倍） |
+| `max_drag_speed_rad_s` | `3.0` | 工程估计 | 手掰拖动超速保护（约 `172°/s`，远低于 URDF `23–35 rad/s` 电机上限） |
+| `max_tilt_rad` | `0.25` | 工程估计 | 示教站立倾角保护（约 `14.3°`，严于整机告警 `tilt_warning_rad=0.45`） |
+| `soft_limit_margin_rad` / `limit_margin_rad` | `0.10` / `0.03` | 工程估计 | 拖动近限外向力矩清零余量（`5.7°`）/ 回放软限位校验余量（`1.7°`） |
+| `feedback_timeout_sec` | `0.50` | 工程估计 | 500 Hz 关节状态看门狗超时，容忍瞬时调度抖动且 `< 0.5 s` 失败关闭 |
+| `imu_timeout_sec` | `1.0` | 官方基线 | 对齐 `ros.source_timeout_sec`（`1.0 s`），支持 `StatePlugin` 公开 `imu` 兜底 |
+| `torso_drag_damping` / `head_drag_damping` | `5.0` / `[3.0, 3.0]` | 工程估计 / 基线 | 19 kg 腰部偏高粘滞防晃；头部对齐 `head_servo` 阻尼 `3.0` |
+
+### 点位示教 `point2point_teach`
+
+1. 调用 `begin_drag(side, confirm=true)` 进入所选部位自由拖动；手掰摆位并停稳后多次调用 `record_point(side, name)` 记录命名点（或仅在空闲观察时记录当前实测角）。
+2. 调用 `end_drag` 平滑卸力退出拖动；调用 `save_sequence(side, name, point_names)` 编排有序序列。
+3. 调用 `preview(side, kind, name)` 查看差值与软限位余量；确认空间畅通后调用 `play(side, kind, name, speed_pct, blend_deg, confirm=true)`（默认速度 `10%`、`blend_deg=0` 逐点到位，`blend_deg > 0` 开启中间点关节空间抛物线过渡）。
+
+### 轨迹示教 `trajectory_teach`
+
+1. 调用 `start_recording(side, name, confirm=true)` 开启拖动并以 50 Hz 实时写入缓冲帧（单段上限 5 分钟）；调用 `stop_recording` 平滑退出拖动，按单轴变化 `> 0.1°` 裁掉首尾静止段并写入完整轨迹表；异常中断或 `stop_motion` 会保留不完整采样并拒绝回放。
+2. 调用 `preview(side, name)` 检查起终点、时长、软限位余量与允许倍率档位（按示教安全速度上限校验：腰 `60 °/s`、双臂 `[90, 90, 120, 90, 120] °/s`、头 `[60, 90] °/s`）。
+3. 确认运动空间后调用 `play(side, name, timing, rate, speed_pct, confirm=true)`：若偏离起点先以 `15%` 速度平滑回起点，再按 `timing="recorded"`（100 Hz C1 PCHIP 连续插值保留示范节奏，支持 `0.25x`～`2x`；可选通过 `plugins.arm_teach.entry_blend_sec` 开启入口平滑过渡，默认 `0.0` 关闭）或 `timing="path"`（从当前实测姿态出发对抽稀路径做 C1 连续无停顿重新定速）回放一次。
+4. `recorded` 模式回放期间支持 `pause`（减速并在暂停点保持主动位置+重力前馈悬停，原 `action_id` 上报 ACP `cancelled/paused`）、`set_rate(rate, confirm=true)`（播放中或暂停态动态改速）及 `resume(confirm=true)`（核对未偏离暂停点后以新 `action_id` 续播），也可随时调用 `stop_motion` 释放控制权。
 
 ## 运行
 
