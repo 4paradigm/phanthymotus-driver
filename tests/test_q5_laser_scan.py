@@ -121,6 +121,16 @@ def test_decode_pointcloud_packet_filters_noise_tags_and_zeros():
     assert pts[1] == pytest.approx([1.5, 1.0, 0.2], abs=1e-5)
     assert ls.decode_pointcloud_packet(b"\x00" * 10) is None
 
+    # Batch decoder must match per-packet decode identically and handle empty batches.
+    extracted = ls.extract_pointcloud_payload(pkt)
+    assert extracted is not None and extracted[0] == ls.PCL_TYPE_CARTESIAN_HIGH
+    batch_pts = ls.decode_pointcloud_batch([extracted[1], extracted[1]], [])
+    assert batch_pts.shape == (4, 3)
+    assert batch_pts[:2] == pytest.approx(pts, abs=1e-6)
+    assert batch_pts[2:] == pytest.approx(pts, abs=1e-6)
+    assert ls.decode_pointcloud_batch([], []).shape == (0, 3)
+    assert ls.DEFAULT_UDP_RCVBUF_BYTES <= 262_144
+
 
 def test_lidar_link_min_range_and_near_field_support_filter():
     # Mount from Q5 URDF: (0.1875, 0.1145, 0.1089).
@@ -412,6 +422,145 @@ def test_loopback_mid360_handshake_streams_points_and_restores_host_cfg(monkeypa
         assert restored_event.wait(timeout=2.0), "stop() did not restore original Mid-360 host_point_ipcfg"
         assert len(set_history) >= 2
         assert set_history[-1][ls.KEY_POINT_DATA_HOST_IP_CFG] == expected_restore_cfg
+    finally:
+        plugin.stop()
+        stop_mock.set()
+        mock_thread.join(timeout=1.0)
+        disc_sock.close()
+        cmd_sock.close()
+
+
+def test_subprocess_worker_streams_points_updates_z_band_and_restores(monkeypatch):
+    """Verify the real spawn subprocess worker isolates UDP drain and restores cleanly."""
+    import os
+
+    prev_pp = os.environ.get("PYTHONPATH", "")
+    pp_parts = [str(BUNDLE), str(ROOT)] + ([prev_pp] if prev_pp else [])
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(pp_parts))
+    monkeypatch.syspath_prepend(str(BUNDLE))
+    import laser_scan as real_ls
+
+    disc_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    disc_sock.bind(("127.0.0.1", 0))
+    disc_port = disc_sock.getsockname()[1]
+
+    cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cmd_sock.bind(("127.0.0.1", 0))
+    cmd_port = cmd_sock.getsockname()[1]
+
+    monkeypatch.setattr(real_ls, "LIVOX_DETECTION_PORT", disc_port)
+
+    orig_host_cfg = real_ls.encode_host_ip_cfg("192.168.8.100", 56301, 0)
+    expected_restore_cfg = real_ls.encode_host_ip_cfg("192.168.8.100", 56301, real_ls.LIVOX_MID360_POINT_PORT)
+    restored_event = threading.Event()
+    stop_mock = threading.Event()
+
+    def mock_lidar():
+        disc_sock.settimeout(0.05)
+        cmd_sock.settimeout(0.05)
+        stream_target = None
+        while not stop_mock.is_set():
+            try:
+                raw, addr = disc_sock.recvfrom(2048)
+                frame = real_ls.parse_livox_cmd(raw)
+                if frame and frame["cmd_id"] == real_ls.CMD_LIDAR_SEARCH:
+                    payload = struct.pack(
+                        "<BB16s4sH", 0, 9, b"MOCKSUBPROCSN001", socket.inet_aton("127.0.0.1"), cmd_port
+                    )
+                    disc_sock.sendto(
+                        real_ls.pack_livox_cmd(
+                            frame["seq"], real_ls.CMD_LIDAR_SEARCH, payload,
+                            cmd_type=real_ls.CMD_TYPE_ACK, sender_type=real_ls.SENDER_LIDAR,
+                        ),
+                        addr,
+                    )
+            except (socket.timeout, ConnectionResetError):
+                pass
+            try:
+                raw, addr = cmd_sock.recvfrom(2048)
+                frame = real_ls.parse_livox_cmd(raw)
+                if frame and frame["cmd_id"] == real_ls.CMD_GET_PARAM:
+                    payload = struct.pack("<BHHH", 0, 1, real_ls.KEY_POINT_DATA_HOST_IP_CFG, 8) + orig_host_cfg
+                    cmd_sock.sendto(
+                        real_ls.pack_livox_cmd(
+                            frame["seq"], real_ls.CMD_GET_PARAM, payload,
+                            cmd_type=real_ls.CMD_TYPE_ACK, sender_type=real_ls.SENDER_LIDAR,
+                        ),
+                        addr,
+                    )
+                elif frame and frame["cmd_id"] == real_ls.CMD_SET_PARAM:
+                    key_num, _ = struct.unpack_from("<HH", frame["payload"], 0)
+                    off = 4
+                    kvs = {}
+                    for _ in range(key_num):
+                        k, l = struct.unpack_from("<HH", frame["payload"], off)
+                        off += 4
+                        kvs[k] = frame["payload"][off : off + l]
+                        off += l
+                    if real_ls.KEY_POINT_DATA_HOST_IP_CFG in kvs:
+                        if kvs[real_ls.KEY_POINT_DATA_HOST_IP_CFG] == expected_restore_cfg:
+                            restored_event.set()
+                        else:
+                            decoded = real_ls.decode_host_ip_cfg(kvs[real_ls.KEY_POINT_DATA_HOST_IP_CFG])
+                            if decoded:
+                                stream_target = (decoded[0], decoded[1])
+                    cmd_sock.sendto(
+                        real_ls.pack_livox_cmd(
+                            frame["seq"], real_ls.CMD_SET_PARAM, struct.pack("<BH", 0, 0),
+                            cmd_type=real_ls.CMD_TYPE_ACK, sender_type=real_ls.SENDER_LIDAR,
+                        ),
+                        addr,
+                    )
+            except (socket.timeout, ConnectionResetError):
+                pass
+            if stream_target is not None:
+                pkt = _make_mid360_high_packet([
+                    (2000, 0, 400, 100, 0x00),
+                    (0, 1500, 500, 100, 0x00),
+                ])
+                cmd_sock.sendto(pkt, stream_target)
+                time.sleep(0.015)
+
+    mock_thread = threading.Thread(target=mock_lidar, daemon=True)
+    mock_thread.start()
+
+    published: list[bytes] = []
+    published_event = threading.Event()
+
+    def publish_scan(data: bytes) -> bool:
+        published.append(data)
+        published_event.set()
+        return True
+
+    client = types.SimpleNamespace(publish_laser_scan=publish_scan)
+    plugin = real_ls.Plugin(
+        {"lidar_ip": "127.0.0.1", "host_point_port": 0, "publish_hz": 20.0},
+        "q5",
+        None,
+        client,
+        use_subprocess=True,
+    )
+    try:
+        plugin.start()
+        assert published_event.wait(timeout=6.0), f"no scan from subprocess: {plugin.dispatch('info', {})}"
+        info = plugin.dispatch("info", {})
+        assert info["worker_mode"] == "subprocess"
+        assert isinstance(info["worker_pid"], int) and info["worker_pid"] > 0
+        assert info["lidar_connected"] is True
+        assert info["lidar_sn"] == "MOCKSUBPROCSN001"
+        assert info["packets_received"] >= 1
+        assert info["last_points_count"] == 2
+
+        # Live z-band update propagates to subprocess without restart.
+        updated = plugin.dispatch("config", {"z_min_m": 1.2, "z_max_m": 1.6})
+        assert updated["z_band_m"] == [1.2, 1.6]
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and plugin.dispatch("info", {})["last_points_count"] != 0:
+            time.sleep(0.05)
+        assert plugin.dispatch("info", {})["last_points_count"] == 0
+
+        plugin.stop()
+        assert restored_event.wait(timeout=3.0), "subprocess stop() did not restore host_point_ipcfg"
     finally:
         plugin.stop()
         stop_mock.set()

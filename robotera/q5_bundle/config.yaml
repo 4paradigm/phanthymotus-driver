@@ -237,8 +237,9 @@ plugins:
     discovery_broadcasts: ["192.168.8.255", "255.255.255.255"]
     host_point_port: 56301
     publish_hz: 10.0
-    # 350 ms sliding integration window covers Livox Mid-360's ~300 ms non-repetitive petal sweep.
-    integration_window_s: 0.35
+    # 250 ms sliding window (~50k raw points at full 200k pts/s in isolated subprocess)
+    # fills Mid-360's non-repetitive petal sweep while minimizing rotational smear.
+    integration_window_s: 0.25
     # From resource/q5_model.urdf lidar_joint (base_link -> lidar_link).
     mount_xyz_m: [0.1875, 0.1145, 0.1089]
     mount_rpy_rad: [0.0, 0.0, 0.0]

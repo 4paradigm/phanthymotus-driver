@@ -29,8 +29,13 @@ from collections import deque
 import copy
 import ipaddress
 import math
+import multiprocessing as mp
+import os
+import queue
+import select
 import socket
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -81,11 +86,13 @@ VALID_MOUNT_SOURCES = ("measured", "chassis_sdk", "vendor-spec", "urdf", "unveri
 # Q5 footprint is 582 x 519 mm (front/rear 0.291 m, half_width 0.260 m).
 DEFAULT_SELF_FILTER_BOX = {"front": 0.30, "rear": 0.30, "half_width": 0.27}
 DEFAULT_PUBLISH_HZ = 10.0
-# Livox Mid-360 uses a non-repetitive petal scan that takes ~300 ms to sweep
-# evenly through the horizontal obstacle slice (measured on Beijing Q5 #010:
-# 100 ms single-slice counts oscillated [456, 33, 52, 571, 130], whereas a
-# 350 ms sliding window keeps all 4 forward sectors densely populated at 10 Hz).
-DEFAULT_INTEGRATION_WINDOW_S = 0.35
+# Livox Mid-360 uses a non-repetitive petal scan; at the full 200k pts/s stream
+# (zero-lag subprocess drain), a 250 ms sliding window (~50k raw points across
+# 2-3 slices) populates all forward/flank sectors cleanly while keeping
+# rotational smear small during obstacle bypass turns.
+DEFAULT_INTEGRATION_WINDOW_S = 0.25
+DEFAULT_UDP_RCVBUF_BYTES = 262_144  # 256 KiB (~120 ms cap; avoids multi-second FIFO lag)
+MAX_PAYLOADS_PER_FLUSH = 320        # ~150 ms of 2,083 pkt/s Mid-360 packets per 10 Hz flush
 DEFAULT_Z_MIN_M = 0.05   # base_link z=0 is wheel axis (~8-10 cm above floor)
 DEFAULT_Z_MAX_M = 1.65   # Q5 standing height
 DEFAULT_MIN_RANGE_M = 0.15
@@ -263,12 +270,11 @@ def _validate_private_ipv4(ip_str: str) -> str:
 
 # ── Point-cloud decoding, base_link transform & sector projection ─────────────
 
-def decode_pointcloud_packet(raw: bytes) -> np.ndarray | None:
-    """Decode one Livox Mid-360 UDP point-cloud datagram into (N, 3) float32 metres."""
+def extract_pointcloud_payload(raw: bytes) -> tuple[int, bytes] | None:
+    """Fast-path Livox Ethernet header check returning ``(data_type, payload_bytes)``."""
     if not isinstance(raw, (bytes, bytearray, memoryview)) or len(raw) < LIVOX_ETH_HEADER_SIZE:
         return None
-    version = raw[0]
-    if version != 0:
+    if raw[0] != 0:
         return None
     # Exact LivoxLidarEthernetPacket offsets:
     # 0: version (B), 1: length (H), 3: time_interval (H), 5: dot_num (H),
@@ -278,23 +284,24 @@ def decode_pointcloud_packet(raw: bytes) -> np.ndarray | None:
     )
     if dot_num <= 0:
         return None
-    payload = memoryview(raw)[LIVOX_ETH_HEADER_SIZE:]
-    if pkt_len > LIVOX_ETH_HEADER_SIZE and pkt_len <= len(raw):
-        payload = memoryview(raw)[LIVOX_ETH_HEADER_SIZE:pkt_len]
-
     if data_type == PCL_TYPE_CARTESIAN_HIGH:
-        dtype = _DTYPE_HIGH
-        scale = np.float32(1e-3)
+        needed = dot_num * _DTYPE_HIGH.itemsize
     elif data_type == PCL_TYPE_CARTESIAN_LOW:
-        dtype = _DTYPE_LOW
-        scale = np.float32(1e-2)
+        needed = dot_num * _DTYPE_LOW.itemsize
     else:
         return None
-
-    needed = dot_num * dtype.itemsize
-    if len(payload) < needed:
+    end = LIVOX_ETH_HEADER_SIZE + needed
+    if pkt_len > LIVOX_ETH_HEADER_SIZE and pkt_len < end:
         return None
-    arr = np.frombuffer(payload[:needed], dtype=dtype, count=dot_num)
+    if end > len(raw):
+        return None
+    return data_type, bytes(raw[LIVOX_ETH_HEADER_SIZE:end])
+
+
+def _decode_payload_buffer(buf: bytes | memoryview, dtype: np.dtype, scale: np.float32) -> np.ndarray:
+    if not buf:
+        return np.empty((0, 3), dtype=np.float32)
+    arr = np.frombuffer(buf, dtype=dtype)
     # Keep normal-confidence primary returns only (spatial bits [1:0]==0,
     # intensity bits [3:2]==0, return-index bits [5:4]==0 -> tag & 0x3F == 0)
     # and drop zero-return sentinel points. Multi-return echoes (tag & 0x30 != 0)
@@ -306,10 +313,38 @@ def decode_pointcloud_packet(raw: bytes) -> np.ndarray | None:
         return np.empty((0, 3), dtype=np.float32)
     v = arr[valid]
     pts = np.empty((v.size, 3), dtype=np.float32)
-    pts[:, 0] = v["x"].astype(np.float32) * scale
-    pts[:, 1] = v["y"].astype(np.float32) * scale
-    pts[:, 2] = v["z"].astype(np.float32) * scale
+    pts[:, 0] = v["x"]
+    pts[:, 1] = v["y"]
+    pts[:, 2] = v["z"]
+    pts *= scale
     return pts
+
+
+def decode_pointcloud_batch(raw_high: list[bytes], raw_low: list[bytes]) -> np.ndarray:
+    """Vectorized batch decode of raw Mid-360 payloads into one (N, 3) float32 array."""
+    parts = []
+    if raw_high:
+        pts_h = _decode_payload_buffer(b"".join(raw_high), _DTYPE_HIGH, np.float32(1e-3))
+        if pts_h.shape[0] > 0:
+            parts.append(pts_h)
+    if raw_low:
+        pts_l = _decode_payload_buffer(b"".join(raw_low), _DTYPE_LOW, np.float32(1e-2))
+        if pts_l.shape[0] > 0:
+            parts.append(pts_l)
+    if not parts:
+        return np.empty((0, 3), dtype=np.float32)
+    return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+
+
+def decode_pointcloud_packet(raw: bytes) -> np.ndarray | None:
+    """Decode one Livox Mid-360 UDP point-cloud datagram into (N, 3) float32 metres."""
+    extracted = extract_pointcloud_payload(raw)
+    if extracted is None:
+        return None
+    data_type, payload = extracted
+    if data_type == PCL_TYPE_CARTESIAN_HIGH:
+        return _decode_payload_buffer(payload, _DTYPE_HIGH, np.float32(1e-3))
+    return _decode_payload_buffer(payload, _DTYPE_LOW, np.float32(1e-2))
 
 
 def _rotation_matrix_rpy(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -468,17 +503,473 @@ def _detect_local_ip(target_ip: str, port: int = LIVOX_MID360_CMD_PORT) -> str:
         probe.close()
 
 
+# ── Standalone zero-GIL Mid-360 worker (shared by subprocess & thread modes) ─
+
+def _open_udp_data_socket(host_ip: str, host_point_port_cfg: int) -> tuple[socket.socket, int]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, DEFAULT_UDP_RCVBUF_BYTES)
+        except OSError:
+            pass
+        try:
+            sock.bind((host_ip, host_point_port_cfg))
+        except OSError:
+            sock.bind((host_ip, 0))
+        return sock, sock.getsockname()[1]
+    except Exception:
+        sock.close()
+        raise
+
+
+def _discover_mid360_udp(
+    cmd_sock: socket.socket,
+    next_seq,
+    explicit_ip: str,
+    broadcasts: tuple[str, ...],
+    detection_port: int,
+) -> dict | None:
+    pkt = pack_livox_cmd(next_seq(), CMD_LIDAR_SEARCH)
+    targets = [(explicit_ip, detection_port)] if explicit_ip else [(b, detection_port) for b in broadcasts]
+    for target in targets:
+        try:
+            cmd_sock.sendto(pkt, target)
+        except OSError:
+            continue
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        cmd_sock.settimeout(max(0.05, deadline - time.monotonic()))
+        try:
+            raw, _addr = cmd_sock.recvfrom(2048)
+        except (socket.timeout, OSError):
+            break
+        frame = parse_livox_cmd(raw)
+        if not frame or frame["cmd_id"] != CMD_LIDAR_SEARCH or frame["cmd_type"] != CMD_TYPE_ACK:
+            continue
+        info = parse_detection_ack(frame["payload"])
+        if info is None or info["dev_type"] not in MID360_DEV_TYPES:
+            continue
+        if explicit_ip and info["lidar_ip"] != explicit_ip:
+            continue
+        return info
+    return None
+
+
+def _query_host_point_cfg_udp(
+    cmd_sock: socket.socket,
+    next_seq,
+    lidar_ip: str,
+    cmd_port: int,
+) -> bytes | None:
+    payload = build_get_param_payload([KEY_POINT_DATA_HOST_IP_CFG])
+    pkt = pack_livox_cmd(next_seq(), CMD_GET_PARAM, payload)
+    cmd_sock.settimeout(1.0)
+    cmd_sock.sendto(pkt, (lidar_ip, cmd_port))
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        cmd_sock.settimeout(max(0.05, deadline - time.monotonic()))
+        try:
+            raw, addr = cmd_sock.recvfrom(2048)
+        except (socket.timeout, OSError):
+            break
+        if addr[0] != lidar_ip:
+            continue
+        frame = parse_livox_cmd(raw)
+        if not frame or frame["cmd_id"] != CMD_GET_PARAM or frame["cmd_type"] != CMD_TYPE_ACK:
+            continue
+        parsed = parse_get_param_ack(frame["payload"])
+        if parsed is None:
+            continue
+        ret_code, kvs = parsed
+        if ret_code == 0 and KEY_POINT_DATA_HOST_IP_CFG in kvs and len(kvs[KEY_POINT_DATA_HOST_IP_CFG]) == 8:
+            return kvs[KEY_POINT_DATA_HOST_IP_CFG]
+    return None
+
+
+def _send_set_param_udp(
+    cmd_sock: socket.socket,
+    next_seq,
+    lidar_ip: str,
+    cmd_port: int,
+    kv_pairs: list[tuple[int, bytes]],
+) -> bool:
+    payload = build_set_param_payload(kv_pairs)
+    pkt = pack_livox_cmd(next_seq(), CMD_SET_PARAM, payload)
+    cmd_sock.sendto(pkt, (lidar_ip, cmd_port))
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        cmd_sock.settimeout(max(0.05, deadline - time.monotonic()))
+        try:
+            raw, addr = cmd_sock.recvfrom(2048)
+        except (socket.timeout, OSError):
+            break
+        if addr[0] != lidar_ip:
+            continue
+        frame = parse_livox_cmd(raw)
+        if not frame or frame["cmd_id"] != CMD_SET_PARAM or frame["cmd_type"] != CMD_TYPE_ACK:
+            continue
+        return len(frame["payload"]) >= 1 and frame["payload"][0] == 0
+    return False
+
+
+def _integrate_slice(
+    merged: np.ndarray,
+    scan_window: deque[tuple[float, np.ndarray]],
+    *,
+    ts: float,
+    mount_xyz: tuple[float, float, float],
+    mount_rpy: tuple[float, float, float],
+    z_min_m: float,
+    z_max_m: float,
+    min_range_m: float,
+    max_range_m: float,
+    self_filter_box: dict,
+    sector_count: int,
+    near_support_min_points: int,
+    near_support_cell_m: float,
+    near_support_range_m: float,
+    integration_window_s: float,
+) -> np.ndarray:
+    slice_pts = transform_and_filter_points(
+        merged,
+        mount_xyz,
+        mount_rpy,
+        z_min_m=z_min_m,
+        z_max_m=z_max_m,
+        min_range_m=min_range_m,
+        max_range_m=max_range_m,
+        self_filter_box=self_filter_box,
+        sector_count=sector_count,
+        near_support_min_points=near_support_min_points,
+        near_support_cell_m=near_support_cell_m,
+        near_support_range_m=near_support_range_m,
+    )
+    if integration_window_s <= 0.0:
+        return slice_pts
+    while scan_window and (
+        ts - scan_window[0][0] > integration_window_s
+        or ts < scan_window[0][0]
+    ):
+        scan_window.popleft()
+    if slice_pts.shape[0] > 0:
+        scan_window.append((ts, slice_pts))
+    if not scan_window:
+        return np.empty((0, 3), dtype=np.float32)
+    if len(scan_window) == 1:
+        return scan_window[0][1]
+    return _thin_by_sector(np.concatenate([pts for _, pts in scan_window], axis=0), sector_count)
+
+
+def _run_lidar_worker(
+    cfg: dict,
+    stop_event,
+    *,
+    on_scan,
+    on_state,
+    poll_cmd=None,
+) -> None:
+    """Zero-lag Mid-360 UDP reader + batch decoder loop (thread or subprocess)."""
+    seq = 0
+
+    def next_seq() -> int:
+        nonlocal seq
+        seq = (seq + 1) & 0xFFFFFFFF
+        return seq
+
+    explicit_ip = str(cfg["lidar_ip"])
+    broadcasts = tuple(cfg["broadcasts"])
+    host_point_port_cfg = int(cfg["host_point_port"])
+    detection_port = int(cfg["detection_port"])
+    publish_hz = float(cfg["publish_hz"])
+    window_s = 1.0 / publish_hz
+    integration_window_s = float(cfg["integration_window_s"])
+    mount_xyz = tuple(cfg["mount_xyz"])
+    mount_rpy = tuple(cfg["mount_rpy"])
+    z_min_m = float(cfg["z_min_m"])
+    z_max_m = float(cfg["z_max_m"])
+    min_range_m = float(cfg["min_range_m"])
+    max_range_m = float(cfg["max_range_m"])
+    sector_count = int(cfg["sector_count"])
+    self_filter_box = dict(cfg["self_filter_box"])
+    near_support_min_points = int(cfg["near_support_min_points"])
+    near_support_cell_m = float(cfg["near_support_cell_m"])
+    near_support_range_m = float(cfg["near_support_range_m"])
+
+    scan_window: deque[tuple[float, np.ndarray]] = deque()
+    saved_host_cfg_raw: bytes | None = None
+    active_lidar_ip = ""
+    active_cmd_port = LIVOX_MID360_CMD_PORT
+    backoff_idx = 0
+
+    while not stop_event.is_set():
+        cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        data_sock = None
+        try:
+            cmd_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            cmd_sock.bind(("0.0.0.0", 0))
+            dev = _discover_mid360_udp(cmd_sock, next_seq, explicit_ip, broadcasts, detection_port)
+            if dev is None:
+                on_state({
+                    "lidar_connected": False,
+                    "last_error": "Livox Mid-360 not discovered on LAN",
+                })
+                wait_s = _BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)]
+                backoff_idx += 1
+                stop_event.wait(wait_s)
+                continue
+
+            lidar_ip = dev["lidar_ip"]
+            cmd_port = dev["cmd_port"]
+            host_ip = _detect_local_ip(lidar_ip, cmd_port)
+            data_sock, host_port = _open_udp_data_socket(host_ip, host_point_port_cfg)
+
+            prev_cfg = _query_host_point_cfg_udp(cmd_sock, next_seq, lidar_ip, cmd_port)
+            if prev_cfg is not None:
+                prev_decoded = decode_host_ip_cfg(prev_cfg)
+                if prev_decoded and prev_decoded[:2] != (host_ip, host_port):
+                    if saved_host_cfg_raw is None:
+                        saved_host_cfg_raw = prev_cfg
+
+            ok = _send_set_param_udp(
+                cmd_sock,
+                next_seq,
+                lidar_ip,
+                cmd_port,
+                [
+                    (KEY_PCL_DATA_TYPE, bytes([PCL_TYPE_CARTESIAN_HIGH])),
+                    (KEY_POINT_DATA_HOST_IP_CFG, encode_host_ip_cfg(host_ip, host_port, LIVOX_MID360_POINT_PORT)),
+                    (KEY_WORK_MODE, bytes([WORK_MODE_NORMAL])),
+                ],
+            )
+            if not ok:
+                on_state({
+                    "lidar_connected": False,
+                    "last_error": f"Livox Mid-360 ({lidar_ip}) rejected stream setup",
+                })
+                wait_s = _BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)]
+                backoff_idx += 1
+                stop_event.wait(wait_s)
+                continue
+
+            backoff_idx = 0
+            active_lidar_ip = lidar_ip
+            active_cmd_port = cmd_port
+            scan_window.clear()
+            on_state({
+                "lidar_connected": True,
+                "active_lidar_ip": lidar_ip,
+                "active_cmd_port": cmd_port,
+                "lidar_sn": dev["sn"],
+                "active_host_ip": host_ip,
+                "active_host_port": host_port,
+                "last_error": "",
+            })
+            print(
+                f"[laser_scan] connected Livox Mid-360 sn={dev['sn']} "
+                f"{lidar_ip}:{cmd_port} -> {host_ip}:{host_port} (pid={os.getpid()})",
+                flush=True,
+            )
+
+            data_sock.setblocking(False)
+            raw_high: list[bytes] = []
+            raw_low: list[bytes] = []
+            batch_pkts = 0
+            dropped_stale = 0
+            next_flush = time.monotonic() + window_s
+            last_rx = time.monotonic()
+
+            while not stop_event.is_set():
+                if poll_cmd is not None:
+                    while True:
+                        cmd = poll_cmd()
+                        if cmd is None:
+                            break
+                        if cmd[0] == "z_band":
+                            z_min_m, z_max_m = float(cmd[1]), float(cmd[2])
+                            scan_window.clear()
+
+                wait_s = max(0.001, min(0.02, next_flush - time.monotonic()))
+                try:
+                    readable, _, _ = select.select([data_sock], [], [], wait_s)
+                except (OSError, ValueError):
+                    break
+
+                now = time.monotonic()
+                recv_err = False
+                if readable:
+                    for _ in range(256):
+                        try:
+                            raw, addr = data_sock.recvfrom(4096)
+                        except BlockingIOError:
+                            break
+                        except OSError as exc:
+                            on_state({"last_error": f"UDP receive error: {exc}"})
+                            recv_err = True
+                            break
+                        if addr[0] != lidar_ip:
+                            continue
+                        extracted = extract_pointcloud_payload(raw)
+                        if extracted is None:
+                            continue
+                        last_rx = now
+                        batch_pkts += 1
+                        dtype_id, payload = extracted
+                        if dtype_id == PCL_TYPE_CARTESIAN_HIGH:
+                            raw_high.append(payload)
+                        else:
+                            raw_low.append(payload)
+                    if len(raw_high) > MAX_PAYLOADS_PER_FLUSH:
+                        dropped_stale += len(raw_high) - MAX_PAYLOADS_PER_FLUSH
+                        raw_high = raw_high[-MAX_PAYLOADS_PER_FLUSH:]
+                    if len(raw_low) > MAX_PAYLOADS_PER_FLUSH:
+                        dropped_stale += len(raw_low) - MAX_PAYLOADS_PER_FLUSH
+                        raw_low = raw_low[-MAX_PAYLOADS_PER_FLUSH:]
+                if recv_err:
+                    break
+
+                now = time.monotonic()
+                if now >= next_flush:
+                    if batch_pkts > 0:
+                        merged = decode_pointcloud_batch(raw_high, raw_low)
+                        raw_high.clear()
+                        raw_low.clear()
+                        filtered = _integrate_slice(
+                            merged,
+                            scan_window,
+                            ts=now,
+                            mount_xyz=mount_xyz,
+                            mount_rpy=mount_rpy,
+                            z_min_m=z_min_m,
+                            z_max_m=z_max_m,
+                            min_range_m=min_range_m,
+                            max_range_m=max_range_m,
+                            self_filter_box=self_filter_box,
+                            sector_count=sector_count,
+                            near_support_min_points=near_support_min_points,
+                            near_support_cell_m=near_support_cell_m,
+                            near_support_range_m=near_support_range_m,
+                            integration_window_s=integration_window_s,
+                        )
+                        packed = pack_pointcloud(filtered)
+                        on_scan(packed, int(filtered.shape[0]), batch_pkts, dropped_stale)
+                        batch_pkts = 0
+                        dropped_stale = 0
+                    next_flush = now + window_s
+
+                if now - last_rx >= _STREAM_TIMEOUT_S:
+                    scan_window.clear()
+                    on_state({
+                        "lidar_connected": False,
+                        "last_error": f"Livox Mid-360 ({lidar_ip}) stream timed out",
+                    })
+                    break
+        except Exception as exc:
+            on_state({
+                "lidar_connected": False,
+                "last_error": str(exc),
+            })
+            stop_event.wait(_BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)])
+            backoff_idx += 1
+        finally:
+            if data_sock is not None:
+                try:
+                    data_sock.close()
+                except Exception:
+                    pass
+            try:
+                cmd_sock.close()
+            except Exception:
+                pass
+
+    # Restore original host_point_ipcfg politely before exiting.
+    if saved_host_cfg_raw and active_lidar_ip:
+        saved = saved_host_cfg_raw
+        decoded = decode_host_ip_cfg(saved)
+        if decoded is not None:
+            hip, hp, lp = decoded
+            saved = encode_host_ip_cfg(hip, hp, lp or LIVOX_MID360_POINT_PORT)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            restored = _send_set_param_udp(
+                sock, next_seq, active_lidar_ip, active_cmd_port, [(KEY_POINT_DATA_HOST_IP_CFG, saved)]
+            )
+            if not restored:
+                msg = f"failed to restore Mid-360 ({active_lidar_ip}) original host_point_ipcfg (no ACK)"
+                print(f"[laser_scan] {msg}", flush=True)
+                on_state({"restore_error": msg})
+        except Exception as exc:
+            msg = f"failed to restore Mid-360 ({active_lidar_ip}) original host_point_ipcfg: {exc}"
+            print(f"[laser_scan] {msg}", flush=True)
+            on_state({"restore_error": msg})
+        finally:
+            sock.close()
+    on_state({"lidar_connected": False})
+
+
+def _run_lidar_subprocess(cfg: dict, cmd_q, scan_q, state_q, stop_ev) -> None:
+    """Subprocess entry point: isolates 2,083 pkt/s Mid-360 UDP drain from main.py GIL."""
+    try:
+        from common import logsafe
+        logsafe.install(check_fd=False)
+    except ImportError as exc:
+        sys.stderr.write(f"[laser_scan] logsafe unavailable ({exc}); stdout unprotected\n")
+
+    def on_scan(packed: bytes, pts_count: int, batch_pkts: int, dropped_stale: int) -> None:
+        item = (packed, pts_count, batch_pkts, dropped_stale)
+        try:
+            scan_q.put_nowait(item)
+            return
+        except queue.Full:
+            pass
+        try:
+            scan_q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            scan_q.put_nowait(item)
+        except queue.Full:
+            pass
+
+    def on_state(update: dict) -> None:
+        try:
+            state_q.put_nowait(update)
+        except queue.Full:
+            pass
+
+    def poll_cmd():
+        try:
+            return cmd_q.get_nowait()
+        except queue.Empty:
+            return None
+
+    try:
+        _run_lidar_worker(cfg, stop_ev, on_scan=on_scan, on_state=on_state, poll_cmd=poll_cmd)
+    except KeyboardInterrupt:
+        pass
+
+
 # ── Plugin ────────────────────────────────────────────────────────────────────
 
 class Plugin:
     """Livox Mid-360 obstacle scan card emitting `motus.scan/1` (`sensor/pointcloud`)."""
 
-    def __init__(self, plugin_config, namespace, executor, client):
+    def __init__(self, plugin_config, namespace, executor, client, *, use_subprocess: bool | None = None):
         del executor
         cfg = dict(plugin_config or {})
         self._client = client
         self._namespace = namespace
         self._topic = f"/{namespace}/state/laser_scan/points"
+        # Isolate the 2,083 pkt/s Mid-360 UDP reader from main.py's rclpy GIL
+        # in production Linux containers, while allowing in-process thread mode
+        # when loaded dynamically in offline tests or explicitly requested.
+        if use_subprocess is None:
+            raw_sub = cfg.get("use_subprocess")
+            if isinstance(raw_sub, bool):
+                self._use_subprocess = raw_sub
+            else:
+                self._use_subprocess = (os.name != "nt" and __name__ == "laser_scan")
+        else:
+            self._use_subprocess = bool(use_subprocess)
 
         self._lidar_ip_cfg = _validate_private_ipv4(cfg.get("lidar_ip", ""))
         broadcasts = cfg.get("discovery_broadcasts", DEFAULT_BROADCASTS)
@@ -555,8 +1046,12 @@ class Plugin:
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._running = False
-        self._stop_event: threading.Event | None = None
+        self._stop_event = None
         self._thread: threading.Thread | None = None
+        self._proc = None
+        self._cmd_q = None
+        self._scan_q = None
+        self._state_q = None
         self._seq = 0
 
         # Active device / restore state
@@ -566,10 +1061,10 @@ class Plugin:
         self._lidar_sn = ""
         self._active_host_ip = ""
         self._active_host_port = 0
-        self._saved_host_cfg_raw: bytes | None = None
 
         # Telemetry
         self._packets_received = 0
+        self._dropped_stale_packets = 0
         self._scans_published = 0
         self._last_points_count = 0
         self._last_scan_mono: float | None = None
@@ -650,130 +1145,56 @@ class Plugin:
             "topic_out": self._topic_out(),
         }
 
-    def _next_seq(self) -> int:
+    def _apply_state_update(self, update: dict) -> None:
         with self._lock:
-            self._seq = (self._seq + 1) & 0xFFFFFFFF
-            return self._seq
-
-    def _discover_mid360(self, cmd_sock: socket.socket) -> dict | None:
-        pkt = pack_livox_cmd(self._next_seq(), CMD_LIDAR_SEARCH)
-        targets = []
-        with self._lock:
-            explicit_ip = self._lidar_ip_cfg
-        if explicit_ip:
-            targets.append((explicit_ip, LIVOX_DETECTION_PORT))
-        else:
-            for bcast in self._broadcasts:
-                targets.append((bcast, LIVOX_DETECTION_PORT))
-
-        for target in targets:
-            try:
-                cmd_sock.sendto(pkt, target)
-            except OSError:
-                continue
-
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
-            cmd_sock.settimeout(remaining)
-            try:
-                raw, _addr = cmd_sock.recvfrom(2048)
-            except socket.timeout:
-                break
-            except OSError:
-                break
-            frame = parse_livox_cmd(raw)
-            if not frame or frame["cmd_id"] != CMD_LIDAR_SEARCH or frame["cmd_type"] != CMD_TYPE_ACK:
-                continue
-            info = parse_detection_ack(frame["payload"])
-            if info is None or info["dev_type"] not in MID360_DEV_TYPES:
-                continue
-            if explicit_ip and info["lidar_ip"] != explicit_ip:
-                continue
-            return info
-        return None
-
-    def _query_host_point_cfg(self, cmd_sock: socket.socket, lidar_ip: str, cmd_port: int) -> bytes | None:
-        payload = build_get_param_payload([KEY_POINT_DATA_HOST_IP_CFG])
-        pkt = pack_livox_cmd(self._next_seq(), CMD_GET_PARAM, payload)
-        cmd_sock.settimeout(1.0)
-        cmd_sock.sendto(pkt, (lidar_ip, cmd_port))
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            cmd_sock.settimeout(max(0.05, deadline - time.monotonic()))
-            try:
-                raw, addr = cmd_sock.recvfrom(2048)
-            except socket.timeout:
-                break
-            if addr[0] != lidar_ip:
-                continue
-            frame = parse_livox_cmd(raw)
-            if not frame or frame["cmd_id"] != CMD_GET_PARAM or frame["cmd_type"] != CMD_TYPE_ACK:
-                continue
-            parsed = parse_get_param_ack(frame["payload"])
-            if parsed is None:
-                continue
-            ret_code, kvs = parsed
-            if ret_code == 0 and KEY_POINT_DATA_HOST_IP_CFG in kvs and len(kvs[KEY_POINT_DATA_HOST_IP_CFG]) == 8:
-                return kvs[KEY_POINT_DATA_HOST_IP_CFG]
-        return None
-
-    def _send_set_param(
-        self,
-        cmd_sock: socket.socket,
-        lidar_ip: str,
-        cmd_port: int,
-        kv_pairs: list[tuple[int, bytes]],
-    ) -> bool:
-        payload = build_set_param_payload(kv_pairs)
-        pkt = pack_livox_cmd(self._next_seq(), CMD_SET_PARAM, payload)
-        cmd_sock.sendto(pkt, (lidar_ip, cmd_port))
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            cmd_sock.settimeout(max(0.05, deadline - time.monotonic()))
-            try:
-                raw, addr = cmd_sock.recvfrom(2048)
-            except socket.timeout:
-                break
-            if addr[0] != lidar_ip:
-                continue
-            frame = parse_livox_cmd(raw)
-            if not frame or frame["cmd_id"] != CMD_SET_PARAM or frame["cmd_type"] != CMD_TYPE_ACK:
-                continue
-            if len(frame["payload"]) >= 1 and frame["payload"][0] == 0:
-                return True
-            return False
-        return False
-
-    def _restore_host_cfg(self) -> None:
-        with self._lock:
-            saved = self._saved_host_cfg_raw
-            lidar_ip = self._active_lidar_ip
-            cmd_port = self._active_cmd_port
-            self._saved_host_cfg_raw = None
-        if not saved or not lidar_ip:
-            return
-        decoded = decode_host_ip_cfg(saved)
-        if decoded is not None:
-            hip, hp, lp = decoded
-            saved = encode_host_ip_cfg(hip, hp, lp or LIVOX_MID360_POINT_PORT)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            restored = self._send_set_param(sock, lidar_ip, cmd_port, [(KEY_POINT_DATA_HOST_IP_CFG, saved)])
-            if not restored:
-                msg = f"failed to restore Mid-360 ({lidar_ip}) original host_point_ipcfg (no ACK)"
-                print(f"[laser_scan] {msg}", flush=True)
-                with self._lock:
-                    self._restore_errors += 1
-                    self._last_error = msg
-        except Exception as exc:
-            msg = f"failed to restore Mid-360 ({lidar_ip}) original host_point_ipcfg: {exc}"
-            print(f"[laser_scan] {msg}", flush=True)
-            with self._lock:
+            if "lidar_connected" in update:
+                self._lidar_connected = bool(update["lidar_connected"])
+            if "active_lidar_ip" in update:
+                self._active_lidar_ip = str(update["active_lidar_ip"])
+            if "active_cmd_port" in update:
+                self._active_cmd_port = int(update["active_cmd_port"])
+            if "lidar_sn" in update:
+                self._lidar_sn = str(update["lidar_sn"])
+            if "active_host_ip" in update:
+                self._active_host_ip = str(update["active_host_ip"])
+            if "active_host_port" in update:
+                self._active_host_port = int(update["active_host_port"])
+            if "last_error" in update:
+                self._last_error = str(update["last_error"])
+            if "restore_error" in update:
                 self._restore_errors += 1
-                self._last_error = msg
-        finally:
-            sock.close()
+                self._last_error = str(update["restore_error"])
+
+    def _emit_packed_scan(
+        self,
+        packed: bytes,
+        pts_count: int,
+        batch_pkts: int = 0,
+        dropped_stale: int = 0,
+    ) -> None:
+        if batch_pkts or dropped_stale:
+            with self._lock:
+                self._packets_received += int(batch_pkts)
+                self._dropped_stale_packets += int(dropped_stale)
+        publisher = getattr(self._client, "publish_laser_scan", None)
+        if not callable(publisher):
+            with self._lock:
+                self._publish_errors += 1
+                self._last_error = "q5_media_bridge unavailable for laser_scan"
+            return
+        try:
+            ok = publisher(packed)
+            if ok is False:
+                raise RuntimeError("q5_media_bridge rejected laser_scan frame")
+            with self._lock:
+                self._scans_published += 1
+                self._last_points_count = int(pts_count)
+                self._last_scan_mono = time.monotonic()
+                self._last_error = ""
+        except Exception as exc:
+            with self._lock:
+                self._publish_errors += 1
+                self._last_error = str(exc)
 
     def _publish_scan_window(self, chunks: list[np.ndarray], *, now_mono: float | None = None) -> None:
         if chunks:
@@ -799,7 +1220,6 @@ class Plugin:
         )
         if self._integration_window_s > 0.0:
             with self._lock:
-                # Re-check z-band wasn't changed while transforming; drop expired slices.
                 if (z_min, z_max) == (self._z_min_m, self._z_max_m):
                     while self._scan_window and (
                         ts - self._scan_window[0][0] > self._integration_window_s
@@ -819,198 +1239,155 @@ class Plugin:
                 filtered = _thin_by_sector(np.concatenate(window_slices, axis=0), self._sector_count)
         else:
             filtered = slice_pts
-        packed = pack_pointcloud(filtered)
-        publisher = getattr(self._client, "publish_laser_scan", None)
-        if not callable(publisher):
-            with self._lock:
-                self._publish_errors += 1
-                self._last_error = "q5_media_bridge unavailable for laser_scan"
-            return
-        try:
-            ok = publisher(packed)
-            if ok is False:
-                raise RuntimeError("q5_media_bridge rejected laser_scan frame")
-            with self._lock:
-                self._scans_published += 1
-                self._last_points_count = int(filtered.shape[0])
-                self._last_scan_mono = time.monotonic()
-                self._last_error = ""
-        except Exception as exc:
-            with self._lock:
-                self._publish_errors += 1
-                self._last_error = str(exc)
+        self._emit_packed_scan(pack_pointcloud(filtered), int(filtered.shape[0]))
 
-    def _open_data_socket(self, host_ip: str) -> tuple[socket.socket, int]:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
-            except OSError:
-                pass
-            try:
-                sock.bind((host_ip, self._host_point_port_cfg))
-            except OSError:
-                sock.bind((host_ip, 0))
-            return sock, sock.getsockname()[1]
-        except Exception:
-            sock.close()
-            raise
-
-    def _worker_loop(self, stop_event: threading.Event) -> None:
-        backoff_idx = 0
-        window_s = 1.0 / self._publish_hz
-        while not stop_event.is_set():
-            cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            data_sock = None
-            try:
-                cmd_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                cmd_sock.bind(("0.0.0.0", 0))
-                dev = self._discover_mid360(cmd_sock)
-                if dev is None:
-                    with self._lock:
-                        self._lidar_connected = False
-                        self._last_error = "Livox Mid-360 not discovered on LAN"
-                    wait_s = _BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)]
-                    backoff_idx += 1
-                    stop_event.wait(wait_s)
-                    continue
-
-                lidar_ip = dev["lidar_ip"]
-                cmd_port = dev["cmd_port"]
-                host_ip = _detect_local_ip(lidar_ip, cmd_port)
-                data_sock, host_port = self._open_data_socket(host_ip)
-
-                # Save original host destination so stop() restores it politely.
-                prev_cfg = self._query_host_point_cfg(cmd_sock, lidar_ip, cmd_port)
-                if prev_cfg is not None:
-                    prev_decoded = decode_host_ip_cfg(prev_cfg)
-                    # Do not overwrite saved original if it already points to us.
-                    if prev_decoded and prev_decoded[:2] != (host_ip, host_port):
-                        with self._lock:
-                            if self._saved_host_cfg_raw is None:
-                                self._saved_host_cfg_raw = prev_cfg
-
-                ok = self._send_set_param(
-                    cmd_sock,
-                    lidar_ip,
-                    cmd_port,
-                    [
-                        (KEY_PCL_DATA_TYPE, bytes([PCL_TYPE_CARTESIAN_HIGH])),
-                        (KEY_POINT_DATA_HOST_IP_CFG, encode_host_ip_cfg(host_ip, host_port, LIVOX_MID360_POINT_PORT)),
-                        (KEY_WORK_MODE, bytes([WORK_MODE_NORMAL])),
-                    ],
-                )
-                if not ok:
-                    with self._lock:
-                        self._lidar_connected = False
-                        self._last_error = f"Livox Mid-360 ({lidar_ip}) rejected stream setup"
-                    wait_s = _BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)]
-                    backoff_idx += 1
-                    stop_event.wait(wait_s)
-                    continue
-
-                backoff_idx = 0
-                with self._lock:
-                    self._scan_window.clear()
-                    self._lidar_connected = True
-                    self._active_lidar_ip = lidar_ip
-                    self._active_cmd_port = cmd_port
-                    self._lidar_sn = dev["sn"]
-                    self._active_host_ip = host_ip
-                    self._active_host_port = host_port
-                    self._last_error = ""
-                print(
-                    f"[laser_scan] connected Livox Mid-360 sn={dev['sn']} "
-                    f"{lidar_ip}:{cmd_port} -> {host_ip}:{host_port}",
-                    flush=True,
-                )
-
-                data_sock.settimeout(0.05)
-                chunks: list[np.ndarray] = []
-                next_flush = time.monotonic() + window_s
-                last_rx = time.monotonic()
-
-                while not stop_event.is_set():
-                    try:
-                        raw, addr = data_sock.recvfrom(4096)
-                    except socket.timeout:
-                        raw = None
-                        addr = None
-                    except OSError as exc:
-                        with self._lock:
-                            self._last_error = f"UDP receive error: {exc}"
-                        break
-
-                    now = time.monotonic()
-                    if raw is not None and addr is not None and addr[0] == lidar_ip:
-                        pts = decode_pointcloud_packet(raw)
-                        if pts is not None:
-                            last_rx = now
-                            with self._lock:
-                                self._packets_received += 1
-                            if pts.shape[0] > 0:
-                                chunks.append(pts)
-
-                    if now >= next_flush:
-                        if chunks:
-                            self._publish_scan_window(chunks, now_mono=now)
-                            chunks = []
-                        next_flush = now + window_s
-
-                    if now - last_rx >= _STREAM_TIMEOUT_S:
-                        with self._lock:
-                            self._scan_window.clear()
-                            self._lidar_connected = False
-                            self._last_error = f"Livox Mid-360 ({lidar_ip}) stream timed out"
-                        break
-            except Exception as exc:
-                with self._lock:
-                    self._lidar_connected = False
-                    self._last_error = str(exc)
-                stop_event.wait(_BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)])
-                backoff_idx += 1
-            finally:
-                if data_sock is not None:
-                    try:
-                        data_sock.close()
-                    except Exception:
-                        pass
-                try:
-                    cmd_sock.close()
-                except Exception:
-                    pass
-
-        self._restore_host_cfg()
+    def _worker_cfg(self) -> dict:
         with self._lock:
-            self._scan_window.clear()
-            self._lidar_connected = False
+            return {
+                "lidar_ip": self._lidar_ip_cfg,
+                "broadcasts": self._broadcasts,
+                "host_point_port": self._host_point_port_cfg,
+                "detection_port": LIVOX_DETECTION_PORT,
+                "publish_hz": self._publish_hz,
+                "integration_window_s": self._integration_window_s,
+                "mount_xyz": self._mount_xyz,
+                "mount_rpy": self._mount_rpy,
+                "z_min_m": self._z_min_m,
+                "z_max_m": self._z_max_m,
+                "min_range_m": self._min_range_m,
+                "max_range_m": self._max_range_m,
+                "sector_count": self._sector_count,
+                "self_filter_box": dict(self._self_filter_box),
+                "near_support_min_points": self._near_support_min_points,
+                "near_support_cell_m": self._near_support_cell_m,
+                "near_support_range_m": self._near_support_range_m,
+            }
+
+    def _relay_loop(self, proc, scan_q, state_q, stop_ev) -> None:
+        while not stop_ev.is_set() or proc.is_alive():
+            while True:
+                try:
+                    update = state_q.get_nowait()
+                except queue.Empty:
+                    break
+                except Exception:
+                    break
+                self._apply_state_update(update)
+
+            try:
+                item = scan_q.get(timeout=0.05)
+            except queue.Empty:
+                if not proc.is_alive() and not stop_ev.is_set():
+                    self._apply_state_update({
+                        "lidar_connected": False,
+                        "last_error": f"laser_scan subprocess exited unexpectedly (code={proc.exitcode})",
+                    })
+                    break
+                continue
+            except Exception:
+                break
+            packed, pts_count, batch_pkts, dropped_stale = item
+            self._emit_packed_scan(packed, pts_count, batch_pkts, dropped_stale)
+
+        while True:
+            try:
+                self._apply_state_update(state_q.get_nowait())
+            except Exception:
+                break
 
     def start(self):
         with self._lifecycle_lock:
-            if self._running and self._thread is not None and self._thread.is_alive():
+            if self._running and (
+                (self._proc is not None and self._proc.is_alive())
+                or (self._thread is not None and self._thread.is_alive())
+            ):
                 return
-            stop_ev = threading.Event()
-            self._stop_event = stop_ev
+            worker_cfg = self._worker_cfg()
             self._running = True
-            self._thread = threading.Thread(
-                target=self._worker_loop,
-                args=(stop_ev,),
-                name="q5_laser_scan",
-                daemon=True,
-            )
-            self._thread.start()
+            if self._use_subprocess:
+                ctx = mp.get_context("spawn")
+                stop_ev = ctx.Event()
+                cmd_q = ctx.Queue(maxsize=16)
+                scan_q = ctx.Queue(maxsize=2)
+                state_q = ctx.Queue(maxsize=32)
+                proc = ctx.Process(
+                    target=_run_lidar_subprocess,
+                    args=(worker_cfg, cmd_q, scan_q, state_q, stop_ev),
+                    name="q5_laser_scan_worker",
+                    daemon=True,
+                )
+                proc.start()
+                self._stop_event = stop_ev
+                self._cmd_q = cmd_q
+                self._scan_q = scan_q
+                self._state_q = state_q
+                self._proc = proc
+                self._thread = threading.Thread(
+                    target=self._relay_loop,
+                    args=(proc, scan_q, state_q, stop_ev),
+                    name="q5_laser_scan_relay",
+                    daemon=True,
+                )
+                self._thread.start()
+            else:
+                stop_ev = threading.Event()
+                cmd_q = queue.Queue(maxsize=16)
+                self._stop_event = stop_ev
+                self._cmd_q = cmd_q
+                self._proc = None
+
+                def poll_cmd():
+                    try:
+                        return cmd_q.get_nowait()
+                    except queue.Empty:
+                        return None
+
+                self._thread = threading.Thread(
+                    target=_run_lidar_worker,
+                    args=(worker_cfg, stop_ev),
+                    kwargs={
+                        "on_scan": self._emit_packed_scan,
+                        "on_state": self._apply_state_update,
+                        "poll_cmd": poll_cmd,
+                    },
+                    name="q5_laser_scan",
+                    daemon=True,
+                )
+                self._thread.start()
 
     def stop(self):
         with self._lifecycle_lock:
             stop_ev = self._stop_event
+            proc = self._proc
             thread = self._thread
+            cmd_q = self._cmd_q
+            scan_q = self._scan_q
+            state_q = self._state_q
             self._running = False
             self._stop_event = None
+            self._proc = None
             self._thread = None
+            self._cmd_q = None
+            self._scan_q = None
+            self._state_q = None
         if stop_ev is not None:
             stop_ev.set()
+        if proc is not None:
+            proc.join(timeout=3.5)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=1.5)
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=3.0)
+        for q in (cmd_q, scan_q, state_q):
+            if q is not None and hasattr(q, "close"):
+                try:
+                    q.close()
+                except Exception:
+                    pass
+        with self._lock:
+            self._scan_window.clear()
+            self._lidar_connected = False
 
     def _configure(self, args: dict) -> None:
         unknown = set(args) - {"lidar_ip", "z_min_m", "z_max_m", "instance_id"}
@@ -1035,6 +1412,8 @@ class Plugin:
             raise ValueError("laser_scan.z_min_m must be less than z_max_m")
 
         ip_changed = False
+        z_changed = False
+        cmd_q = None
         with self._lock:
             ip_changed = new_ip != self._lidar_ip_cfg
             z_changed = (new_z_min != self._z_min_m) or (new_z_max != self._z_max_m)
@@ -1043,9 +1422,15 @@ class Plugin:
             self._z_max_m = new_z_max
             if ip_changed or z_changed:
                 self._scan_window.clear()
+            cmd_q = self._cmd_q
         if ip_changed and self._running:
             self.stop()
             self.start()
+        elif z_changed and cmd_q is not None:
+            try:
+                cmd_q.put_nowait(("z_band", new_z_min, new_z_max))
+            except Exception:
+                pass
 
     def dispatch(self, action, args):
         if action == "start":
@@ -1062,8 +1447,11 @@ class Plugin:
                 max(0, int((time.monotonic() - self._last_scan_mono) * 1000))
                 if self._last_scan_mono is not None else None
             )
+            worker_pid = self._proc.pid if (self._proc is not None and self._proc.is_alive()) else None
             return {
                 "state": "running" if self._running else "idle",
+                "worker_mode": "subprocess" if self._use_subprocess else "thread",
+                "worker_pid": worker_pid,
                 "topic_out": self._topic_out(),
                 "scan_interface": copy.deepcopy(self._scan_interface()),
                 "lidar_connected": self._lidar_connected,
@@ -1082,6 +1470,7 @@ class Plugin:
                     "range_m": self._near_support_range_m,
                 },
                 "packets_received": self._packets_received,
+                "dropped_stale_packets": self._dropped_stale_packets,
                 "scans_published": self._scans_published,
                 "last_points_count": self._last_points_count,
                 "last_scan_age_ms": last_scan_age_ms,
