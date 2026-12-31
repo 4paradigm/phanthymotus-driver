@@ -306,9 +306,16 @@ class BaseCommandRouter:
         return True, None
 
     def release(self, owner: str) -> None:
+        servo = None
         with self._lock:
             if self._owner == owner:
                 self._owner = None
+                if owner != "loco_servo":
+                    servo = self._servo
+        if servo is not None:
+            notifier = getattr(servo, "on_explicit_owner_released", None)
+            if callable(notifier):
+                notifier(owner)
 
     def cancel_other(self, caller: str) -> str | None:
         with self._lock:

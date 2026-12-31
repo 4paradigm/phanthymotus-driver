@@ -36,6 +36,7 @@ class BodyCommandRouter:
         self._owner = None
         self._head_owner = None
         self._head_handover = None
+        self._head_release = None
         if _HAS_ROS2 and executor is not None:
             try:
                 self._node = Node(NODE)
@@ -74,6 +75,11 @@ class BodyCommandRouter:
         with self._lock:
             self._head_handover = callback
 
+    def register_head_release(self, callback) -> None:
+        """Register a callback invoked when an explicit neck card releases ownership."""
+        with self._lock:
+            self._head_release = callback
+
     def acquire_head(self, owner: str) -> bool:
         """Acquire the neck lease, pausing a registered head stream first if active."""
         with self._lock:
@@ -95,11 +101,18 @@ class BodyCommandRouter:
             return True
 
     def release(self, owner: str):
+        released_head = False
+        release_cb = None
         with self._lock:
             if self._head_owner == owner:
                 self._head_owner = None
+                if owner != "head_servo":
+                    released_head = True
+                    release_cb = self._head_release
             if self._owner == owner:
                 self._owner = None
+        if released_head and callable(release_cb):
+            release_cb(owner)
 
     def publish(self, positions: dict, *, head_owner=None) -> bool:
         # Serialize the lease check and send. Never cache another card's targets

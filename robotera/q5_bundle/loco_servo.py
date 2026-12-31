@@ -99,6 +99,9 @@ DEFAULT_FOOTPRINT_SOURCE = "vendor-spec"
 VALID_FOOTPRINT_SOURCES = ("estimate", "vendor-spec", "measured")
 
 _WORKER_PERIOD_S = 0.02
+# Required silence after an interrupted velocity stream before a brand-new navi
+# session may auto-resume a yielded/paused loco_servo (2x slow watchdog).
+AUTO_RESUME_QUIET_S = 1.0
 _CONFIG_KEYS = ("dry_run", "rotate_only", "speed_preset", "require_fsm_ready")
 
 
@@ -417,8 +420,14 @@ class Plugin:
 
         self._sink: ControlSink | None = None
         self._generation = 0
+        self._sub_generation = 0
         self._running = False
         self._paused = False
+        self._auto_resume_armed = False
+        self._pause_reason = ""
+        self._resume_not_before_wall_ms = 0
+        self._last_cmd_mono: float | None = None
+        self._last_blocked_cmd_mono: float | None = None
         self._input_topic = ""
         self._hardware_moving = False
 
@@ -458,7 +467,7 @@ class Plugin:
             footprint_source=self._footprint_source,
         )
 
-    def _new_sink(self) -> ControlSink:
+    def _new_sink(self, *, min_stamp_ms: float | None = None) -> ControlSink:
         # Keep hold_on_command_expiry=False (matching R1 and Tianyi 2.0):
         # ttl_ms and max_obs_age_ms gate admission on submit(), while live
         # motion is bounded by WATCHDOG_MS and the subprocess command_lease_s.
@@ -476,7 +485,7 @@ class Plugin:
             max_ttl_ms=MAX_TTL_MS,
             future_tolerance_ms=FUTURE_TOLERANCE_MS,
             require_observation=True,
-            min_stamp_ms=self._wall_clock(),
+            min_stamp_ms=self._wall_clock() if min_stamp_ms is None else min_stamp_ms,
             require_live_lease=True,
         )
         sink.rebase(ZERO)
@@ -665,8 +674,11 @@ class Plugin:
 
             if pause_after_live_switch:
                 self._paused = True
+                self._auto_resume_armed = False
+                self._pause_reason = "dry_run_switched_live"
+                self._last_blocked_cmd_mono = None
                 self._generation += 1
-                self._inbox.activate(self._generation, False)
+                self._inbox.activate(self._sub_generation, False)
 
             if self._running and self._sink is not None and preset_changed:
                 self._sink.reconfigure(self._descriptor)
@@ -747,10 +759,16 @@ class Plugin:
         with self._lock:
             self._generation += 1
             generation = self._generation
+            self._sub_generation = generation
             self._sink = self._new_sink()
             self._input_topic = topic
             self._running = True
             self._paused = False
+            self._auto_resume_armed = False
+            self._pause_reason = ""
+            self._resume_not_before_wall_ms = 0
+            self._last_cmd_mono = None
+            self._last_blocked_cmd_mono = None
             self._hardware_moving = False
             self._applied = 0
             self._holds = 0
@@ -822,7 +840,17 @@ class Plugin:
             with self._lock:
                 self._paused = True
                 self._generation += 1
-                self._inbox.activate(self._generation, False)
+                self._inbox.activate(self._sub_generation, False)
+                # Arm silence-gated auto-resume unless we are already locked
+                # against auto-resume (e.g. live dry_run=false switch).
+                if self._pause_reason not in ("dry_run_switched_live", "worker_error"):
+                    self._auto_resume_armed = True
+                    self._pause_reason = "pause"
+                    self._resume_not_before_wall_ms = max(
+                        self._resume_not_before_wall_ms, self._wall_clock()
+                    )
+                    # Require a full quiet window after an explicit pause / interrupt hook.
+                    self._last_blocked_cmd_mono = self._clock() / 1000.0
             self._hold("pause")
             with self._lock:
                 if self._sink is not None:
@@ -834,8 +862,12 @@ class Plugin:
         with self._lock:
             self._generation += 1
             generation = self._generation
+            self._sub_generation = generation
             self._sink = self._new_sink()
             self._paused = False
+            self._auto_resume_armed = False
+            self._pause_reason = ""
+            self._last_blocked_cmd_mono = None
             self._last_error = ""
             self._inbox.activate(generation, True)
             topic = self._input_topic
@@ -852,6 +884,11 @@ class Plugin:
             was_moving = self._hardware_moving
             self._running = False
             self._paused = False
+            self._auto_resume_armed = False
+            self._pause_reason = ""
+            self._resume_not_before_wall_ms = 0
+            self._last_cmd_mono = None
+            self._last_blocked_cmd_mono = None
             self._generation += 1
             self._inbox.activate(self._generation, False)
             self._worker_stop.set()
@@ -886,6 +923,16 @@ class Plugin:
 
     # ── arbitration with base_drive ──────────────────────────────────────────
 
+    def on_explicit_owner_released(self, owner: str) -> None:
+        """Advance the auto-resume timestamp floor when an explicit base card finishes."""
+        if owner == CARD:
+            return
+        with self._lock:
+            if self._running and self._paused and self._auto_resume_armed:
+                self._resume_not_before_wall_ms = max(
+                    self._resume_not_before_wall_ms, self._wall_clock()
+                )
+
     def pause_for_explicit_command(self, reason: str = "", *, brake: bool = True) -> bool:
         """Called when explicit base_drive motion takes ownership of the chassis.
 
@@ -896,11 +943,25 @@ class Plugin:
         subprocess queue.
         """
         with self._lock:
-            if not self._running or self._paused:
+            if not self._running:
+                return False
+            if self._paused:
+                if self._auto_resume_armed:
+                    self._resume_not_before_wall_ms = max(
+                        self._resume_not_before_wall_ms, self._wall_clock()
+                    )
                 return False
             self._paused = True
+            self._auto_resume_armed = True
+            self._pause_reason = f"preempted:{reason}" if reason else "preempted"
+            self._resume_not_before_wall_ms = self._wall_clock()
+            # Seed the quiet-window timer from the last seen stream frame:
+            # - Idle navi (no recent frame) resumes with zero wait after release.
+            # - Actively streaming navi stays suppressed until >= AUTO_RESUME_QUIET_S
+            #   of continuous silence proves the interrupted run ended.
+            self._last_blocked_cmd_mono = self._last_cmd_mono
             self._generation += 1
-            self._inbox.activate(self._generation, False)
+            self._inbox.activate(self._sub_generation, False)
             was_moving = self._hardware_moving
             dry_run = self._dry_run
             need_hold = bool(brake and was_moving and not dry_run)
@@ -928,9 +989,34 @@ class Plugin:
                 with self._lock:
                     self._last_error = str(exc).encode("unicode_escape").decode("ascii")[:300]
                     self._paused = True
+                    self._auto_resume_armed = False
+                    self._pause_reason = "worker_error"
+                    self._last_blocked_cmd_mono = None
                     self._generation += 1
-                    self._inbox.activate(self._generation, False)
+                    self._inbox.activate(self._sub_generation, False)
                 self._hold("worker_error")
+
+    def _is_fresh_resume_command(self, command: dict, now_wall_ms: float) -> bool:
+        """True only for a structurally valid, fresh motus.control/1 command after release."""
+        if not isinstance(command, dict) or command.get("schema") != "motus.control/1":
+            return False
+        stamp = command.get("stamp_ms")
+        obs = command.get("obs_stamp_ms")
+        ttl = command.get("ttl_ms")
+        for val in (stamp, obs, ttl):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                return False
+        if not 0 < ttl <= MAX_TTL_MS:
+            return False
+        if stamp <= self._resume_not_before_wall_ms:
+            return False
+        age = now_wall_ms - stamp
+        obs_age = now_wall_ms - obs
+        if age < -FUTURE_TOLERANCE_MS or obs_age < -FUTURE_TOLERANCE_MS:
+            return False
+        if age >= ttl or obs_age >= self._descriptor.max_obs_age_ms:
+            return False
+        return True
 
     def poll_once(self) -> None:
         """Drain bridged Domain 42 frames, submit one latest command, and tick watchdog.
@@ -938,13 +1024,101 @@ class Plugin:
         Exposed as a public step method so offline tests can drive the exact
         receive -> inbox -> ControlSink -> watchdog loop deterministically.
         """
+        incoming: list[tuple[int | None, str]] = []
         pop_vel = getattr(self._client, "pop_velocity_commands", None)
         if callable(pop_vel):
             for item in pop_vel():
                 if isinstance(item, tuple) and len(item) >= 2:
-                    self._inbox.put(item[1], generation=item[0])
+                    incoming.append((item[0], item[1]))
                 elif isinstance(item, str):
-                    self._inbox.put(item)
+                    incoming.append((None, item))
+
+        resume_trigger: list[tuple[int | None, str]] | None = None
+        resume_floor_ms = 0
+        need_transport_start = False
+
+        with self._lock:
+            if not self._running:
+                return
+            if self._paused:
+                if not self._auto_resume_armed or not incoming:
+                    return
+                now_mono = self._clock() / 1000.0
+                now_wall_ms = self._wall_clock()
+                explicit_active = self._router.explicit_owner_active()
+                if explicit_active:
+                    self._resume_not_before_wall_ms = max(
+                        self._resume_not_before_wall_ms, now_wall_ms
+                    )
+                for idx, (gen, raw) in enumerate(incoming):
+                    if gen is not None and gen != self._sub_generation:
+                        continue
+                    try:
+                        parsed_msg = json.loads(raw)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(parsed_msg, dict) or parsed_msg.get("schema") != "motus.control/1":
+                        continue
+                    if explicit_active:
+                        self._last_blocked_cmd_mono = now_mono
+                        continue
+                    if not self._is_fresh_resume_command(parsed_msg, now_wall_ms):
+                        # Stale/pre-pause frames cannot resume; refresh blocked
+                        # timestamp if a recent pre-release frame just arrived.
+                        stamp = parsed_msg.get("stamp_ms")
+                        if (
+                            not isinstance(stamp, bool)
+                            and isinstance(stamp, (int, float))
+                            and math.isfinite(stamp)
+                            and now_wall_ms - stamp <= WATCHDOG_MS
+                        ):
+                            self._last_blocked_cmd_mono = now_mono
+                        continue
+                    if (
+                        self._last_blocked_cmd_mono is not None
+                        and now_mono - self._last_blocked_cmd_mono < AUTO_RESUME_QUIET_S
+                    ):
+                        # Unfinished interrupted stream is still talking: keep blocking!
+                        self._last_blocked_cmd_mono = now_mono
+                        continue
+                    resume_trigger = incoming[idx:]
+                    resume_floor_ms = self._resume_not_before_wall_ms
+                    need_transport_start = not self._dry_run
+                    break
+                if resume_trigger is None:
+                    return
+            else:
+                for gen, raw in incoming:
+                    self._inbox.put(raw, generation=gen)
+
+        # Start subprocess transport outside self._lock before completing auto-resume.
+        if resume_trigger is not None:
+            if need_transport_start and not self._transport.start():
+                return
+            with self._lock:
+                if (
+                    not self._running
+                    or not self._paused
+                    or not self._auto_resume_armed
+                    or self._resume_not_before_wall_ms != resume_floor_ms
+                    or self._router.explicit_owner_active()
+                ):
+                    return
+                prev_reason = self._pause_reason
+                self._generation += 1
+                self._sink = self._new_sink(min_stamp_ms=self._resume_not_before_wall_ms + 1)
+                self._paused = False
+                self._auto_resume_armed = False
+                self._pause_reason = ""
+                self._last_blocked_cmd_mono = None
+                self._last_error = ""
+                self._inbox.activate(self._sub_generation, True)
+                for gen, raw in resume_trigger:
+                    self._inbox.put(raw, generation=gen)
+            print(
+                f"[loco_servo] auto-resumed on fresh command after {prev_reason or 'pause'}",
+                flush=True,
+            )
 
         actions: list[tuple] = []
         with self._lock:
@@ -1029,6 +1203,8 @@ class Plugin:
                 "at": time.time(),
             }
             return
+        if isinstance(command, dict) and command.get("schema") == "motus.control/1":
+            self._last_cmd_mono = self._clock() / 1000.0
         outcome = sink.submit(command)
         if outcome is not None and outcome.applied:
             if outcome.values is not None and not any(outcome.values):
@@ -1218,6 +1394,8 @@ class Plugin:
             return {
                 "state": self._state_name(),
                 "input": self._input_topic,
+                "auto_resume_armed": self._auto_resume_armed,
+                "pause_reason": self._pause_reason,
                 "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
                 "speed_preset": self._speed_preset,

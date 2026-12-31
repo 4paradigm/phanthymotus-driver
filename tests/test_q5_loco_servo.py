@@ -634,6 +634,102 @@ def test_base_drive_preempts_loco_servo_and_blocks_restart_while_moving():
         card.dispatch("stop", {})
 
 
+def test_auto_resume_after_idle_base_drive_and_blocks_unfinished_navi_stream():
+    """After base_drive finishes, idle navi resumes immediately; unfinished navi stays blocked."""
+    card, client, driver, router, mono, wall = _make_card(dry_run=False)
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client, router=router)
+    try:
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+
+        # 1. Idle navi -> base_drive runs and finishes -> next fresh navi command
+        # auto-resumes immediately (no manual resume action needed).
+        assert drive.dispatch("forward", {"speed_mps": 0.2, "duration_s": 2.0})["ok"] is True
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert card.dispatch("info", {})["auto_resume_armed"] is True
+        drive.dispatch("cancel", {})
+        assert drive.is_moving() is False
+        moves_after_cancel = len(driver.moves)
+
+        mono[0] += 50
+        wall[0] += 50
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == moves_after_cancel + 1)
+        assert card.dispatch("info", {})["state"] == "running"
+
+        # 2. Active unfinished navi -> base_drive truncates it and takes control.
+        assert drive.dispatch("backward", {"speed_mps": 0.2, "duration_s": 2.0})["ok"] is True
+        assert card.dispatch("info", {})["state"] == "paused"
+        # Old navi keeps streaming at 10 Hz while base_drive is active.
+        for seq in (2, 3):
+            mono[0] += 100
+            wall[0] += 100
+            client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=seq, stamp_ms=wall[0]))
+            card.poll_once()
+        drive.dispatch("cancel", {})
+        moves_after_second = len(driver.moves)
+
+        # Continuing 10 Hz frames (< AUTO_RESUME_QUIET_S) must NEVER snap back.
+        for seq in range(4, 16):
+            mono[0] += 100
+            wall[0] += 100
+            client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=seq, stamp_ms=wall[0]))
+            card.poll_once()
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert len(driver.moves) == moves_after_second
+
+        # 3. Once the old stream is silent >= AUTO_RESUME_QUIET_S, a brand-new
+        # navi command auto-resumes loco_servo cleanly.
+        quiet_ms = int(loco_servo.AUTO_RESUME_QUIET_S * 1000) + 100
+        mono[0] += quiet_ms
+        wall[0] += quiet_ms
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == moves_after_second + 1)
+        assert card.dispatch("info", {})["state"] == "running"
+    finally:
+        drive.dispatch("cancel", {})
+        card.dispatch("stop", {})
+
+
+def test_interrupt_pause_auto_resumes_after_quiet_while_live_dry_run_switch_stays_locked():
+    """Interrupt pause recovers after quiet window; live dry_run=False switch never auto-resumes."""
+    card, client, driver, _, mono, wall = _make_card(dry_run=False)
+    try:
+        assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+
+        # on_interrupt_motion -> pause blocks continuing frames within quiet window.
+        assert card.dispatch("pause", {})["state"] == "paused"
+        for seq in (2, 3, 4):
+            mono[0] += 200
+            wall[0] += 200
+            client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=seq, stamp_ms=wall[0]))
+            card.poll_once()
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert len(driver.moves) == 1
+
+        # After >= AUTO_RESUME_QUIET_S silence, a fresh navi run auto-resumes.
+        quiet_ms = int(loco_servo.AUTO_RESUME_QUIET_S * 1000) + 100
+        mono[0] += quiet_ms
+        wall[0] += quiet_ms
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 2)
+        assert card.dispatch("info", {})["state"] == "running"
+
+        # Flipping dry_run True -> False while streaming must lock paused (no auto-resume).
+        assert card.dispatch("config", {"dry_run": True})["ok"] is True
+        assert card.dispatch("config", {"dry_run": False})["state"] == "paused"
+        assert card.dispatch("info", {})["auto_resume_armed"] is False
+        mono[0] += quiet_ms + 1000
+        wall[0] += quiet_ms + 1000
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        card.poll_once()
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert len(driver.moves) == 2
+    finally:
+        card.dispatch("stop", {})
+
+
 def test_apply_preemption_yields_without_cancelling_inflight_base_drive():
     """Defensive preemption in _apply must yield without queueing a stop on base_drive's move."""
     card, client, driver, router, mono, wall = _make_card(dry_run=False)

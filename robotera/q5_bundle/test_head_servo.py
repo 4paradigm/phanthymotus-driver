@@ -101,8 +101,10 @@ def test_explicit_head_move_pauses_stream_until_explicit_resume(rig, loading):
     assert not point.dispatch("neck_yaw", {"neck_yaw_rad": 20})["ok"]
     assert rig.router.owner == "head_servo"
     assert point.dispatch("neck_yaw", {"neck_yaw_rad": 0.1})["ok"]
-    assert servo.dispatch("info", {})["state"] == "paused"
-    assert rig.bridge.configured[-1] == (None, None)
+    paused_info = servo.dispatch("info", {})
+    assert paused_info["state"] == "paused"
+    assert paused_info["subscription"] == "standby"
+    assert paused_info["auto_resume_armed"] is True
     assert rig.router.owner == "head_control"
     assert not servo.dispatch("resume", {})["ok"]
     point.dispatch("cancel", {})
@@ -110,6 +112,8 @@ def test_explicit_head_move_pauses_stream_until_explicit_resume(rig, loading):
     assert rig.router.status()["active_owner"] == "arm_gesture"
     assert servo.dispatch("info", {})["state"] == "paused"
     assert servo.dispatch("resume", {})["ok"]
+    assert servo.dispatch("stop", {})["state"] == "idle"
+    assert rig.bridge.configured[-1] == (None, None)
 
 
 def test_feedback_loss_during_handover_releases_head(rig):
@@ -157,7 +161,7 @@ def test_head_servo_accepts_explicit_bridge_without_client_attribute(rig):
     assert servo.dispatch("stop", {})["state"] == "idle"
 
 
-@pytest.mark.parametrize("failure", ["hold", "unsubscribe"])
+@pytest.mark.parametrize("failure", ["hold", "stale_unsubscribe_error"])
 def test_head_handover_refuses_failed_pause(rig, failure):
     servo = rig.make(False)
     point = head_control.Plugin({}, "test", None, servo._client)
@@ -166,6 +170,8 @@ def test_head_handover_refuses_failed_pause(rig, failure):
     if failure == "hold":
         rig.router._publish = lambda positions: False
     else:
+        # Simulate an unresolved prior unsubscribe failure (e.g. from a faulted stop).
+        servo._unsubscribe_error = "bridge unsubscribe failed: previous error"
         rig.bridge.configure_head_servo = lambda topic, session: False
     for _ in range(2):
         assert not point.dispatch("neck_yaw", {"neck_yaw_rad": 0.1})["ok"]
@@ -411,8 +417,11 @@ def test_hardware_uses_both_neck_joints_and_holds_on_zero_and_watchdog(rig):
     rig.tick(plugin, [0, 0, 0, 0, -0.2, 0], seq=15)
     assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(rig.joints["neck_pitch_joint"] + 0.0075)
     assert plugin.dispatch("info", {})["events"][-1]["event"] == "watchdog_recovered"
-    assert plugin.dispatch("pause", {})["state"] == "paused"
-    assert rig.router.owner is None and rig.bridge.configured[-1] == (None, None)
+    paused = plugin.dispatch("pause", {})
+    assert paused["state"] == "paused" and paused["subscription"] == "standby"
+    assert rig.router.owner is None
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    assert rig.bridge.configured[-1] == (None, None)
 
 
 @pytest.mark.parametrize(("observation_age", "verdict", "reason"), [
@@ -1147,4 +1156,86 @@ def test_interlocks_ensure_active_delegates_to_control_contract(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="boom"):
         interlocks.ensure_active("client_obj", stop_event=stop_ev)
+
+
+def test_head_servo_auto_resumes_after_idle_handover_and_blocks_unfinished_stream(rig):
+    servo = rig.make(False)
+    point = head_control.Plugin({"hold_repetitions": 1}, "test", None, servo._client)
+    assert servo.dispatch("start", WIRE)["ok"]
+    rig.tick(servo)  # promote loading -> running without any prior navi stream
+
+    # 1. Idle navi -> head_control takes over and finishes -> next fresh navi
+    # command auto-resumes immediately (zero extra wait) without manual resume.
+    assert point.dispatch("neck_yaw", {"neck_yaw_rad": 0.15})["ok"]
+    assert servo.dispatch("info", {})["state"] == "paused"
+    assert rig.router.owner == "head_control"
+    point.dispatch("cancel", {})
+    assert rig.router.owner is None
+
+    rig.clock.wall += 0.05
+    rig.clock.mono += 0.05
+    msgs_before = len(rig.router.messages)
+    rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=1)
+    info = servo.dispatch("info", {})
+    assert info["state"] == "running" and rig.router.owner == "head_servo"
+    assert any(e["event"] == "auto_resumed" for e in info["events"])
+    assert len(rig.router.messages) == msgs_before + 1
+
+    # 2. Active unfinished navi stream -> head_control truncates it and finishes ->
+    # continuing 10 Hz frames from the unfinished stream stay blocked forever (no snapback!).
+    assert point.dispatch("neck_yaw", {"neck_yaw_rad": -0.1})["ok"]
+    assert servo.dispatch("info", {})["state"] == "paused"
+    # Unfinished navi keeps sending while head_control owns the neck.
+    for seq in (2, 3):
+        rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=seq, dt=0.1)
+    point.dispatch("cancel", {})
+    assert rig.router.owner is None
+    msgs_after_release = len(rig.router.messages)
+
+    # Continuing frames at 10 Hz (< AUTO_RESUME_QUIET_S) must NOT snap back.
+    for seq in range(4, 15):
+        rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=seq, dt=0.1)
+    assert servo.dispatch("info", {})["state"] == "paused"
+    assert rig.router.owner is None
+    assert len(rig.router.messages) == msgs_after_release
+
+    # 3. Once the old stream goes silent >= AUTO_RESUME_QUIET_S, a brand-new navi
+    # command cleanly auto-resumes head_servo.
+    rig.tick(servo, [0, 0, 0, 0, 0, -0.2], seq=1, dt=head_servo.AUTO_RESUME_QUIET_S + 0.05)
+    assert servo.dispatch("info", {})["state"] == "running"
+    assert rig.router.owner == "head_servo"
+    assert len(rig.router.messages) == msgs_after_release + 1
+
+
+def test_head_servo_interrupt_pause_auto_resumes_only_after_quiet_and_fault_never_auto_resumes(rig):
+    servo = rig.make(False)
+    assert servo.dispatch("start", WIRE)["ok"]
+    rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=1)
+
+    # on_interrupt_motion -> pause requires a full quiet window before resuming.
+    assert servo.dispatch("pause", {})["state"] == "paused"
+    msgs = len(rig.router.messages)
+    for seq in (2, 3, 4):
+        rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=seq, dt=0.2)
+    assert servo.dispatch("info", {})["state"] == "paused"
+    assert len(rig.router.messages) == msgs
+
+    # After >= AUTO_RESUME_QUIET_S silence, a fresh navi run auto-resumes.
+    rig.tick(servo, [0, 0, 0, 0, 0, -0.2], seq=1, dt=head_servo.AUTO_RESUME_QUIET_S + 0.1)
+    assert servo.dispatch("info", {})["state"] == "running"
+    assert len(rig.router.messages) == msgs + 1
+
+    # Fault pause (e.g. mid-stream E_STOP) must disarm auto-resume permanently.
+    rig.robot["state"] = 7
+    waits = iter((False, True))
+    servo._shutdown.wait = lambda timeout: next(waits)
+    servo._run()
+    info = servo.dispatch("info", {})
+    assert info["state"] == "paused" and info["auto_resume_armed"] is False
+    rig.robot["state"] = 4
+    msgs_fault = len(rig.router.messages)
+    rig.tick(servo, [0, 0, 0, 0, 0, 0.2], seq=1, dt=head_servo.AUTO_RESUME_QUIET_S + 1.0)
+    assert servo.dispatch("info", {})["state"] == "paused"
+    assert len(rig.router.messages) == msgs_fault
+
 

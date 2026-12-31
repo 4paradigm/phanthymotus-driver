@@ -86,6 +86,9 @@ FEEDBACK_AGE_MS = 500
 FSM_AGE_MS = 2500
 LIFECYCLE_MAX_AGE_S = 2.5
 SUBSCRIPTION_TIMEOUT_S = 1.0
+# Required silence after an interrupted head stream before a brand-new navi
+# session may auto-resume a yielded/paused head_servo (2x watchdog).
+AUTO_RESUME_QUIET_S = 1.0
 MPC_POLL_S = 0.15
 MPC_MAX_AGE_S = 0.4
 # vendor/xbot_common_interfaces/msg/FaultStatus.msg defines FATAL=0,
@@ -243,6 +246,7 @@ class Plugin:
         self._ready_event = None
         self._topic = None
         self._session = None
+        self._standby_session = None
         self._session_number = 0
         self._subscription = "inactive"
         self._unsubscribe_error = ""
@@ -253,12 +257,30 @@ class Plugin:
         self._moving_axes = (False, False)
         self._needs_hold = False
         self._hold_status = "not_needed"
+        self._auto_resume_armed = False
+        self._pause_reason = ""
+        self._resume_not_before_wall_ms = 0
+        self._last_cmd_mono = None
+        self._last_blocked_cmd_mono = None
         self._counts = dict(received=0, published=0, dry_run=0, holds=0, malformed=0)
         self._reason = ""
         self._last_verdict = None
-        # Register the declared head handover on the shared BodyCommandRouter
-        # so explicit neck cards never discover head_servo via mutable client state.
+        # Register the declared head handover and release callbacks on the
+        # shared BodyCommandRouter so explicit neck cards never discover
+        # head_servo via mutable client state.
         self._router.register_head_handover(self.handover_to_head_card)
+        register_release = getattr(self._router, "register_head_release", None)
+        if callable(register_release):
+            register_release(self.on_head_owner_released)
+
+    def on_head_owner_released(self, card: str) -> None:
+        if card == CARD:
+            return
+        with self._lock:
+            if self._state == "paused" and self._auto_resume_armed:
+                self._resume_not_before_wall_ms = max(
+                    self._resume_not_before_wall_ms, int(time.time() * 1000)
+                )
 
     def handover_to_head_card(self, card: str) -> bool:
         # README_dev.md: explicit actions pause the stream first. Serialize
@@ -267,7 +289,16 @@ class Plugin:
             if self._shutdown.is_set():
                 return False
             if self._state in ("loading", "running"):
-                self._deactivate("paused")
+                self._deactivate(
+                    "paused",
+                    keep_subscription=True,
+                    auto_resume=True,
+                    pause_reason=f"handover:{card}",
+                )
+            elif self._state == "paused" and self._auto_resume_armed:
+                self._resume_not_before_wall_ms = max(
+                    self._resume_not_before_wall_ms, int(time.time() * 1000)
+                )
             if self._hold_status == "blocked" or self._unsubscribe_error:
                 return False
             return self._router.acquire(card)
@@ -460,7 +491,18 @@ class Plugin:
                     self._activate(self._topic, {}, resume=True)
                 elif action == "pause":
                     if self._state in ("loading", "running"):
-                        self._deactivate("paused")
+                        self._deactivate(
+                            "paused",
+                            keep_subscription=True,
+                            auto_resume=True,
+                            pause_reason="pause",
+                            require_full_quiet=True,
+                        )
+                    elif self._state == "paused" and self._auto_resume_armed:
+                        self._resume_not_before_wall_ms = max(
+                            self._resume_not_before_wall_ms, int(time.time() * 1000)
+                        )
+                        self._last_blocked_cmd_mono = time.monotonic()
                 elif action == "stop":
                     self._deactivate("idle")
                 elif action != "info":
@@ -492,6 +534,8 @@ class Plugin:
                 "fault_reason": self._fault, "events": copy.deepcopy(self._events),
                 "holding_state": "watchdog" if self._sink and self._sink.holding else self._state,
                 "state": state, "servo_state": self._state, "dry_run": self._dry_run,
+                "auto_resume_armed": self._auto_resume_armed,
+                "pause_reason": self._pause_reason,
                 "config": {**self._settings, "dry_run": self._dry_run},
                 "input_topic": self._topic,
                 "topic_in": [port],
@@ -547,6 +591,12 @@ class Plugin:
         self._settings, self._soft_limits, self._descriptor = settings, soft_limits, descriptor
         self._last_twist = (0.0,) * 6
         self._topic, self._session, self._sink = topic, session, sink
+        self._standby_session = None
+        self._auto_resume_armed = False
+        self._pause_reason = ""
+        self._resume_not_before_wall_ms = 0
+        self._last_cmd_mono = None
+        self._last_blocked_cmd_mono = None
         self._subscription = "pending"
         self._subscription_deadline = time.monotonic() + SUBSCRIPTION_TIMEOUT_S
         self._target = self._last_apply = self._last_verdict = None
@@ -556,8 +606,17 @@ class Plugin:
         self._state = "loading"
         self._announce("loading", topic)
 
-    def _deactivate(self, state):
+    def _deactivate(
+        self,
+        state,
+        *,
+        keep_subscription=False,
+        auto_resume=False,
+        pause_reason="",
+        require_full_quiet=False,
+    ):
         previous = self._state
+        prev_session = self._session
         if previous in ("running", "loading"):
             try:
                 self._hold()
@@ -567,18 +626,42 @@ class Plugin:
             finally:
                 if not self._dry_run:
                     self._router.release(CARD)
+        hold_blocked = self._hold_status == "blocked"
+        standby_ok = (
+            keep_subscription
+            and state == "paused"
+            and previous in ("running", "loading")
+            and prev_session is not None
+            and not hold_blocked
+            and not self._unsubscribe_error
+        )
         # Retrying cleanup must never publish again after the lease was released.
         retry = bool(self._unsubscribe_error)
-        if previous in ("running", "loading") or retry:
-            try:
-                if not self._bridge.configure_head_servo(None, None):
-                    raise RuntimeError("bridge unavailable")
-                self._unsubscribe_error = ""
-                if retry:
-                    self._subscription = "inactive"
-            except Exception as exc:
-                self._subscription = "unsubscribe_failed"
-                self._unsubscribe_error = f"bridge unsubscribe failed: {exc}"
+        if standby_ok:
+            self._standby_session = prev_session
+            self._auto_resume_armed = bool(auto_resume)
+            self._pause_reason = pause_reason
+            self._resume_not_before_wall_ms = int(time.time() * 1000)
+            self._last_blocked_cmd_mono = (
+                time.monotonic() if require_full_quiet else self._last_cmd_mono
+            )
+            self._subscription = "standby"
+        else:
+            had_sub = previous in ("running", "loading") or self._standby_session is not None
+            self._standby_session = None
+            self._auto_resume_armed = False
+            self._pause_reason = ""
+            self._last_blocked_cmd_mono = None
+            if had_sub or retry:
+                try:
+                    if not self._bridge.configure_head_servo(None, None):
+                        raise RuntimeError("bridge unavailable")
+                    self._unsubscribe_error = ""
+                    if retry:
+                        self._subscription = "inactive"
+                except Exception as exc:
+                    self._subscription = "unsubscribe_failed"
+                    self._unsubscribe_error = f"bridge unsubscribe failed: {exc}"
         self._state, self._session, self._sink = state, None, None
         self._awaiting_motion = False
         if state != "error" and (previous != state or retry):
@@ -588,7 +671,9 @@ class Plugin:
             self._announce(event, "; ".join(filter(None, (self._reason, self._unsubscribe_error))))
         if state == "idle":
             self._topic = None
-        if self._subscription in ("pending", "ready"):
+            self._last_cmd_mono = None
+            self._resume_not_before_wall_ms = 0
+        if not standby_ok and self._subscription in ("pending", "ready", "standby"):
             self._subscription = "inactive"
         self._target = self._last_apply = None
         self._moving_axes = (False, False)
@@ -734,7 +819,140 @@ class Plugin:
         self._last_verdict, self._reason = "hold", "command stream timed out"
         self._awaiting_motion = True
 
+    def _is_fresh_resume_command(self, payload, now_wall_ms):
+        if not isinstance(payload, dict) or payload.get("schema") != "motus.control/1":
+            return False
+        if payload.get("gripper") is not None:
+            return False
+        stamp = payload.get("stamp_ms")
+        obs = payload.get("obs_stamp_ms")
+        ttl = payload.get("ttl_ms")
+        for val in (stamp, obs, ttl):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                return False
+        if not 0 < ttl <= WATCHDOG_MS:
+            return False
+        if stamp <= self._resume_not_before_wall_ms:
+            return False
+        age = now_wall_ms - stamp
+        obs_age = now_wall_ms - obs
+        if age < -100 or obs_age < -100:
+            return False
+        if age >= ttl or obs_age >= MAX_OBS_AGE_MS:
+            return False
+        return True
+
+    def _poll_standby(self):
+        if not (self._auto_resume_armed and self._standby_session is not None and self._bridge is not None):
+            return
+        session = self._standby_session
+        sub_state = self._bridge.head_servo_subscription(session)
+        if sub_state == "pending":
+            return
+        if sub_state != "ready":
+            raise RuntimeError(f"head_servo input subscription {sub_state}")
+
+        incoming = []
+        for _ in range(HEAD_ZERO_QUEUE_DEPTH + 2):
+            command = self._bridge.pop_head_command(session, stops_only=False)
+            if command is None:
+                break
+            incoming.append(command)
+        if not incoming:
+            return
+
+        now_mono = time.monotonic()
+        now_wall_ms = int(time.time() * 1000)
+        head_busy = self._router.status()["head_owner"] is not None
+        if head_busy:
+            self._resume_not_before_wall_ms = max(self._resume_not_before_wall_ms, now_wall_ms)
+
+        trigger = None
+        for idx, (data, _is_stop) in enumerate(incoming):
+            try:
+                payload = json.loads(data)
+            except (ValueError, TypeError, RecursionError):
+                continue
+            if not isinstance(payload, dict) or payload.get("schema") != "motus.control/1":
+                continue
+            if head_busy:
+                self._last_blocked_cmd_mono = now_mono
+                continue
+            if not self._is_fresh_resume_command(payload, now_wall_ms):
+                stamp = payload.get("stamp_ms")
+                if (
+                    not isinstance(stamp, bool)
+                    and isinstance(stamp, (int, float))
+                    and math.isfinite(stamp)
+                    and now_wall_ms - stamp <= WATCHDOG_MS
+                ):
+                    self._last_blocked_cmd_mono = now_mono
+                continue
+            if (
+                self._last_blocked_cmd_mono is not None
+                and now_mono - self._last_blocked_cmd_mono < AUTO_RESUME_QUIET_S
+            ):
+                # Unfinished interrupted stream is still talking: keep blocking!
+                self._last_blocked_cmd_mono = now_mono
+                continue
+            trigger = incoming[idx:]
+            break
+
+        if trigger is None:
+            return
+
+        _, _, _, parsed = self._candidate({})
+        sink = ControlSink(
+            parsed, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
+            max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=100,
+            min_stamp_ms=self._resume_not_before_wall_ms + 1,
+            require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
+        )
+        sink.rebase([0.0] * 6)
+        if not self._dry_run:
+            if self._interlocks is None:
+                self._reason = "Q5 interlocks unavailable"
+                return
+            try:
+                self._interlocks.prime()
+                self._maybe_activate_from_ready()
+                self._check_hardware(time.monotonic())
+                if not self._router.acquire(CARD):
+                    self._reason = "another Q5 card owns the head"
+                    return
+            except (RuntimeError, ValueError, OSError) as exc:
+                self._reason = str(exc)
+                return
+
+        prev_reason = self._pause_reason
+        self._session = session
+        self._standby_session = None
+        self._sink = sink
+        self._subscription = "ready"
+        self._last_twist = (0.0,) * 6
+        self._target = self._last_apply = self._last_verdict = None
+        self._hold_status = "not_needed"
+        self._awaiting_motion = False
+        self._auto_resume_armed = False
+        self._pause_reason = ""
+        self._last_blocked_cmd_mono = None
+        self._fault = self._reason = ""
+        self._state = "running"
+        self._announce("auto_resumed", prev_reason or self._topic)
+
+        stopped = False
+        for data, is_stop in trigger:
+            if stopped and not is_stop:
+                break
+            applied = self._submit_command(data)
+            if not is_stop:
+                break
+            stopped |= applied
+
     def _poll(self):
+        if self._state == "paused":
+            self._poll_standby()
+            return
         if self._state not in ("loading", "running"):
             return
         now = time.monotonic()
@@ -787,6 +1005,8 @@ class Plugin:
             self._counts["malformed"] += 1
             self._last_verdict, self._reason = "rejected", "head_servo has no gripper input"
             return False
+        if isinstance(payload, dict) and payload.get("schema") == "motus.control/1":
+            self._last_cmd_mono = time.monotonic()
         was_holding = self._sink.holding
         outcome = self._sink.submit(payload)
         if outcome.applied and self._awaiting_motion and any(outcome.values):
