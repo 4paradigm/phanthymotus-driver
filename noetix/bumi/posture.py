@@ -17,13 +17,13 @@ class PostureEvaluator:
 
     def __init__(
         self,
-        tilt_warn_deg: float = 15.0,
-        fall_deg: float = 50.0,
-        knee_folded_rad: float = 1.5,
-        knee_extended_rad: float = 0.6,
-        loaded_tau_nm: float = 6.0,
-        debounce_sec: float = 0.25,
-        stale_sec: float = 1.0,
+        tilt_warn_deg: float = 15.0,      # 3D tilt angle (deg) from vertical to trigger "tilted" warning
+        fall_deg: float = 50.0,           # 3D tilt angle (deg) from vertical to classify as "fallen" / "lying"
+        knee_folded_rad: float = 1.5,     # Mean knee pitch (rad) above which posture is "squat"
+        knee_extended_rad: float = 0.6,   # Mean knee pitch (rad) below which posture is "standing" (else "crouched")
+        loaded_tau_nm: float = 6.0,       # Peak support-leg torque (N*m) threshold indicating ground load
+        debounce_sec: float = 0.25,       # Minimum duration (s) tilt must persist before changing alarm status
+        stale_sec: float = 1.0,           # Maximum age (s) before a snapshot is marked stale ("unknown")
     ):
         if not (0.0 < tilt_warn_deg < fall_deg):
             raise ValueError("require 0 < tilt_warn_deg < fall_deg")
