@@ -3323,10 +3323,6 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("image/jpeg", tools["camera"]["topic_out"][0]["format"])
         self.assertEqual(2, len(tools["camera"]["topic_out"]))
         self.assertEqual("image/depth-zlib", tools["depth"]["topic_out"][0]["format"])
-        self.assertEqual(1, len(plugin._mount_pub.messages))
-        mount_payload = json.loads(plugin._mount_pub.messages[-1].data)
-        self.assertEqual("motus.camera_mount/1", mount_payload["schema"])
-        self.assertEqual("/robot/vision/depth/body_mount", mount_payload["topic"])
 
     def test_vision_fast_executor_teardown_and_non_mutating_restamp(self):
         created_executors = []

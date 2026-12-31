@@ -1,8 +1,7 @@
-"""Optical and mounting geometry for EngineAI T800's Odin2 LiDAR-camera.
+"""Optical geometry for EngineAI T800's Odin2 LiDAR-camera.
 
 Kept free of `rclpy` so every `motus.camera/1` declaration, K-matrix scaling
-step, Odin2 calibration YAML parser, and rigid `motus.camera_mount/1` transform
-can be tested offline on a laptop.
+step, and Odin2 calibration YAML parser can be tested offline on a laptop.
 """
 from __future__ import annotations
 
@@ -22,34 +21,6 @@ DEPTH_W, DEPTH_H = 640, 480
 LEFT_OPTICAL_FRAME = "odin2_camera0_optical_frame"
 RIGHT_OPTICAL_FRAME = "odin2_camera1_optical_frame"
 DEPTH_OPTICAL_FRAME = LEFT_OPTICAL_FRAME
-
-CLOCK_ID = "host_realtime"
-CLOCK_DOMAIN_ID = "t800_orin"
-MOUNT_SCHEMA = "motus.camera_mount/1"
-MOUNT_EPOCH = "1"
-MOUNT_VERSION = "1"
-
-# Static mount for T800's Odin2 LiDAR-camera in ground-projected base_link
-# (+X forward, +Y left, +Z up; positive pitch tilts the optical axis downward).
-# Measured on standing T800 (2026-12-29):
-#   - x = 0.10 m, y = 0.0 m: operator-checked lens offset from body centerline
-#   - z = 1.62 m: tape-measured eye/Odin2 lens center height above floor
-#   - pitch = 12.7 deg, roll = 1.3 deg: RANSAC floor-plane fit in camera0
-#     optical frame (7,861 floor inliers, RMS 10.7 mm, flat within +-1 cm
-#     across 0.8..5.5 m). Keep accuracy_validated=False until cross-validated
-#     against known-distance obstacles in live Navi view.
-DEFAULT_BODY_MOUNT = {
-    "x": 0.10,
-    "y": 0.0,
-    "z": 1.62,
-    "pitch_deg": 12.7,
-    "roll_deg": 1.3,
-    "yaw_deg": 0.0,
-    "parent_frame": "base_link",
-    "origin": "ground_projected",
-    "source": "measured_and_floor_fit",
-    "accuracy_validated": False,
-}
 
 DEFAULT_CALIB_PATHS = (
     "/home/ubuntu/odin-depth-ws/calib.yaml",
@@ -273,90 +244,6 @@ def load_odin2_calibration(calib_path: str | Path | None = None) -> tuple[Intrin
     return _find_cam(0, LEFT_OPTICAL_FRAME), _find_cam(1, RIGHT_OPTICAL_FRAME)
 
 
-def _matmul3(a, b):
-    return [
-        [sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)]
-        for i in range(3)
-    ]
-
-
-def body_from_optical_matrix(
-    x_m: float,
-    y_m: float,
-    z_m: float,
-    pitch_rad: float,
-    roll_rad: float = 0.0,
-    yaw_rad: float = 0.0,
-) -> list[list[float]]:
-    """4x4 rigid transform `T_body_from_optical` in ground-projected body frame.
-
-    Optical frame: +X right, +Y down, +Z forward.
-    Body frame:    +X forward, +Y left, +Z up.
-    Positive pitch tilts the optical axis downward toward the floor.
-    """
-    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
-    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
-    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
-
-    rx = [[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]]
-    ry = [[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]]
-    rz = [[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]]
-    r_opt = [
-        [0.0, 0.0, 1.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, -1.0, 0.0],
-    ]
-    rot = _matmul3(_matmul3(_matmul3(rz, ry), rx), r_opt)
-    return [
-        [rot[0][0], rot[0][1], rot[0][2], float(x_m)],
-        [rot[1][0], rot[1][1], rot[1][2], float(y_m)],
-        [rot[2][0], rot[2][1], rot[2][2], float(z_m)],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-
-
-def build_static_body_mount(
-    *,
-    topic: str,
-    child_frame: str = DEPTH_OPTICAL_FRAME,
-    mount_cfg: dict | None = None,
-    clock_id: str = CLOCK_ID,
-) -> dict:
-    """Build a `motus.camera_mount/1` static ground-projected mount declaration."""
-    cfg = {**DEFAULT_BODY_MOUNT, **(mount_cfg or {})}
-    pitch_rad = math.radians(float(cfg["pitch_deg"]))
-    roll_rad = math.radians(float(cfg.get("roll_deg", 0.0)))
-    yaw_rad = math.radians(float(cfg.get("yaw_deg", 0.0)))
-    mat = body_from_optical_matrix(
-        float(cfg["x"]),
-        float(cfg["y"]),
-        float(cfg["z"]),
-        pitch_rad=pitch_rad,
-        roll_rad=roll_rad,
-        yaw_rad=yaw_rad,
-    )
-    mount = {
-        "schema": MOUNT_SCHEMA,
-        "mode": "static",
-        "status": "available",
-        "length_unit": "m",
-        "transform_direction": "body_from_camera",
-        "parent_frame": str(cfg.get("parent_frame", "base_link")),
-        "child_frame": child_frame,
-        "topic": topic,
-        "epoch": MOUNT_EPOCH,
-        "version": MOUNT_VERSION,
-        "clock_id": clock_id,
-        "stamp_ns": 0,
-        "source": str(cfg.get("source", "estimated")),
-        "accuracy_validated": bool(cfg.get("accuracy_validated", False)),
-        "matrix": mat,
-    }
-    if cfg.get("origin"):
-        mount["origin"] = str(cfg["origin"])
-    return mount
-
-
 def _declare_image_port(
     topic: str,
     camera_id: str,
@@ -424,32 +311,23 @@ def declare_camera(
 def declare_depth(
     topic: str,
     *,
-    body_mount_topic: str,
     intrinsics: Intrinsics | None = None,
-    mount_cfg: dict | None = None,
     measured_on: str = "",
 ) -> list[dict]:
-    """`motus.camera/1` declaration for T800 Odin2 `depth` port (640x480 zlib mm)."""
+    """`motus.camera/1` declaration for T800 Odin2 `depth` port (640x480 zlib mm).
+
+    Odin2 uses a wide-angle FishPoly fisheye lens, whereas Navi's 3D
+    `body_mount` projection currently assumes a pinhole unprojection model
+    (projecting flat floor at ~0.85 m into a false obstacle wall). Omit
+    `body_mount` here so Navi uses 2D depth-band avoidance with the real
+    fisheye `K`/`D`/`half_fov_rad` until fisheye 3D unprojection is supported.
+    """
     from common.camera_info import build
 
-    mount = build_static_body_mount(
-        topic=body_mount_topic,
-        child_frame=DEPTH_OPTICAL_FRAME,
-        mount_cfg=mount_cfg,
-    )
     vendor = {
         "frame_id": DEPTH_OPTICAL_FRAME,
         "registration_to_color": "registered",
-        "clock_id": CLOCK_ID,
-        "clock_reference": {
-            "domain_id": CLOCK_DOMAIN_ID,
-            "clock_id": CLOCK_ID,
-            "timestamp_basis": CLOCK_ID,
-        },
-        "timestamp_semantics": "source_capture_mapped",
         "timestamp_source": "driver_receive",
-        "body_mount": mount,
-        "body_mount_required": False,
     }
     if intrinsics is None:
         return [build(

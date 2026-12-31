@@ -861,16 +861,14 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
             self.assertEqual(parsed.source, "unknown")
             self.assertEqual(resolve_half_fov(parsed), (None, "unknown"))
 
-        # Calibrated intrinsics scale cleanly to 640x480 for depth and include motus.camera_mount/1
+        # Calibrated intrinsics scale cleanly to 640x480 for depth (without pinhole body_mount)
         intr = camera_specs.Intrinsics(
             width=1280, height=960, fx=700.0, fy=700.0, cx=640.0, cy=480.0,
             distortion_model="pinhole",
         )
         depth_decls = camera_specs.declare_depth(
             "/t800/vision/depth",
-            body_mount_topic="/t800/vision/depth/body_mount",
             intrinsics=intr,
-            mount_cfg={"z": 1.35, "pitch_deg": 15.0},
         )
         self.assertEqual(len(depth_decls), 1)
         depth_info = parse_camera_info(depth_decls[0])
@@ -879,13 +877,8 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         self.assertAlmostEqual(depth_info.K[0], 350.0)
         self.assertAlmostEqual(depth_info.K[2], 320.0)
         vendor = depth_decls[0]["vendor"]
-        self.assertEqual(vendor["timestamp_semantics"], "source_capture_mapped")
         self.assertEqual(vendor["timestamp_source"], "driver_receive")
-        self.assertIs(vendor["body_mount_required"], False)
-        mount = vendor["body_mount"]
-        self.assertEqual(mount["schema"], "motus.camera_mount/1")
-        self.assertEqual(mount["origin"], "ground_projected")
-        self.assertAlmostEqual(mount["matrix"][2][3], 1.35)
+        self.assertNotIn("body_mount", vendor)
 
     def test_depth_projection_matches_center_crop_before_resizing(self):
         import camera_specs
@@ -894,7 +887,7 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         for w, h, cx, cy in [(1280, 720, 670, 330), (720, 720, 390, 330)]:
             with self.subTest(size=(w, h)):
                 intr = camera_specs.Intrinsics(w, h, 750, 750, cx, cy)
-                depth, = camera_specs.declare_depth("/depth", body_mount_topic="/mount", intrinsics=intr)
+                depth, = camera_specs.declare_depth("/depth", intrinsics=intr)
                 k = parse(depth).K
                 scale = max(640 / w, 480 / h)
                 self.assertAlmostEqual(k[0], 750 * scale)

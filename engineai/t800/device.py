@@ -6514,10 +6514,8 @@ class VisionPlugin:
         self._cam_left_topic = f"/{namespace}/vision/camera_left"
         self._cam_right_topic = f"/{namespace}/vision/camera_right"
         self._depth_topic = f"/{namespace}/vision/depth"
-        self._body_mount_topic = f"/{namespace}/vision/depth/body_mount"
         self._calib_path = vision_config.get("calib_path")
         self._intrinsics_cfg = dict(vision_config.get("intrinsics", {}) or {})
-        self._mount_cfg = dict(vision_config.get("body_mount", {}) or {})
         self._left_intrinsics = None
         self._right_intrinsics = None
         self._load_camera_specs()
@@ -6534,8 +6532,6 @@ class VisionPlugin:
         self._fast_stop = threading.Event()
         self._fast_stopping = False
         self._fallback_fast_subs_created = False
-        self._mount_pub = None
-        self._last_mount_pub = 0.0
         self._running = False
         self._initialized = False
         self._enabled_tools: set[str] = set()
@@ -6579,9 +6575,7 @@ class VisionPlugin:
         if tool_name == "depth":
             return camera_specs.declare_depth(
                 self._depth_topic,
-                body_mount_topic=self._body_mount_topic,
                 intrinsics=self._left_intrinsics,
-                mount_cfg=self._mount_cfg,
             )
         return []
 
@@ -6678,7 +6672,6 @@ class VisionPlugin:
         self._cam_left_pub = self._pub_node.create_publisher(CompressedImage, self._cam_left_topic, _BEST_EFFORT)
         self._cam_right_pub = self._pub_node.create_publisher(CompressedImage, self._cam_right_topic, _BEST_EFFORT)
         self._depth_pub = self._pub_node.create_publisher(self._image_type, self._depth_topic, _BEST_EFFORT)
-        self._mount_pub = self._pub_node.create_publisher(String, self._body_mount_topic, _BEST_EFFORT)
         self._sub_node.create_subscription(
             PointCloud2, self._topics["vision_cloud_raw"], self._on_cloud_raw, _BEST_EFFORT
         )
@@ -6919,16 +6912,6 @@ class VisionPlugin:
         out.format = "16UC1; compressedDepth zlib"
         out.data = _zlib.compress(depth_mm.tobytes(order="C"), 1)
         self._depth_pub.publish(out)
-        if self._mount_pub is not None:
-            now_m = time.monotonic()
-            if now_m - self._last_mount_pub >= 1.0:
-                self._last_mount_pub = now_m
-                import camera_specs
-                self._mount_pub.publish(_json_message(camera_specs.build_static_body_mount(
-                    topic=self._body_mount_topic,
-                    child_frame=camera_specs.DEPTH_OPTICAL_FRAME,
-                    mount_cfg=self._mount_cfg,
-                )))
         self._record_frame("depth")
 
     def _record_frame(self, name: str) -> None:
