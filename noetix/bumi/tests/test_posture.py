@@ -98,10 +98,11 @@ def test_3d_tilt_and_symmetric_recovery_debounce():
 
 def test_stale_snapshot_becomes_unknown():
     ev = PostureEvaluator(stale_sec=1.0)
-    ev.update([0.0, 0.0, 0.0], [0.1, 0.1], [0.3, 0.3], [7.0, 7.0], now=1.0)
+    ev.update([0.0, 0.0, 0.0], [0.1, 0.1], [0.3, 0.3], [7.0, 7.0], leg_taus_nm=[12.0], now=1.0)
     stale = ev.snapshot(now=2.5)
     assert stale["status"] == "unknown"
     assert stale["posture"] == "unknown"
+    assert stale["loaded"] is False
     assert stale["fresh"] is False
 
 

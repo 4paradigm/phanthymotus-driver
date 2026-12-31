@@ -14,6 +14,7 @@ drivers/noetix/bumi/device.py — Noetix Bumi-EDU 设备插件实现。
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -349,27 +350,21 @@ class _BumiStateNode(Node):
 
 
 
-_POSTURE_DEFAULTS: dict[str, float] = {
-    "tilt_warn_deg": 15.0,
-    "fall_deg": 50.0,
-    "knee_folded_rad": 1.5,
-    "knee_extended_rad": 0.6,
-    "loaded_tau_nm": 6.0,
-    "debounce_sec": 0.25,
-    "stale_sec": 1.0,
-}
-
-
 def _build_posture_evaluator(raw_cfg: Any) -> PostureEvaluator:
-    params = dict(_POSTURE_DEFAULTS)
+    defaults = {
+        name: param.default
+        for name, param in inspect.signature(PostureEvaluator.__init__).parameters.items()
+        if name != "self" and param.default is not inspect.Parameter.empty
+    }
     if raw_cfg is None:
-        return PostureEvaluator(**params)
+        return PostureEvaluator()
     if not isinstance(raw_cfg, dict):
         print(f"[state] ignoring non-mapping posture config ({type(raw_cfg).__name__})", flush=True)
-        return PostureEvaluator(**params)
+        return PostureEvaluator()
 
+    overrides: dict[str, float] = {}
     strict_positive = {"tilt_warn_deg", "fall_deg", "knee_folded_rad", "stale_sec"}
-    for key in _POSTURE_DEFAULTS:
+    for key, default_val in defaults.items():
         if key not in raw_cfg:
             continue
         raw_val = raw_cfg[key]
@@ -379,31 +374,35 @@ def _build_posture_evaluator(raw_cfg: Any) -> PostureEvaluator:
                 raise ValueError("must be > 0")
             if key not in strict_positive and val < 0.0:
                 raise ValueError("must be >= 0")
-            params[key] = val
+            overrides[key] = val
         except ValueError as exc:
-            print(f"[state] ignoring invalid posture.{key}={raw_val!r} ({exc}); using default {params[key]}", flush=True)
+            print(f"[state] ignoring invalid posture.{key}={raw_val!r} ({exc}); using default {default_val}", flush=True)
 
-    if not (params["tilt_warn_deg"] < params["fall_deg"]):
+    eff_warn = overrides.get("tilt_warn_deg", defaults["tilt_warn_deg"])
+    eff_fall = overrides.get("fall_deg", defaults["fall_deg"])
+    if not (eff_warn < eff_fall):
         print(
             f"[state] ignoring invalid posture tilt thresholds "
-            f"(tilt_warn_deg={params['tilt_warn_deg']} >= fall_deg={params['fall_deg']}); "
-            f"using defaults {_POSTURE_DEFAULTS['tilt_warn_deg']}/{_POSTURE_DEFAULTS['fall_deg']}",
+            f"(tilt_warn_deg={eff_warn} >= fall_deg={eff_fall}); "
+            f"using defaults {defaults['tilt_warn_deg']}/{defaults['fall_deg']}",
             flush=True,
         )
-        params["tilt_warn_deg"] = _POSTURE_DEFAULTS["tilt_warn_deg"]
-        params["fall_deg"] = _POSTURE_DEFAULTS["fall_deg"]
+        overrides.pop("tilt_warn_deg", None)
+        overrides.pop("fall_deg", None)
 
-    if not (params["knee_extended_rad"] < params["knee_folded_rad"]):
+    eff_ext = overrides.get("knee_extended_rad", defaults["knee_extended_rad"])
+    eff_fold = overrides.get("knee_folded_rad", defaults["knee_folded_rad"])
+    if not (eff_ext < eff_fold):
         print(
             f"[state] ignoring invalid posture knee thresholds "
-            f"(knee_extended_rad={params['knee_extended_rad']} >= knee_folded_rad={params['knee_folded_rad']}); "
-            f"using defaults {_POSTURE_DEFAULTS['knee_extended_rad']}/{_POSTURE_DEFAULTS['knee_folded_rad']}",
+            f"(knee_extended_rad={eff_ext} >= knee_folded_rad={eff_fold}); "
+            f"using defaults {defaults['knee_extended_rad']}/{defaults['knee_folded_rad']}",
             flush=True,
         )
-        params["knee_extended_rad"] = _POSTURE_DEFAULTS["knee_extended_rad"]
-        params["knee_folded_rad"] = _POSTURE_DEFAULTS["knee_folded_rad"]
+        overrides.pop("knee_extended_rad", None)
+        overrides.pop("knee_folded_rad", None)
 
-    return PostureEvaluator(**params)
+    return PostureEvaluator(**overrides)
 
 
 class StatePlugin:

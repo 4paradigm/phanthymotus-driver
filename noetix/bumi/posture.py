@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 
 
@@ -41,6 +42,7 @@ class PostureEvaluator:
         self._stale_sec = float(stale_sec)
 
         self._last_update: float | None = None
+        self._lock = threading.Lock()
         self._status: str = "unknown"
         self._warn_since: float | None = None
         self._fall_since: float | None = None
@@ -62,94 +64,98 @@ class PostureEvaluator:
         if len(rpy_rad) < 2 or not hip_pitch_rads or not knee_rads or not knee_taus_nm:
             raise ValueError("incomplete posture sample")
 
-        if self._last_update is not None and (now - self._last_update) > self._stale_sec:
-            self._warn_since = None
-            self._fall_since = None
-            self._recover_since = None
-            self._status = "unknown"
-
-        roll_rad = float(rpy_rad[0])
-        pitch_rad = float(rpy_rad[1])
-        roll_deg = math.degrees(roll_rad)
-        pitch_deg = math.degrees(pitch_rad)
-        cos_tilt = max(-1.0, min(1.0, math.cos(roll_rad) * math.cos(pitch_rad)))
-        tilt_deg = math.degrees(math.acos(cos_tilt))
-
-        hip_rad = sum(float(v) for v in hip_pitch_rads) / len(hip_pitch_rads)
-        knee_rad = sum(float(v) for v in knee_rads) / len(knee_rads)
-        knee_tau_nm = max(abs(float(v)) for v in knee_taus_nm)
-        support_taus = leg_taus_nm if leg_taus_nm else knee_taus_nm
-        leg_tau_nm = max(abs(float(v)) for v in support_taus)
-
-        if self._status == "unknown":
-            self._status = "ok"
-
-        if tilt_deg >= self._tilt_warn_deg:
-            if self._warn_since is None:
-                self._warn_since = now
-        else:
-            self._warn_since = None
-
-        if tilt_deg >= self._fall_deg:
-            if self._fall_since is None:
-                self._fall_since = now
-        else:
-            self._fall_since = None
-
-        if self._fall_since is not None and (now - self._fall_since) >= self._debounce_sec:
-            self._status = "fallen"
-            self._recover_since = None
-        elif self._status != "fallen" and self._warn_since is not None and (now - self._warn_since) >= self._debounce_sec:
-            self._status = "tilted"
-            self._recover_since = None
-        elif self._status == "fallen":
-            if tilt_deg < self._fall_deg:
-                if self._recover_since is None:
-                    self._recover_since = now
-                if (now - self._recover_since) >= self._debounce_sec:
-                    self._status = "tilted" if tilt_deg >= self._tilt_warn_deg else "ok"
-                    self._recover_since = None
-            else:
+        with self._lock:
+            if self._last_update is not None and (now - self._last_update) > self._stale_sec:
+                self._warn_since = None
+                self._fall_since = None
                 self._recover_since = None
-        elif self._status == "tilted":
-            if tilt_deg < self._tilt_warn_deg:
-                if self._recover_since is None:
-                    self._recover_since = now
-                if (now - self._recover_since) >= self._debounce_sec:
-                    self._status = "ok"
-                    self._recover_since = None
+                self._status = "unknown"
+
+            roll_rad = float(rpy_rad[0])
+            pitch_rad = float(rpy_rad[1])
+            roll_deg = math.degrees(roll_rad)
+            pitch_deg = math.degrees(pitch_rad)
+            cos_tilt = max(-1.0, min(1.0, math.cos(roll_rad) * math.cos(pitch_rad)))
+            tilt_deg = math.degrees(math.acos(cos_tilt))
+
+            hip_rad = sum(float(v) for v in hip_pitch_rads) / len(hip_pitch_rads)
+            knee_rad = sum(float(v) for v in knee_rads) / len(knee_rads)
+            knee_tau_nm = max(abs(float(v)) for v in knee_taus_nm)
+            support_taus = leg_taus_nm if leg_taus_nm else knee_taus_nm
+            leg_tau_nm = max(abs(float(v)) for v in support_taus)
+
+            if self._status == "unknown":
+                self._status = "ok"
+
+            if tilt_deg >= self._tilt_warn_deg:
+                if self._warn_since is None:
+                    self._warn_since = now
             else:
+                self._warn_since = None
+
+            if tilt_deg >= self._fall_deg:
+                if self._fall_since is None:
+                    self._fall_since = now
+            else:
+                self._fall_since = None
+
+            if self._fall_since is not None and (now - self._fall_since) >= self._debounce_sec:
+                self._status = "fallen"
                 self._recover_since = None
+            elif self._status != "fallen" and self._warn_since is not None and (now - self._warn_since) >= self._debounce_sec:
+                self._status = "tilted"
+                self._recover_since = None
+            elif self._status == "fallen":
+                if tilt_deg < self._fall_deg:
+                    if self._recover_since is None:
+                        self._recover_since = now
+                    if (now - self._recover_since) >= self._debounce_sec:
+                        self._status = "tilted" if tilt_deg >= self._tilt_warn_deg else "ok"
+                        self._recover_since = None
+                else:
+                    self._recover_since = None
+            elif self._status == "tilted":
+                if tilt_deg < self._tilt_warn_deg:
+                    if self._recover_since is None:
+                        self._recover_since = now
+                    if (now - self._recover_since) >= self._debounce_sec:
+                        self._status = "ok"
+                        self._recover_since = None
+                else:
+                    self._recover_since = None
 
-        if self._status == "fallen":
-            posture = "lying"
-        elif knee_rad > self._knee_folded_rad:
-            posture = "squat"
-        elif knee_rad < self._knee_extended_rad:
-            posture = "standing"
-        else:
-            posture = "crouched"
+            if self._status == "fallen":
+                posture = "lying"
+            elif knee_rad > self._knee_folded_rad:
+                posture = "squat"
+            elif knee_rad < self._knee_extended_rad:
+                posture = "standing"
+            else:
+                posture = "crouched"
 
-        loaded = (self._status != "fallen") and (leg_tau_nm > self._loaded_tau_nm)
+            loaded = (self._status != "fallen") and (leg_tau_nm > self._loaded_tau_nm)
 
-        self._latest_metrics = {
-            "posture": posture,
-            "loaded": loaded,
-            "roll_deg": round(roll_deg, 1),
-            "pitch_deg": round(pitch_deg, 1),
-            "tilt_deg": round(tilt_deg, 1),
-            "knee_rad": round(knee_rad, 3),
-            "hip_pitch_rad": round(hip_rad, 3),
-            "knee_tau_nm": round(knee_tau_nm, 2),
-            "leg_tau_nm": round(leg_tau_nm, 2),
-        }
-        self._last_update = now
-        return self.snapshot(now=now)
+            self._latest_metrics = {
+                "posture": posture,
+                "loaded": loaded,
+                "roll_deg": round(roll_deg, 1),
+                "pitch_deg": round(pitch_deg, 1),
+                "tilt_deg": round(tilt_deg, 1),
+                "knee_rad": round(knee_rad, 3),
+                "hip_pitch_rad": round(hip_rad, 3),
+                "knee_tau_nm": round(knee_tau_nm, 2),
+                "leg_tau_nm": round(leg_tau_nm, 2),
+            }
+            self._last_update = now
+            return self._snapshot_unlocked(now)
 
     def snapshot(self, now: float | None = None) -> dict:
         if now is None:
             now = time.monotonic()
+        with self._lock:
+            return self._snapshot_unlocked(now)
 
+    def _snapshot_unlocked(self, now: float) -> dict:
         timestamp_ms = int(time.time() * 1000)
         if self._last_update is None:
             return {
@@ -173,6 +179,7 @@ class PostureEvaluator:
                 **self._latest_metrics,
                 "status": "unknown",
                 "posture": "unknown",
+                "loaded": False,
                 "fresh": False,
                 "timestamp_ms": timestamp_ms,
             }

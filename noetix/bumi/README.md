@@ -329,7 +329,7 @@ Published fields:
 - `posture`: `"standing"` | `"crouched"` | `"squat"` | `"lying"` | `"unknown"` — `"lying"` whenever `status == "fallen"`, otherwise classified from mean knee pitch (`l_knee_pitch_joint`, `r_knee_pitch_joint`) using `knee_extended_rad` (`0.6 rad`) and `knee_folded_rad` (`1.5 rad`).
 - `loaded`: `bool` — `true` when `status != "fallen"` and `leg_tau_nm > loaded_tau_nm` (default `6.0 N·m`). Bumi has no foot-pad force sensor and stands nearly straight-legged (`knee_rad ~ 0.17–0.18 rad`, `knee_tau_nm ~ 0.3–1.2 N·m`), while static stance weight is carried primarily by hip roll (`~12.9 N·m`) and ankle pitch (`~3.9 N·m`); `leg_tau_nm` tracks the peak `|tau|` across the eight primary support-leg joints (`l/r_leg_pitch`, `l/r_leg_roll`, `l/r_knee_pitch`, `l/r_ankle_pitch`), where prone idle measures `~3.6 N·m` and upright standing measures `~10.7–13.0 N·m`.
 - `roll_deg`, `pitch_deg`, `tilt_deg`, `knee_rad`, `hip_pitch_rad`, `knee_tau_nm`, `leg_tau_nm`: rounded numeric telemetry (`null` before the first sample).
-- `fresh` (`bool`) and `timestamp_ms` (`int`): when no sample has arrived within `stale_sec` (`1.0 s`), `fresh` becomes `false` and `status` / `posture` revert to `"unknown"`.
+- `fresh` (`bool`) and `timestamp_ms` (`int`): when no sample has arrived within `stale_sec` (`1.0 s`), `fresh` and `loaded` become `false` and `status` / `posture` revert to `"unknown"`.
 
 ### `motion_state`
 
