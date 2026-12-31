@@ -414,7 +414,14 @@ def _publish_streams(namespace, serial_number, routes, commands, quit_event, sta
 
             if now_mono - last_report >= 0.2:
                 report = _build_worker_status(routes, state, None)
-                if not wrist and state.get("preview_pairs") and frameset is not None and {"rgb", "depth"} <= encoded.keys():
+                if wrist and {"rgb", "depth"} <= encoded.keys():
+                    color, padded, params, rgb_ns, depth_ns = frameset
+                    report["wrist"] = dict(
+                        bgr=color, native=padded[40:-40], factory=params, stream=stream_id,
+                        received=now_mono, stamp_ns=rgb_ns, frames=(rgb_ns, depth_ns),
+                        skew_ms=(depth_ns - rgb_ns) / 1e6,
+                    )
+                elif state.get("preview_pairs") and frameset is not None and {"rgb", "depth"} <= encoded.keys():
                     try:
                         from agilex.piper.grasp_anything.capture import aligned_pair
 
@@ -663,7 +670,7 @@ class SharedRealSenseSession:
                 if (not route or route.channel != channel or sample.get("generation") != route.generation
                         or not self.status_for(key)["fresh"]):
                     raise ValueError("CAMERA_ROUTE_CHANGED")
-            pair = self._status.get("aligned")
+            pair = self._status.get("wrist" if self.serial_number.startswith(dabai.PREFIX) else "aligned")
             if not pair:
                 raise ValueError(self._status.get("alignment_error", "NO_ALIGNED_PAIR"))
             return dict(pair, generation=(self._routes[rgb_id].generation, self._routes[depth_id].generation))
@@ -873,7 +880,7 @@ class PiperExtCameraPlugin:
         prefix = f"/{self._namespace}/ext_camera/"
         return topic.startswith(prefix) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*/" + channel, topic[len(prefix):]))
 
-    def resolve_preview_topics(self, topics):
+    def resolve_preview_topics(self, topics, *, allow_wrist=False):
         """Resolve exact published topics, including normalized instance names."""
         with self._lock:
             ids = []
@@ -887,7 +894,7 @@ class PiperExtCameraPlugin:
             serial = self._active[ids[0]]
             if self._active[ids[1]] != serial:
                 raise ValueError("CAMERA_SOURCE_MISMATCH")
-            if serial.startswith(dabai.PREFIX):
+            if serial.startswith(dabai.PREFIX) and not allow_wrist:
                 raise ValueError("WRIST_CAMERA_REQUIRES_EYE_IN_HAND_CALIBRATION")
             return serial, *ids
 

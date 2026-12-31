@@ -45,13 +45,30 @@ python -m pytest -q tests/test_piper_grasp_feedback.py
 
 | 来源 | RGB image 输入 `image/jpeg` | Depth image 输入 `image/depth-zlib` |
 | --- | --- | --- |
-| 推荐，同一台外置 RealSense | `ext_camera` 选 rgb | 第二张 `ext_camera` 选 depth |
+| 同一台腕部 Dabai DC1 | `ext_camera` 选 rgb | 第二张 `ext_camera` 选 depth |
+| 同一台外置 RealSense | `ext_camera` 选 rgb | 第二张 `ext_camera` 选 depth |
 | 独立彩色和深度卡 | `piper_camera_live` | `piper_camera_depth` |
 
 画布在 `start` 传入两条 `input_topics`，顺序不限。驱动按发布话题读取同一进程内的源数据，不另开 USB 或订阅其他驱动。禁止混接两组来源。对同一设备只运行一组。调用 `info` 核对 `topic_in`、`frames_ready`、`skew_ms`、`missing_configuration` 和可选的 `reason`。running 表示已绑定，帧就绪与标定另行检查。重接或 `stop` 立即清除旧观测，不停止上游。无画布连线的旧版直接调用仍可在配置里指定两张 ext_camera 的实例 ID。
 
 - 外置双实例共用 SDK 同帧组。两张卡选择同一台相机，在抓取配置中填写相同的字符串 `serial`，不带 realsense:// 前缀。沿用 SDK 彩深配准，设备时间域须一致，时间差不超过 50 ms。仅支持零畸变或标准 Brown–Conrady 彩色内参。
 - 独立卡沿用[相机部署要求](../README.md#external-realsense-ext_camera-and-legacy-piper_camera_depth)，需开启 `camera.live.enabled`、`PIPER_CAMERA_ENABLED=1` 和 `PIPER_DEPTH_ENABLED=1` 并正确映射设备。`camera.depth.serial` 须与抓取配置的 `serial` 一致。填写与 `camera.device` 一致的固定 `live_rgb_device`、`live_rgb_size`（宽、高）、针孔彩色内参 `live_rgb_K`（3×3）和实测深度光学系到彩色光学系的 `color_from_depth`（4×4，平移 mm）。仅适用无畸变或已校正的针孔图像。取主机时间差不超过 50 ms 的新鲜帧，按深度内参反投影再投到彩色平面，重叠保留最近表面。未覆盖的像素保留为零，工作区内有孔洞会拒绝规划。
+
+### 腕部相机标定和定位
+
+选择同一台 Dabai DC1 的两张 `ext_camera` 卡，分别接入 RGB 和 Depth。在 `grasp_anything` 中选择相机所在的手臂。切换手臂时也要切换两条输入。该流程只读取反馈，不发送控制命令。
+
+1. 固定 10×7 格棋盘，测量实际格长。每个姿态停稳后调用 `{"action":"wrist_sample"}`，将返回的 `sample` 对象单独写入 JSONL，每行一个。每行包含 54 个内角点、六个关节角（度）、时间及设备标识。至少采集 12 个不同的清晰姿态，覆盖两个以上转轴、不同高度和视野位置。整个过程保持棋盘和底座固定。
+2. 在仓库根目录或驱动镜像的 /work 中执行下方命令。示例格长为 20 mm。程序每四组留出一组，其余数据用于估计彩色内参、求解 link6 到相机的手眼关系并联合优化。输出矩阵 `link6_from_camera` 将彩色光学系的毫米坐标变换到 link6。求解器检查不同轴的旋转激励、重投影 RMS（≤1 px）、固定棋盘中心最大偏差（≤10 mm）和朝向最大偏差（≤3°）。这些检查衡量一致性，不能替代工位绝对精度验证。
+3. 检查留出误差后，将通过检查的文件放入驱动的持久化 `data_dir`，文件名为 `wrist_right.json` 或 `wrist_left.json`。标定绑定臂、CAN 和序列号，移动相机安装座或更换镜头后应重新标定。标定文件和样本留在工位。
+4. 调用 `{"action":"info"}` 查看 `frames_ready`。调用 `{"action":"wrist_pose"}` 获取当前 `base_from_camera`，或使用 `{"action":"wrist_pose","pixel":"[320,240]"}` 在原始 640×480 RGB 图像中定位指定点。返回 `depth_mm` 和 `base_xyz_mm`。未标定、错臂、反馈过期、手臂移动、中心深度无效或邻域突变时拒绝输出。
+5. 腕部定位不依赖桌高和夹爪配置。完整 `observe` 和 `preview` 仍要求实测 TCP、开度范围、桌高及完整有效的工作区深度。不要为通过检测而把无效深度补成桌面。
+
+```shell
+python -m agilex.piper.grasp_anything.handeye samples.jsonl --square-mm 20 --output wrist_right.json
+```
+
+画布仍发布原始两路图像。卡内从 DC1 读取出厂内参和深度到彩色的外参，用未填边的 640×400 深度投影到去畸变的彩色图，重叠时取最近的有效深度。读取时差是主机接收时间差，无法证明硬件曝光同步。仅支持停稳后定位。每次使用新帧前后的关节反馈检查静止状态，计算 `base_from_link6(q) @ link6_from_camera`。此矩阵与固定相机配置相互独立。
 
 ### 观测与预览
 

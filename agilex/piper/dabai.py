@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 import ctypes as c
 from pathlib import Path
+import time
 
 import numpy as np
 
@@ -54,7 +55,7 @@ def _check(status):
 
 
 @contextmanager
-def depth_stream(uri, serial, library=SDK):
+def depth_stream(uri, serial, library=SDK, *, calibration=None):
     sdk = c.CDLL(library)
     device, stream = c.c_void_p(), c.c_void_p()
     with ExitStack() as stack:
@@ -66,6 +67,12 @@ def depth_stream(uri, serial, library=SDK):
         _check(sdk.oniDeviceGetProperty(device, 3, sn, c.byref(c.c_int(len(sn)))))
         if sn.value != serial.encode():
             raise RuntimeError("Dabai RGB/depth serial mismatch")
+        if calibration is not None:
+            # Orbbec DC1 OBEXTENSION_ID_CAM_PARAMS, OBCameraParams in OniCTypes.h.
+            params = (c.c_float * 30)()
+            size = c.c_int(c.sizeof(params))
+            if sdk.oniDeviceGetProperty(device, 14, params, c.byref(size)) == 0 and size.value == c.sizeof(params):
+                calibration.extend(params)
         _check(sdk.oniDeviceCreateStream(device, 3, c.byref(stream)))  # ONI_SENSOR_DEPTH
         stack.callback(sdk.oniStreamDestroy, stream)
         mode = (c.c_int * 4)(100, 640, 400, FPS)  # ONI_PIXEL_FORMAT_DEPTH_1_MM
@@ -108,12 +115,15 @@ def capture(serial):
         camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         camera.set(cv2.CAP_PROP_FPS, FPS)
         camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        with depth_stream(uri, serial) as depth:
+        calibration = []
+        with depth_stream(uri, serial, calibration=calibration) as depth:
             def read():
                 ok, rgb = camera.read()
                 if not ok or rgb.shape != (480, 640, 3):
                     raise RuntimeError("Dabai RGB frame unavailable")
-                return rgb, read_depth(*depth)
+                rgb_ns = time.time_ns()
+                mm = read_depth(*depth)
+                return rgb, mm, calibration, rgb_ns, time.time_ns()
             yield read
     finally:
         camera.release()

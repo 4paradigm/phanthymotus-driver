@@ -195,8 +195,10 @@ RGB is 640×480 JPEG. Native depth is 640×400 in millimetres. The canvas
 receives 640×480 little-endian uint16 zlib with 40 invalid zero rows above
 and below. Native row y maps to y+40. Frames are stamped at publication.
 This is a monitoring stream with no hardware sync or RGB registration.
-The fixed-camera grasp preview rejects wrist pairs until eye-in-hand
-calibration, registration and pose tracking are supported.
+The read-only [wrist workflow](grasp_anything/README.md#腕部相机标定和定位)
+registers native depth on demand inside the grasp card. It checks the
+measurement profile against the selected arm, CAN interface and serial.
+Use `wrist_sample` for calibration and `wrist_pose` for stationary localization.
 
 ### External RealSense (`ext_camera`) and legacy `piper_camera_depth`
 

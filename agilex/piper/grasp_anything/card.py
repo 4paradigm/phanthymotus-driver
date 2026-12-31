@@ -1,4 +1,4 @@
-"""Read-only canvas actions over one fixed, registered RGB-D workcell."""
+"""Read-only canvas actions over a fixed or calibrated wrist RGB-D pair."""
 
 import base64
 import json
@@ -12,6 +12,7 @@ import numpy as np
 
 from common.vendor_runtime import action_schema, tool
 
+from . import wrist
 from .arms import ArmInputs
 from .inputs import live_pair, live_samples, ports, resolve_topics
 from .kinematics import TCP
@@ -104,6 +105,8 @@ class GraspPreview:
                 "start": ([], "Bind the connected PiPER RGB and depth streams."),
                 "read_arm": ([], "Read joints and gripper from the selected arm. No motion."),
                 "info": ([], "Check connected streams and calibration requirements."),
+                "wrist_pose": (["pixel"], "Stationary wrist RGB-D pose. Optional native RGB pixel [x,y] returns base XYZ in mm."),
+                "wrist_sample": ([], "Read 9x6 inner chessboard corners and stationary joints for hand-eye calibration."),
                 "stop": ([], "Forget inputs without stopping the camera cards."),
                 "observe": ([], "Freeze the current table and list numbered regions."),
                 "preview": (
@@ -129,7 +132,7 @@ class GraspPreview:
         definition = tool(
             "grasp_anything",
             "actuator",
-            "Read-only fixed camera grasp preview. Never commands the arm.",
+            "Read-only grasp preview and wrist localization. Never commands the arm.",
             schema,
             topic_in=ports(self.topics),
         )
@@ -172,6 +175,23 @@ class GraspPreview:
             raise ValueError("CAMERA_SOURCE_MISMATCH")
         return rgb, depth
 
+    def _wrist_source(self):
+        if not self.topics or self._live_bound():
+            return None
+        key, rgb, depth = self.camera.resolve_preview_topics(self.topics, allow_wrist=True)
+        if not key.startswith("dabai://"):
+            return None
+        return key, rgb, depth
+
+    def _profile(self, source):
+        return wrist.load_profile(self.runtime.data_dir, self.arms.side, self.arms.interface,
+                                  source[0].removeprefix("dabai://"))
+
+    def _stationary(self, source):
+        profile = self._profile(source)
+        pair, arm = wrist.stationary_pair(self.arms.snapshot, lambda: self.camera.aligned_snapshot(*source))
+        return wrist.align(pair, profile), arm, profile
+
     def _info(self):
         result = {
             "topic_in": ports(self.topics),
@@ -187,7 +207,19 @@ class GraspPreview:
             return result
         result["state"] = "running"
         try:
-            if self._live_bound():
+            source = self._wrist_source()
+            if source:
+                result["camera"] = source[0]
+                result["missing_configuration"] = [
+                    k for k in ("tcp_mm", "opening_mm", "table_z_mm") if self.cfg.get(k) is None
+                ]
+                profile = self._profile(source)
+                pair = wrist.align(self.camera.aligned_snapshot(*source), profile)
+                result["calibration_id"] = profile["calibration_id"]
+                if not 0 <= time.monotonic() - pair["received"] <= 0.6:
+                    raise ValueError("STALE_CAMERA")
+                result.update(skew_ms=pair["skew_ms"], valid_pixels=int(np.count_nonzero(pair["depth_mm"])))
+            elif self._live_bound():
                 c, d, _ = live_samples(self.live)
                 result["skew_ms"] = abs(c[0] - d[0]) * 1000
             else:
@@ -207,18 +239,26 @@ class GraspPreview:
         if self.disconnected:
             raise ValueError("CONNECT_RGB_AND_DEPTH")
         cfg = self.cfg
+        wrist_source = self._wrist_source()
         missing = self._missing()
+        if wrist_source:
+            missing = [k for k in missing if k not in ("serial", "calibration_id", "base_from_camera")]
         if missing:
             raise ValueError("MISSING_CONFIGURATION " + ", ".join(missing))
         tcp = np.asarray(cfg["tcp_mm"], float)
         if tcp.shape != (3,) or not np.allclose(tcp, TCP, rtol=0, atol=0.1):
             raise ValueError("TOOL_MODEL_MISMATCH")
-        pair = (
-            live_pair(self.live, cfg)
-            if self._live_bound()
-            else self.camera.aligned_snapshot(cfg["serial"], *self._ext_ids())
-        )
-        arm = self.arms.snapshot()
+        if wrist_source:
+            pair, arm, profile = self._stationary(wrist_source)
+            cfg = dict(cfg, serial=profile["serial"], calibration_id=profile["calibration_id"],
+                       base_from_camera=wrist.locate(pair, arm, profile)["base_from_camera"])
+        else:
+            pair = (
+                live_pair(self.live, cfg)
+                if self._live_bound()
+                else self.camera.aligned_snapshot(cfg["serial"], *self._ext_ids())
+            )
+            arm = self.arms.snapshot()
         grip = arm.get("gripper") or {}
         now = time.time()
         if not 0 <= time.monotonic() - pair["received"] <= 0.6:
@@ -275,7 +315,7 @@ class GraspPreview:
         source = (
             self.arms.side,
             self.arms.interface,
-            json.dumps(cfg, sort_keys=True),
+            json.dumps((self.cfg, profile) if wrist_source else cfg, sort_keys=True),
             pair["stream"],
             pair["generation"],
             k.tolist(),
@@ -285,6 +325,8 @@ class GraspPreview:
         )
         return {
             "frame": frame,
+            "serial": cfg["serial"],
+            "calibration_id": cfg["calibration_id"],
             "source": source,
             "params": params,
             "stamp": str(pair["stamp_ns"]),
@@ -323,6 +365,26 @@ class GraspPreview:
                 return {"ok": True}
         elif "arm" in args and args["arm"] != self.arms.side and action != "stop":
             raise ValueError("ARM_SELECTION_CHANGED")
+        if action == "wrist_sample":
+            source = self._wrist_source()
+            if not source:
+                raise ValueError("CONNECT_WRIST_RGB_AND_DEPTH")
+            pair, arm = wrist.stationary_pair(self.arms.snapshot, lambda: self.camera.aligned_snapshot(*source))
+            gray = cv2.cvtColor(pair["bgr"], cv2.COLOR_BGR2GRAY)
+            ok, uv = cv2.findChessboardCornersSB(gray, (9, 6), cv2.CALIB_CB_NORMALIZE_IMAGE)
+            if not ok:
+                raise ValueError("CHESSBOARD_NOT_VISIBLE")
+            return dict(state="WRIST_SAMPLE", sample=dict(
+                q=list(arm["joints_deg"]), uv=uv.reshape(54, 2).tolist(), stamp=arm["feedback_time"],
+                serial=source[0].removeprefix("dabai://"), arm=self.arms.side, can=self.arms.interface))
+        if action == "wrist_pose":
+            source = self._wrist_source()
+            if not source:
+                raise ValueError("CONNECT_WRIST_RGB_AND_DEPTH")
+            pair, arm, profile = self._stationary(source)
+            pixel = json.loads(args["pixel"]) if "pixel" in args else None
+            return dict(state="WRIST_POSE", serial=profile["serial"], calibration_id=profile["calibration_id"],
+                        **wrist.locate(pair, arm, profile, pixel))
         if action == "read_arm":
             data = self.arms.snapshot()
             grip = data.get("gripper") or {}
@@ -380,8 +442,8 @@ class GraspPreview:
                 "image_stamp_ns": s["stamp"],
                 "shape_hw": labels.shape,
                 "image_jpeg_base64": image,
-                "serial": self.cfg["serial"],
-                "calibration_id": self.cfg["calibration_id"],
+                "serial": s["serial"],
+                "calibration_id": s["calibration_id"],
                 "frame_numbers": s["frames"],
                 "skew_ms": s["skew_ms"],
             }
@@ -401,8 +463,8 @@ class GraspPreview:
         plan.update(
             observation_id=s["id"],
             image_stamp_ns=s["stamp"],
-            calibration_id=self.cfg["calibration_id"],
-            serial=self.cfg["serial"],
+            calibration_id=s["calibration_id"],
+            serial=s["serial"],
             frame_numbers=s["frames"],
             skew_ms=s["skew_ms"],
             view=view_data(frame, overlay(frame, plan)),
