@@ -1,10 +1,15 @@
 """Build-time only. Install the two Orbbec OpenNI binaries for the image architecture."""
 import hashlib
+from http.client import HTTPException
+from io import BytesIO
 from pathlib import Path
 import platform
 from urllib.request import urlopen
+from zipfile import BadZipFile, ZipFile
 
-BASE = "https://raw.githubusercontent.com/orbbec/ros_astra_camera/210f530144314da7c70072215bacba12130d9b20/include/openni2_redist"
+REV = "210f530144314da7c70072215bacba12130d9b20"
+CDN = f"https://cdn.jsdelivr.net/gh/orbbec/ros_astra_camera@{REV}/include/openni2_redist"
+ARCHIVE = f"https://github.com/orbbec/ros_astra_camera/archive/{REV}.zip"
 FILES = ("libOpenNI2.so", "OpenNI2/Drivers/liborbbec.so")
 PINS = {
     "aarch64": (
@@ -20,14 +25,42 @@ PINS = {
 }
 
 
-def install():
+def _download(url, limit):
+    with urlopen(url, timeout=20) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("OpenNI download exceeds size limit")
+    return data
+
+
+def _cdn(arch):
+    return [_download(f"{CDN}/{arch}/{name}", 2 << 20) for name in FILES]
+
+
+def _archive(arch):
+    # Same official archive endpoint as the PiPER SDK. Never extract arbitrary paths.
+    with ZipFile(BytesIO(_download(ARCHIVE, 8 << 20))) as archive:
+        prefix = f"ros_astra_camera-{REV}/include/openni2_redist/{arch}/"
+        return [archive.read(prefix + name) for name in FILES]
+
+
+def install(root=Path("/opt/piper-openni")):
     arch, *checksums = PINS[platform.machine()]
-    for name, expected in zip(FILES, checksums, strict=True):
-        with urlopen(f"{BASE}/{arch}/{name}", timeout=90) as response:
-            data = response.read()
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise RuntimeError(f"Orbbec checksum mismatch: {arch}/{name}")
-        dest = Path("/opt/piper-openni") / name
+    for source in (_cdn, _archive, _cdn):
+        try:
+            libraries = source(arch)
+        except (OSError, HTTPException, BadZipFile, KeyError, ValueError) as exc:
+            print(f"OpenNI {arch} {source.__name__} failed: {exc}", flush=True)
+            continue
+        if [hashlib.sha256(data).hexdigest() for data in libraries] != checksums:
+            print(f"OpenNI {arch} {source.__name__} checksum mismatch", flush=True)
+            continue
+        break
+    else:
+        raise RuntimeError(f"No verified OpenNI binaries available for {arch} at {REV}")
+
+    for name, data in zip(FILES, libraries, strict=True):
+        dest = root / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
 

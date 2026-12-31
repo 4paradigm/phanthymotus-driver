@@ -1,5 +1,8 @@
 """Offline deployment contracts: no Docker, ROS or robot required."""
+import hashlib
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 import json
 import tempfile
 import unittest
@@ -8,7 +11,7 @@ from unittest.mock import patch
 import yaml
 
 from scripts.check_service_yml import check, env_map
-from agilex.piper.deploy import diagnose
+from agilex.piper.deploy import diagnose, install_openni
 from agilex.piper.device import build_plugins
 from common.vendor_runtime import DriverBundle
 from test_piper_intent import IntentDriver
@@ -16,6 +19,33 @@ from test_piper_intent import IntentDriver
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "agilex/piper/deploy/service.yml"
+
+
+class OpenNIBuildTests(unittest.TestCase):
+    def test_timeout_falls_back_to_pinned_archive(self):
+        archive = BytesIO()
+        blobs = [name.encode() for name in install_openni.FILES]
+        hashes = [hashlib.sha256(data).hexdigest() for data in blobs]
+        with ZipFile(archive, "w") as z:
+            for name, data in zip(install_openni.FILES, blobs):
+                z.writestr(f"ros_astra_camera-{install_openni.REV}/include/openni2_redist/arm64/{name}", data)
+        archive.seek(0)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(install_openni.platform, "machine", return_value="aarch64"), \
+                patch.dict(install_openni.PINS, {"aarch64": ("arm64", *hashes)}), \
+                patch.object(install_openni, "urlopen", side_effect=[TimeoutError(), archive]) as fetch:
+            install_openni.install(Path(tmp))
+            self.assertEqual(fetch.call_args.args[0], install_openni.ARCHIVE)
+            self.assertEqual([(Path(tmp) / name).read_bytes() for name in install_openni.FILES], blobs)
+
+    def test_truncated_archive_and_bad_hashes_leave_no_partial_install(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(install_openni.platform, "machine", return_value="x86_64"), \
+                patch.object(install_openni, "urlopen", side_effect=[BytesIO(b"bad") for _ in range(5)]) as fetch:
+            with self.assertRaisesRegex(RuntimeError, "No verified OpenNI"):
+                install_openni.install(Path(tmp))
+            self.assertEqual(fetch.call_count, 5)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 class PiperDeploymentTests(unittest.TestCase):
