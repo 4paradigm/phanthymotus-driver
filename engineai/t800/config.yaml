@@ -81,6 +81,25 @@ plugins:
     enabled: true
   locomotion:
     enabled: true
+  loco_servo:
+    enabled: true
+    dry_run: true              # 默认空跑，确认 navi 指令流正常后再关闭
+    rotate_only: false
+    require_standing: true
+    expected_hz: 10.0
+    publish_rate_hz: 100.0
+    cmd_duration_s: 0.5
+    motion_state_max_age_s: 0.5 # 独立于 ros.source_timeout_sec (1.0 s)；实测 /motion/motion_state ~5 Hz (max age 0.203 s)，留约 2.5× 余量
+    max_vx_forward: 0.60       # T800 实机自主行走验证通过（refused=0），与 G1 上限一致
+    max_vx_backward: 0.50      # T800 倒退保守上限，与 G1 一致
+    max_vy: 0.0                # 侧移尚未在 T800 实机标定，固定为 0 禁止下发横移
+    max_wz: 1.00               # 沿用 G1 上限估计值（非独立扫频标定，覆盖实测 0.50 rad/s 起转死区并在 T800 navigate_to 实测中使用）
+    min_vx: 0.40               # 实机实测：0.35 m/s 不起步，0.40 m/s 稳定迈步（10 Hz 下步长上限受该死区下限主导，允许单步起步）
+    min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.50 rad/s 稳定起转（10 Hz 下步长上限受该死区下限主导，允许单步起转）
+    footprint_half_width: 0.325 # 站立裸机实测总宽 0.65m -> 半宽 0.325m（Navi 侧另加避障裕度）
+    footprint_half_length: 0.125 # 站立裸机实测厚度 0.25m -> 半长 0.125m（Navi 侧另加避障裕度）
+    footprint_height: 1.74     # 实测站立身高约 1.74m
+    footprint_source: "measured"
   safe_motion_mode:
     enabled: true
   dance:
@@ -156,6 +175,7 @@ plugins:
   vision:
     enabled: true
     source: "slam"           # raw | slam —— slam 为重力对齐的 odom 标准坐标系源
+    calib_path: "/home/ubuntu/odin-depth-ws/calib.yaml"
   gait:
     enabled: true
     # Native SDK releases use either rl_basic or walk for basic locomotion.

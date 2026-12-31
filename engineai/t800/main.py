@@ -142,7 +142,7 @@ class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
         "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
-        "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
+        "motion_recorder", "head", "head_servo", "speaker", "loco_servo", "teleop_control",
     })
     _STOP_ACTIONS = frozenset({
         "stop", "stop_move",
@@ -184,6 +184,7 @@ class T800DeviceBundle:
             _t800_acp_status,
         )
         from ext_mic import ExtMicPlugin
+        from loco_servo import T800LocoServoPlugin
         from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
@@ -344,6 +345,16 @@ class T800DeviceBundle:
             instances["virtual_gamepad"] = instance
             self._plugins.append(instance)
 
+        if plugins.get("loco_servo", {}).get("enabled", False):
+            instance = T800LocoServoPlugin(config, namespace, ros2, state)
+            instance.set_interrupt_group(motion_interrupt_group)
+            motion_interrupt_group.register(
+                "loco_servo", instance.halt, instance.output_reserved
+            )
+            instances["loco_servo"] = instance
+            self._streaming_servos["loco_servo"] = instance
+            self._plugins.append(instance)
+
         if plugins.get("teleop_control", {}).get("enabled", False):
             instance = TeleopControlPlugin(config, namespace, ros2, state)
             instance.set_interrupt_group(motion_interrupt_group)
@@ -372,11 +383,12 @@ class T800DeviceBundle:
                 print(f"[bundle] ControlledSpatialMapPlugin load skipped: {e}", flush=True)
 
         if "safety" in instances:
+            instances["safety"].set_interrupt_group(motion_interrupt_group)
             instances["safety"].set_controls(
                 [
                     instances[key]
                     for key in (
-                        "locomotion", "joint_override", "joint_bridge",
+                        "locomotion", "loco_servo", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
                         "head_servo", "speaker", "teleop_control",
                     )

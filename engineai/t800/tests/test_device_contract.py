@@ -18,7 +18,10 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 class Message:
@@ -170,19 +173,33 @@ class FakeNode:
     def count_clients(self, _name):
         return 0
 
+    def destroy_node(self):
+        pass
+
 
 class FakeExecutor:
-    def __init__(self):
+    def __init__(self, context=None):
+        self.context = context
         self.nodes = []
 
     def add_node(self, node):
         self.nodes.append(node)
 
+    def remove_node(self, node):
+        if node in self.nodes:
+            self.nodes.remove(node)
+
+    def spin_once(self, timeout_sec=0.05):
+        pass
+
+    def shutdown(self):
+        pass
+
 
 class FakeRos:
     def __init__(self):
-        self.ctx_robot = object()
-        self.ctx_core = object()
+        self.ctx_robot = types.SimpleNamespace(ok=lambda: False)
+        self.ctx_core = types.SimpleNamespace(ok=lambda: False)
         self.executor_robot = FakeExecutor()
         self.executor_core = FakeExecutor()
 
@@ -190,12 +207,15 @@ class FakeRos:
 def install_ros_stubs():
     rclpy_node = types.ModuleType("rclpy.node")
     rclpy_node.Node = FakeNode
+    rclpy_executors = types.ModuleType("rclpy.executors")
+    rclpy_executors.SingleThreadedExecutor = FakeExecutor
     rclpy_qos = types.ModuleType("rclpy.qos")
     rclpy_qos.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
     rclpy_qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
     rclpy_qos.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
     rclpy_qos.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
     sys.modules["rclpy.node"] = rclpy_node
+    sys.modules["rclpy.executors"] = rclpy_executors
     sys.modules["rclpy.qos"] = rclpy_qos
     groups = types.ModuleType("rclpy.callback_groups")
     groups.MutuallyExclusiveCallbackGroup = object
@@ -209,7 +229,17 @@ def install_ros_stubs():
 
     sensor_msgs = types.ModuleType("sensor_msgs.msg")
     sensor_msgs.PointCloud2 = type("PointCloud2", (Message,), {})
-    sensor_msgs.CompressedImage = type("CompressedImage", (Message,), {})
+    sensor_msgs.CompressedImage = type(
+        "CompressedImage",
+        (Message,),
+        {
+            "__init__": lambda self: (
+                Message.__init__(self),
+                setattr(self.header, "stamp", types.SimpleNamespace(sec=0, nanosec=0)),
+            )
+            and None
+        },
+    )
     sensor_msgs.Image = type("Image", (Message,), {})
     sys.modules["sensor_msgs.msg"] = sensor_msgs
 
@@ -555,6 +585,7 @@ class DevicePluginContractTests(unittest.TestCase):
                     "topic": "/runtime_robot/state/odometer/trajectory",
                     "format": "sensor/mapping",
                 },
+                {"topic": "/runtime_robot/state/odom", "format": "state/odom"},
             ],
             tool["topic_out"],
         )
@@ -748,6 +779,140 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertTrue(metadata["robot"]["pose_available"])
         self.assertGreater(metadata["trajectory_points"], 1)
         self.assertAlmostEqual(math.pi / 2.0, metadata["robot"]["yaw"])
+
+    def test_odometer_motus_odom_preserves_receipt_stamp_on_republish(self):
+        from common.odom import is_fresh
+
+        plugin = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        plugin._on_odometry(odometry_message(x=0.1, linear=(0.2, 0.0, 0.0), stamp=10.0))
+        plugin._publish()
+        first = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+
+        time.sleep(0.32)
+        plugin._publish()
+        second = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+
+        self.assertEqual(first["stamp_ms"], second["stamp_ms"])
+        self.assertEqual([None] * 6, second["twist"])
+        self.assertEqual(0, second["vendor"]["samples"])
+        self.assertEqual(second["vendor"]["stamp_source"], "received")
+        self.assertEqual(
+            plugin.dispatch("info", {})["odom_interface"]["timing"]["stamp_source"],
+            second["vendor"]["stamp_source"],
+        )
+        self.assertIn("not a wall clock", second["vendor"]["stamp_reason"])
+        now_ms = int(time.time() * 1000)
+        self.assertFalse(is_fresh(second, now_ms=now_ms, max_age_ms=250))
+
+    def test_odometer_motus_odom_rejects_position_jump_and_omits_world_pose(self):
+        from common.odom import parse_interface
+
+        plugin = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
+        iface = plugin.dispatch("info", {})["odom_interface"]
+        parsed = parse_interface(iface)
+        self.assertEqual("body", parsed.frame)
+        self.assertTrue(parsed.usable_for_control)
+        self.assertEqual("none", iface["pose_drift"])
+        self.assertEqual(["vx", "vy", "wz"], iface["provides"])
+
+        # Multiple samples in one publish window are averaged via mean_twist.
+        plugin._on_odometry(odometry_message(x=0.0, linear=(0.1, 0.0, 0.0), angular=(0.0, 0.0, 0.2), stamp=1.0))
+        plugin._on_odometry(odometry_message(x=0.02, linear=(0.3, 0.0, 0.0), angular=(0.0, 0.0, 0.4), stamp=1.05))
+        plugin._publish()
+        self.assertEqual(1, len(plugin._motus_odom_publisher.messages))
+        first = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+        self.assertIsNone(first["pose"])
+        self.assertAlmostEqual(0.2, first["twist"][0], places=5)
+        self.assertAlmostEqual(0.3, first["twist"][5], places=5)
+        self.assertEqual(2, first["vendor"]["samples"])
+        self.assertIsNone(first["twist"][2])
+        self.assertIsNone(first["twist"][3])
+        self.assertIsNone(first["twist"][4])
+
+        # Impossible 20 m jump must be rejected from motus.odom/1 (never sent to Navi).
+        plugin._on_odometry(odometry_message(x=20.0, linear=(0.1, 0.0, 0.0), stamp=1.1))
+        self.assertTrue(plugin.dispatch("status", {})["jump_rejected"])
+        plugin._publish()
+        self.assertEqual(1, len(plugin._motus_odom_publisher.messages))
+
+        # Subsequent valid motion resumes cleanly with body-frame twist only.
+        plugin._on_odometry(odometry_message(x=20.05, linear=(0.12, 0.0, 0.0), stamp=1.2))
+        plugin._publish()
+        self.assertEqual(2, len(plugin._motus_odom_publisher.messages))
+        resumed = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+        self.assertIsNone(resumed["pose"])
+        self.assertAlmostEqual(0.12, resumed["twist"][0], places=5)
+        self.assertEqual(1, resumed["vendor"]["samples"])
+
+        # Frame change must clear the averaging window so cross-frame velocities never mix.
+        plugin._on_odometry(odometry_message(x=20.1, linear=(0.5, 0.0, 0.0), stamp=1.3, frame_id="odom_a"))
+        plugin._on_odometry(odometry_message(x=0.0, linear=(-0.5, 0.0, 0.0), stamp=1.4, frame_id="odom_b"))
+        plugin._publish()
+        after_frame_change = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+        self.assertAlmostEqual(-0.5, after_frame_change["twist"][0], places=5)
+        self.assertEqual(1, after_frame_change["vendor"]["samples"])
+
+        # Skipped stale publish must clear buffered samples so pre-stall velocities
+        # are not averaged with post-recovery readings.
+        plugin._on_odometry(odometry_message(x=0.05, linear=(0.9, 0.0, 0.0), stamp=1.5, frame_id="odom_b"))
+        plugin._publish_motus_odom({"state": "stale", "stale": True})
+        plugin._on_odometry(odometry_message(x=0.10, linear=(0.1, 0.0, 0.0), stamp=1.6, frame_id="odom_b"))
+        plugin._publish()
+        after_stale = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+        self.assertAlmostEqual(0.1, after_stale["twist"][0], places=5)
+        self.assertEqual(1, after_stale["vendor"]["samples"])
+
+        # Non-body child_frame_id must never be published and degrades provides=()
+        # with degraded_reason until a valid body frame arrives.
+        before_count = len(plugin._motus_odom_publisher.messages)
+        plugin._on_odometry(odometry_message(
+            x=0.15, linear=(0.2, 0.0, 0.0), stamp=1.7, frame_id="odom_b", child_frame_id="odom",
+        ))
+        plugin._publish()
+        self.assertEqual(before_count, len(plugin._motus_odom_publisher.messages))
+        degraded_raw = plugin.dispatch("info", {})["odom_interface"]
+        degraded_iface = parse_interface(degraded_raw)
+        self.assertEqual("body", degraded_iface.frame)
+        self.assertEqual((), degraded_iface.provides)
+        self.assertIn("degraded_reason", degraded_raw)
+
+        # Valid namespaced body child_frame_id (as on real T800 Odin2) restores body publishing.
+        plugin._on_odometry(odometry_message(
+            x=0.20, linear=(0.15, 0.0, 0.0), stamp=1.8, frame_id="odom_b", child_frame_id="device0/base_link",
+        ))
+        plugin._publish()
+        self.assertEqual(before_count + 1, len(plugin._motus_odom_publisher.messages))
+        restored_raw = plugin.dispatch("info", {})["odom_interface"]
+        restored_iface = parse_interface(restored_raw)
+        self.assertEqual(("vx", "vy", "wz"), restored_iface.provides)
+        self.assertNotIn("degraded_reason", restored_raw)
+
+    def test_safety_soft_stop_halts_loco_servo(self):
+        import loco_servo
+
+        servo = loco_servo.T800LocoServoPlugin(
+            CONFIG,
+            "robot",
+            None,
+            plugin_cfg={"dry_run": False, "require_standing": False},
+            velocity_publisher=lambda vx, vy, wz: None,
+        )
+        servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        self.assertTrue(servo.output_reserved())
+
+        safety = self.device.SafetyControlPlugin(CONFIG, "robot", self.ros, self.state)
+        safety.set_controls([servo])
+        safety._body_type = lambda: types.SimpleNamespace(
+            header=types.SimpleNamespace(stamp=None, frame_id=""),
+            linear_velocity=[],
+            yaw_velocity=0.0,
+        )
+        safety._body_pub = FakePublisher()
+        res = safety.dispatch("soft_stop", {})
+        self.assertEqual("stopped", res["state"])
+        self.assertIn("T800LocoServoPlugin", res["stopped_streams"])
+        self.assertFalse(servo.output_reserved())
+        self.assertEqual("paused", servo.dispatch("info", {})["state"])
 
     def test_motion_events_is_one_shot_status_actuator_without_topic_stream(self):
         plugin = self.device.MotionEventsPlugin(CONFIG, "robot", self.ros)
@@ -3225,8 +3390,14 @@ class DevicePluginContractTests(unittest.TestCase):
         right = types.SimpleNamespace(format="jpeg", data=bytes([0xFF, 0xD9]))
         plugin._on_camera_left(left)
         plugin._on_camera_right(right)
-        self.assertIs(left, plugin._cam_left_pub.messages[-1])
-        self.assertIs(right, plugin._cam_right_pub.messages[-1])
+        pub_left = plugin._cam_left_pub.messages[-1]
+        pub_right = plugin._cam_right_pub.messages[-1]
+        self.assertEqual("jpeg", pub_left.format)
+        self.assertEqual(bytes([0xFF, 0xD8]), pub_left.data)
+        self.assertGreaterEqual(pub_left.header.stamp.sec, 1_500_000_000)
+        self.assertEqual("jpeg", pub_right.format)
+        self.assertEqual(bytes([0xFF, 0xD9]), pub_right.data)
+        self.assertGreaterEqual(pub_right.header.stamp.sec, 1_500_000_000)
         # The official pcd2depth node publishes camera optical-axis depth in
         # metres.  Include invalid values and an over-range value to exercise
         # normalization into the dashboard's uint16 millimetre contract.
@@ -3251,7 +3422,7 @@ class DevicePluginContractTests(unittest.TestCase):
         # which is also the only thing that proves the compression is lossless
         # and little-endian, the two properties every consumer depends on.
         self.assertEqual("16UC1; compressedDepth zlib", out.format)
-        self.assertEqual("source-stamp", out.header.stamp)
+        self.assertGreaterEqual(out.header.stamp.sec, 1_500_000_000)
         self.assertEqual("camera", out.header.frame_id)
         raw = zlib.decompress(bytes(out.data))
         self.assertEqual(640 * 480 * 2, len(raw))
@@ -3261,6 +3432,188 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("image/jpeg", tools["camera"]["topic_out"][0]["format"])
         self.assertEqual(2, len(tools["camera"]["topic_out"]))
         self.assertEqual("image/depth-zlib", tools["depth"]["topic_out"][0]["format"])
+
+    def test_vision_fast_executor_teardown_and_non_mutating_restamp(self):
+        created_executors = []
+        destroyed_nodes = []
+
+        class FakeFastExecutor:
+            gate = None
+            in_spin = None
+
+            def __init__(self, context=None):
+                self.context = context
+                self.nodes = []
+                self.removed = []
+                self.shut_down = False
+                created_executors.append(self)
+
+            def add_node(self, node):
+                self.nodes.append(node)
+                orig_destroy = getattr(node, "destroy_node", None)
+                def _destroy():
+                    destroyed_nodes.append(node)
+                    if callable(orig_destroy):
+                        orig_destroy()
+                node.destroy_node = _destroy
+
+            def remove_node(self, node):
+                self.removed.append(node)
+
+            def spin_once(self, timeout_sec=0.05):
+                if self.gate is not None:
+                    if self.in_spin is not None:
+                        self.in_spin.set()
+                    self.gate.wait(2.0)
+                    return
+                time.sleep(0.005)
+
+            def shutdown(self):
+                self.shut_down = True
+
+        self.ros.ctx_robot = types.SimpleNamespace(ok=lambda: True)
+        fake_rclpy = types.ModuleType("rclpy")
+        fake_executors = types.ModuleType("rclpy.executors")
+        fake_executors.SingleThreadedExecutor = FakeFastExecutor
+        fake_rclpy.executors = fake_executors
+        prev_rclpy = sys.modules.get("rclpy")
+        prev_exec = sys.modules.get("rclpy.executors")
+        sys.modules["rclpy"] = fake_rclpy
+        sys.modules["rclpy.executors"] = fake_executors
+        try:
+            plugin = self.device.VisionPlugin(CONFIG, "robot", self.ros)
+            plugin.start()
+            first_node = plugin._fast_sub_node
+            first_thread = plugin._fast_thread
+            self.assertIsNotNone(first_node)
+            self.assertIsNotNone(first_thread)
+            self.assertEqual(3, len(first_node.subscriptions))
+
+            # Both uptime and wall-clock camera stamps are normalized onto a fresh
+            # host-receive message without mutating input, matching depth semantics.
+            incoming = types.SimpleNamespace(
+                header=types.SimpleNamespace(
+                    frame_id="odin2_camera0_optical_frame",
+                    stamp=types.SimpleNamespace(sec=1234, nanosec=567),
+                ),
+                format="jpeg",
+                data=bytes([0xFF, 0xD8]),
+            )
+            plugin._on_camera_left(incoming)
+            self.assertEqual(1234, incoming.header.stamp.sec)
+            published = plugin._cam_left_pub.messages[-1]
+            self.assertIsNot(incoming, published)
+            self.assertGreaterEqual(published.header.stamp.sec, 1_500_000_000)
+
+            skewed_wall = types.SimpleNamespace(
+                header=types.SimpleNamespace(
+                    frame_id="odin2_camera0_optical_frame",
+                    stamp=types.SimpleNamespace(sec=1_600_000_000, nanosec=123),
+                ),
+                format="jpeg",
+                data=bytes([0xFF, 0xD8]),
+            )
+            plugin._on_camera_left(skewed_wall)
+            self.assertEqual(1_600_000_000, skewed_wall.header.stamp.sec)
+            published_wall = plugin._cam_left_pub.messages[-1]
+            self.assertIsNot(skewed_wall, published_wall)
+            self.assertGreater(published_wall.header.stamp.sec, 1_600_000_000)
+            cam_info = plugin.dispatch("info", {"_tool_name": "camera"})["camera_info"]
+            self.assertTrue(all(c["vendor"]["timestamp_source"] == "driver_receive" for c in cam_info))
+
+            plugin.dispatch("stop", {"_tool_name": "camera"})
+            self.assertTrue(first_thread.is_alive())  # depth still subscribed
+            stop_depth = plugin.dispatch("stop", {"_tool_name": "depth"})
+            self.assertIn("camera_info", stop_depth)
+            self.assertTrue(plugin._running)  # pointcloud is independent
+            self.assertIsNone(plugin._fast_sub_node)
+            self.assertIsNone(plugin._fast_executor)
+            self.assertIsNone(plugin._fast_thread)
+            self.assertFalse(first_thread.is_alive())
+            self.assertIn(first_node, destroyed_nodes)
+            self.assertTrue(created_executors[0].shut_down)
+
+            # Second start/stop cycle via dispatch("start") also recreates and cleans up fast node.
+            plugin.dispatch("start", {"_tool_name": "camera"})
+            second_node = plugin._fast_sub_node
+            second_thread = plugin._fast_thread
+            self.assertIsNotNone(second_node)
+            self.assertIsNot(first_node, second_node)
+            plugin.stop()
+            self.assertFalse(second_thread.is_alive())
+            self.assertIn(second_node, destroyed_nodes)
+            self.assertEqual(2, len(created_executors))
+
+            # A partial startup must not poison subsequent starts.
+            with mock.patch.object(type(first_node), "create_subscription", side_effect=RuntimeError("QoS")):
+                with self.assertRaisesRegex(RuntimeError, "QoS"):
+                    plugin.dispatch("start", {"_tool_name": "depth"})
+            self.assertTrue(created_executors[-1].shut_down)
+            self.assertIsNone(plugin._fast_sub_node)
+            self.assertFalse(plugin._running)
+            plugin.dispatch("start", {"_tool_name": "pointcloud"})
+            self.assertIsNone(plugin._fast_thread)
+            plugin.dispatch("start", {"_tool_name": "depth"})
+            self.assertTrue(plugin._fast_thread.is_alive())
+
+            # A stuck worker thread must return a degraded dict from dispatch("stop")
+            # rather than raising RuntimeError or corrupting _enabled_tools.
+            stuck_node = plugin._fast_sub_node
+            stuck_thread = plugin._fast_thread
+            gate = threading.Event()
+            in_spin = threading.Event()
+            FakeFastExecutor.gate = gate
+            FakeFastExecutor.in_spin = in_spin
+            self.assertTrue(in_spin.wait(1.0))
+            orig_join = stuck_thread.join
+            try:
+                with mock.patch.object(stuck_thread, "join", side_effect=lambda timeout=None: orig_join(0.01)):
+                    degraded = plugin.dispatch("stop", {"_tool_name": "depth"})
+                    self.assertEqual("running", degraded["state"])
+                    self.assertTrue(degraded["stopping"])
+                    self.assertIn("still stopping", degraded["error"])
+                    self.assertIn("depth", plugin._enabled_tools)
+                    self.assertNotIn(stuck_node, destroyed_nodes)
+
+                    blocked_start = plugin.dispatch("start", {"_tool_name": "camera"})
+                    self.assertEqual("idle", blocked_start["state"])
+                    self.assertIn("still stopping", blocked_start["error"])
+                    self.assertNotIn("camera", plugin._enabled_tools)
+            finally:
+                FakeFastExecutor.gate = None
+                FakeFastExecutor.in_spin = None
+                gate.set()
+
+            recovered = plugin.dispatch("stop", {"_tool_name": "depth"})
+            self.assertEqual("idle", recovered["state"])
+            self.assertNotIn("stopping", recovered)
+            self.assertIsNone(plugin._fast_thread)
+            self.assertIn(stuck_node, destroyed_nodes)
+            plugin.stop()
+        finally:
+            if prev_exec is None:
+                sys.modules.pop("rclpy.executors", None)
+            else:
+                sys.modules["rclpy.executors"] = prev_exec
+            if prev_rclpy is None:
+                sys.modules.pop("rclpy", None)
+            else:
+                sys.modules["rclpy"] = prev_rclpy
+
+    def test_state_plugin_public_motion_state_status(self):
+        initial = self.state.motion_state_status()
+        self.assertEqual("", initial["motion"])
+        self.assertTrue(initial["stale"])
+        self.state._on_motion(
+            types.SimpleNamespace(
+                current_motion_task="rl_basic",
+                available_transition_motions=["passive", "rl_basic"],
+            )
+        )
+        fresh = self.state.motion_state_status()
+        self.assertEqual("rl_basic", fresh["motion"])
+        self.assertFalse(fresh["stale"])
+        self.assertIsNotNone(fresh["age_sec"])
 
     def test_head_declares_lifecycle_and_completion_schema(self):
         plan = self.device.JointPlanPlugin(CONFIG, "robot", self.ros, self.state)

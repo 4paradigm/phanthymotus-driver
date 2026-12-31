@@ -74,6 +74,12 @@ _BEST_EFFORT = QoSProfile(
     depth=3,
     durability=DurabilityPolicy.VOLATILE,
 )
+_BEST_EFFORT_ONE = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.VOLATILE,
+)
 _RELIABLE = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST,
@@ -643,6 +649,15 @@ class StatePlugin:
     def current_motion(self) -> tuple[str, list[str]]:
         with self._lock:
             return self._current_motion, list(self._available_motions)
+
+    def motion_state_status(self) -> dict:
+        """Public motion-state freshness view for actuator admission gates."""
+        snap = self._snapshot("motion_state")
+        return {
+            "motion": str(snap.get("current_motion_task") or ""),
+            "age_sec": snap.get("age_sec"),
+            "stale": bool(snap.get("stale", True)),
+        }
 
     def motion_snapshot(self) -> tuple[str, list[str], int]:
         with self._lock:
@@ -1582,6 +1597,7 @@ class OdometerPlugin:
         self._ns = namespace
         self._topic = f"/{namespace}/state/odometer"
         self._visual_topic = f"/{namespace}/state/odometer/trajectory"
+        self._motus_odom_topic = f"/{namespace}/state/odom"
         plugin_config = config.get("plugins", {}).get("odometer", {})
         self._timeout = max(
             0.1,
@@ -1619,6 +1635,9 @@ class OdometerPlugin:
         self._visual_publisher = self._pub_node.create_publisher(
             UInt8MultiArray, self._visual_topic, _RELIABLE_ONE
         )
+        self._motus_odom_publisher = self._pub_node.create_publisher(
+            String, self._motus_odom_topic, _RELIABLE
+        )
 
         self._lock = threading.RLock()
         self._latest: dict | None = None
@@ -1638,11 +1657,52 @@ class OdometerPlugin:
         self._visual_origin: tuple[float, float] | None = None
         self._visual_pose: tuple[float, float, float] | None = None
         self._trajectory = deque(maxlen=self._trajectory_capacity)
+        self._motus_latest: dict | None = None
+        self._motus_burst: list[list[float | None]] = []
+        self._motus_stamp_source = "received"
+        self._motus_latest_rejected = False
+        self._motus_frame_degraded = False
+        self._motus_degraded_reason: str | None = None
+
+    _MOTUS_ODOM_AXES = ("vx", "vy", "wz")
+    _MOTUS_ODOM_BODY_FRAME_LEAVES = ("base_link", "base_footprint", "body")
+
+    @classmethod
+    def _is_body_child_frame(cls, child_frame_id: str) -> bool:
+        leaf = child_frame_id.strip().strip("/").rsplit("/", 1)[-1].lower()
+        return leaf in cls._MOTUS_ODOM_BODY_FRAME_LEAVES
+
+    def _odom_interface(self) -> dict:
+        from common.odom import build_interface
+
+        with self._lock:
+            stamp_source = self._motus_stamp_source
+            frame_degraded = self._motus_frame_degraded
+            degraded_reason = self._motus_degraded_reason
+        # Report body-frame twist only (pose=None, pose_drift="none") so a
+        # world-frame odometry pose is never mixed into a frame="body" sample.
+        # If incoming nav_msgs/Odometry reports a non-body child_frame_id,
+        # publish nothing and degrade provides=() (still frame="body" rather
+        # than falsely advertising a world-frame stream) with degraded_reason.
+        # Omit max_measurement_delay_ms per README_dev.md since Odin2->DDS
+        # transport latency is not separately bounded.
+        iface = build_interface(
+            provides=() if frame_degraded else self._MOTUS_ODOM_AXES,
+            frame="body",
+            rate_hz=self._publish_rate_hz,
+            pose_drift="none",
+            timing={"stamp_source": stamp_source},
+        )
+        iface["topic"] = self._motus_odom_topic
+        if frame_degraded and degraded_reason:
+            iface["degraded_reason"] = degraded_reason
+        return iface
 
     def _topic_out(self) -> list[dict]:
         return [
             {"topic": self._topic, "format": "data/json"},
             {"topic": self._visual_topic, "format": "sensor/mapping"},
+            {"topic": self._motus_odom_topic, "format": "state/odom"},
         ]
 
     def get_tool(self) -> dict:
@@ -1664,9 +1724,9 @@ class OdometerPlugin:
             "description": (
                 "T800 Odin2 只读里程计，提供两项主要能力：status 查询当前位置、航向、"
                 "线/角速度、累计里程、单次行程、静止状态及数据健康；reset_trip 清零单次"
-                "行程的里程与轨迹起点，不修改 Odin2 原始坐标或累计总里程。卡片发布两路"
+                "行程的里程与轨迹起点，不修改 Odin2 原始坐标或累计总里程。卡片发布三路"
                 "数据流：data/json 输出实时里程计状态；sensor/mapping 输出单次行程的"
-                "鸟瞰轨迹、当前位置和朝向。"
+                "鸟瞰轨迹、当前位置和朝向；state/odom 输出 motus.odom/1 标准里程计流。"
             ),
             "inputSchema": schema,
             "topic_out": self._topic_out(),
@@ -1686,7 +1746,11 @@ class OdometerPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "info":
-            return {**self._snapshot(), "topic_out": self._topic_out()}
+            return {
+                **self._snapshot(),
+                "topic_out": self._topic_out(),
+                "odom_interface": self._odom_interface(),
+            }
         if action == "start":
             # Sensor lifecycle start: report the lifecycle as running even
             # before the first Odin2 sample arrives.  Data availability
@@ -1695,6 +1759,8 @@ class OdometerPlugin:
                 **self._snapshot(),
                 "state": "running",
                 "data_state": self._snapshot().get("state"),
+                "topic_out": self._topic_out(),
+                "odom_interface": self._odom_interface(),
             }
         if action in ("odometer", "status"):
             return self._snapshot()
@@ -1722,6 +1788,7 @@ class OdometerPlugin:
 
     def _on_odometry(self, msg) -> None:
         received_at = time.monotonic()
+        received_wall_ms = _now_ms()
         try:
             pose = msg.pose.pose
             twist = msg.twist.twist
@@ -1770,6 +1837,14 @@ class OdometerPlugin:
         child_frame_id = str(getattr(msg, "child_frame_id", ""))
         source_stamp = _ros_stamp_seconds(header)
         source_timestamp_ms = None if source_stamp is None else int(source_stamp * 1000.0)
+        from common.odom import resolve_stamp_ms
+        # Pass Odin2's boot-relative source_timestamp_ms so resolve_stamp_ms
+        # records the truthful provenance ("vendor stamp is not a wall clock")
+        # while falling back to received_wall_ms.
+        motus_stamp_ms, motus_stamp_provenance = resolve_stamp_ms(
+            vendor_ms=source_timestamp_ms,
+            received_ms=received_wall_ms,
+        )
 
         with self._lock:
             self._received_count += 1
@@ -1780,6 +1855,7 @@ class OdometerPlugin:
             if baseline is not None and frame_id != baseline["frame_id"]:
                 self._frame_reset_count += 1
                 self._last_rejection = "frame_changed"
+                self._motus_burst.clear()
                 baseline_reset = True
             elif (
                 baseline is not None
@@ -1855,8 +1931,45 @@ class OdometerPlugin:
                 "jump_rejected": jump_rejected,
                 "baseline_reset": baseline_reset,
             }
+            # A rejected jump or non-body child_frame_id must never reach the
+            # body-frame navigation stream.
+            child_frame_ok = self._is_body_child_frame(child_frame_id)
+            was_degraded = self._motus_frame_degraded
+            self._motus_frame_degraded = not child_frame_ok
+            self._motus_degraded_reason = (
+                None if child_frame_ok else f"unexpected child_frame_id={child_frame_id!r}"
+            )
+            self._motus_latest_rejected = jump_rejected or not child_frame_ok
+            if self._motus_latest_rejected:
+                self._motus_burst.clear()
+            else:
+                twist_sample = [
+                    linear[0], linear[1], None,
+                    None, None, angular[2],
+                ]
+                self._motus_burst.append(twist_sample)
+                self._motus_stamp_source = str(motus_stamp_provenance.get("stamp_source") or "received")
+                self._motus_latest = {
+                    "stamp_ms": motus_stamp_ms,
+                    "stamp_provenance": dict(motus_stamp_provenance),
+                    "stationary": bool(self._stationary),
+                }
             self._updated = received_at
             self._valid_count += 1
+
+        if not was_degraded and not child_frame_ok:
+            print(
+                f"[odometer] unexpected child_frame_id={child_frame_id!r} "
+                f"(expected leaf in {self._MOTUS_ODOM_BODY_FRAME_LEAVES}); "
+                "pausing motus.odom/1 stream and degrading odom_interface",
+                flush=True,
+            )
+        elif was_degraded and child_frame_ok:
+            print(
+                f"[odometer] recovered body child_frame_id={child_frame_id!r}; "
+                "resuming motus.odom/1 stream",
+                flush=True,
+            )
 
     def _snapshot(self) -> dict:
         now = time.monotonic()
@@ -1918,8 +2031,41 @@ class OdometerPlugin:
         }
 
     def _publish(self) -> None:
-        self._publisher.publish(_json_message(self._snapshot()))
+        snapshot = self._snapshot()
+        self._publisher.publish(_json_message(snapshot))
         self._publish_visual()
+        self._publish_motus_odom(snapshot)
+
+    def _publish_motus_odom(self, snapshot: dict) -> None:
+        if snapshot.get("state") != "running" or snapshot.get("stale", True):
+            with self._lock:
+                self._motus_burst.clear()
+            return
+        with self._lock:
+            if self._motus_latest_rejected or self._motus_latest is None:
+                return
+            latest = dict(self._motus_latest)
+            burst, self._motus_burst = self._motus_burst, []
+        from common.odom import build_sample, mean_twist
+
+        # Average all valid samples received during the publish window per
+        # README_dev.md § Downsampling; an empty window emits all-None twist
+        # with vendor.samples=0 (never falling back to an unaveraged sample)
+        # while preserving the last receipt timestamp for freshness checks.
+        twist = mean_twist(burst)
+        vendor = {
+            "source": "engineai_t800/odin2_odometry",
+            "samples": len(burst),
+            "stationary": bool(latest["stationary"]),
+            **latest["stamp_provenance"],
+        }
+        sample = build_sample(
+            stamp_ms=latest["stamp_ms"],
+            twist=twist,
+            pose=None,
+            vendor=vendor,
+        )
+        self._motus_odom_publisher.publish(_json_message(sample))
 
     def _reset_visual_locked(self, x: float, y: float, yaw: float) -> None:
         self._visual_origin = (x, y)
@@ -4068,6 +4214,10 @@ class MotionInterruptGroup:
         with self._lock:
             self._tickets.pop(tool, None)
 
+    def cancel_all_pending(self) -> None:
+        with self._lock:
+            self._tickets.clear()
+
     def register(
         self,
         name: str,
@@ -5648,9 +5798,13 @@ class SafetyControlPlugin:
         self._node = Node("t800_safety_control", context=ros2.ctx_robot)
         ros2.executor_robot.add_node(self._node)
         self._controls: list = []
+        self._interrupt_group: MotionInterruptGroup | None = None
 
     def set_controls(self, controls: list) -> None:
         self._controls = list(controls)
+
+    def set_interrupt_group(self, group: MotionInterruptGroup) -> None:
+        self._interrupt_group = group
 
     def get_tool(self) -> dict:
         return {
@@ -5699,9 +5853,15 @@ class SafetyControlPlugin:
             return {"state": "idle"}
         if action not in ("soft_stop", "emergency_passive", "idle", "stand"):
             return {"error": f"unknown safety action: {action}"}
+        if self._interrupt_group is not None:
+            self._interrupt_group.cancel_all_pending()
         stopped_streams = []
         for control in self._controls:
-            if action == "soft_stop" and not isinstance(control, LocomotionPlugin):
+            if (
+                action == "soft_stop"
+                and not isinstance(control, LocomotionPlugin)
+                and not getattr(control, "SOFT_STOP_ELIGIBLE", False)
+            ):
                 continue
             halt = getattr(control, "halt", None)
             if callable(halt):
@@ -6396,8 +6556,6 @@ class VisionPlugin:
 
     _SOURCES = ("raw", "slam")
     _TOOL_NAMES = ("pointcloud", "camera", "depth")
-    _DEPTH_WIDTH = 640
-    _DEPTH_HEIGHT = 480
 
     def __init__(self, config: dict, namespace: str, ros2):
         self._config = config
@@ -6411,17 +6569,73 @@ class VisionPlugin:
         self._cam_left_topic = f"/{namespace}/vision/camera_left"
         self._cam_right_topic = f"/{namespace}/vision/camera_right"
         self._depth_topic = f"/{namespace}/vision/depth"
+        self._calib_path = vision_config.get("calib_path")
+        self._intrinsics_cfg = dict(vision_config.get("intrinsics", {}) or {})
+        self._left_intrinsics = None
+        self._right_intrinsics = None
+        self._load_camera_specs()
         self._sub_node = Node("t800_vision_sub", context=ros2.ctx_robot)
         self._pub_node = Node("t800_vision_pub", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
+        self._ros2 = ros2
+        # Separate from the frame counters: callbacks must finish while stop joins.
+        self._lifecycle_lock = threading.Lock()
+        self._fast_sub_node = None
+        self._fast_executor = None
+        self._fast_thread: threading.Thread | None = None
+        self._fast_stop = threading.Event()
+        self._fast_stopping = False
         self._running = False
         self._initialized = False
         self._enabled_tools: set[str] = set()
         self._lock = threading.RLock()
+        self._depth_source_dims: tuple[int, int] | None = None
         self._frames = {"pointcloud": 0, "camera_left": 0, "camera_right": 0, "depth": 0}
         self._updated: dict[str, float] = {}
         self._timeout = float(config["ros"].get("source_timeout_sec", 1.0))
+
+    def _load_camera_specs(self) -> None:
+        try:
+            import camera_specs
+        except Exception:
+            return
+        left, right = camera_specs.load_odin2_calibration(self._calib_path)
+        if isinstance(self._intrinsics_cfg.get("left"), dict):
+            left = camera_specs.Intrinsics.from_dict(
+                self._intrinsics_cfg["left"],
+                default_frame_id=camera_specs.LEFT_OPTICAL_FRAME,
+            )
+        if isinstance(self._intrinsics_cfg.get("right"), dict):
+            right = camera_specs.Intrinsics.from_dict(
+                self._intrinsics_cfg["right"],
+                default_frame_id=camera_specs.RIGHT_OPTICAL_FRAME,
+            )
+        self._left_intrinsics = left
+        self._right_intrinsics = right
+
+    def _camera_info_for(self, tool_name: str) -> list[dict]:
+        try:
+            import camera_specs
+        except ImportError:
+            return []
+
+        if tool_name == "camera":
+            return camera_specs.declare_camera(
+                self._cam_left_topic,
+                self._cam_right_topic,
+                left_intrinsics=self._left_intrinsics,
+                right_intrinsics=self._right_intrinsics,
+            )
+        if tool_name == "depth":
+            with self._lock:
+                source_dims = self._depth_source_dims
+            return camera_specs.declare_depth(
+                self._depth_topic,
+                intrinsics=self._left_intrinsics,
+                source_dims=source_dims,
+            )
+        return []
 
     def get_tools(self) -> list[dict]:
         return [self._cloud_tool(), self._camera_tool(), self._depth_tool()]
@@ -6453,7 +6667,8 @@ class VisionPlugin:
             "multiInstance": False,
             "readOnly": True,
             "description": f"T800-Odin2 双目 JPEG 图像转发，发布到 {self._cam_left_topic}（左）和"
-                           f" {self._cam_right_topic}（右）",
+                           f" {self._cam_right_topic}（右）；stop 时若接收线程 2 s 内未退出，"
+                           f"会返回 state=running 且 stopping=true，可重试 stop 直至 idle",
             "inputSchema": sensor_action_schema(),
             "topic_out": [
                 {"topic": self._cam_left_topic, "format": "image/jpeg"},
@@ -6464,17 +6679,42 @@ class VisionPlugin:
     def _depth_tool(self) -> dict:
         return sensor_tool(
             "depth",
-            f"T800-Odin2 官方标定深度图（640×480，毫米 16UC1，zlib 压缩），发布到 {self._depth_topic}",
+            f"T800-Odin2 官方标定深度图（640×480，毫米 16UC1，zlib 压缩），发布到 {self._depth_topic}；"
+            f"stop 时若接收线程 2 s 内未退出，会返回 state=running 且 stopping=true，可重试 stop 直至 idle",
             self._depth_topic,
             "image/depth-zlib",
         )
 
     def start(self) -> None:
-        if self._running:
-            return
+        self._set_enabled("", True)
+
+    def stop(self) -> None:
+        self._set_enabled("", False)
+
+    def _set_enabled(self, tool: str, enabled: bool) -> str | None:
+        with self._lifecycle_lock:
+            tools = {tool} if tool else set(self._TOOL_NAMES)
+            if enabled:
+                self._initialize()
+                if tools.intersection(("camera", "depth")):
+                    err = self._start_fast_vision()
+                    if err:
+                        return err
+                self._enabled_tools.update(tools)
+                self._running = bool(self._enabled_tools)
+                return None
+
+            remaining = self._enabled_tools - tools
+            if not remaining.intersection(("camera", "depth")):
+                if not self._stop_fast_vision():
+                    # Keep state consistent while the worker thread is still exiting.
+                    return "T800 vision worker is still stopping"
+            self._enabled_tools = remaining
+            self._running = bool(self._enabled_tools)
+            return None
+
+    def _initialize(self) -> None:
         if self._initialized:
-            self._enabled_tools.update(self._TOOL_NAMES)
-            self._running = True
             return
         import array as _array
         import struct as _struct
@@ -6482,11 +6722,10 @@ class VisionPlugin:
         from sensor_msgs.msg import CompressedImage, Image, PointCloud2
         from std_msgs.msg import UInt8MultiArray
 
-        self._running = True
         self._struct = _struct
         self._np = _np
-        from sensor_msgs.msg import CompressedImage as _CI
-        self._image_type = _CI
+        self._image_type = CompressedImage
+        self._depth_msg_type = Image
         self._array = _array
         self._multi_type = UInt8MultiArray
         self._cloud_pub = self._pub_node.create_publisher(UInt8MultiArray, self._cloud_topic, _BEST_EFFORT)
@@ -6499,21 +6738,74 @@ class VisionPlugin:
         self._sub_node.create_subscription(
             PointCloud2, self._topics["vision_cloud_slam"], self._on_cloud_slam, _BEST_EFFORT
         )
-        self._sub_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            CompressedImage, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT
-        )
-        self._sub_node.create_subscription(
-            Image, self._topics["vision_depth"], self._on_depth, _RELIABLE
-        )
         self._initialized = True
-        self._enabled_tools.update(self._TOOL_NAMES)
 
-    def stop(self) -> None:
-        self._running = False
-        self._enabled_tools.clear()
+    def _subscribe_images(self, node) -> None:
+        node.create_subscription(
+            self._image_type, self._topics["vision_camera_left"], self._on_camera_left, _BEST_EFFORT_ONE
+        )
+        node.create_subscription(
+            self._image_type, self._topics["vision_camera_right"], self._on_camera_right, _BEST_EFFORT_ONE
+        )
+        node.create_subscription(
+            self._depth_msg_type, self._topics["vision_depth"], self._on_depth, _RELIABLE_ONE
+        )
+
+    def _start_fast_vision(self) -> str | None:
+        """Share one low-latency executor between the camera and depth cards."""
+        if self._fast_thread is not None:
+            if self._fast_thread.is_alive() and not self._fast_stop.is_set():
+                return None
+            if not self._stop_fast_vision():
+                return "T800 vision worker is still stopping"
+
+        from rclpy.executors import SingleThreadedExecutor
+
+        ctx = self._ros2.ctx_robot
+        self._fast_sub_node = Node("t800_vision_fast_sub", context=ctx)
+        try:
+            self._fast_executor = SingleThreadedExecutor(context=ctx)
+            self._fast_executor.add_node(self._fast_sub_node)
+            self._subscribe_images(self._fast_sub_node)
+            self._fast_stop.clear()
+            self._fast_stopping = False
+            self._fast_thread = threading.Thread(
+                target=self._spin_fast, daemon=True, name="t800_vision_fast"
+            )
+            self._fast_thread.start()
+        except Exception:
+            self._stop_fast_vision()
+            raise
+        return None
+
+    def _spin_fast(self) -> None:
+        while not self._fast_stop.is_set() and self._ros2.ctx_robot.ok():
+            self._fast_executor.spin_once(timeout_sec=0.05)
+
+    def _stop_fast_vision(self) -> bool:
+        self._fast_stop.set()
+        thread = self._fast_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                # Leave its resources intact until the in-flight callback exits;
+                # never raise out of lifecycle stop().
+                self._fast_stopping = True
+                print("[vision] fast worker thread did not exit within 2s; keeping handle for retry", flush=True)
+                return False
+        executor, node = self._fast_executor, self._fast_sub_node
+        self._fast_thread = self._fast_executor = self._fast_sub_node = None
+        self._fast_stopping = False
+        try:
+            if executor is not None:
+                try:
+                    executor.remove_node(node)
+                finally:
+                    executor.shutdown()
+        finally:
+            if node is not None:
+                node.destroy_node()
+        return True
 
     def _on_cloud_raw(self, msg) -> None:
         self._on_cloud(msg, "raw")
@@ -6562,17 +6854,37 @@ class VisionPlugin:
         z_values = raw[:, z_offset:z_offset + 4].view("<f4")
         z_values *= -1
 
+    @staticmethod
+    def _set_host_realtime_stamp(out_header, src_header) -> None:
+        out_header.frame_id = getattr(src_header, "frame_id", "")
+        now = time.time()
+        whole = int(now)
+        nsec = int((now - whole) * 1_000_000_000)
+        stamp = getattr(out_header, "stamp", None)
+        if stamp is not None:
+            stamp.sec = whole
+            stamp.nanosec = nsec
+
+    def _republish_camera(self, pub, msg, name: str) -> None:
+        # Always stamp at host receive time onto a fresh message so camera and
+        # depth share identical vendor.timestamp_source="driver_receive" semantics
+        # without mutating the incoming ROS message.
+        out = self._image_type()
+        self._set_host_realtime_stamp(out.header, getattr(msg, "header", None))
+        out.format = getattr(msg, "format", "")
+        out.data = msg.data
+        pub.publish(out)
+        self._record_frame(name)
+
     def _on_camera_left(self, msg) -> None:
         if not self._running or "camera" not in self._enabled_tools:
             return
-        self._cam_left_pub.publish(msg)
-        self._record_frame("camera_left")
+        self._republish_camera(self._cam_left_pub, msg, "camera_left")
 
     def _on_camera_right(self, msg) -> None:
         if not self._running or "camera" not in self._enabled_tools:
             return
-        self._cam_right_pub.publish(msg)
-        self._record_frame("camera_right")
+        self._republish_camera(self._cam_right_pub, msg, "camera_right")
 
     def _on_depth(self, msg) -> None:
         if not self._running or "depth" not in self._enabled_tools:
@@ -6591,6 +6903,8 @@ class VisionPlugin:
         row_step = int(msg.step)
         if width <= 0 or height <= 0 or row_step < width * item_size:
             return
+        with self._lock:
+            self._depth_source_dims = (width, height)
         data = memoryview(msg.data)
         required = (height - 1) * row_step + width * item_size
         if len(data) < required:
@@ -6616,17 +6930,11 @@ class VisionPlugin:
 
         # Agent Core's depth renderer consumes the Image payload without its
         # ROS metadata and therefore requires a fixed 640x480 uint16 buffer.
-        target_width = self._DEPTH_WIDTH
-        target_height = self._DEPTH_HEIGHT
-        if width * target_height > height * target_width:
-            crop_width = max(1, height * target_width // target_height)
-            x0 = (width - crop_width) // 2
-            depth_mm = depth_mm[:, x0:x0 + crop_width]
-        elif width * target_height < height * target_width:
-            crop_height = max(1, width * target_height // target_width)
-            y0 = (height - crop_height) // 2
-            depth_mm = depth_mm[y0:y0 + crop_height, :]
-        source_height, source_width = depth_mm.shape
+        from camera_specs import DEPTH_H, DEPTH_W, depth_crop
+
+        target_width, target_height = DEPTH_W, DEPTH_H
+        x0, y0, source_width, source_height = depth_crop(width, height)
+        depth_mm = depth_mm[y0:y0 + source_height, x0:x0 + source_width]
         rows = self._np.arange(target_height) * source_height // target_height
         cols = self._np.arange(target_width) * source_width // target_width
         depth_mm = depth_mm[rows[:, None], cols[None, :]].astype("<u2", copy=False)
@@ -6637,7 +6945,9 @@ class VisionPlugin:
         # per-message width/height.
         import zlib as _zlib
         out = self._image_type()
-        out.header = msg.header
+        # Always stamp at host receive time so vendor.timestamp_source="driver_receive"
+        # holds unconditionally without mutating the incoming ROS message.
+        self._set_host_realtime_stamp(out.header, getattr(msg, "header", None))
         out.format = "16UC1; compressedDepth zlib"
         out.data = _zlib.compress(depth_mm.tobytes(order="C"), 1)
         self._depth_pub.publish(out)
@@ -6723,25 +7033,9 @@ class VisionPlugin:
         if tool_name not in self._TOOL_NAMES:
             tool_name = ""
 
-        if action == "start":
-            was_initialized = self._initialized
-            if not was_initialized:
-                self.start()
-            if tool_name and not was_initialized:
-                # Direct use outside the bundle initializes all publishers and
-                # subscriptions once, but only activates the requested card.
-                self._enabled_tools = {tool_name}
-            elif tool_name:
-                self._enabled_tools.add(tool_name)
-            else:
-                self._enabled_tools.update(self._TOOL_NAMES)
-            self._running = bool(self._enabled_tools)
-        elif action == "stop":
-            if tool_name:
-                self._enabled_tools.discard(tool_name)
-                self._running = bool(self._enabled_tools)
-            else:
-                self.stop()
+        lifecycle_error = None
+        if action in ("start", "stop"):
+            lifecycle_error = self._set_enabled(tool_name, action == "start")
         if action in ("start", "stop", "info", "status", "pointcloud", "camera", "depth"):
             topic_out_by_tool = {
                 "pointcloud": [{"topic": self._cloud_topic, "format": "sensor/pointcloud"}],
@@ -6756,11 +7050,20 @@ class VisionPlugin:
             is_running = (
                 tool_name in self._enabled_tools if tool_name else bool(self._enabled_tools)
             )
-            return {"state": "running" if is_running else "idle",
-                    "source": self._source,
-                    "topic_out": topic_out,
-                    "frames": dict(self._frames),
-                    "health": self.health_sources()}
+            reply = {
+                "state": "running" if is_running else "idle",
+                "source": self._source,
+                "topic_out": topic_out,
+                "frames": dict(self._frames),
+                "health": self.health_sources(),
+            }
+            if lifecycle_error:
+                reply["error"] = lifecycle_error
+            if self._fast_stopping:
+                reply["stopping"] = True
+            if tool_name in ("camera", "depth"):
+                reply["camera_info"] = self._camera_info_for(tool_name)
+            return reply
         if action == "select_source":
             source = str(args.get("source", "")).strip()
             if source not in self._SOURCES:

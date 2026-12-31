@@ -408,6 +408,14 @@ class ControlSink:
             raise ValueError("baseline values must be finite numbers")
         self._last_values = tuple(float(value) for value in actual_values)
 
+    def advance_min_stamp_ms(self, min_stamp_ms: int) -> None:
+        """Raise the session stamp floor so commands generated before a resume/mode change are dropped."""
+        if not _finite_number(min_stamp_ms):
+            raise ValueError("min_stamp_ms must be a finite number")
+        floor = int(min_stamp_ms)
+        if self._min_stamp_ms is None or floor > self._min_stamp_ms:
+            self._min_stamp_ms = floor
+
     def reconfigure(self, descriptor) -> None:
         """Update limits/rate without clearing admission or execution state.
 
