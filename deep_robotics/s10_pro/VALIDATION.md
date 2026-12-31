@@ -1,6 +1,29 @@
 # S10 Pro · loco_relative_move validation
 
-**Status: development observations, not final hardware acceptance.** The current candidate includes changes not installed on the robot. A successful build, TCP write or ACP HTTP response is not a motion result.
+**Scope:** the hardware results below identify their own revisions. Post-review
+changes have not been validated on hardware. A successful build, TCP write or
+ACP HTTP response is not a motion result.
+
+## 020 · 2026-12-31 · official image `release.261231.b454ed4` (`000a8c20`)
+
+[Supervised Canvas report and evidence](https://github.com/4paradigm/phanthymotus-driver/pull/1059#issuecomment-8242751713):
+20/20 translations and 20/21 turns completed; one deliberate cancellation is
+separate. No independent external position or heading reference was used.
+
+For the eight ±20° requests, the logs show seven settled turns with final
+horizontal displacement 12.30–16.48 cm and peak radius 12.34–16.55 cm from
+the turn start. Examples (ID prefixes, measured by continuous LIO):
+
+| ID | Target | IMU / LIO (°) | Last radius (cm) | Peak radius (cm) | Outcome |
+|---|---:|---:|---:|---:|---|
+| `0dda57d2` | +20° | 17.54 / 17.69 | 16.48 | 16.48 | settled |
+| `822133e4` | −20° | −19.53 / −19.66 | 14.75 | 14.91 | settled |
+| `5f666d42` | +20° | 17.02 / 17.03 | 17.26 | 17.35 | `UNEXPECTED_MOTION`, not settled |
+
+The 40 cm guard for confirmed full-mode turns up to 20° is a configured abort
+threshold, not an observed radius, statistically derived bound or clearance
+guarantee. Launch and restricted trials retain the 5 cm guard. For comparison,
+the reported +90° turn ended 43.62 cm from its start (43.83 cm peak).
 
 ## 020 · 2026-12-30, China Standard Time
 

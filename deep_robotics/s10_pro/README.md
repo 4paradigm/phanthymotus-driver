@@ -207,6 +207,16 @@ by default. The card does not plan paths or
 avoid obstacles. It shares `loco`'s 10 Hz
 velocity worker, not a second TCP connection. No canvas input wires are needed.
 
+**Safety model.** `common.motion.relative.MotionSafety` checks one pose with
+one `odom_stamp`, one yaw and speed limits derived from the job speeds. The
+S10 samples MotionInfo velocity, body IMU and LIO independently. A fresh IMU
+must not advance the LIO clock or count the same velocity report twice. LIO
+source/segment continuity, separate heading increments, launch confirmation
+and post-zero pulse checks also determine which limits apply. Combining them
+under one timestamp would hide stale channels or miscount repeated samples.
+The S10 therefore keeps the checks local rather than fabricating a shared
+odometry sample. Any future extraction must preserve those timing semantics.
+
 | Action | Contract |
 | --- | --- |
 | `stand_up` | Step 1, `confirm=true`: stand once if resting, then verify standing and quiet feedback for 0.5 s. No mode, gait, LIO or velocity writes. |
@@ -242,7 +252,10 @@ Mode changes can stop an active stream. For a supervised session, set
 `lio_enable_on_start: false` in the robot-local `loco_relative_move` section.
 This checks LIO **after** the final mode/gait change, with `prepare` still
 owning the base. Without this opt-in it waits for externally managed poses.
-An alternative standalone `enable_lio` or startup opt-in uses a 250 ms ROS
+Standalone `enable_lio` is a scheduling request, not an ACP action. Poll
+`check_lio.request` for service progress and `check_lio.lio_ready` for usable
+poses; scheduling or service success alone does not mean localization is ready.
+Standalone `enable_lio` or startup opt-in uses a 250 ms ROS
 timer. Do not combine those with prepare-time enabling: all three share one
 write budget. No startup request or `prepare` is implicit in a motion action.
 
@@ -484,7 +497,8 @@ there is no result. A saved Canvas card may need its output ports refreshed.
 **Optional raw stream.** The second `data/json` port
 `/<namespace>/state/motion_events` emits `std_msgs/String` on the Core domain,
 best effort. One idle `phase=heartbeat` per second warms DDS discovery and
-is not an action. `motus.motion_event/1` supplies `action_id`, contiguous `seq`
+is not an action. Consumers must discard heartbeats before reading poses or
+counting sequences. `motus.motion_event/1` supplies `action_id`, contiguous `seq`
 (starting at 0), `phase` (`start`, `tracking`, `coasting`, `terminal`),
 `action`, `speed`, `target_x_m`, `target_yaw_deg`, `elapsed_s`, `pose_source`,
 raw world `x_m`, `y_m`, `lio_yaw_rad`, and `imu_yaw_rad`. Terminal observations

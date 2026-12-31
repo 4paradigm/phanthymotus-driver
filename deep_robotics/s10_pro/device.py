@@ -23,7 +23,7 @@ from camera_imu import CameraImu, imu_preview
 from domain_bridge import CoreBridge
 from display_odometry import ControlPoseUnavailable, DisplayOdometry
 from odom_state import OdomTelemetry
-from deep_robotics.s10_pro import relative_move
+import relative_move
 from media_workers import MediaWorkers, encode_pointcloud
 from undistortion import CameraUndistortion
 from chassis_settings import GAITS, MODES, NAVIGATION, S10ChassisSettings
@@ -111,6 +111,26 @@ def _post_acp_callback(action_id, status, result, tool_name):
     raise RuntimeError(f"ACP callback failed after 3 attempts: {last_error}")
 
 
+def _log_relative(action_id, status, result):
+    # Preserve new result fields automatically. Never mutate the ACP payload.
+    traces = ('turn_trace', 'reverse_trace')
+    summary = {key: value for key, value in result.items() if key not in traces}
+    for key in traces:
+        rows = result.get(key, [])
+        for index in range(0, len(rows), 12):
+            block = json.dumps({key: rows[index:index+12]}, default=str)
+            print(f'[relative-trace] {action_id} {index} {block}', flush=True)
+    payload = json.dumps(summary, default=str)
+    if len(payload) > 3800:
+        # Large diagnostics can overflow even without traces. Reassemble by
+        # action ID and character offset; keep a parseable terminal marker.
+        for offset in range(0, len(payload), 3800):
+            print(f'[relative-detail] {action_id} {offset} {payload[offset:offset+3800]}', flush=True)
+        payload = json.dumps({'action': result.get('action'), 'reason': str(result.get('reason'))[:160],
+                              'detail_chars': len(payload)}, default=str)
+    print(f'[relative] {action_id} {status} {payload}', flush=True)
+
+
 def _notify_acp_async(action_id, status, result, tool_name, gate=None):
     """Deliver completion without blocking the motion/navigation worker."""
     def worker():
@@ -118,34 +138,11 @@ def _notify_acp_async(action_id, status, result, tool_name, gate=None):
         if gate is not None and not gate.wait(action_id, 2.):
             print(f'[ACP] response barrier timed out: {action_id}', flush=True)
         if tool_name == relative_move.NAME and isinstance(result, dict):
-            fields = ('action', 'reason', 'stage', 'speed', 'x_m', 'angle_deg', 'actual_angle_deg', 'error_deg',
-                      'actual_x_m', 'actual_y_m', 'error_m', 'stop_x_m', 'stop_pose_age_ms', 'coast_x_m',
-                      'sent', 'waiting', 'regressed_stage', 'pose_source',
-                      'elapsed_s', 'zero_commands_sent', 'stop_confirmed', 'settled', 'target_met',
-                      'stop_trigger', 'stop_aim_m', 'stop_approach_m_s',
-                      'peak_turn_drift_m', 'motion_guard', 'motion_response', 'settle_wait', 'last_velocity',
-                      'stop_angle_deg', 'coast_angle_deg', 'guard_observed_ms', 'turn_trace',
-                      'turn_phase', 'peak_yaw_command_rad_s', 'stop_aim_deg',
-                      'turn_evidence', 'confirmed_progress_deg', 'turn_confirmed_ms', 'launch_yaw_rate_rad_s',
-                      'coast_spike_observed', 'turn_speed_warnings', 'peak_horizontal_speed_m_s', 'first_turn_speed_warning',
-                      'nominal_turn_s', 'turn_command_s', 'turn_drive_budget_s', 'estimated_coast_s',
-                      'coast_estimate_rejected', 'lagged_launch', 'counter_pulse', 'lio_waited', 'lio_problem',
-                      'turn_confirmed_after_zero',
-                      'turn_displacement_m', 'turn_drift_limit_m', 'heading_target_met',
-                      'turn_stop_xy_m', 'turn_stop_pose_age_ms', 'turn_coast_xy_m', 'turn_coast_peak_m',
-                      'peak_reverse_x_m', 'rebound_m', 'reverse_lead_credit_m', 'reverse_stop_credit_m',
-                      'reverse_plan_offset_m', 'reverse_trace', 'lio_yaw_deg', 'launch_waited',
-                      'coast_radius_used', 'quiet_recovery')
-            summary = {key: result[key] for key in fields if key in result}
-            # Keep the outcome parseable when the runtime truncates long log
-            # lines. The callback still receives every trace sample.
-            if len(json.dumps(summary, default=str)) > 3800:
-                for key in ('turn_trace', 'reverse_trace'):
-                    rows = summary.pop(key, [])
-                    for index in range(0, len(rows), 12):
-                        block = json.dumps({key: rows[index:index+12]}, default=str)
-                        print(f'[relative-trace] {action_id} {index} {block}', flush=True)
-            print(f'[relative] {action_id} {status} {json.dumps(summary, default=str)}', flush=True)
+            try:
+                _log_relative(action_id, status, result)
+            except Exception:
+                # Diagnostic output must not prevent the completion callback.
+                pass
         try:
             _post_acp_callback(action_id, status, result, tool_name)
         except Exception as exc:
@@ -1817,18 +1814,25 @@ class S10MotionPlugin:
         return self._dispatch(action, args)
 
     def _dispatch(self, action, args):
-        if action not in {'info', 'stop', 'stop_move', 'damp'} and self.relative_busy():
-            if action not in {'move', 'manual_control', 'axis'} or args.get('duration') != 0:
-                return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop loco_relative_move first'}
+        duration = None
+        if action in {'move', 'manual_control', 'axis'}:
+            raw = args.get('duration', 1)
+            try:
+                duration = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError('duration must be within [-1, 60]') from None
+            if isinstance(raw, bool) or not -1 <= duration <= 60:
+                raise ValueError('duration must be within [-1, 60]')
+        if duration != 0 and action not in {'info', 'stop', 'stop_move', 'damp'} and self.relative_busy():
+            return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop loco_relative_move first'}
         if action in {"damp", "gait", "mode"}:
             error = _confirmation_error(action, args)
             if error:
                 return error
         if self._servo is not None and action not in {"start", "info"}:
             error = self._servo.pause_for_explicit_command(action)
-            if error and action not in {"stop", "stop_move"}:
-                if action not in {"move", "manual_control", "axis"} or float(args.get("duration", 1)) != 0:
-                    return error
+            if error and duration != 0 and action not in {"stop", "stop_move"}:
+                return error
         if action == "start":
             error = _plaintext_start_error(self.native)
             if error:
@@ -1872,8 +1876,6 @@ class S10MotionPlugin:
             else:
                 if any(abs(value) > 1 for value in items.values()): raise ValueError("axis values must be within [-1, 1]")
                 kind, message_type, command = "axis", 0x00100001, 0x00100002
-            duration = float(args.get("duration", 1))
-            if not -1 <= duration <= 60: raise ValueError("duration must be within [-1, 60]")
             if duration == 0:
                 self._stop_stream(send_both=True)
                 return {"state": "stopped", "sent_zero_to": ["axis", "velocity"]}
@@ -2277,7 +2279,7 @@ class S10NavigationPlugin:
             if self._servo is None:
                 return self.native.request(0x00100003, 0x00200002, items)
             with self._servo.chassis_lifecycle:
-                error = self._servo.pause_for_explicit_command(action)
+                error = self._servo.pause_for_explicit_command(action, require_relative_idle=True)
                 if error:
                     return error
                 with self._goal_lock:
@@ -2309,7 +2311,7 @@ class S10NavigationPlugin:
             timeout = float(self.native.config.get("navigation_task_timeout", 180))
             action_id = f"s10_navigation_{uuid4().hex}"
             if self._servo is not None:
-                error = self._servo.pause_for_explicit_command(action)
+                error = self._servo.pause_for_explicit_command(action, require_relative_idle=True)
                 if error:
                     return error
             with self._goal_lock:
@@ -2432,8 +2434,8 @@ class S10ChargePlugin:
             if self.servo is None:
                 return self.native.request(0x00100004, 0x00100002, {'Charge': 1})
             with self.servo.chassis_lifecycle:
-                if self.servo.motion.relative_busy():
-                    return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop loco_relative_move first'}
+                if self.servo.base_in_use():
+                    return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop other base tasks first'}
                 return self.native.request(0x00100004, 0x00100002, {'Charge': 1})
         if action == "stop_charging": return self.native.request(0x00100004, 0x00100002, {"Charge": 0})
         return None

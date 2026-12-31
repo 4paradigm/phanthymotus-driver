@@ -489,9 +489,9 @@ class S10LocoServoPlugin:
                 return {"state": "paused" if paused else "running", "input": self._topic}
         return self._activate(token, None, True)
 
-    def pause_for_explicit_command(self, _reason=""):
+    def pause_for_explicit_command(self, reason="", *, require_relative_idle=False):
         with self.chassis_lifecycle, self._lock:
-            if _reason in {'goal', 'route', 'localize'} and self.motion and self.motion.relative_busy():
+            if require_relative_idle and self.motion and self.motion.relative_busy():
                 return {'state': 'error', 'code': 'BASE_BUSY', 'message': 'stop loco_relative_move first'}
             self._cancel_activation()
             if self._unrestored():

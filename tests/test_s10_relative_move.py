@@ -3,6 +3,7 @@ from collections import deque
 from concurrent.futures import Future
 from dataclasses import replace
 import importlib.util
+import json
 import sys
 import math
 from pathlib import Path
@@ -2093,6 +2094,79 @@ def test_explicit_confirmation_and_standing_required(rig):
     rig.native.basic['HES'] = 1
     assert rig.card.dispatch('move', {'x_m': 1, 'confirm': True})['error'] == 'INVALID_HES'
     assert not rig.native.writes
+
+
+def test_driver_uses_single_flat_controller_module(device):
+    import relative_move
+    assert device.relative_move is relative_move
+    assert Path(relative_move.__file__).resolve() == DRIVER / 'relative_move.py'
+
+
+@pytest.mark.parametrize('action', ['move', 'manual_control', 'axis'])
+@pytest.mark.parametrize('duration', [0, '0', '0.0'])
+def test_zero_duration_stops_relative_owner(rig, monkeypatch, action, duration):
+    writes = []
+    def record(kind, cmd, items, **kwargs):
+        writes.append((cmd, items))
+        return {'state': 'sent'}
+    monkeypatch.setattr(rig.native, 'send', record)
+    with rig.motion._condition:
+        accepted = rig.card.dispatch('move', {'x_m': .3, 'confirm': True})
+        assert rig.motion.dispatch(action, {'duration': '1'})['code'] == 'BASE_BUSY'
+        assert rig.motion.dispatch(action, {'duration': duration})['state'] == 'stopped'
+        assert [cmd for cmd, _ in writes] == [0x00110002, 0x00100002]
+        assert all(not any(items.values()) for _, items in writes)
+        assert len(rig.events) == 1 and rig.events[0][:2] == (accepted['action_id'], 'cancelled')
+        assert rig.events[0][2]['stop_confirmed'] and not rig.motion.relative_busy()
+
+
+@pytest.mark.parametrize('duration', [False, None, 'oops', 'nan', 'inf', 61])
+def test_invalid_duration_cannot_cancel_relative_owner(rig, duration):
+    with rig.motion._condition:
+        rig.card.dispatch('move', {'x_m': .3, 'confirm': True})
+        with pytest.raises(ValueError, match='duration'):
+            rig.motion.dispatch('move', {'duration': duration})
+        assert rig.motion.relative_busy() and not rig.events
+
+
+def test_charging_checks_servo_navigation_and_pending_stop(rig, device, monkeypatch):
+    charge = device.S10ChargePlugin(rig.native, rig.servo)
+    requests = []
+    monkeypatch.setattr(rig.native, 'request', lambda *args: requests.append(args[-1]), raising=False)
+    for owner, key, value in [(rig.servo, '_running', True), (rig.nav, '_active_goal', 'nav'),
+                              (rig.motion, 'relative_stop_pending', True)]:
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, key, value)
+            assert charge.dispatch('start_charging', {'confirm': True})['code'] == 'BASE_BUSY'
+            assert not requests
+    charge.dispatch('start_charging', {'confirm': True})
+    assert requests == [{'Charge': 1}]
+
+
+@pytest.mark.parametrize('action', ['goal', 'route', 'localize'])
+def test_navigation_requires_relative_idle(rig, action):
+    point = dict(x=1, y=0, yaw_degrees=0)
+    with rig.motion._condition:
+        rig.card.dispatch('move', {'x_m': .3, 'confirm': True})
+        args = {'waypoints': [point]} if action == 'route' else point
+        assert rig.nav.dispatch(action, dict(args, confirm=True))['code'] == 'BASE_BUSY'
+        assert rig.motion.relative_busy() and not rig.nav.is_moving()
+
+
+@pytest.mark.parametrize('size', [10, 8000])
+def test_relative_log_preserves_new_fields_and_traces(device, capsys, size):
+    result = {'requested': {'x_m': .3}, 'actual': {'x_m': .28}, 'target_error': {'position_m': .02},
+              'new_field': 'a'*size, 'turn_trace': [[i] for i in range(24)]}
+    device._log_relative('id', 'completed', result)
+    lines = capsys.readouterr().out.splitlines()
+    assert all(len(line) < 4000 for line in lines)
+    assert [row for line in lines[:2] for row in json.loads(line.split(' ', 3)[3])['turn_trace']] == result['turn_trace']
+    summary = json.loads(lines[-1].split(' ', 3)[3])
+    if size > 3800:
+        payload = ''.join(line.split(' ', 3)[3] for line in lines[2:-1])
+        assert len(payload) == summary['detail_chars']
+        summary = json.loads(payload)
+    assert summary == {k: v for k, v in result.items() if k != 'turn_trace'}
 
 
 def test_ownership_and_cancel(rig, device):
