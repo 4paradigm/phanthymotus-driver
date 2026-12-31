@@ -15,6 +15,7 @@ from .arm_teach import ArmTeach
 from .trajectory_teach import TrajectoryTeach
 from .device import HeliosJoints
 from .battery import HeliosBattery
+from .spatial_map import HeliosSpatialMap
 from .camera import HeliosCamera
 from .camera_capture import CameraSources
 from .vision_capture import VisionCapture
@@ -51,6 +52,7 @@ def main():
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL") or config["state_url"])
     relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
+    spatial = HeliosSpatialMap(config, namespace, ros2, client=chassis["chassis"])
     estop = HeliosEstop(config, namespace, ros2)
     # Auto-charge: AGVInfo charging telemetry is internal to the home card
     # (home.status.charger), read from the chassis stream battery/loco_state share.
@@ -69,13 +71,14 @@ def main():
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                relative_move,
                base_drive,
+               spatial,
                HeliosJointMove(config, controller=arm_control),
                # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2)]
-    base_cards = [relative_move, base_drive]
+    base_cards = [relative_move, base_drive, spatial]
     if home is not None:
         home_card = HomeCard(home, charger=charger)
         base_cards.append(home_card)

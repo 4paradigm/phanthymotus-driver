@@ -45,6 +45,14 @@ rokae-helios:
   volumes:
     # Teaching points and trajectories persist across upgrades.
     - /opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach
+    - /opt/phanthy-motus/data/helios-spatial:/var/lib/helios-spatial
+    # An absent optional SDK leaves only the spatial cards unavailable.
+    - type: bind
+      source: ${HELIOS_VMR_SDK_DIR:-/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk}
+      target: /opt/helios-spatial-sdk
+      read_only: true
+      bind:
+        create_host_path: true
     # home card: dock registry and per-dock traces; vendor VMR runtime (robot_task,
     # map_manager, point_cloud) which the image's /opt/vmr-sdk does not carry.
     - /opt/phanthy-motus/data/helios_home:/var/lib/helios-home
@@ -102,6 +110,7 @@ rokae-helios:
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
     # base_drive opt-ins; empty falls back to config.yaml (off).
     - HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-}
+    - HELIOS_SPATIAL_NAV_ENABLED=${HELIOS_SPATIAL_NAV_ENABLED:-}
     - HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-}
     - HELIOS_BASE_DRIVE_CALIBRATION=${HELIOS_BASE_DRIVE_CALIBRATION:-}
   logging:

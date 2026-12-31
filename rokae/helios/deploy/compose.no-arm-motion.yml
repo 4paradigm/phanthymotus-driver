@@ -6,6 +6,13 @@ services:
     # Replace the volume list so Compose does not create the arm-specific binds.
     volumes: !override
       - /opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach
+      - /opt/phanthy-motus/data/helios-spatial:/var/lib/helios-spatial
+      - type: bind
+        source: ${HELIOS_VMR_SDK_DIR:-/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk}
+        target: /opt/helios-spatial-sdk
+        read_only: true
+        bind:
+          create_host_path: true
       - /opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw
       - /dev:/dev:ro
       - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro

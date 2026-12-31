@@ -77,6 +77,14 @@ def base_taken(card):
 
     busy() first: a worker that ends in between leaves its stop fault behind."""
     for other in card._peers:
+        # Navigation also blocks on map changes and unknown outcomes. Its
+        # recovery is stop_nav, not the drive cards' stop_move.
+        blocker = getattr(other, "base_blocker", None)
+        if blocker is not None:
+            reason = blocker()
+            if reason:
+                return reason
+            continue
         if other.busy():
             return {"error": "another card is moving or stopping the base; stop it first"}
         if other._stop_fault is not None:

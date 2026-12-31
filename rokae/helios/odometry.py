@@ -16,6 +16,7 @@ from .battery import parse_battery_frame
 from .charger import parse_frame as parse_charger_frame
 from .feedback import SharedStreamFeedback, positive_number
 from .sdk_odometry import SdkOdometryClient
+from .spatial_state import ChassisMapState
 
 
 SPEED_AXES = ("vx", "vy", "wz")
@@ -62,25 +63,27 @@ class SpeedParser:
 
 
 def chassis_feedback(config):
-    """battery and loco_state read one subscription to the chassis status stream."""
-    url = os.getenv("HELIOS_BATTERY_STATE_URL", config["battery_state_url"])
+    """Share one AGVInfo connection across battery, charging, odometry and spatial cards."""
+    url = os.getenv("HELIOS_BATTERY_STATE_URL") or config.get("battery_state_url", "ws://192.168.0.100/ws/AGVInfo")
     battery_stale = config.get("battery_stale_timeout_s", 3)
     speed_stale = config.get("odometry_stale_timeout_s", 1)
+    location_stale = config.get("location_stale_timeout_s", 3)
     # The home card's charging state (charge_arrive, pack current) rides the same frames.
-    charger_stale = config.get("home", {}).get("charger_stale_timeout_s", 3)
+    charger_stale = (config.get("home") or {}).get("charger_stale_timeout_s", 3)
     stream = SharedStreamFeedback(
         url, {"batteries": parse_battery_frame, "speed_feedback": SpeedParser(),
-              "charger": parse_charger_frame},
+              "charger": parse_charger_frame, "chassis": ChassisMapState()},
         binary=True, max_msg_size=8 * 1024 * 1024,
         stale_timeout_s=max(positive_number(battery_stale, "battery_stale_timeout_s"),
                             positive_number(speed_stale, "odometry_stale_timeout_s"),
-                            positive_number(charger_stale, "charger_stale_timeout_s")),
+                            positive_number(charger_stale, "charger_stale_timeout_s"),
+                            positive_number(location_stale, "location_stale_timeout_s")),
         connect_timeout_s=config.get("connect_timeout_s", 3),
         reconnect_delay_s=config.get("reconnect_delay_s", 1),
     )
     return {key: stream.view(key, stale) for key, stale in
             (("batteries", battery_stale), ("speed_feedback", speed_stale),
-             ("charger", charger_stale))}
+             ("charger", charger_stale), ("chassis", location_stale))}
 
 
 class HeliosOdometry:

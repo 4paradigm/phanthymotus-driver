@@ -64,6 +64,7 @@ def test_main_driver_descriptor_advertises_imu_with_existing_cards():
         "mic": "sensor", "speaker": "actuator",
         "vision_capture": "actuator",
         "point2point_teach": "actuator", "trajectory_teach": "actuator", "home": "actuator",
+        "controlled_spatial": "actuator", "controlled_spatial_map": "sensor",
     }
 
 
