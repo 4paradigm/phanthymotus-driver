@@ -26,6 +26,10 @@ from typing import Type, Any
 from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.qos import QoSProfile, ReliabilityPolicy
+try:
+    from rclpy.qos import DurabilityPolicy
+except ImportError:  # minimal test stubs may omit DurabilityPolicy
+    DurabilityPolicy = None
 from rclpy.serialization import deserialize_message, serialize_message
 
 
@@ -34,7 +38,12 @@ def _qos_metadata(qos) -> dict:
     if isinstance(qos, int):
         return {"reliability": "best_effort", "depth": max(1, qos)}
     reliability = getattr(qos, "reliability", ReliabilityPolicy.BEST_EFFORT)
-    return {
+    durability = getattr(qos, "durability", None)
+    is_transient_local = (
+        (DurabilityPolicy is not None and durability == DurabilityPolicy.TRANSIENT_LOCAL)
+        or str(durability or "").lower().endswith("transient_local")
+    )
+    meta = {
         "reliability": (
             "reliable"
             if reliability == ReliabilityPolicy.RELIABLE
@@ -42,6 +51,9 @@ def _qos_metadata(qos) -> dict:
         ),
         "depth": max(1, int(getattr(qos, "depth", 1) or 1)),
     }
+    if is_transient_local:
+        meta["durability"] = "transient_local"
+    return meta
 
 
 class BridgedPublisher:
@@ -406,6 +418,8 @@ def should_use_bridge(topic: str) -> bool:
     bridge_patterns = [
         "/state/",
         "/servo/",
+        "/arm_servo/",  # also routes LatchedUrdfPublisher `/arm_servo/urdf` via socket_bridge (TRANSIENT_LOCAL)
+        "/eef_grasp/",
         "/camera/",
         "/asr/",
         "/nav/",

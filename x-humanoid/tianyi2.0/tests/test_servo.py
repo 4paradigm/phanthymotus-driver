@@ -147,9 +147,13 @@ def _stub_ros():
         def __init__(self):
             self.cmds = []
 
+    class MotorStatusMsg:
+        def __init__(self):
+            self.status = []
+
     body.msg.SetMotorPosition = SetMotorPosition
     body.msg.CmdSetMotorPosition = CmdSetMotorPosition
-    body.msg.MotorStatusMsg = type("MotorStatusMsg", (), {})
+    body.msg.MotorStatusMsg = MotorStatusMsg
     sys.modules.update({"bodyctrl_msgs": body, "bodyctrl_msgs.msg": body.msg})
     return Node
 
@@ -311,6 +315,12 @@ def test_both_interrupt_hooks_pause_it():
 
 
 # ── refusals ─────────────────────────────────────────────────────────────────
+
+def test_start_starts_when_input_topic_is_provided():
+    result = make_plugin().dispatch("start", {"input_topic": "/x"})
+    assert result["state"] == "running"
+    assert result["input"] == "/x"
+
 
 def test_start_refuses_duplicate_start_while_running():
     plugin = make_plugin()

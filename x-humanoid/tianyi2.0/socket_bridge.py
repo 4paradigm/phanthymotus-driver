@@ -61,21 +61,39 @@ BEST_EFFORT_QOS = QoSProfile(
 )
 
 
+_TRANSIENT_LOCAL = getattr(DurabilityPolicy, "TRANSIENT_LOCAL", None)
+LATCHED_QOS = (
+    QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=1,
+        durability=_TRANSIENT_LOCAL,
+    )
+    if _TRANSIENT_LOCAL is not None
+    else RELIABLE_QOS
+)
+
+
 def _is_hardware_depth(topic: str) -> bool:
     return topic.endswith("/camera/head/depth/visual_depth")
 
 
 def _outbound_qos(topic: str, requested=None) -> QoSProfile:
-    """Keep only the newest hardware-depth frame on the domain-42 side.
+    """Select outbound domain-42 QoS for bridged topics.
 
-    Existing bridged topics retain the historical depth=200 behaviour.  The
-    hardware depth stream is different: every frame replaces the previous one,
-    and replaying an old FIFO after a short DDS stall is actively harmful to
-    navigation.  New clients carry their requested queue depth in metadata;
-    old clients for this one topic still get the safe depth=1 default.
+    Latched static-model topics (such as `arm_servo/urdf`, requesting
+    `durability="transient_local"`) must keep RELIABLE + TRANSIENT_LOCAL so
+    late-joining subscribers like ActuCore `ik` match QoS and receive the
+    latched URDF immediately.
+
+    Hardware depth keeps only the newest frame (depth=1, BEST_EFFORT).
+    All other volatile bridged topics retain the historical depth=200
+    BEST_EFFORT behaviour.
     """
+    requested = requested or {}
+    if str(requested.get("durability", "")).lower() == "transient_local":
+        return LATCHED_QOS
     if _is_hardware_depth(topic):
-        requested = requested or {}
         depth = max(1, min(int(requested.get("depth", 1) or 1), 1))
         return QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
