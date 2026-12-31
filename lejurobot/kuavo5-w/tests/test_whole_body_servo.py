@@ -316,7 +316,7 @@ def test_tool_schema_declares_group_resources_hooks_and_dangerous():
     assert set(action_params.keys()) == {"pause", "resume"}
     for act in ("pause", "resume"):
         assert action_params[act].get("description")
-    assert set(schema["properties"]["action"]["enum"]) == {"start", "stop", "info", "pause", "resume"}
+    assert schema["properties"]["action"]["enum"] == ["pause", "resume"]
 
 
 def test_info_omits_fabricated_limits_when_unverified():

@@ -733,8 +733,7 @@ class WholeBodyServo:
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "stop", "info", "pause", "resume"]},
-                    "input_topic": {"type": "string", "description": "上游 control/joint 绝对话题"},
+                    "action": {"type": "string", "enum": ["pause", "resume"]},
                 },
                 "x-resource": resources,
                 "x-is-dangerous": True,
@@ -898,7 +897,7 @@ class WholeBodyServo:
             require_observation=True,
         )
         if q0 is not None:
-            sink.rebase(q0)
+            sink.rebase(_pull_head_pitch_inward(q0))
         self._urdf_pub.ensure_published(self.node)
 
         defer_control = bool(self._tracker_busy_channels())
