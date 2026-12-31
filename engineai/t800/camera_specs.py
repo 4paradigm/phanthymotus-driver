@@ -75,17 +75,38 @@ class Intrinsics:
             serial=str(data.get("serial", "")),
         )
 
-    def for_depth(self) -> "Intrinsics":
-        """Apply the same center crop and resize as VisionPlugin._on_depth."""
-        left, top, w, h = depth_crop(self.width, self.height)
+    def for_depth(
+        self,
+        *,
+        source_width: int | None = None,
+        source_height: int | None = None,
+    ) -> "Intrinsics":
+        """Apply the same center crop and resize as VisionPlugin._on_depth.
+
+        When the observed depth topic arrives at a different resolution than
+        the calibration image (e.g. T800 Odin2 publishes 1600x1296 depth while
+        calib.yaml records 640x544 cam_0), rescale K into the observed depth
+        frame first so the center-crop and resize match `_on_depth` exactly.
+        """
+        src_w = int(source_width) if source_width is not None else self.width
+        src_h = int(source_height) if source_height is not None else self.height
+        if src_w <= 0 or src_h <= 0:
+            raise ValueError(f"non-positive depth source size: {src_w}x{src_h}")
+        pre_sx = src_w / self.width
+        pre_sy = src_h / self.height
+        fx_src = self.fx * pre_sx
+        fy_src = self.fy * pre_sy
+        cx_src = self.cx * pre_sx
+        cy_src = self.cy * pre_sy
+        left, top, w, h = depth_crop(src_w, src_h)
         sx, sy = DEPTH_W / w, DEPTH_H / h
         return Intrinsics(
             width=DEPTH_W,
             height=DEPTH_H,
-            fx=self.fx * sx,
-            fy=self.fy * sy,
-            cx=(self.cx - left) * sx,
-            cy=(self.cy - top) * sy,
+            fx=fx_src * sx,
+            fy=fy_src * sy,
+            cx=(cx_src - left) * sx,
+            cy=(cy_src - top) * sy,
             coeffs=self.coeffs,
             distortion_model=self.distortion_model,
             frame_id=self.frame_id,
@@ -329,6 +350,7 @@ def declare_depth(
     topic: str,
     *,
     intrinsics: Intrinsics | None = None,
+    source_dims: tuple[int, int] | None = None,
     measured_on: str = "",
 ) -> list[dict]:
     """`motus.camera/1` declaration for T800 Odin2 `depth` port (640x480 zlib mm).
@@ -346,6 +368,8 @@ def declare_depth(
         "registration_to_color": "registered",
         "timestamp_source": "driver_receive",
     }
+    if source_dims is not None:
+        vendor["depth_source_resolution"] = [int(source_dims[0]), int(source_dims[1])]
     if intrinsics is None:
         return [build(
             topic=topic,
@@ -358,7 +382,10 @@ def declare_depth(
             vendor=vendor,
         )]
     try:
-        scaled = intrinsics.for_depth()
+        scaled = intrinsics.for_depth(
+            source_width=source_dims[0] if source_dims is not None else None,
+            source_height=source_dims[1] if source_dims is not None else None,
+        )
     except ValueError as exc:
         return [build(
             topic=topic,

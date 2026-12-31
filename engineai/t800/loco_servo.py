@@ -70,8 +70,9 @@ FOOTPRINT_HEIGHT_M = 1.74
 
 # Autonomous navigation velocity bounds (always capped by config.yaml
 # control.max_vx / max_vy / max_vyaw). Lateral vy is pinned to 0.0 until
-# lateral gait response is measured on T800; max_wz=1.00 covers the measured
-# 0.50 rad/s turn deadband and was exercised across real T800 navigate_to runs.
+# lateral gait response is measured on T800; max_wz=1.00 is an inherited
+# G1 ceiling estimate (not an independent yaw sweep measurement) that covers
+# the measured 0.50 rad/s turn deadband and was exercised in T800 navigate_to runs.
 DEFAULT_MAX_VX_FORWARD = 0.60
 DEFAULT_MAX_VX_BACKWARD = 0.50
 DEFAULT_MAX_VY = 0.0
@@ -81,6 +82,9 @@ DEFAULT_MAX_WZ = 1.00
 # build_descriptor() to obtain per-step deltas, then floored at each axis's
 # standstill deadband per README_dev.md § limits.min_magnitude so ControlSink
 # never clamps a standstill launch command back below the gait deadband.
+# Note: at 10 Hz these SI values (0.15 m/s, 0.25 rad/s per step) are dominated
+# by the measured deadband floors (0.40 m/s, 0.50 rad/s), allowing single-step
+# launch out of standstill.
 VX_ACCEL_MPS2 = 1.5
 VY_ACCEL_MPS2 = 1.0
 WZ_ACCEL_RADPS2 = 2.5
@@ -422,9 +426,10 @@ class T800LocoServoPlugin:
 
     def pause_for_explicit_command(self, reason: str = "") -> bool:
         """Preempt a running servo stream when an explicit motion card acts."""
-        with self._lock:
-            if not self._running or self._paused:
-                return False
+        with self._session_lock:
+            with self._lock:
+                if not self._running or self._paused:
+                    return False
         res = self._halt_action(True)
         if reason:
             print(f"[loco_servo] paused for explicit command: {reason}", flush=True)
@@ -432,17 +437,18 @@ class T800LocoServoPlugin:
 
     def halt(self) -> dict:
         """Immediate safe stop without tearing down ROS publisher."""
-        with self._lock:
-            # An interrupt must also cancel an in-flight subscription open.
-            self._lifecycle_token += 1
-            was_running = self._running
-            was_live = self._active_motion or self._release_failed or not self._dry_run
-            if not was_running and not self._active_motion and not self._release_failed and self._holding_count == 0:
-                return {"state": "idle", "was_active": False}
-            self._paused = True
-            self._epoch += 1
-            if was_live:
-                self._holding_count += 1
+        with self._session_lock:
+            with self._lock:
+                # An interrupt must also cancel an in-flight subscription open.
+                self._lifecycle_token += 1
+                was_running = self._running
+                was_live = self._active_motion or self._release_failed or not self._dry_run
+                if not was_running and not self._active_motion and not self._release_failed and self._holding_count == 0:
+                    return {"state": "idle", "was_active": False}
+                self._paused = True
+                self._epoch += 1
+                if was_live:
+                    self._holding_count += 1
         # In dry_run mode (with no active live motion or pending failed release),
         # never emit a zero BodyVelCmd onto the robot domain.
         self._hold(force_live=was_live, _pre_reserved=was_live)
@@ -899,21 +905,22 @@ class T800LocoServoPlugin:
         except Exception as exc:
             return {"state": "error", "message": f"订阅 {topic} 失败：{exc}"}
 
-        with self._lock:
-            cancelled = self._shutdown or self._lifecycle_token != token
-            if not cancelled:
-                self._epoch += 1
-                self._session_stamp_ms = self._wall_ms()
-                sink.advance_min_stamp_ms(self._session_stamp_ms)
-                self._input_topic = topic
-                self._paused = False
-                self._watchdog_held = False
-                self._sink = sink
-                self._sub_node = node
-                self._ticker = ticker
-                self._running = True
-                self._ensure_repeat_thread()
-                reply = self._start_reply()
+        with self._session_lock:
+            with self._lock:
+                cancelled = self._shutdown or self._lifecycle_token != token
+                if not cancelled:
+                    self._epoch += 1
+                    self._session_stamp_ms = self._wall_ms()
+                    sink.advance_min_stamp_ms(self._session_stamp_ms)
+                    self._input_topic = topic
+                    self._paused = False
+                    self._watchdog_held = False
+                    self._sink = sink
+                    self._sub_node = node
+                    self._ticker = ticker
+                    self._running = True
+                    self._ensure_repeat_thread()
+                    reply = self._start_reply()
         if cancelled:
             self._close_node(node, ticker)
             return {"state": "idle", "message": "启动已被中断"}
@@ -952,34 +959,35 @@ class T800LocoServoPlugin:
         resumed = False
         need_hold = False
         hold_live = False
-        with self._lock:
-            if halted:
-                self._lifecycle_token += 1
-            if self._shutdown and not halted:
-                return {"state": "error", "message": "驱动正在关闭"}
-            if not self._running:
-                return {"state": "idle", "message": "卡片未在运行"}
-            if halted:
-                # Idempotent pause: if already paused with no active motion or failed
-                # release, never emit another zero velocity that could disturb another card.
-                was_owning = (
-                    (not self._paused and not self._dry_run)
-                    or self._active_motion
-                    or self._release_failed
-                )
-                if self._paused and not was_owning:
-                    return self._status_summary()
-                self._paused = True
-                self._epoch += 1
-                need_hold = True
-                hold_live = was_owning
-                if hold_live:
-                    self._holding_count += 1
-            else:
-                if self._paused:
-                    resumed = True
-                    self._session_stamp_ms = self._wall_ms()
-                self._paused = False
+        with self._session_lock:
+            with self._lock:
+                if halted:
+                    self._lifecycle_token += 1
+                if self._shutdown and not halted:
+                    return {"state": "error", "message": "驱动正在关闭"}
+                if not self._running:
+                    return {"state": "idle", "message": "卡片未在运行"}
+                if halted:
+                    # Idempotent pause: if already paused with no active motion or failed
+                    # release, never emit another zero velocity that could disturb another card.
+                    was_owning = (
+                        (not self._paused and not self._dry_run)
+                        or self._active_motion
+                        or self._release_failed
+                    )
+                    if self._paused and not was_owning:
+                        return self._status_summary()
+                    self._paused = True
+                    self._epoch += 1
+                    need_hold = True
+                    hold_live = was_owning
+                    if hold_live:
+                        self._holding_count += 1
+                else:
+                    if self._paused:
+                        resumed = True
+                        self._session_stamp_ms = self._wall_ms()
+                    self._paused = False
         if need_hold:
             self._hold(force_live=hold_live, _pre_reserved=hold_live)
             self._rebase_zero()
@@ -989,33 +997,34 @@ class T800LocoServoPlugin:
         return self._status_summary()
 
     def _stop(self) -> dict:
-        with self._lock:
-            # Always advance lifecycle/session tokens even if not yet running so
-            # any concurrent start() blocked in rewire teardown or _open() is cancelled.
-            self._lifecycle_token += 1
-            self._session_id += 1
-            was_running = self._running
-            was_owning = (
-                (self._running and not self._paused and not self._dry_run)
-                or self._active_motion
-                or self._holding_count > 0
-                or self._release_failed
-            )
-            if not was_running and not was_owning:
-                return {"state": "idle"}
-            self._running = False
-            self._paused = False
-            self._watchdog_held = False
-            self._epoch += 1
-            self._live_twist = None
-            self._live_deadline = 0.0
-            self._sink = None
-            if was_owning:
-                self._holding_count += 1
-            else:
-                self._active_motion = False
-            node, ticker = self._sub_node, self._ticker
-            self._sub_node = self._ticker = None
+        with self._session_lock:
+            with self._lock:
+                # Always advance lifecycle/session tokens even if not yet running so
+                # any concurrent start() blocked in rewire teardown or _open() is cancelled.
+                self._lifecycle_token += 1
+                self._session_id += 1
+                was_running = self._running
+                was_owning = (
+                    (self._running and not self._paused and not self._dry_run)
+                    or self._active_motion
+                    or self._holding_count > 0
+                    or self._release_failed
+                )
+                if not was_running and not was_owning:
+                    return {"state": "idle"}
+                self._running = False
+                self._paused = False
+                self._watchdog_held = False
+                self._epoch += 1
+                self._live_twist = None
+                self._live_deadline = 0.0
+                self._sink = None
+                if was_owning:
+                    self._holding_count += 1
+                else:
+                    self._active_motion = False
+                node, ticker = self._sub_node, self._ticker
+                self._sub_node = self._ticker = None
         try:
             # Only publish zero velocity if this card still owned the chassis
             # or is retrying a previously failed zero-velocity release.

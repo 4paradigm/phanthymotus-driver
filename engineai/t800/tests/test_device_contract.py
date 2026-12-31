@@ -229,7 +229,17 @@ def install_ros_stubs():
 
     sensor_msgs = types.ModuleType("sensor_msgs.msg")
     sensor_msgs.PointCloud2 = type("PointCloud2", (Message,), {})
-    sensor_msgs.CompressedImage = type("CompressedImage", (Message,), {})
+    sensor_msgs.CompressedImage = type(
+        "CompressedImage",
+        (Message,),
+        {
+            "__init__": lambda self: (
+                Message.__init__(self),
+                setattr(self.header, "stamp", types.SimpleNamespace(sec=0, nanosec=0)),
+            )
+            and None
+        },
+    )
     sensor_msgs.Image = type("Image", (Message,), {})
     sys.modules["sensor_msgs.msg"] = sensor_msgs
 
@@ -852,17 +862,19 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertAlmostEqual(0.1, after_stale["twist"][0], places=5)
         self.assertEqual(1, after_stale["vendor"]["samples"])
 
-        # Non-body child_frame_id must never be published as frame="body" and
-        # degrades the declared interface until a valid body frame arrives.
+        # Non-body child_frame_id must never be published and degrades provides=()
+        # with degraded_reason until a valid body frame arrives.
         before_count = len(plugin._motus_odom_publisher.messages)
         plugin._on_odometry(odometry_message(
             x=0.15, linear=(0.2, 0.0, 0.0), stamp=1.7, frame_id="odom_b", child_frame_id="odom",
         ))
         plugin._publish()
         self.assertEqual(before_count, len(plugin._motus_odom_publisher.messages))
-        degraded_iface = parse_interface(plugin.dispatch("info", {})["odom_interface"])
-        self.assertFalse(degraded_iface.usable_for_control)
+        degraded_raw = plugin.dispatch("info", {})["odom_interface"]
+        degraded_iface = parse_interface(degraded_raw)
+        self.assertEqual("body", degraded_iface.frame)
         self.assertEqual((), degraded_iface.provides)
+        self.assertIn("degraded_reason", degraded_raw)
 
         # Valid namespaced body child_frame_id (as on real T800 Odin2) restores body publishing.
         plugin._on_odometry(odometry_message(
@@ -870,8 +882,10 @@ class DevicePluginContractTests(unittest.TestCase):
         ))
         plugin._publish()
         self.assertEqual(before_count + 1, len(plugin._motus_odom_publisher.messages))
-        restored_iface = parse_interface(plugin.dispatch("info", {})["odom_interface"])
-        self.assertTrue(restored_iface.usable_for_control)
+        restored_raw = plugin.dispatch("info", {})["odom_interface"]
+        restored_iface = parse_interface(restored_raw)
+        self.assertEqual(("vx", "vy", "wz"), restored_iface.provides)
+        self.assertNotIn("degraded_reason", restored_raw)
 
     def test_safety_soft_stop_halts_loco_servo(self):
         import loco_servo

@@ -1662,6 +1662,7 @@ class OdometerPlugin:
         self._motus_stamp_source = "received"
         self._motus_latest_rejected = False
         self._motus_frame_degraded = False
+        self._motus_degraded_reason: str | None = None
 
     _MOTUS_ODOM_AXES = ("vx", "vy", "wz")
     _MOTUS_ODOM_BODY_FRAME_LEAVES = ("base_link", "base_footprint", "body")
@@ -1677,20 +1678,24 @@ class OdometerPlugin:
         with self._lock:
             stamp_source = self._motus_stamp_source
             frame_degraded = self._motus_frame_degraded
+            degraded_reason = self._motus_degraded_reason
         # Report body-frame twist only (pose=None, pose_drift="none") so a
         # world-frame odometry pose is never mixed into a frame="body" sample.
         # If incoming nav_msgs/Odometry reports a non-body child_frame_id,
-        # degrade the interface instead of falsely asserting frame="body".
+        # publish nothing and degrade provides=() (still frame="body" rather
+        # than falsely advertising a world-frame stream) with degraded_reason.
         # Omit max_measurement_delay_ms per README_dev.md since Odin2->DDS
         # transport latency is not separately bounded.
         iface = build_interface(
             provides=() if frame_degraded else self._MOTUS_ODOM_AXES,
-            frame="world" if frame_degraded else "body",
+            frame="body",
             rate_hz=self._publish_rate_hz,
             pose_drift="none",
             timing={"stamp_source": stamp_source},
         )
         iface["topic"] = self._motus_odom_topic
+        if frame_degraded and degraded_reason:
+            iface["degraded_reason"] = degraded_reason
         return iface
 
     def _topic_out(self) -> list[dict]:
@@ -1931,6 +1936,9 @@ class OdometerPlugin:
             child_frame_ok = self._is_body_child_frame(child_frame_id)
             was_degraded = self._motus_frame_degraded
             self._motus_frame_degraded = not child_frame_ok
+            self._motus_degraded_reason = (
+                None if child_frame_ok else f"unexpected child_frame_id={child_frame_id!r}"
+            )
             self._motus_latest_rejected = jump_rejected or not child_frame_ok
             if self._motus_latest_rejected:
                 self._motus_burst.clear()
@@ -6582,6 +6590,7 @@ class VisionPlugin:
         self._initialized = False
         self._enabled_tools: set[str] = set()
         self._lock = threading.RLock()
+        self._depth_source_dims: tuple[int, int] | None = None
         self._frames = {"pointcloud": 0, "camera_left": 0, "camera_right": 0, "depth": 0}
         self._updated: dict[str, float] = {}
         self._timeout = float(config["ros"].get("source_timeout_sec", 1.0))
@@ -6619,9 +6628,12 @@ class VisionPlugin:
                 right_intrinsics=self._right_intrinsics,
             )
         if tool_name == "depth":
+            with self._lock:
+                source_dims = self._depth_source_dims
             return camera_specs.declare_depth(
                 self._depth_topic,
                 intrinsics=self._left_intrinsics,
+                source_dims=source_dims,
             )
         return []
 
@@ -6655,7 +6667,8 @@ class VisionPlugin:
             "multiInstance": False,
             "readOnly": True,
             "description": f"T800-Odin2 双目 JPEG 图像转发，发布到 {self._cam_left_topic}（左）和"
-                           f" {self._cam_right_topic}（右）",
+                           f" {self._cam_right_topic}（右）；stop 时若接收线程 2 s 内未退出，"
+                           f"会返回 state=running 且 stopping=true，可重试 stop 直至 idle",
             "inputSchema": sensor_action_schema(),
             "topic_out": [
                 {"topic": self._cam_left_topic, "format": "image/jpeg"},
@@ -6666,7 +6679,8 @@ class VisionPlugin:
     def _depth_tool(self) -> dict:
         return sensor_tool(
             "depth",
-            f"T800-Odin2 官方标定深度图（640×480，毫米 16UC1，zlib 压缩），发布到 {self._depth_topic}",
+            f"T800-Odin2 官方标定深度图（640×480，毫米 16UC1，zlib 压缩），发布到 {self._depth_topic}；"
+            f"stop 时若接收线程 2 s 内未退出，会返回 state=running 且 stopping=true，可重试 stop 直至 idle",
             self._depth_topic,
             "image/depth-zlib",
         )
@@ -6847,12 +6861,9 @@ class VisionPlugin:
         whole = int(now)
         nsec = int((now - whole) * 1_000_000_000)
         stamp = getattr(out_header, "stamp", None)
-        if stamp is not None and hasattr(stamp, "sec") and hasattr(stamp, "nanosec"):
+        if stamp is not None:
             stamp.sec = whole
             stamp.nanosec = nsec
-        else:
-            import types as _types
-            out_header.stamp = _types.SimpleNamespace(sec=whole, nanosec=nsec)
 
     def _republish_camera(self, pub, msg, name: str) -> None:
         # Always stamp at host receive time onto a fresh message so camera and
@@ -6892,6 +6903,8 @@ class VisionPlugin:
         row_step = int(msg.step)
         if width <= 0 or height <= 0 or row_step < width * item_size:
             return
+        with self._lock:
+            self._depth_source_dims = (width, height)
         data = memoryview(msg.data)
         required = (height - 1) * row_step + width * item_size
         if len(data) < required:

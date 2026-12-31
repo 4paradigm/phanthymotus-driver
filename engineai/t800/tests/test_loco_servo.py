@@ -1130,6 +1130,19 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         self.assertEqual(ml_left.width, 640)
         self.assertEqual(ml_left.coeffs, (-0.1, 0.02, 0.0, 0.0))
 
+        # Observed 1600x1296 Odin2 depth image rescaled from 640x544 cam_0 intrinsics.
+        scaled = fp_left.for_depth(source_width=1600, source_height=1296)
+        self.assertEqual((scaled.width, scaled.height), (640, 480))
+        self.assertAlmostEqual(scaled.fx, fp_left.fx, places=4)
+        self.assertAlmostEqual(scaled.fy, fp_left.fy * (1296.0 / 544.0) * (480.0 / 1200.0), places=4)
+        decl = camera_specs.declare_depth(
+            "/ubuntu/vision/depth",
+            intrinsics=fp_left,
+            source_dims=(1600, 1296),
+        )[0]
+        self.assertEqual(decl["source"], "derived-from-K")
+        self.assertEqual(decl["vendor"]["depth_source_resolution"], [1600, 1296])
+
     def test_odom_interface_and_sample_parse_with_common_odom(self):
         from common.odom import build_interface, build_sample, parse_interface
 
