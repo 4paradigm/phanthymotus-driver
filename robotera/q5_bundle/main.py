@@ -70,31 +70,47 @@ def _resolve_namespace(cfg: dict) -> str:
 
 
 # Cards that drive the base through the shared BaseCommandRouter (base_command.py).
-BASE_CARDS = ("base_drive", "loco_relative_move")
+BASE_CARDS = ("base_drive", "loco_relative_move", "loco_servo")
 
 
 class Q5Bundle:
     """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。"""
 
-    def __init__(self, cfg, namespace, executor, client):
+    def __init__(self, cfg, namespace, executor, client, *, bridge=None):
         self._plugins = []
         pc = cfg.get("plugins", {}) or {}
-        # base_drive and loco_relative_move share one cmd_vel publisher and one
-        # owner lease; the bundle builds it once and hands it to both cards.
+        # base_drive, loco_relative_move, and loco_servo share one cmd_vel
+        # publisher and one owner lease; the bundle builds it once and hands it
+        # to all base cards.
         router = None
         if any(isinstance(pc.get(c), dict) and pc[c].get("enabled") for c in BASE_CARDS):
             base_cfg = pc.get("base_drive") if isinstance(pc.get("base_drive"), dict) else {}
             try:
-                from base_command import create_base_router
+                from base_command import (
+                    MAX_ANGULAR_Z_RADPS,
+                    MAX_LINEAR_X_MPS,
+                    create_base_router,
+                )
 
                 router = create_base_router(
                     executor,
                     publish_rate=float(base_cfg.get("publish_rate_hz", 10.0)),
                     stop_repetitions=int(base_cfg.get("stop_repetitions", 3)),
                     frame_id=str(base_cfg.get("frame_id", "")),
+                    max_linear_x_mps=float(base_cfg.get("max_linear_x_mps", MAX_LINEAR_X_MPS)),
+                    max_angular_z_radps=float(base_cfg.get("max_angular_z_radps", MAX_ANGULAR_Z_RADPS)),
                 )
             except Exception as e:
                 print(f"[bundle] 共享 base router 初始化失败: {e}", flush=True)
+        head_cards = frozenset()
+        body_router = None
+        try:
+            from body_command import HEAD_CARDS as head_cards, get_router as get_body_router
+
+            if any(isinstance(pc.get(c), dict) and pc[c].get("enabled") for c in head_cards):
+                body_router = get_body_router(client, executor)
+        except Exception as e:
+            print(f"[bundle] 共享 body router 初始化失败: {e}", flush=True)
         for card, conf in pc.items():
             if not (isinstance(conf, dict) and conf.get("enabled")):
                 continue
@@ -103,7 +119,14 @@ class Q5Bundle:
                 continue
             try:
                 mod = importlib.import_module(card)
-                extra = {"router": router} if card in BASE_CARDS else {}
+                if card in BASE_CARDS:
+                    extra = {"router": router}
+                elif card in head_cards and body_router is not None:
+                    extra = {"router": body_router}
+                    if card == "head_servo" and bridge is not None:
+                        extra["bridge"] = bridge
+                else:
+                    extra = {}
                 self._plugins.append(mod.make_plugin(conf, namespace, executor, client, **extra))
             except Exception as e:
                 print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)
@@ -334,8 +357,13 @@ def main():
         bridge.start()
         client.publish_audio = bridge.push_audio
         client.publish_media = bridge.push_media
+        client.publish_loco_state = bridge.push_loco_state
+        client.publish_laser_scan = bridge.push_laser_scan
         client.configure_speaker = bridge.configure_speaker
         client.pop_speaker_chunk = bridge.pop_speaker_chunk
+        client.configure_velocity_input = bridge.configure_velocity_input
+        client.clear_velocity_input = bridge.clear_velocity_input
+        client.pop_velocity_commands = bridge.pop_velocity_commands
         print("[bundle] Q5 media/audio bridge started (Domain 42/FastDDS)", flush=True)
     except Exception as exc:
         print(f"[bundle] media/audio bridge unavailable: {exc}", flush=True)
@@ -344,11 +372,15 @@ def main():
     # process so D455 processing cannot starve control-card callbacks.
     try:
         from q5_camera_worker import CameraWorker
-        camera_configs = {"namespace": namespace, "plugins": {
-            name: dict(cfg.get("plugins", {}).get(name) or {})
-            for name in ("camera_rgb", "camera_depth", "camera_pointcloud")
-            if cfg.get("plugins", {}).get(name, {}).get("enabled")
-        }}
+        camera_configs = {
+            "namespace": namespace,
+            "joint_state_position_unit": cfg.get("joint_state_position_unit", "radians"),
+            "plugins": {
+                name: dict(cfg.get("plugins", {}).get(name) or {})
+                for name in ("camera_rgb", "camera_depth", "camera_pointcloud")
+                if cfg.get("plugins", {}).get(name, {}).get("enabled")
+            },
+        }
         camera_worker = CameraWorker(camera_configs)
         camera_worker.start()
         client.camera_worker = camera_worker
@@ -370,7 +402,7 @@ def main():
     except Exception as exc:
         print(f"[bundle] camera worker unavailable, using in-process cards: {exc}", flush=True)
 
-    _bundle = Q5Bundle(cfg, namespace, executor, client)
+    _bundle = Q5Bundle(cfg, namespace, executor, client, bridge=bridge)
     _bundle.start_all()
 
     if executor is not None:

@@ -16,14 +16,19 @@ import math
 import threading
 import time
 
-from base_command import BaseCommandRouter, create_base_router, warn_on_mismatch
+from base_command import (
+    BaseCommandRouter,
+    MAX_ANGULAR_Z_RADPS,
+    MAX_LINEAR_X_MPS,
+    TOPIC,
+    create_base_router,
+    warn_on_mismatch,
+)
 from control_contract import q5_active_status, q5_is_control_ready
 from q5_acp import notify as _acp_notify
 
 CARD = "base_drive"
 TYPE = "actuator"
-TOPIC = "/wr1_base_drive_controller/cmd_vel"
-NODE = "q5_base_drive"
 DESC = "Q5 底盘速度控制：前进、后退、左转、右转与高级速度组合；每次动作自动停车"
 
 
@@ -51,8 +56,8 @@ class Plugin:
     def __init__(self, plugin_config, namespace, executor, client,
                  router: BaseCommandRouter | None = None):
         self._client = client
-        self._max_linear = float(plugin_config.get("max_linear_x_mps", 0.50))
-        self._max_angular = float(plugin_config.get("max_angular_z_radps", math.radians(45.0)))
+        self._max_linear = float(plugin_config.get("max_linear_x_mps", MAX_LINEAR_X_MPS))
+        self._max_angular = float(plugin_config.get("max_angular_z_radps", MAX_ANGULAR_Z_RADPS))
         self._max_angular_deg = math.degrees(self._max_angular)
         self._max_duration = float(plugin_config.get("max_duration_s", 5.0))
         self._publish_rate = float(plugin_config.get("publish_rate_hz", 10.0))
@@ -64,6 +69,8 @@ class Plugin:
                 publish_rate=self._publish_rate,
                 stop_repetitions=self._stop_repetitions,
                 frame_id=self._frame_id,
+                max_linear_x_mps=self._max_linear,
+                max_angular_z_radps=self._max_angular,
             )
         else:
             warn_on_mismatch(
@@ -230,11 +237,16 @@ class Plugin:
                             status=self._control_status())
         return {"state": "ready", "safety": self._control_status()}
 
+    def is_moving(self) -> bool:
+        with self._action_lock:
+            return self._active_action is not None
+
     def _external_cancel(self):
         self._driver.stop()
         self._finish_active("cancelled", {"reason": "cancelled_by_peer_base_card"})
 
     def stop(self):
+        self._router.pause_servo_for_explicit("base_drive.stop")
         self._driver.stop()
         active = self._finish_active("cancelled", {"reason": "plugin_stopped"})
         if active is None:
@@ -282,7 +294,10 @@ class Plugin:
 
     def _start_async_action(self, action: str, linear_x: float, angular_z: float,
                             angular_z_degps: float, duration_s: float, supplied_action_id=None):
-        ok, owner = self._router.acquire(CARD)
+        # Pause loco_servo without queueing a separate stop ahead of our move so
+        # the shared subprocess never inserts a 300 ms zero-burst stall; if move
+        # fails below, release the router and issue an explicit stop.
+        ok, owner = self._router.acquire(CARD, brake_servo=False)
         if not ok:
             return _failure(
                 "BASE_BUSY",
@@ -293,6 +308,7 @@ class Plugin:
         self._cancel_for_replacement()
         if not self._driver.move(linear_x, angular_z, duration_s):
             self._router.release(CARD)
+            self._driver.stop()
             return _failure("ROS_UNAVAILABLE",
             "Q5 base-drive CycloneDDS publisher is unavailable; no velocity command was sent",
                             status=self._control_status())

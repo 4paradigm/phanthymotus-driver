@@ -48,10 +48,12 @@ class Q5BusBridgeTests(unittest.TestCase):
         self.assertEqual(q5_bus_bridge.DEFAULT_POLL_HZ, 10.0)
 
     def test_media_bridge_keeps_a_bounded_latest_frame_queue(self):
-        source = Path(q5_bus_bridge.__file__.replace("q5_bus_bridge.py", "q5_media_bridge.py")).read_text()
+        source = Path(q5_bus_bridge.__file__.replace("q5_bus_bridge.py", "q5_media_bridge.py")).read_text(encoding="utf-8")
         self.assertIn('"rgb": self._ctx.Queue(maxsize=2)', source)
-        self.assertIn('"depth_jpeg": self._ctx.Queue(maxsize=2)', source)
+        self.assertIn('"depth_zlib": self._ctx.Queue(maxsize=2)', source)
         self.assertIn('"pointcloud": self._ctx.Queue(maxsize=2)', source)
+        self.assertIn('"laser_scan": self._ctx.Queue(maxsize=2)', source)
+        self.assertIn('self._loco_state_q = self._ctx.Queue(maxsize=2)', source)
         self.assertIn("for media_q in media_qs.values():", source)
         self.assertIn("media_q.get_nowait()", source)
 
@@ -198,7 +200,25 @@ class Q5BusBridgeTests(unittest.TestCase):
             "name": "mic", "type": "sensor", "topic_out": [
                 {"topic": "/q5/mic/audio", "format": "audio/pcm-16k"},
             ],
+        }, {
+            "name": "loco_state", "type": "sensor", "x-direct-dds": True, "topic_out": [
+                {"topic": "/q5/loco/state", "format": "data/json"},
+                {"topic": "/q5/state/odom", "format": "state/odom"},
+            ],
+        }, {
+            "name": "laser_scan", "type": "sensor", "topic_out": [
+                {"topic": "/q5/state/laser_scan/points", "format": "sensor/pointcloud"},
+            ],
         }]), {})
+
+        # A future sensor tool without x-direct-dds is not silently excluded just
+        # because it also declares a state/odom port.
+        self.assertEqual(q5_bus_bridge.select_sensor_tools([{
+            "name": "custom_odom", "type": "sensor", "topic_out": [
+                {"topic": "/q5/custom/state", "format": "data/json"},
+                {"topic": "/q5/custom/odom", "format": "state/odom"},
+            ],
+        }]), {"custom_odom": ["/q5/custom/state"]})
 
     def test_mcp_envelope_parser_returns_data_not_protocol_envelope(self):
         response = {

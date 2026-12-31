@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import math
 import re
+import zlib
+
+import head_body_mount
 
 # Intel RealSense D455 RGB datasheet FOV (full angle, degrees, 16:10 1280x800
 # native sensor). Used only as a pre-stream fallback before live CameraInfo K
@@ -23,6 +26,14 @@ _RGB_FULL_V_DEG = 65.0
 
 _DEFAULT_WIDTH = 848
 _DEFAULT_HEIGHT = 480
+
+# README_dev § Depth Rendering: image/depth-zlib carries no header dimensions;
+# consumers (ActuCore navi and the dashboard DecompressionStream renderer)
+# expect a 640x480 little-endian uint16 millimetre buffer.
+DEPTH_CONTRACT_WIDTH = 640
+DEPTH_CONTRACT_HEIGHT = 480
+DEPTH_CONTRACT_SIZE = (DEPTH_CONTRACT_WIDTH, DEPTH_CONTRACT_HEIGHT)
+DEPTH_ROS_FORMAT = "16UC1; compressedDepth zlib"
 
 SPECS = {
     "camera_rgb": {
@@ -49,12 +60,66 @@ SPECS = {
         "vendor": {
             "note": (
                 "Aligned depth is reprojected onto the D455 RGB pixel grid "
-                "(aligned_depth_to_color); geometry matches camera_rgb."
+                "(aligned_depth_to_color) and published as 640x480 uint16 mm "
+                "image/depth-zlib with scaled intrinsics matching camera_rgb's FOV."
             ),
             "depth_aligned_to": "color",
+            "registration_to_color": "registered",
+            "depth_unit": "mm",
+            "depth_encoding": DEPTH_ROS_FORMAT,
         },
     },
 }
+
+
+def depth_to_contract(depth):
+    """Nearest-neighbour resample of a (H, W) uint16 depth array to 640x480."""
+    import numpy as np
+
+    if depth.ndim != 2:
+        raise ValueError(f"depth array must be 2-D, got shape {depth.shape}")
+    height, width = depth.shape
+    if height <= 0 or width <= 0:
+        raise ValueError(f"invalid depth dimensions: {width}x{height}")
+    out_w, out_h = DEPTH_CONTRACT_SIZE
+    if (width, height) == (out_w, out_h):
+        return depth
+    rows = (np.arange(out_h) * height) // out_h
+    cols = (np.arange(out_w) * width) // out_w
+    return depth[rows[:, None], cols]
+
+
+def encode_depth_zlib(
+    raw_bytes: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+    step: int,
+    *,
+    is_bigendian: int = 0,
+    compression_level: int = 1,
+) -> bytes:
+    """Decode ROS 16UC1 depth image bytes into 640x480 little-endian uint16 zlib."""
+    import numpy as np
+
+    w, h, s = int(width), int(height), int(step)
+    if w <= 0 or h <= 0 or s < w * 2:
+        raise ValueError(f"invalid depth geometry width={w} height={h} step={s}")
+    needed = h * s
+    buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+    if buf.size < needed:
+        raise ValueError(f"short depth buffer: need {needed} bytes, got {buf.size}")
+    dtype = np.dtype(">u2" if is_bigendian else "<u2")
+    depth = (
+        buf[:needed]
+        .reshape(h, s)[:, : w * 2]
+        .reshape(h, w, 2)
+        .view(dtype)
+        .reshape(h, w)
+    )
+    resized = depth_to_contract(depth)
+    contiguous = np.ascontiguousarray(resized, dtype="<u2")
+    level = max(1, min(9, int(compression_level)))
+    return zlib.compress(contiguous.tobytes(), level)
 
 
 def _half(full_deg: float) -> float:
@@ -147,7 +212,12 @@ def intrinsics_from_ros_camera_info(msg) -> dict | None:
     }
 
 
-def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
+def _from_intrinsics(
+    spec: dict,
+    intrinsics: dict,
+    *,
+    target_size: tuple[int, int] | None = None,
+) -> dict:
     width = intrinsics.get("width")
     height = intrinsics.get("height")
     fx = intrinsics.get("fx")
@@ -156,8 +226,13 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
     ppy = intrinsics.get("ppy")
     if not all(_is_finite_number(v) for v in (width, height, fx, fy, ppx, ppy)):
         return {}
-    if int(width) <= 0 or int(height) <= 0 or float(fx) <= 0.0 or float(fy) <= 0.0:
+    src_w, src_h = int(width), int(height)
+    if src_w <= 0 or src_h <= 0 or float(fx) <= 0.0 or float(fy) <= 0.0:
         return {}
+
+    out_w, out_h = target_size if target_size is not None else (src_w, src_h)
+    sx = float(out_w) / float(src_w)
+    sy = float(out_h) / float(src_h)
 
     coeffs_raw = intrinsics.get("coeffs") or []
     try:
@@ -174,14 +249,17 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
 
     vendor = dict(spec.get("vendor") or {})
     vendor["ros_distortion_model"] = model_name or "unspecified"
+    if (out_w, out_h) != (src_w, src_h):
+        vendor["source_size"] = [src_w, src_h]
+        vendor["resized"] = f"{src_w}x{src_h} -> {out_w}x{out_h}"
     return {
-        "width": int(width),
-        "height": int(height),
+        "width": out_w,
+        "height": out_h,
         "distortion_model": model,
         "D": coeffs or None,
         "K": [
-            float(fx), 0.0, float(ppx),
-            0.0, float(fy), float(ppy),
+            float(fx) * sx, 0.0, float(ppx) * sx,
+            0.0, float(fy) * sy, float(ppy) * sy,
             0.0, 0.0, 1.0,
         ],
         "half_fov_rad": None,
@@ -198,6 +276,11 @@ def declare(
     fmt: str,
     intrinsics: dict | None = None,
     color_profile: str | None = None,
+    *,
+    namespace: str | None = None,
+    mount_topic: str | None = None,
+    mount_epoch: str | None = None,
+    frame_id: str | None = None,
 ) -> list[dict]:
     """Build ``motus.camera/1`` declarations for a Q5 camera tool's ``info()``."""
     from common.camera_info import build
@@ -206,28 +289,72 @@ def declare(
     if not spec:
         return []
 
-    width, height = parse_profile_size(color_profile)
-    half_h, half_v = _cropped_half_fovs(width, height)
+    src_width, src_height = parse_profile_size(color_profile)
+    is_depth_zlib = tool_name == "camera_depth" and fmt == "image/depth-zlib"
+    target_size = DEPTH_CONTRACT_SIZE if is_depth_zlib else None
+    out_width, out_height = target_size if target_size is not None else (src_width, src_height)
+
+    # Resampling 848x480 -> 640x480 stretches pixels horizontally without
+    # cropping the lens FOV; always derive pre-stream FOV from the source grid.
+    half_h, half_v = _cropped_half_fovs(src_width, src_height)
+    vendor = dict(spec.get("vendor") or {})
+    if is_depth_zlib and (src_width, src_height) != DEPTH_CONTRACT_SIZE:
+        vendor["source_size"] = [src_width, src_height]
+        vendor["resized"] = f"{src_width}x{src_height} -> {out_width}x{out_height}"
     fields = {
-        "width": width,
-        "height": height,
+        "width": out_width,
+        "height": out_height,
         "half_fov_rad": half_h,
         "half_fov_v_rad": half_v,
         "source": "vendor-spec",
         "measured_on": "",
-        "vendor": dict(spec.get("vendor") or {}),
+        "vendor": vendor,
     }
+    pipeline = list(spec.get("pipeline") or [spec["id"]])
+    effective_src = (src_width, src_height)
     if isinstance(intrinsics, dict):
-        runtime = _from_intrinsics(spec, intrinsics)
+        runtime = _from_intrinsics(spec, intrinsics, target_size=target_size)
         if runtime:
             fields.update(runtime)
+            effective_src = (int(intrinsics["width"]), int(intrinsics["height"]))
+    if is_depth_zlib and effective_src != DEPTH_CONTRACT_SIZE:
+        pipeline.append("robotera/q5/depth_to_640x480")
+
+    # Attach dynamic body_mount + host_realtime clock pairing AFTER merging
+    # runtime CameraInfo so live intrinsics never clobber mount metadata.
+    if is_depth_zlib and mount_topic and mount_epoch:
+        resolved_frame = str(frame_id or head_body_mount.DEFAULT_CHILD_FRAME)
+        resolved_ns = str(namespace or "").strip()
+        if not resolved_ns:
+            stripped = str(mount_topic).strip("/")
+            resolved_ns = stripped.split("/", 1)[0] if stripped else "q5"
+        merged_vendor = dict(fields.get("vendor") or {})
+        merged_vendor["frame_id"] = resolved_frame
+        merged_vendor["clock_id"] = head_body_mount.DEFAULT_CLOCK_ID
+        # ActuCore navi/camera.py:mount_topic() requires "source_capture_mapped"
+        # for dynamic pose-paired mounts; Q5 NUC->Orin LAN RTT is ~1 ms while
+        # NUC wall clock can skew several seconds, so Orin stamps depth and
+        # /joint_states together on host_realtime receipt.
+        merged_vendor["timestamp_semantics"] = "source_capture_mapped"
+        merged_vendor["clock_reference"] = {
+            "domain_id": resolved_ns,
+            "clock_id": head_body_mount.DEFAULT_CLOCK_ID,
+            "timestamp_basis": head_body_mount.DEFAULT_CLOCK_ID,
+        }
+        merged_vendor["body_mount_required"] = True
+        merged_vendor["body_mount"] = head_body_mount.build_declaration(
+            mount_topic,
+            epoch=mount_epoch,
+            child_frame=resolved_frame,
+        )
+        fields["vendor"] = merged_vendor
 
     return [
         build(
             topic=topic,
             format=fmt,
             id=spec["id"],
-            pipeline=spec.get("pipeline") or [spec["id"]],
+            pipeline=pipeline,
             **fields,
         )
     ]
@@ -239,6 +366,11 @@ def safe_declare(
     fmt: str,
     intrinsics: dict | None = None,
     color_profile: str | None = None,
+    *,
+    namespace: str | None = None,
+    mount_topic: str | None = None,
+    mount_epoch: str | None = None,
+    frame_id: str | None = None,
 ) -> list[dict]:
     """Best-effort wrapper around ``declare()`` for live ``info()`` handlers."""
     try:
@@ -248,6 +380,10 @@ def safe_declare(
             fmt,
             intrinsics=intrinsics,
             color_profile=color_profile,
+            namespace=namespace,
+            mount_topic=mount_topic,
+            mount_epoch=mount_epoch,
+            frame_id=frame_id,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"[camera_specs] failed to build declaration for {tool_name}: {exc}", flush=True)

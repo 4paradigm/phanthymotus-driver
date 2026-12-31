@@ -10,6 +10,7 @@ import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import base_command
 import base_drive
 import battery
 import control_contract
@@ -211,16 +212,19 @@ class Q5BasicSensorTests(unittest.TestCase):
         self.assertEqual(move["code"], "ROS_UNAVAILABLE")
 
     def test_base_drive_declares_reliable_qos_for_the_verified_q5_controller(self):
-        with open(base_drive.__file__, encoding="utf-8") as source:
+        with open(base_command.__file__, encoding="utf-8") as source:
             self.assertIn("reliability=ReliabilityPolicy.RELIABLE", source.read())
 
     def test_base_drive_uses_the_verified_vendor_sdk_transport_contract(self):
         with open(base_drive.__file__, encoding="utf-8") as source:
-            text = source.read()
-        self.assertIn('os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"', text)
-        self.assertIn('plugin_config.get("publish_rate_hz", 10.0)', text)
-        self.assertIn('plugin_config.get("frame_id", "")', text)
-        self.assertNotIn("msg.header.stamp =", text)
+            drive_text = source.read()
+        with open(base_command.__file__, encoding="utf-8") as source:
+            transport_text = source.read()
+        self.assertIn('os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"', transport_text)
+        self.assertIn('plugin_config.get("publish_rate_hz", 10.0)', drive_text)
+        self.assertIn('plugin_config.get("frame_id", "")', drive_text)
+        self.assertNotIn("msg.header.stamp =", drive_text)
+        self.assertNotIn("msg.header.stamp =", transport_text)
 
     def test_hand_control_does_not_expose_raw_multi_joint_set_action(self):
         plugin = hand_control.Plugin.__new__(hand_control.Plugin)
@@ -307,7 +311,7 @@ class Q5BasicSensorTests(unittest.TestCase):
         self.assertEqual(notifications[-1][1], "cancelled")
 
     def test_base_drive_stop_behind_continuous_move_publishes_zero(self):
-        scheduler = base_drive._CommandScheduler(publish_rate=10.0, stop_repetitions=3)
+        scheduler = base_transport._CommandScheduler(publish_rate=10.0, stop_repetitions=3)
         scheduler.accept({"kind": "move", "linear_x": 0.2, "angular_z": 0.0, "duration_s": -1}, 0.0)
         scheduler.accept({"kind": "stop"}, 0.0)
         self.assertEqual(scheduler.next_output(0.0), (0.0, 0.0))
@@ -552,7 +556,7 @@ class Q5BasicSensorTests(unittest.TestCase):
     def test_head_completion_holds_target_not_delayed_feedback(self):
         plugin = head_control.Plugin({"hold_repetitions": 1, "publish_rate_hz": 1000}, "test", None, _Client())
         published = []
-        plugin._router.publish = lambda positions: published.append(dict(positions)) or True
+        plugin._router.publish = lambda positions, **kwargs: published.append(dict(positions)) or True
         plugin._run(threading.Event(), "neck_yaw_joint", 0.0, 0.05, 0.0)
         self.assertEqual(published[-1], {"neck_yaw_joint": 0.05})
 
@@ -672,6 +676,67 @@ class Q5BasicSensorTests(unittest.TestCase):
         self.assertFalse(diagnostic["fresh"])
         self.assertEqual(diagnostic["source_state"], "stale")
         self.assertEqual(diagnostic["message"], "诊断消息已过期")
+
+    def test_sdk_client_recovers_after_dropped_lifecycle_reply(self):
+        class _PendingFuture:
+            def __init__(self, label=None):
+                self._label = label
+                self._done = label is not None
+                self._cb = None
+
+            def done(self):
+                return self._done
+
+            def cancelled(self):
+                return False
+
+            def result(self):
+                state = type("State", (), {"label": self._label})()
+                return type("Response", (), {"current_state": state})()
+
+            def add_done_callback(self, callback):
+                self._cb = callback
+                if self._done:
+                    callback(self)
+
+        class _FlakyLifecycleService:
+            def __init__(self):
+                self.calls = 0
+                self.removed = []
+
+            def service_is_ready(self):
+                return True
+
+            def call_async(self, request):
+                self.calls += 1
+                # First request drops its reply forever; second succeeds immediately.
+                return _PendingFuture(label=None if self.calls == 1 else "active")
+
+            def remove_pending_request(self, future):
+                self.removed.append(future)
+
+        client = q5_sdk_client.Q5SdkClient()
+        svc = _FlakyLifecycleService()
+        client._lifecycle_client = svc
+        client._lifecycle_request_type = object
+
+        # Tick 1: sends request #1 which never completes.
+        client._refresh_lifecycle_state()
+        self.assertEqual(svc.calls, 1)
+        self.assertTrue(client._lifecycle_request_pending)
+        self.assertEqual(client.get_lifecycle_state(max_age_s=2.5), "unknown")
+
+        # Within timeout window: must not duplicate the in-flight request.
+        client._refresh_lifecycle_state()
+        self.assertEqual(svc.calls, 1)
+
+        # Past timeout: removes stalled request and retries immediately -> recovers!
+        client._lifecycle_request_sent_at -= q5_sdk_client.LIFECYCLE_REQUEST_TIMEOUT_S + 0.1
+        client._refresh_lifecycle_state()
+        self.assertEqual(svc.calls, 2)
+        self.assertEqual(len(svc.removed), 1)
+        self.assertFalse(client._lifecycle_request_pending)
+        self.assertEqual(client.get_lifecycle_state(max_age_s=2.5), "active")
 
 
 if __name__ == "__main__":

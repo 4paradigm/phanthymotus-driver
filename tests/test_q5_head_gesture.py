@@ -59,13 +59,17 @@ class _FakeRouter:
             self._owner = owner
             return True
 
+    def acquire_head(self, owner: str) -> bool:
+        return self.acquire(owner)
+
     def release(self, owner: str) -> None:
         with self._lock:
             self.release_calls.append(owner)
             if self._owner == owner:
                 self._owner = None
 
-    def publish(self, positions: dict[str, float]) -> bool:
+    def publish(self, positions: dict[str, float], *, head_owner: str | None = None) -> bool:
+        del head_owner
         if self.fail_publish:
             return False
         cmd = dict(positions)

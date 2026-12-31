@@ -51,6 +51,24 @@ plugins:
       overspeed_hold_s: 0.2      # estimated persistence window for overspeed trip
       position_jump_slack_m: 0.08  # stricter than canonical 0.1 m per-sample jump slack
       angle_jump_slack_deg: 10.0   # matches common.motion.relative.MotionSafety.DEFAULTS
+  loco_servo:
+    enabled: true
+    # Keep dry_run enabled by default; default speed_preset="slow" (0.15 m/s)
+    # matches the path verified on Beijing Q5 #010. Ceilings (max_vx/max_wz)
+    # inherit from the shared base_drive / BaseCommandRouter deployment limits.
+    dry_run: true
+    rotate_only: false
+    speed_preset: "slow"    # slow=0.15(obs<=600ms), normal=0.30(obs<=400ms), fast=0.50(obs<=250ms)
+    expected_hz: 10.0
+    linear_acceleration: 0.30
+    angular_acceleration: 1.50
+    min_vx: 0.0
+    min_wz: 0.0
+    footprint_half_width: 0.260  # Q5 V2.0 manual: 582 x 519 x 1650 mm (resting arms inside 519 mm base)
+    footprint_half_length: 0.291  # 582 mm / 2; navi reads half_length for nose/tail alignment
+    footprint_turn_radius_m: 0.30  # Estimated rounded-corner turning radius (refine after fillet measurement)
+    footprint_source: "vendor-spec"
+    require_fsm_ready: true
   joints:
     enabled: true
   joints_state:
@@ -119,12 +137,12 @@ plugins:
   camera_depth:
     enabled: true
     source_topic: "/camera/camera/aligned_depth_to_color/image_raw"
+    camera_info_topic: "/camera/camera/color/camera_info"
+    frame_id: "camera_color_optical_frame"
+    base_ground_z_m: 0.05  # calibrated on Beijing Q5 #010 flat carpet (1.517 m cam height, 11 mm RMS)
+    camera_pitch_offset_rad: 0.225  # +12.9 deg calibrated on Beijing Q5 #010 (27.7 deg vs URDF 14.8 deg)
     max_hz: 15.0
-    near_depth_m: 0.25
-    far_depth_m: 4.0
-    gamma: 0.70
-    jpeg_quality: 88
-    auto_contrast: true
+    compression_level: 1
   camera_pointcloud:
     enabled: true
     source_topic: "/camera/camera/aligned_depth_to_color/image_raw"
@@ -167,6 +185,21 @@ plugins:
     max_step_rad: 0.025
     publish_rate_hz: 20.0
     hold_repetitions: 3
+  head_servo:
+    enabled: true
+    dry_run: true
+    pitch_sign: 1  # Positive pitch points down.
+    yaw_sign: 1
+    max_wy: 0.40       # rad/s (ceiling 0.50; safely below head_gesture's verified 0.75 rad/s)
+    max_wz: 0.60       # rad/s (ceiling 0.75; lifts navi chassis yaw cap to ~0.39 rad/s)
+    max_lead_deg: 5.0  # deg (ceiling 10.0; ~3 full-speed 20 Hz ticks)
+    pitch_min_deg: -13.0  # URDF soft envelope [-13.1, +38.3] deg
+    pitch_max_deg: 38.0
+    # Verified stall-free neck yaw envelope on Beijing Q5 #010; configurable
+    # range is clamped within +/-15 deg (narrowing allowed, widening requires a
+    # measured sweep first).
+    yaw_min_deg: -15.0
+    yaw_max_deg: 15.0
   head_gesture:
     enabled: true
     # Verified on RobotEra Q5 (10.100.128.225): nod 25 deg fast and shake 15 deg
@@ -194,6 +227,38 @@ plugins:
     hold_repetitions: 3
   odom:
     enabled: true
+  loco_state:
+    enabled: true
+    source_topic: "/wr1_base_drive_controller/odom"
+    publish_rate_hz: 10.0
+  laser_scan:
+    enabled: true
+    # Empty lidar_ip auto-discovers Q5's Livox Mid-360 on the robot LAN.
+    lidar_ip: ""
+    discovery_broadcasts: ["192.168.8.255", "255.255.255.255"]
+    host_point_port: 56301
+    publish_hz: 10.0
+    # 250 ms sliding window (~50k raw points at full 200k pts/s in isolated subprocess)
+    # fills Mid-360's non-repetitive petal sweep while minimizing rotational smear.
+    integration_window_s: 0.25
+    # From resource/q5_model.urdf lidar_joint (base_link -> lidar_link).
+    mount_xyz_m: [0.1875, 0.1145, 0.1089]
+    mount_rpy_rad: [0.0, 0.0, 0.0]
+    mount_source: "urdf"
+    z_min_m: 0.05
+    z_max_m: 1.65
+    min_range_m: 0.15
+    max_range_m: 20.0
+    # Near-field (< 1.0 m) 2D cell support suppresses isolated Mid-360 flying
+    # pixels off dark/sharp edges without attenuating distant sparse returns.
+    near_support_min_points: 3
+    near_support_cell_m: 0.03
+    near_support_range_m: 1.0
+    sector_count: 720
+    self_filter_box:
+      front: 0.30
+      rear: 0.30
+      half_width: 0.27
   imu:
     enabled: true
     publish_rate_hz: 10.0

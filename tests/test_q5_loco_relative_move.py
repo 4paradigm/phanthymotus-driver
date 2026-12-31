@@ -192,7 +192,7 @@ class TestQ5PackagingAndDockerfileParity(unittest.TestCase):
             self.assertNotIn("_q5_base_command_router", source)
         import main as q5_main
 
-        self.assertEqual(set(q5_main.BASE_CARDS), {"base_drive", "loco_relative_move"})
+        self.assertEqual(set(q5_main.BASE_CARDS), {"base_drive", "loco_relative_move", "loco_servo"})
 
     def test_command_scheduler_honors_publish_rate_on_move_renewals(self):
         sched = q5_base_command._CommandScheduler(publish_rate=10.0, stop_repetitions=3)

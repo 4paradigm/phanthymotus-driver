@@ -47,8 +47,14 @@ def select_sensor_tools(tools: Any) -> dict[str, list[str]]:
         name = tool.get("name")
         if not isinstance(name, str) or not name:
             continue
+        # Tools that explicitly declare direct Domain 42 publication via
+        # q5_media_bridge (e.g. loco_state) are excluded here so polling does
+        # not create duplicate publishers on the same topics.
+        if tool.get("x-direct-dds") is True:
+            continue
+        entries = tool.get("topic_out") or []
         topics = []
-        for entry in tool.get("topic_out") or []:
+        for entry in entries:
             topic = entry.get("topic") if isinstance(entry, dict) else None
             fmt = entry.get("format") if isinstance(entry, dict) else None
             # Live media has a dedicated typed bridge. Publishing it here as

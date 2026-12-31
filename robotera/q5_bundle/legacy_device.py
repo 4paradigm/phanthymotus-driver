@@ -18,6 +18,7 @@ import struct
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 import urllib.error
 import urllib.parse
@@ -34,6 +35,7 @@ from xbot_common_interfaces.srv import SetVolume
 # control cards here as explicit exports while their implementation remains
 # consolidated in direct_control.py.
 import camera_specs
+import head_body_mount
 import q5_ssh
 from legacy_direct_control import (
     ArmControlPlugin,
@@ -1570,57 +1572,93 @@ cat /tmp/q5-realsense.pid 2>/dev/null || true
 
 
 class CameraDepthPlugin(_Q5MediaPlugin):
-    """D455 aligned depth rendered as a dimension-preserving grayscale JPEG."""
+    """D455 aligned metric depth encoded as 640x480 uint16 mm image/depth-zlib."""
 
     _node_name = "q5_camera_depth"
-    _format = "image/jpeg"
+    _format = "image/depth-zlib"
     _camera_spec_tool = "camera_depth"
 
     def __init__(self, plugin_config, namespace, executor, client):
         self._source_topic = str(plugin_config.get("source_topic", "/camera/camera/aligned_depth_to_color/image_raw"))
         self._info_topic = str(plugin_config.get("camera_info_topic", "/camera/camera/color/camera_info"))
-        # Preserve the canonical raw depth topic's ROS message type. The card
-        # exposes a separate JPEG preview topic so Agent Core never sees two
-        # incompatible message types on one DDS path.
-        self._topic = f"/{namespace}/camera/depth_preview"
-        self._near_depth_mm = max(1.0, float(plugin_config.get("near_depth_m", 0.25)) * 1000.0)
-        self._far_depth_mm = max(self._near_depth_mm + 1.0,
-                                 float(plugin_config.get("far_depth_m", 4.0)) * 1000.0)
-        self._depth_gamma = max(0.25, min(2.0, float(plugin_config.get("gamma", 0.70))))
-        self._jpeg_quality = max(60, min(95, int(plugin_config.get("jpeg_quality", 88))))
-        self._auto_contrast = bool(plugin_config.get("auto_contrast", True))
+        self._topic = f"/{namespace}/camera/depth"
+        self._mount_topic = f"/{namespace}/camera/depth/body_mount"
+        self._frame_id = str(plugin_config.get("frame_id") or head_body_mount.DEFAULT_CHILD_FRAME)
+        self._mount_epoch = str(plugin_config.get("mount_epoch") or uuid.uuid4().hex)
+        self._base_ground_z_m = float(
+            plugin_config.get("base_ground_z_m", head_body_mount.DEFAULT_BASE_GROUND_Z_M)
+        )
+        self._camera_pitch_offset_rad = float(
+            plugin_config.get("camera_pitch_offset_rad", head_body_mount.DEFAULT_CAMERA_PITCH_OFFSET_RAD)
+        )
+        self._joint_state_unit = str(plugin_config.get("joint_state_position_unit") or "radians")
+        self._compression_level = max(1, min(9, int(plugin_config.get("compression_level", 1))))
         self._color_profile = str(plugin_config.get("color_profile") or "")
-        self._display_range_mm = None
         self._frames_received = 0
         self._frames_sent = 0
+        self._invalid_frames = 0
         self._latest = None
         self._camera_intrinsics = None
         self._lock = threading.Lock()
         self._encoder = None
         self._info_subscription = None
         super().__init__(plugin_config, namespace, executor, client)
+        self._body_mount = head_body_mount.Q5HeadBodyMount(
+            self._node,
+            self._mount_topic,
+            epoch=self._mount_epoch,
+            child_frame=self._frame_id,
+            base_ground_z_m=self._base_ground_z_m,
+            camera_pitch_offset_rad=self._camera_pitch_offset_rad,
+            joint_state_position_unit=self._joint_state_unit,
+        )
 
     def _effective_color_profile(self):
         return self._color_profile or _Q5_RGB_COLOR_PROFILE
 
+    def _camera_info_declarations(self):
+        with self._lock:
+            intrinsics = dict(self._camera_intrinsics) if self._camera_intrinsics else None
+        return camera_specs.safe_declare(
+            self._camera_spec_tool,
+            self._topic,
+            self._format,
+            intrinsics=intrinsics,
+            color_profile=self._effective_color_profile(),
+            namespace=self._ns,
+            mount_topic=self._mount_topic,
+            mount_epoch=self._mount_epoch,
+            frame_id=self._frame_id,
+        )
+
+    def dispatch(self, action, args):
+        result = super().dispatch(action, args)
+        if isinstance(result, dict) and action in ("start", "info"):
+            result["body_mount_status"] = self._body_mount.status()
+        return result
+
     def get_tool(self):
         return {
             "name": "camera_depth", "type": "sensor", "multiInstance": False,
-            "description": "Q5 D455 aligned depth preview. Adaptive sunrise/seafoam distance colors: near is warm and bright, far is muted teal; invalid depth is black.",
+            "description": (
+                "Q5 D455 对齐深度图（640x480 uint16 毫米 image/depth-zlib），"
+                "与 camera_rgb 共享光学像素网格，可直接接入 ActuCore navi 测距与避障。"
+            ),
             "inputSchema": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["start", "stop", "info"]},
             }, "required": ["action"], "additionalProperties": False},
             "topic_out": [{"topic": self._topic, "format": self._format}],
-            "diagnostics": {"frames_received": self._frames_received, "frames_sent": self._frames_sent},
+            "diagnostics": {
+                "frames_received": self._frames_received,
+                "frames_sent": self._frames_sent,
+                "invalid_frames": self._invalid_frames,
+            },
         }
 
     def start(self):
         if self._running:
             return
-        import numpy as np
-        from PIL import Image as PilImage
         from sensor_msgs.msg import CameraInfo, Image
-        self._pil_image, self._np = PilImage, np
         self._running = True
         if self._subscription is None:
             self._subscription = self._node.create_subscription(
@@ -1630,80 +1668,68 @@ class CameraDepthPlugin(_Q5MediaPlugin):
                 CameraInfo, self._info_topic, self._on_camera_info, _RELIABLE_QOS)
         self._encoder = threading.Thread(target=self._encode_loop, daemon=True, name="q5_depth_encoder")
         self._encoder.start()
-        print(f"[CameraDepthPlugin] subscribed {self._source_topic} -> {self._topic} <= {self._max_hz:g}Hz", flush=True)
+        print(f"[CameraDepthPlugin] subscribed {self._source_topic} -> {self._topic} (image/depth-zlib <= {self._max_hz:g}Hz)", flush=True)
 
     def _on_depth(self, msg):
         if not self._running:
             return
+        # Stamp on Orin host_realtime receipt so paired body_mount packets
+        # share the exact clock domain as Q5HeadBodyMount's /joint_states
+        # history and ActuCore navi's capture-age gate.
+        capture_ns = time.time_ns()
+        received_mono = time.monotonic()
         # Do no image work on the ROS executor. Pointcloud shares this depth
-        # source, and callback-side JPEG/XYZ work otherwise causes both cards
-        # to miss source frames under a constrained container CPU quota.
+        # source, and callback-side encoding otherwise starves concurrent cards.
         with self._lock:
-            self._latest = msg
+            self._latest = (msg, capture_ns, received_mono)
             self._frames_received += 1
 
     def _encode_loop(self):
         while self._running:
             with self._lock:
-                msg, self._latest = self._latest, None
-            if msg is None or time.monotonic() - self._last_sent < 1.0 / self._max_hz:
+                latest, self._latest = self._latest, None
+            if latest is None or time.monotonic() - self._last_sent < 1.0 / self._max_hz:
                 time.sleep(0.005)
                 continue
-            self._encode_depth(msg)
+            msg, capture_ns, received_mono = latest
+            if time.monotonic() - received_mono >= 0.35:
+                continue
+            self._encode_depth(msg, stamp_ns=capture_ns)
 
-    def _encode_depth(self, msg):
-        if msg.encoding not in ("16UC1", "mono16"):
+    def _encode_depth(self, msg, *, stamp_ns: int | None = None):
+        if getattr(msg, "encoding", "") not in ("16UC1", "mono16"):
+            self._invalid_frames += 1
             return
-        needed = int(msg.height) * int(msg.step)
-        if msg.width <= 0 or msg.height <= 0 or msg.step < msg.width * 2 or len(msg.data) < needed:
-            return
+        capture_ns = int(stamp_ns) if type(stamp_ns) is int and stamp_ns > 0 else time.time_ns()
         try:
-            dtype = self._np.dtype(">u2" if msg.is_bigendian else "<u2")
-            depth = self._np.frombuffer(msg.data[:needed], dtype=dtype).reshape(msg.height, msg.step // 2)
-            depth = depth[:, :msg.width].astype(self._np.float32)
-            # D455 Z16 is millimetres. Adapt the display range to the visible
-            # scene so ordinary indoor geometry does not collapse into one
-            # muddy color. Smooth the percentile range across frames to avoid
-            # visual flicker while preserving configured physical bounds.
-            low, high = self._near_depth_mm, self._far_depth_mm
-            valid_depth = depth[depth > 0]
-            if self._auto_contrast and valid_depth.size >= 32:
-                target_low = float(self._np.clip(self._np.percentile(valid_depth, 2), low, high))
-                target_high = float(self._np.clip(self._np.percentile(valid_depth, 98), low, high))
-                if target_high - target_low >= 100.0:
-                    if self._display_range_mm is None:
-                        self._display_range_mm = (target_low, target_high)
-                    else:
-                        previous_low, previous_high = self._display_range_mm
-                        self._display_range_mm = (
-                            previous_low * 0.80 + target_low * 0.20,
-                            previous_high * 0.80 + target_high * 0.20,
-                        )
-                    low, high = self._display_range_mm
-            normalized = self._np.clip(
-                (depth - low) / (high - low), 0.0, 1.0)
-            normalized = normalized ** self._depth_gamma
-            stops = self._np.array([
-                # Keep the preview light and legible: warm near-field tones
-                # provide separation, while distant geometry fades to a
-                # muted seafoam instead of a heavy indigo background.
-                (255, 248, 220), (255, 216, 157), (239, 151, 119),
-                (137, 202, 181), (72, 145, 151),
-            ], dtype=self._np.float32)
-            scaled = normalized * (len(stops) - 1)
-            lower = self._np.floor(scaled).astype(self._np.intp)
-            upper = self._np.minimum(lower + 1, len(stops) - 1)
-            fraction = (scaled - lower)[..., None]
-            color = ((1.0 - fraction) * stops[lower] + fraction * stops[upper]).astype(self._np.uint8)
-            color[depth <= 0] = 0
-            encoded = io.BytesIO()
-            # Depth color edges are especially sensitive to JPEG chroma
-            # subsampling, so keep full chroma resolution for a clean preview.
-            self._pil_image.fromarray(color, "RGB").save(
-                encoded, format="JPEG", quality=self._jpeg_quality, subsampling=0)
-            self._send_media({"kind": "depth_jpeg", "data": encoded.getvalue()})
+            compressed = camera_specs.encode_depth_zlib(
+                msg.data,
+                int(msg.width),
+                int(msg.height),
+                int(msg.step),
+                is_bigendian=int(getattr(msg, "is_bigendian", 0)),
+                compression_level=self._compression_level,
+            )
+            # Compute FK after zlib compression (~15-25 ms) so /joint_states
+            # samples arriving right after depth capture bracket capture_ns.
+            mount_pkt = self._body_mount.compute_packet(capture_ns, self._frame_id)
+            self._send_media({
+                "kind": "depth_zlib",
+                "data": compressed,
+                "width": camera_specs.DEPTH_CONTRACT_WIDTH,
+                "height": camera_specs.DEPTH_CONTRACT_HEIGHT,
+                "source_width": int(msg.width),
+                "source_height": int(msg.height),
+                "timestamp_ms": capture_ns // 1_000_000,
+                "stamp_ns": capture_ns,
+                "frame_id": self._frame_id,
+                "body_mount": mount_pkt,
+                "body_mount_status": self._body_mount.status(),
+            })
         except Exception as exc:
-            self._node.get_logger().warn(f"Depth preview encode failed: {exc}")
+            self._invalid_frames += 1
+            if self._node is not None:
+                self._node.get_logger().warn(f"Depth zlib encode failed: {exc}")
             return
         self._frames_sent += 1
         self._last_sent = time.monotonic()

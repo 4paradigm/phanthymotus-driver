@@ -8,9 +8,11 @@ import queue
 import re
 import sys
 import types
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +46,7 @@ worker_mod = _load_q5_module(
 )
 
 RGB_TOPIC = "/q5/camera/rgb"
-DEPTH_TOPIC = "/q5/camera/depth_preview"
+DEPTH_TOPIC = "/q5/camera/depth"
 
 
 def _d455_ros_msg(**overrides):
@@ -65,20 +67,28 @@ def _d455_ros_msg(**overrides):
 
 def test_fallback_declarations_parse_and_share_optical_identity():
     rgb_decl = camera_specs.declare("camera_rgb", RGB_TOPIC, "image/jpeg")[0]
-    depth_decl = camera_specs.declare("camera_depth", DEPTH_TOPIC, "image/jpeg")[0]
+    depth_decl = camera_specs.declare("camera_depth", DEPTH_TOPIC, "image/depth-zlib")[0]
 
     rgb = parse(rgb_decl)
     depth = parse(depth_decl)
 
     assert (rgb.width, rgb.height) == (848, 480)
-    assert (depth.width, depth.height) == (848, 480)
+    assert (depth.width, depth.height) == (640, 480)
+    assert depth.format == "image/depth-zlib"
     assert rgb.source == "vendor-spec"
     assert depth.source == "vendor-spec"
     assert rgb.id == "robotera/q5/camera_rgb"
     assert depth.id == rgb.id
     assert "realsense/align-to-color" in depth.pipeline
+    assert "robotera/q5/depth_to_640x480" in depth.pipeline
     assert depth.vendor["depth_aligned_to"] == "color"
+    assert depth.vendor["registration_to_color"] == "registered"
+    assert depth.vendor["depth_unit"] == "mm"
+    assert depth.vendor["source_size"] == [848, 480]
     assert rgb.half_fov_rad == pytest.approx(math.radians(90.0) / 2.0)
+    # Resampling 848x480 -> 640x480 preserves optical FOV (stretches pixels, does not crop).
+    assert depth.half_fov_rad == pytest.approx(rgb.half_fov_rad)
+    assert depth.half_fov_v_rad == pytest.approx(rgb.half_fov_v_rad)
 
 
 def test_unsupported_or_pointcloud_tools_declare_nothing():
@@ -115,6 +125,50 @@ def test_runtime_ros_camera_info_replaces_fallback_and_matches_live_q5_fov():
     assert source == "derived-from-K"
     assert derived_h == pytest.approx(math.atan(424.0 / 427.7096252441406))
     assert derived_h == pytest.approx(fallback.half_fov_rad, rel=0.05)
+
+    # Depth scales K horizontally to 640x480 while preserving the exact same FOV.
+    depth_runtime = parse(
+        camera_specs.declare("camera_depth", DEPTH_TOPIC, "image/depth-zlib", intrinsics=parsed)[0]
+    )
+    assert depth_runtime.source == "derived-from-K"
+    assert depth_runtime.vendor["registration_to_color"] == "registered"
+    assert (depth_runtime.width, depth_runtime.height) == (640, 480)
+    assert depth_runtime.K[0] == pytest.approx(427.7096252441406 * (640.0 / 848.0))
+    assert depth_runtime.K[2] == pytest.approx(426.15582275390625 * (640.0 / 848.0))
+    assert depth_runtime.K[4] == pytest.approx(427.1001892089844)
+    depth_fov, depth_src = resolve_half_fov(depth_runtime)
+    assert depth_src == "derived-from-K"
+    assert depth_fov == pytest.approx(derived_h)
+
+
+def test_encode_depth_zlib_resamples_848x480_to_640x480_nearest_and_preserves_mm():
+    src = np.zeros((480, 848), dtype="<u2")
+    src[:, :424] = 1500  # 1.5 m on left half
+    src[:, 424:] = 3200  # 3.2 m on right half
+    src[100, 0] = 0      # invalid zero preserved without interpolation
+
+    # Test padded row stride (step > width * 2) and little-endian encoding.
+    padded = np.zeros((480, 848 * 2 + 16), dtype=np.uint8)
+    padded[:, : 848 * 2] = src.view(np.uint8)
+    compressed = camera_specs.encode_depth_zlib(
+        padded.tobytes(), width=848, height=480, step=848 * 2 + 16, is_bigendian=0
+    )
+    decompressed = zlib.decompress(compressed)
+    assert len(decompressed) == 640 * 480 * 2
+    out = np.frombuffer(decompressed, dtype="<u2").reshape(480, 640)
+    assert out[100, 0] == 0
+    assert out[200, 100] == 1500
+    assert out[200, 500] == 3200
+    # Nearest-neighbor must never invent intermediate values between 1500 and 3200.
+    assert set(np.unique(out).tolist()) <= {0, 1500, 3200}
+
+    # Big-endian input is converted to little-endian <u2 on the wire.
+    be_src = np.full((480, 640), 2345, dtype=">u2")
+    be_zlib = camera_specs.encode_depth_zlib(
+        be_src.tobytes(), width=640, height=480, step=640 * 2, is_bigendian=1
+    )
+    be_out = np.frombuffer(zlib.decompress(be_zlib), dtype="<u2").reshape(480, 640)
+    assert int(be_out[0, 0]) == 2345
 
 
 def test_rectified_ros_camera_info_marks_pinhole_and_nonzero_empty_model_stays_unknown():
@@ -206,6 +260,8 @@ def test_camera_worker_and_proxy_preserve_camera_info_despite_media_flooding():
     post_depth = parse(depth_proxy.dispatch("info", {})["camera_info"][0])
     assert post_rgb.source == "derived-from-K"
     assert post_depth.source == "derived-from-K"
+    assert (post_depth.width, post_depth.height) == (640, 480)
+    assert post_depth.format == "image/depth-zlib"
     assert post_rgb.id == post_depth.id == "robotera/q5/camera_rgb"
 
 
@@ -286,6 +342,16 @@ def test_in_process_media_plugins_emit_and_update_camera_info():
     assert parse(rgb.dispatch("info", {})["camera_info"][0]).source == "derived-from-K"
     assert parse(depth.dispatch("info", {})["camera_info"][0]).source == "derived-from-K"
 
+    # Encode one raw 848x480 16UC1 frame and confirm depth_zlib payload on the wire.
+    raw_frame = np.full((480, 848), 1850, dtype="<u2")
+    depth._encode_depth(types.SimpleNamespace(
+        encoding="16UC1", width=848, height=480, step=848 * 2, is_bigendian=0, data=raw_frame.tobytes()
+    ))
+    assert sent[-1]["kind"] == "depth_zlib"
+    assert (sent[-1]["width"], sent[-1]["height"]) == (640, 480)
+    decoded = np.frombuffer(zlib.decompress(sent[-1]["data"]), dtype="<u2").reshape(480, 640)
+    assert int(decoded[240, 320]) == 1850
+
     # Non-default RGB profile propagates to in-process CameraDepthPlugin pre-stream fallback
     # regardless of plugin instantiation order.
     prev_profile = ld._Q5_RGB_COLOR_PROFILE
@@ -297,6 +363,7 @@ def test_in_process_media_plugins_emit_and_update_camera_info():
         depth_info = parse(depth_first.dispatch("info", {})["camera_info"][0])
         assert (rgb_info.width, rgb_info.height) == (640, 480)
         assert (depth_info.width, depth_info.height) == (640, 480)
+        assert depth_info.format == "image/depth-zlib"
         assert depth_info.half_fov_rad == pytest.approx(rgb_info.half_fov_rad)
     finally:
         ld._Q5_RGB_COLOR_PROFILE = prev_profile

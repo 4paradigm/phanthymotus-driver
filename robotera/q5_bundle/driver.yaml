@@ -16,6 +16,7 @@ build_context_extras:
 cards:
   - { name: base_drive,        type: actuator }
   - { name: loco_relative_move, type: actuator }
+  - { name: loco_servo,        type: actuator }
   - { name: joints,            type: sensor }
   - { name: joints_state,      type: sensor }
   - { name: battery,           type: sensor }
@@ -31,10 +32,13 @@ cards:
   - { name: hand_gesture,      type: actuator }
   - { name: arm_gesture,       type: actuator }
   - { name: head_control,      type: actuator }
+  - { name: head_servo,        type: actuator }
   - { name: head_gesture,      type: actuator }
   - { name: leg_control,       type: actuator }
   - { name: waist_control,     type: actuator }
   - { name: odom,              type: sensor }
+  - { name: loco_state,        type: sensor }
+  - { name: laser_scan,        type: sensor }
   - { name: imu,               type: sensor }
   - { name: teleop_state,      type: sensor }
   - { name: robot_status,      type: sensor }

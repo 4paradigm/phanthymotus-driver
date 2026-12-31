@@ -1,9 +1,10 @@
 """Shared Q5 base publisher (`/wr1_base_drive_controller/cmd_vel`) and owner lease.
 
-Bundle-level module (like `body_command.py`) so `base_drive` and
-`loco_relative_move` share one CycloneDDS publisher subprocess and one
-arbitrating lease without either card importing the other. `Q5Bundle` builds
-the router once and passes it to each card's `make_plugin(..., router=router)`.
+Bundle-level module (like `body_command.py`) so `base_drive`,
+`loco_relative_move`, and `loco_servo` share one CycloneDDS publisher
+subprocess and one arbitrating lease without any card importing another.
+`Q5Bundle` builds the router once and passes it to each card's
+`make_plugin(..., router=router)`.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import math
 import multiprocessing as mp
 import os
 import queue
+import sys
 import threading
 import time
 
@@ -20,6 +22,10 @@ try:
     _HAS_RCLPY = True
 except Exception:
     _HAS_RCLPY = False
+
+TOPIC = "/wr1_base_drive_controller/cmd_vel"
+MAX_LINEAR_X_MPS = 0.50
+MAX_ANGULAR_Z_RADPS = math.radians(45.0)
 
 
 class _CommandScheduler:
@@ -141,6 +147,14 @@ class _SubprocDriver:
 def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_repetitions: int,
                   frame_id: str):
     """Subprocess entry — CycloneDDS + Domain 211, publishes TwistStamped."""
+    try:
+        from common import logsafe
+        logsafe.install(check_fd=False)
+    except ImportError as exc:
+        sys.stderr.write(
+            f"[base_command] logsafe unavailable ({exc}); stdout unprotected\n"
+        )
+
     os.environ["ROS_DOMAIN_ID"] = "211"
     os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
     os.environ.pop("FASTDDS_BUILTIN_TRANSPORTS", None)
@@ -223,40 +237,85 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
 class BaseCommandRouter:
     """Single CycloneDDS `/wr1_base_drive_controller/cmd_vel` publisher + owner lease.
 
-    Shared between `base_drive` and `loco_relative_move` (matching `body_command.py`)
-    so two cards never spawn competing TwistStamped publishers or fight over the base.
+    Shared across `base_drive`, `loco_relative_move`, and `loco_servo`
+    (matching `body_command.py`) so no two cards ever spawn competing
+    TwistStamped publishers or fight over the chassis.
     """
 
-    def __init__(self, publish_rate: float, stop_repetitions: int, frame_id: str, enabled: bool):
+    def __init__(
+        self,
+        publish_rate: float,
+        stop_repetitions: int,
+        frame_id: str,
+        enabled: bool,
+        *,
+        max_linear_x_mps: float = MAX_LINEAR_X_MPS,
+        max_angular_z_radps: float = MAX_ANGULAR_Z_RADPS,
+        driver=None,
+    ):
         self.publish_rate = float(publish_rate)
         self.stop_repetitions = int(stop_repetitions)
         self.frame_id = str(frame_id)
-        self.driver = _SubprocDriver(
+        self.max_linear_x_mps = float(max_linear_x_mps)
+        self.max_angular_z_radps = float(max_angular_z_radps)
+        self.driver = driver if driver is not None else _SubprocDriver(
             self.publish_rate, self.stop_repetitions, self.frame_id, enabled=enabled,
         )
         self._lock = threading.Lock()
         self._owner: str | None = None
         self._cancel_callbacks: dict[str, object] = {}
+        self._servo = None
 
     def register_cancel(self, owner: str, callback) -> None:
         with self._lock:
             self._cancel_callbacks[owner] = callback
 
+    def register_servo(self, plugin) -> None:
+        """Register the continuous `loco_servo` peer that yields to explicit cards."""
+        with self._lock:
+            self._servo = plugin
+
     def active_owner(self) -> str | None:
         with self._lock:
             return self._owner
 
-    def acquire(self, owner: str) -> tuple[bool, str | None]:
+    def explicit_owner_active(self) -> bool:
+        """True while a discrete base card (`base_drive` / `loco_relative_move`) owns the base."""
+        with self._lock:
+            return self._owner not in (None, "loco_servo")
+
+    def pause_servo_for_explicit(self, reason: str = "", *, brake: bool = True) -> bool:
+        """Pause a running `loco_servo` stream before explicit chassis control."""
+        with self._lock:
+            servo = self._servo
+        if servo is None:
+            return False
+        pauser = getattr(servo, "pause_for_explicit_command", None)
+        return bool(pauser(reason, brake=brake)) if callable(pauser) else False
+
+    def acquire(self, owner: str, *, brake_servo: bool = True) -> tuple[bool, str | None]:
         with self._lock:
             if self._owner not in (None, owner):
                 return False, self._owner
             self._owner = owner
-            return True, None
+            servo = self._servo if owner != "loco_servo" else None
+        if servo is not None:
+            pauser = getattr(servo, "pause_for_explicit_command", None)
+            if callable(pauser):
+                pauser(f"{owner}.acquire", brake=brake_servo)
+        return True, None
 
     def release(self, owner: str) -> None:
+        servo = None
         with self._lock:
             if self._owner == owner:
                 self._owner = None
+                if owner != "loco_servo":
+                    servo = self._servo
+        if servo is not None:
+            notifier = getattr(servo, "on_explicit_owner_released", None)
+            if callable(notifier):
+                notifier(owner)
 
     def cancel_other(self, caller: str) -> str | None:
         with self._lock:
@@ -264,7 +323,32 @@ class BaseCommandRouter:
             cb = self._cancel_callbacks.get(other) if other else None
         if callable(cb):
             cb()
-        return other
+        paused_servo = False
+        if caller != "loco_servo":
+            paused_servo = self.pause_servo_for_explicit(f"{caller}.cancel", brake=True)
+        return other or ("loco_servo" if paused_servo else None)
+
+    # _SubprocDriver serializes lifecycle start internally and pushes commands
+    # onto a thread-safe multiprocessing.Queue ordered by the child scheduler,
+    # so callers (both direct self._driver and router methods) need no extra IO lock.
+    def start(self) -> bool:
+        return bool(self.driver.start())
+
+    def move(self, linear_x: float, angular_z: float, duration_s: float) -> bool:
+        return bool(self.driver.move(linear_x, angular_z, duration_s))
+
+    def stream_velocity(self, linear_x: float, angular_z: float, lease_s: float) -> bool:
+        """Send one bounded-lease continuous velocity command to Q5."""
+        if (isinstance(lease_s, bool) or not isinstance(lease_s, (int, float))
+                or not math.isfinite(lease_s) or lease_s <= 0.0):
+            raise ValueError("stream_velocity requires a positive finite lease_s")
+        return bool(self.driver.move(float(linear_x), float(angular_z), float(lease_s)))
+
+    def stop(self) -> bool:
+        return bool(self.driver.stop())
+
+    def get_status(self) -> dict:
+        return dict(self.driver.get_status())
 
 
 def create_base_router(
@@ -273,13 +357,21 @@ def create_base_router(
     publish_rate: float | None = None,
     stop_repetitions: int | None = None,
     frame_id: str | None = None,
+    max_linear_x_mps: float | None = None,
+    max_angular_z_radps: float | None = None,
+    driver=None,
 ) -> BaseCommandRouter:
-    """Build the bundle's single base router; the bundle hands it to both cards."""
+    """Build the bundle's single base router; the bundle hands it to all base cards."""
     return BaseCommandRouter(
         publish_rate=10.0 if publish_rate is None else float(publish_rate),
         stop_repetitions=3 if stop_repetitions is None else int(stop_repetitions),
         frame_id="" if frame_id is None else str(frame_id),
         enabled=executor is not None,
+        max_linear_x_mps=MAX_LINEAR_X_MPS if max_linear_x_mps is None else float(max_linear_x_mps),
+        max_angular_z_radps=(
+            MAX_ANGULAR_Z_RADPS if max_angular_z_radps is None else float(max_angular_z_radps)
+        ),
+        driver=driver,
     )
 
 

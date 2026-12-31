@@ -149,10 +149,10 @@ def _build_frames(action: str, current: dict[str, float], cycles: int,
 class Plugin:
     """Guarded semantic head-gesture actuator sharing Q5's BodyCommandRouter."""
 
-    def __init__(self, plugin_config: dict, namespace: str, executor, client):
+    def __init__(self, plugin_config: dict, namespace: str, executor, client, router=None):
         del namespace
         self._client = client
-        self._router = _get_body_router(client, executor)
+        self._router = router if router is not None else _get_body_router(client, executor)
         self._node = None
         self._activate_client = None
         if _HAS_ROS2 and executor is not None:
@@ -323,12 +323,15 @@ class Plugin:
             return None, {**err, "details": {**err.get("details", {}), "status": status}}
         return current, None
 
+    def _publish_neck(self, pose: dict[str, float]) -> bool:
+        return bool(self._router.publish(pose, head_owner=CARD))
+
     def _hold_pose(self, pose: dict[str, float], stop_event: threading.Event | None = None) -> bool:
         ok = False
         for idx in range(self._hold_repetitions):
             if stop_event is not None and stop_event.is_set():
                 break
-            ok = bool(self._router.publish(pose)) or ok
+            ok = self._publish_neck(pose) or ok
             if idx + 1 < self._hold_repetitions:
                 if stop_event is not None:
                     if stop_event.wait(1.0 / self._rate):
@@ -364,7 +367,7 @@ class Plugin:
                     max_error_rad=round(max_err, 4),
                     tolerance_rad=round(tol, 4),
                 )
-            if not self._router.publish(target):
+            if not self._publish_neck(target):
                 return _failure("PUBLISH_FAILED", "Failed to publish neck hold command")
             stop_event.wait(period)
 
@@ -390,7 +393,7 @@ class Plugin:
                         break
                     blend = _quintic(step / steps)
                     cmd = {j: previous[j] + (target[j] - previous[j]) * blend for j in HEAD_JOINTS}
-                    if not self._router.publish(cmd):
+                    if not self._publish_neck(cmd):
                         error = _failure("PUBLISH_FAILED", "Failed to publish head gesture command")
                         break
                     last_cmd = cmd
@@ -538,7 +541,8 @@ class Plugin:
                     "MOTION_IN_PROGRESS",
                     "A head gesture is already active; call cancel before starting another",
                 )
-            if not self._router.acquire(CARD):
+            acquired = self._router.acquire_head(CARD)
+            if not acquired:
                 return _failure(
                     "COMMAND_IN_PROGRESS",
                     "Another Q5 body card currently owns the command publisher",
@@ -618,5 +622,5 @@ class Plugin:
         }
 
 
-def make_plugin(plugin_config, namespace, executor, client):
-    return Plugin(plugin_config, namespace, executor, client)
+def make_plugin(plugin_config, namespace, executor, client, router=None):
+    return Plugin(plugin_config, namespace, executor, client, router=router)
