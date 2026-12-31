@@ -1,8 +1,11 @@
 # PiPER arm control and monitoring
 
 See [grasp_anything](grasp_anything/README.md) for offline RGB-D planning,
-standalone 3D replay and the optional read-only canvas preview. The preview
-shares existing camera and arm feedback and sends no motion commands.
+standalone 3D replay and the default read-only canvas preview. Wire the RGB
+and depth outputs of two External RealSense instances or the On camera and
+Depth camera pair to its image inputs. Both sources must belong to this driver.
+The preview shares existing camera and arm feedback and sends no motion
+commands. Set `grasp_anything.enabled: false` to hide it.
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`),

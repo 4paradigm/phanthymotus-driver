@@ -5,12 +5,14 @@ import json
 import threading
 import time
 import uuid
+import zlib
 
 import cv2
 import numpy as np
 
 from common.vendor_runtime import action_schema, tool
 
+from .inputs import live_pair, live_samples, ports, resolve_topics
 from .kinematics import TCP
 from .planner import preview
 from .report import _number, overlay, view_data
@@ -73,7 +75,10 @@ def _select(args, snap):
 
 
 class GraspPreview:
-    def __init__(self, runtime, camera, config):
+    def __init__(self, runtime, camera, config, live=()):
+        self.live = live
+        self.topics = ()
+        self.disconnected = False
         self.runtime, self.camera, self.cfg = runtime, camera, config
         self.lock = threading.Lock()
         self.snap = None
@@ -86,11 +91,16 @@ class GraspPreview:
     def stop(self):
         with self.lock:
             self.closed = True
+            self.topics = ()
+            self.disconnected = True
             self.snap = None
 
     def get_tool(self):
         schema = action_schema(
             {
+                "start": ([], "Bind the connected PiPER RGB and depth streams."),
+                "info": ([], "Check connected streams and calibration requirements."),
+                "stop": ([], "Forget inputs without stopping the camera cards."),
                 "observe": ([], "Freeze the current table and list numbered regions."),
                 "preview": (
                     ["observation_id", "target_id", "pixel", "bbox_xywh", "image_stamp_ns"],
@@ -117,30 +127,74 @@ class GraspPreview:
             "actuator",
             "Read-only fixed camera grasp preview. Never commands the arm.",
             schema,
+            topic_in=ports(self.topics),
         )
 
+    def _live_bound(self):
+        return bool(self.topics and self.topics == tuple(sensor.topic for sensor in self.live))
+
+    def _missing(self):
+        keys = ["serial", "calibration_id", "base_from_camera", "tcp_mm", "opening_mm", "table_z_mm"]
+        if self._live_bound():
+            keys.extend(["live_rgb_K", "live_rgb_size", "live_rgb_device", "color_from_depth"])
+        elif not self.topics:
+            keys.extend(["rgb_instance", "depth_instance"])
+        return [k for k in keys if self.cfg.get(k) is None or self.cfg[k] == ""]
+
+    def _ext_ids(self):
+        if not self.topics:
+            return self.cfg["rgb_instance"], self.cfg["depth_instance"]
+        serial, rgb, depth = self.camera.resolve_preview_topics(self.topics)
+        if self.cfg.get("serial") and serial != self.cfg["serial"]:
+            raise ValueError("CAMERA_SOURCE_MISMATCH")
+        return rgb, depth
+
+    def _info(self):
+        result = {
+            "topic_in": ports(self.topics),
+            "missing_configuration": self._missing(),
+            "state": "idle",
+            "frames_ready": False,
+        }
+        if (
+            self.disconnected
+            or not self.topics
+            and not all(self.cfg.get(k) for k in ("rgb_instance", "depth_instance", "serial"))
+        ):
+            return result
+        result["state"] = "running"
+        try:
+            if self._live_bound():
+                c, d, _ = live_samples(self.live)
+                result["skew_ms"] = abs(c[0] - d[0]) * 1000
+            else:
+                ids = self._ext_ids()
+                if not self.cfg.get("serial"):
+                    raise ValueError("CALIBRATION_SERIAL_REQUIRED")
+                pair = self.camera.aligned_snapshot(self.cfg["serial"], *ids)
+                if not 0 <= time.monotonic() - pair["received"] <= 0.6:
+                    raise ValueError("STALE_CAMERA")
+                result["skew_ms"] = pair["skew_ms"]
+            result["frames_ready"] = True
+        except ValueError as exc:
+            result["reason"] = str(exc)
+        return result
+
     def _read(self):
+        if self.disconnected:
+            raise ValueError("CONNECT_RGB_AND_DEPTH")
         cfg = self.cfg
-        missing = [
-            key
-            for key in (
-                "serial",
-                "rgb_instance",
-                "depth_instance",
-                "calibration_id",
-                "base_from_camera",
-                "tcp_mm",
-                "opening_mm",
-                "table_z_mm",
-            )
-            if cfg.get(key) is None or cfg[key] == ""
-        ]
+        missing = self._missing()
         if missing:
             raise ValueError("MISSING_CONFIGURATION " + ", ".join(missing))
         tcp = np.asarray(cfg["tcp_mm"], float)
         if tcp.shape != (3,) or not np.allclose(tcp, TCP, rtol=0, atol=0.1):
             raise ValueError("TOOL_MODEL_MISMATCH")
-        pair = self.camera.aligned_snapshot(cfg["serial"], cfg["rgb_instance"], cfg["depth_instance"])
+        pair = (
+            live_pair(self.live, cfg)
+            if self._live_bound()
+            else self.camera.aligned_snapshot(cfg["serial"], *self._ext_ids())
+        )
         arm = self.runtime.read_monitor_snapshot()
         grip = arm.get("gripper") or {}
         now = time.time()
@@ -218,7 +272,11 @@ class GraspPreview:
         current = self._read()
         if not 0 <= time.monotonic() - snap["received"] <= 15:
             raise ValueError("OBSERVATION_EXPIRED")
-        if current["source"] != snap["source"] or current["received"] < snap["received"]:
+        if (
+            current["source"] != snap["source"]
+            or int(current["stamp"]) < int(snap["stamp"])
+            or any(a < b for a, b in zip(current["frames"], snap["frames"], strict=True))
+        ):
             raise ValueError("SOURCE_CHANGED")
         a, b = snap["params"], current["params"]
         if (
@@ -231,6 +289,22 @@ class GraspPreview:
             raise ValueError("SCENE_CHANGED")
 
     def _run(self, action, args):
+        if action in ("start", "stop"):
+            self.snap = None
+            self.topics = ()
+            self.disconnected = True
+            if action == "start":
+                topics = resolve_topics(args)
+                if topics != tuple(sensor.topic for sensor in self.live) and not all(
+                    self.camera.is_preview_topic(t, ch)
+                    for t, ch in zip(topics, ("rgb", "depth"), strict=True)
+                ):
+                    raise ValueError("UNSUPPORTED_CAMERA_PAIR")
+                self.topics = topics
+                self.disconnected = False
+            return self._info()
+        if action == "info":
+            return self._info()
         if action == "clear":
             self.snap = None
             return {"state": "CLEARED"}
@@ -283,6 +357,6 @@ class GraspPreview:
                 raise RuntimeError("Preview stopped")
             try:
                 result = self._run(action, args)
-            except (ValueError, KeyError, TypeError, OverflowError, cv2.error) as exc:
+            except (ValueError, KeyError, TypeError, OverflowError, cv2.error, zlib.error) as exc:
                 return {"state": "REJECTED", "reason": str(exc), "executable": False, "executed": False}
             return dict(result, executable=False, executed=False)

@@ -838,6 +838,26 @@ class PiperExtCameraPlugin:
         topic = f"/{self._namespace}/ext_camera/{instance_id.replace('-', '_')}/{channel}"
         return [{"topic": topic, "format": TOPIC_FORMATS[channel]}]
 
+    def is_preview_topic(self, topic, channel):
+        prefix = f"/{self._namespace}/ext_camera/"
+        return topic.startswith(prefix) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*/" + channel, topic[len(prefix):]))
+
+    def resolve_preview_topics(self, topics):
+        """Resolve exact published topics, including normalized instance names."""
+        with self._lock:
+            ids = []
+            for channel, topic in zip(("rgb", "depth"), topics, strict=True):
+                matches = [key for key, serial in self._active.items()
+                           if self._instance_configs[key]["channel"] == channel
+                           and self._topic(key, channel)[0]["topic"] == topic]
+                if len(matches) != 1:
+                    raise ValueError("CAMERA_ROUTE_CHANGED")
+                ids.append(matches[0])
+            serial = self._active[ids[0]]
+            if self._active[ids[1]] != serial:
+                raise ValueError("CAMERA_SOURCE_MISMATCH")
+            return serial, *ids
+
     def aligned_snapshot(self, serial, rgb_id, depth_id):
         with self._lock:
             if not serial or any(self._active.get(key) != serial for key in (rgb_id, depth_id)):

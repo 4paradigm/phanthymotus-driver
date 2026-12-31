@@ -13,12 +13,17 @@ joint_limits_deg:
   - [-70, 70]
   - [-120, 120]
 gripper_limits_mm: [0, 70]
-# Read-only preview. Bind two running ext_camera instances on one fixed device.
+# Read-only preview. Canvas wiring selects the RGB/depth instances.
 grasp_anything:
-  enabled: false
+  enabled: true
   serial: null
   rgb_instance: null
   depth_instance: null
+  # Only for piper_camera_live + piper_camera_depth. Use measured pinhole intrinsics.
+  live_rgb_K: null
+  live_rgb_size: null  # [width, height]
+  live_rgb_device: null  # stable V4L2 path bound to this calibration
+  color_from_depth: null  # 4x4 transform in mm
   calibration_id: null
   base_from_camera: null  # 4x4, rectified color optical frame to base, mm
   tcp_mm: null           # measured link6 pad centre, must match the planner

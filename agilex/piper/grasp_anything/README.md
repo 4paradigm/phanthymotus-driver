@@ -28,9 +28,25 @@ python -m pytest -q tests/test_piper_grasp_feedback.py
 
 ## 第二阶段只读卡
 
-在 [config.yaml](../config.yaml) 中配置 `grasp_anything`。默认关闭。设置 `enabled: true` 后重启驱动，按以下顺序验证。
+驱动默认注册 `grasp_anything`。旧部署如果通过 `CONFIG_PATH` 挂载了 [config.yaml](../config.yaml)，请检查是否仍有显式的 `enabled: false`。改为 `true` 后重启驱动，刷新工具列表。注册卡片不会自动打开相机或使能运动。
 
-1. 填入字符串序列号 `serial`、彩色与深度的实例 ID `rgb_instance`、`depth_instance`。在同一序列号上启动两个 `ext_camera` 实例，分别选择 rgb 和 depth。预览复用原采集进程，同一帧组通过 RealSense SDK 对齐到彩色平面，原话题保持原格式。彩深时间域须一致，设备时间差不超过 50 ms。仅支持零畸变或标准 Brown–Conrady 彩色内参。
+### 画布接线
+
+选择下表中的一组，启动两张上游卡，将输出拖到抓取卡对应输入，启动抓取卡。两张上游卡与抓取卡须来自同一 PiPER 驱动实例。通过画布连接后无需手填 `rgb_instance`、`depth_instance`。
+
+| 来源 | RGB image 输入 `image/jpeg` | Depth image 输入 `image/depth-zlib` |
+| --- | --- | --- |
+| 推荐，同一台外置 RealSense | `ext_camera` 选 rgb | 第二张 `ext_camera` 选 depth |
+| 独立彩色和深度卡 | `piper_camera_live` | `piper_camera_depth` |
+
+画布在 `start` 传入两条 `input_topics`，顺序不限。驱动按发布话题读取同一进程内的源数据，不另开 USB 或订阅其他驱动。禁止混接两组来源。对同一设备只运行一组。调用 `info` 核对 `topic_in`、`frames_ready`、`skew_ms`、`missing_configuration` 和可选的 `reason`。running 表示已绑定，帧就绪与标定另行检查。重接或 `stop` 立即清除旧观测，不停止上游。无画布连线的旧版直接调用仍可在配置里指定两张 ext_camera 的实例 ID。
+
+- 外置双实例共用 SDK 同帧组。两张卡选择同一台相机，在抓取配置中填写相同的字符串 `serial`，不带 realsense:// 前缀。沿用 SDK 彩深配准，设备时间域须一致，时间差不超过 50 ms。仅支持零畸变或标准 Brown–Conrady 彩色内参。
+- 独立卡沿用[相机部署要求](../README.md#external-realsense-ext_camera-and-legacy-piper_camera_depth)，需开启 `camera.live.enabled`、`PIPER_CAMERA_ENABLED=1` 和 `PIPER_DEPTH_ENABLED=1` 并正确映射设备。`camera.depth.serial` 须与抓取配置的 `serial` 一致。填写与 `camera.device` 一致的固定 `live_rgb_device`、`live_rgb_size`（宽、高）、针孔彩色内参 `live_rgb_K`（3×3）和实测深度光学系到彩色光学系的 `color_from_depth`（4×4，平移 mm）。仅适用无畸变或已校正的针孔图像。取主机时间差不超过 50 ms 的新鲜帧，按深度内参反投影再投到彩色平面，重叠保留最近表面。未覆盖的像素保留为零，工作区内有孔洞会拒绝规划。
+
+### 观测与预览
+
+1. 确认两路相机的序列号、标定和工作区相符。相机绑定失败时先排查上游卡是否已启动、设备是否被占用、配置文件是否随镜像更新。
 2. 填入实测标定版本 `calibration_id`、彩色光学系到基座的 `base_from_camera`、桌面高度 `table_z_mm`、指垫中心 `tcp_mm` 和实测开度范围 `opening_mm`。当前仅支持与模型 TCP [0, 0, 125.8] mm 各轴差不超过 0.1 mm 的工具。请勿用仿真值代替测量。可设置校正后的工作区 `crop_xywh` 和固定障碍 `obstacles_mm`。
 3. 确认共享监控已有静止空爪的关节和夹爪反馈。卡片只调用 `read_monitor_snapshot()`，不连接 CAN，反馈超过 0.5 秒、相机帧接收超过 0.6 秒、控制忙或设备报错均拒绝。取实测、部署及模型开度的交集，轨迹还须满足运行时关节限位。
 4. 调用 `observe` 获取编号图 `image_jpeg_base64`、区域列表、原始工作区尺寸 `shape_hw` 和一次性 `observation_id`。15 秒内提交 `preview`。选择编号、工作区像素点或区域框之一。外部检测框需转换到校正、裁剪后的工作区，附与该帧匹配的十进制字符串 `image_stamp_ns`（RGB 发布戳）。当前支持调用方传入同帧检测框，未自动订阅 VOP。预览图已缩放，像素参数按 `shape_hw` 换算。

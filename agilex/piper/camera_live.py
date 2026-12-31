@@ -116,6 +116,16 @@ class PiperCameraLive:
         self._capture_fps = self._publish_fps = 0.
         self._publisher = None
         self._metadata = None
+        self._recent = []
+        self._cache_preview = (runtime.config.get('grasp_anything') or {}).get('enabled', True) is True
+        self._capture_generation = 0
+
+    def preview_frames(self):
+        """Only successful publications from this capture session, never offline slates."""
+        with self._lock:
+            if self._state != 'running' or self._stop.is_set() or not self._recent:
+                raise ValueError('CAMERA_NOT_RUNNING')
+            return self._capture_generation, tuple(self._recent)
 
     def _outputs(self):
         return [{'topic': self.topic, 'format': self.FORMAT}]
@@ -224,6 +234,7 @@ class PiperCameraLive:
         with self._lock:
             if stop.is_set():
                 return
+            self._recent.clear()
             self._state, self._error = 'offline', str(error).replace('\n', ' ')[:300]
             self._capture_fps = self._publish_fps = 0.
             self._metadata = None
@@ -267,6 +278,9 @@ class PiperCameraLive:
                     if stop.is_set():
                         break
                     session = self.session_factory(self.settings)
+                    with self._lock:
+                        self._capture_generation += 1
+                        self._recent.clear()
                     began = window = time.monotonic()
                     last_sequence = count = 0
                     last_frame = None
@@ -290,6 +304,9 @@ class PiperCameraLive:
                                 self._capture_fps = frame['capture_fps']
                                 self._frames += 1
                                 self._last_time = stamp
+                                if self._cache_preview:
+                                    self._recent.append((stamp, frame['sequence'], bytes(frame['payload']), self._metadata))
+                                    del self._recent[:-4]
                                 if now - window >= 1:
                                     self._publish_fps = count / (now - window)
                                     count, window = 0, now
@@ -315,6 +332,7 @@ class PiperCameraLive:
             finally:
                 with self._lock:
                     self._publisher = None
+                    self._recent.clear()
                     self._capture_fps = self._publish_fps = 0.
                     self._metadata = None
                     if stop.is_set():

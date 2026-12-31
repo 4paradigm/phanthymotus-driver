@@ -113,6 +113,20 @@ class LiveCameraTests(unittest.TestCase):
         self.assertEqual(self.sessions[0].disposed, 1)
         self.assertEqual(self.transports[0].closed, 1)
 
+    def test_grasp_buffer_only_retains_live_frames_of_this_session(self):
+        plugin = self.make()
+        plugin.start()
+        self.wait(lambda: plugin.info()['有效帧数'] >= 5)
+        generation, frames = plugin.preview_frames()
+        self.assertEqual(len(frames), 4)
+        self.assertTrue(all(payload.startswith(b'live-') for _, _, payload, _ in frames))
+        plugin.stop()
+        with self.assertRaisesRegex(ValueError, 'CAMERA_NOT_RUNNING'):
+            plugin.preview_frames()
+        plugin.start()
+        self.wait(lambda: plugin.info()['状态'] == '实时画面正常')
+        self.assertGreater(plugin.preview_frames()[0], generation)
+
     def test_sensor_card_like_joints_has_no_action_menu_and_accepts_core_lifecycle(self):
         self.runtime.interface_language = 'en'
         plugin = self.make()
