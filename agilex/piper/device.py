@@ -1,6 +1,7 @@
 """Ten focused cards on one shared PiPER runtime and CAN connection."""
 from dataclasses import asdict
 import math
+import os
 import time
 
 from agilex.piper.cards import TITLES, build_tools
@@ -221,10 +222,42 @@ class PiperPlugin(PiperRuntime):
                 self.cancel.set()
                 if self.driver is not None and active != 'piper_photo':
                     self.driver.cancel_motion()
+            if target in {'arm', 'gripper', 'all'}:
+                hook_affected, hook_card = self._cancel_hooks_locked(gripper_only=target == 'gripper')
+                if hook_affected:
+                    affected = True
+                    active = active or hook_card
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',
                 'next_step': '需要释放保持力时，到「电机失能」并确认支撑'}
+
+
+def _build_teleop_plugin(ros2, config, runtime):
+    teleop_cfg = config.get('teleop_control')
+    if teleop_cfg is None:
+        return None
+    if not isinstance(teleop_cfg, dict):
+        raise ValueError('teleop_control config must be a mapping')
+    enabled = teleop_cfg.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('teleop_control.enabled must be a boolean')
+    if not enabled:
+        return None
+    if 'PIPER_TELEOP_SIDE' in os.environ:
+        raise ValueError(
+            'PIPER_TELEOP_SIDE is retired; remove PIPER_TELEOP_SIDE '
+            'and use one driver with teleop_control.mode: dual.'
+        )
+    from agilex.piper.teleop_control import TeleopControl
+
+    mode = teleop_cfg.get('mode', 'single')
+    if mode == 'dual':
+        from agilex.piper.teleop_dual import DualTeleopControl
+        return DualTeleopControl(ros2, config, runtime)
+    if mode == 'single' and 'arms' not in teleop_cfg:
+        return TeleopControl(ros2, config, runtime=runtime)
+    raise ValueError('Invalid teleop mode or arms configuration')
 
 
 def build_plugins(config, namespace, ros2):
@@ -248,4 +281,24 @@ def build_plugins(config, namespace, ros2):
     configured = ros.get('core_domain_id', 42)
     core_domain = None if configured is None else int(configured)
     plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
+    gamepad = config.get('piper_gamepad', {})
+    if not isinstance(gamepad, dict) or type(gamepad.get('enabled', False)) is not bool:
+        print('[piper_gamepad] WARNING: expected a mapping with boolean enabled; skipping', flush=True)
+    elif gamepad.get('enabled'):
+        from agilex.piper.gamepad import PiperGamepad
+        try:
+            plugins.append(PiperGamepad(ros2, gamepad.get('device'), namespace))
+        except ValueError as exc:
+            print(f'[piper_gamepad] WARNING: {exc}', flush=True)
+    try:
+        teleop = _build_teleop_plugin(ros2, config, runtime)
+    except ValueError as exc:
+        detail = ''.join(
+            ' ' if ch in '\r\n\t' else ch if ch.isprintable() else f'\\u{ord(ch):04x}'
+            for ch in str(exc)
+        ).strip()[:200]
+        print(f'[teleop_control] WARNING: teleop_control not registered: {detail}', flush=True)
+    else:
+        if teleop is not None:
+            plugins.append(teleop)
     return plugins

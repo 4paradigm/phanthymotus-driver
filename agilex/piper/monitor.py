@@ -349,9 +349,162 @@ def english_parameters(parameters, snapshot):
     return result
 
 
-class _RosPublisher:
-    """Lazy ROS transport, using the shared Core domain/executor only."""
-    def __init__(self, ros2, namespace, topic_out, period, callback):
+_GUARDS = {
+    'joint_limit_guard': '关节软限位', 'singularity_slowdown': '接近奇异位形，减速',
+    'floor_guard': '最低高度保护', 'base_guard': '底座保护', 'reach_guard': '伸展范围保护',
+    'path_guard': '路径偏差保护', 'lead_wait': '等待关节跟上目标',
+    'ik_residual': '逆解偏差过大',
+}
+_INPUT_HINTS = {
+    'waiting': '等待手柄数据，检查画布连线及发布端',
+    'stale': '手柄输入过期，检查数据流是否更新',
+    'disconnected': '手柄断开，检查 USB 和输入卡',
+    'ps_stop': '软件停止已触发，先确认现场安全',
+    'invalid_input': '输入无效，检查手柄协议',
+    'source_changed': '输入源变化，确认仅一个发布端后重启画布会话',
+    'out_of_order': '输入乱序，检查来源和时钟',
+    'waiting_for_peer_settle': '松开使能，等待另一臂停稳',
+    'waiting_for_arm_settle': '松开使能，等待本臂停稳',
+    'waiting_for_both_arms_armed': '双臂未全部接管，检查另一臂',
+    'mixed_rotation_frames': '右摇杆与十字键左右不能混用，松开使能并回中',
+    'center_dpad_before_enable': '十字键回中，松开使能',
+    'release_after_wrist_trim': '微调结束，松开使能并回中',
+    'wrist_requires_neutral_enable': '松开使能并回中，微调不可混用其他输入',
+    'release_required': '松开 L1/R1，摇杆和十字键回中',
+}
+
+
+def teleop_status(arms, motion_enabled):
+    """Fixed keys: the dashboard's latest-value renderer retains omitted cells."""
+    frame = {'提示': None, '操作输入': '无', '运动许可': '开启' if motion_enabled else '关闭',
+             '更新 UTC': datetime.now(timezone.utc).isoformat(timespec='milliseconds')}
+    alerts = []
+    hardware = {'disarmed': '未接管', 'armed': '已接管', 'arming': '接管中', 'streaming': '控制中',
+                'stop_unconfirmed': '停止未确认', 'exiting_teaching': '退出示教中', 'disarming': '解除中'}
+    if not motion_enabled:
+        alerts.append((3, '运动许可关闭，检查部署及权限配置'))
+    active = any(s['input_state'] == 'active' for s in arms.values())
+    for side, state in arms.items():
+        hw, inp = state['hardware_state'], state['input_state']
+        error = state['input_error']
+        if inp == 'active':
+            frame['操作输入'] = side
+        if hw == 'stop_unconfirmed' or state['hold_error']:
+            alerts.append((0, side + '停止未确认：现场检查，禁止重新接管'))
+        if error and error.startswith('Input executor stopped'):
+            alerts.append((1, '输入服务异常，现场确认安全后停止并重启画布会话'))
+        if inp in _INPUT_HINTS and inp != 'release_required':
+            alerts.append((2, _INPUT_HINTS[inp]))
+        elif inp == 'release_required' and not active:
+            # A dual peer intentionally inhibits itself during normal selection.
+            alerts.append((6 if error else 7, _INPUT_HINTS.get(error, _INPUT_HINTS[inp])))
+        limits = state['limits']
+        live = hw in ('armed', 'streaming')
+        current = live and limits is not None and limits['sample_age_ms'] <= 500
+        if live and not current:
+            alerts.append((2, side + '反馈缺失或过期，停止操作并检查连接'))
+        guards = state['guards'] if current and inp == 'active' else []
+        guard_text = '、'.join(_GUARDS.get(g, g) for g in guards)
+        if state['limited_joints'] and guards:
+            guard_text += ' ' + ','.join(state['limited_joints'])
+        if guards:
+            alerts.append((4, side + '：' + guard_text + '，松开输入并检查姿态'))
+        elif current and min(limits['soft_margin_deg']) <= 0:
+            alerts.append((5, side + limits['nearest_joint'] + '已到软限位，检查关节余量'))
+        reason = state['hold_error'] or state['hardware_reason']
+        if hw == 'disarmed' and reason and reason != 'disarmed':
+            joint = re.search(r'Joint ([1-6]) is outside its effective limits', reason)
+            if joint:
+                alerts.append((4, f'{side}上次 J{joint[1]} 超出有效限位，现场核对，重启不能解除限位'))
+            else:
+                alerts.append((5, side + '未接管，检查上次停止原因'))
+        recent = next((e for e in reversed(state['recent_events'])
+                       if e['event'] in ('guards', 'hw_fault', 'hold_failed', 'teaching_exit_failed',
+                                         'gripper_dropped', 'diverged') or e['event'].startswith('input_')), None)
+        frame[side] = {
+            '状态': hardware.get(hw, hw), '输入': inp,
+            '输入年龄 ms': round(state['age_ms'], 1) if state['age_ms'] is not None else None,
+            '输入详情': error,
+            '当前保护': guard_text or None, '上次停止原因': str(reason)[:200] if reason else None,
+            '保位': '未确认' if state['hold_error'] else '已提交（非停稳确认）' if state['hold_submitted'] else None,
+            '反馈': '当前' if current else '历史' if limits else '未采样',
+            '采样年龄 ms': limits['sample_age_ms'] if limits else None,
+            '最小软余量': (f"{limits['nearest_joint']} {min(limits['soft_margin_deg']):.2f}°"
+                        if limits else None),
+            '余量 J1–J6 °': limits['soft_margin_deg'] if limits else None,
+            '底座 / 高度 / 伸展余量 mm': ([limits['base_margin_mm'], limits['floor_margin_mm'],
+                                      limits['reach_margin_mm']] if limits else None),
+            '关节 J1–J6 °': state['joints_deg'], '夹爪 mm': state['gripper_mm'],
+            '右摇杆坐标系': state['rotation_frame'],
+            '偏离基座下方 °': limits['tilt_from_down_deg'] if limits else None,
+            'J6 微调请求': state['wrist_direction'],
+            '跟踪误差 °': state['tracking_error_deg'] if current else None,
+            '历史事件': (f"{datetime.fromtimestamp(recent['ts_ms']/1000, timezone.utc):%H:%M:%SZ} "
+                       f"{recent['event']} {recent.get('detail', '')}".strip()) if recent else None,
+        }
+    if len(arms) == 2 and sum(s['hardware_state'] in ('armed', 'streaming') for s in arms.values()) == 1:
+        alerts.append((6, '双臂未全部接管，检查另一臂状态'))
+    summary = '、'.join(side + hardware.get(s['hardware_state'], s['hardware_state'])
+                       for side, s in arms.items())
+    frame['提示'] = min(alerts, default=(9, summary))[1]
+    return frame
+
+
+class InputSession:
+    """Own one short-lived Core-domain node; never destroy a live wait set."""
+
+    def __init__(self, ros2, node):
+        from rclpy.executors import SingleThreadedExecutor
+
+        self.node = node
+        self.error = None
+        self._closed = False
+        self.done = threading.Event()
+        self.executor = SingleThreadedExecutor(context=ros2.ctx_core)
+        self.thread = threading.Thread(target=self._spin, name='piper_input', daemon=True)
+        added = False
+        try:
+            self.executor.add_node(node)
+            added = True
+            self.thread.start()
+        except BaseException:
+            try:
+                if added:
+                    self.executor.remove_node(node)
+            finally:
+                self.executor.shutdown()
+            raise
+
+    def _spin(self):
+        try:
+            while not self.done.is_set():
+                self.executor.spin_once(timeout_sec=0.02)
+        except Exception as exc:
+            # No retries or refreshed commands: the input watchdog must expire.
+            self.error = f'Input executor stopped: {type(exc).__name__}. Stop before restarting.'
+            print(f'[piper_input] {self.error}', flush=True)
+
+    def close(self):
+        if self._closed:
+            return
+        # Caller has invalidated this session and released its callback lock.
+        self.done.set()
+        self.thread.join(timeout=1.0)
+        if self.thread.is_alive():
+            raise RuntimeError('Input executor still stopping; cleanup not confirmed.')
+        self._closed = True
+        try:
+            try:
+                self.executor.remove_node(self.node)
+            finally:
+                self.executor.shutdown()
+        finally:
+            self.node.destroy_node()
+
+
+class RosPublisher:
+    """Lazy ROS transport on the shared Core domain."""
+    def __init__(self, ros2, namespace, topic_out, period, callback, *, input_session=False):
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
@@ -360,13 +513,17 @@ class _RosPublisher:
         self._message_type = String
         self._node = Node("piper_monitor_" + namespace.replace("/", "_"), context=ros2.ctx_core)
         self._attached = False
+        self._session = None
         try:
             qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
                              history=HistoryPolicy.KEEP_LAST, depth=1, durability=DurabilityPolicy.VOLATILE)
             self._publishers = {t["format"]: self._node.create_publisher(String, t["topic"], qos) for t in topic_out}
             self._node.create_timer(period, callback)
-            ros2.executor_core.add_node(self._node)
-            self._attached = True
+            if input_session:
+                self._session = InputSession(ros2, self._node)
+            else:
+                ros2.executor_core.add_node(self._node)
+                self._attached = True
         except BaseException:
             self.close()
             raise
@@ -376,7 +533,15 @@ class _RosPublisher:
         message.data = json.dumps(data, ensure_ascii=False, allow_nan=False)
         self._publishers[fmt].publish(message)
 
+    @property
+    def input_error(self):
+        return self._session.error if self._session else None
+
     def close(self):
+        if self._session is not None:
+            self._session.close()
+            self._session = self._node = None
+            return
         node, self._node = self._node, None
         if node is not None:
             try:
@@ -408,7 +573,7 @@ class PiperMonitorPlugin:
         self._language = language
         self._namespace, self._device_name = namespace, device_name
         self._ros2, self._publish_hz, self._clock = ros2, float(publish_hz), clock
-        self._publisher_factory = publisher_factory or _RosPublisher
+        self._publisher_factory = publisher_factory or RosPublisher
         self._lock, self._sample_lock = threading.RLock(), threading.Lock()
         self._transport = None
         self._running = False

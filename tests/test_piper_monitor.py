@@ -12,7 +12,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agilex.piper.monitor import PiperMonitorPlugin, monitor_frame, _RosPublisher, JOINT_NAMES, RESOURCE_DIR, load_model
+from agilex.piper.monitor import PiperMonitorPlugin, monitor_frame, RosPublisher, JOINT_NAMES, RESOURCE_DIR, load_model
 from common.vendor_runtime import DriverBundle
 
 
@@ -364,7 +364,7 @@ class RosTransportTests(unittest.TestCase):
         self.addCleanup(self.patcher.stop)
 
     def test_real_transport_uses_core_context_qos_and_releases_node_once(self):
-        transport = _RosPublisher(self.ros, "agilex/piper", [{"format": "data/json", "topic": "/piper/parameters"}], .1, lambda: None)
+        transport = RosPublisher(self.ros, "agilex/piper", [{"format": "data/json", "topic": "/piper/parameters"}], .1, lambda: None)
         node = self.nodes[0]
         self.assertIs(node.context, self.ros.ctx_core)
         self.assertEqual(node.period, .1)
@@ -377,12 +377,94 @@ class RosTransportTests(unittest.TestCase):
         self.assertEqual(self.removed, [node])
         self.assertEqual(node.destroyed, 1)
 
+    def test_input_session_drains_inflight_timer_before_teardown(self):
+        from unittest.mock import Mock
+        entered, release = threading.Event(), threading.Event()
+        executor = Mock()
+        def spin(timeout_sec):
+            entered.set()
+            release.wait(2)
+        executor.spin_once.side_effect = spin
+        factory = Mock(return_value=executor)
+        with patch.dict(sys.modules, {'rclpy.executors': types.SimpleNamespace(SingleThreadedExecutor=factory)}):
+            transport = RosPublisher(self.ros, "pad", [], .02, lambda: None, input_session=True)
+        factory.assert_called_once_with(context=self.ros.ctx_core)
+        node = self.nodes[-1]
+        session = transport._session
+        self.assertTrue(entered.wait(1))
+        closing = threading.Thread(target=transport.close)
+        closing.start()
+        try:
+            self.assertTrue(session.done.wait(1))
+            self.assertEqual(node.destroyed, 0)
+            executor.remove_node.assert_not_called()
+        finally:
+            release.set()
+            closing.join(2)
+        self.assertFalse(closing.is_alive())
+        self.assertFalse(session.thread.is_alive())
+        transport.close()
+        self.assertEqual(self.added, [])
+        self.assertEqual(node.destroyed, 1)
+        executor.remove_node.assert_called_once_with(node)
+        executor.shutdown.assert_called_once_with()
+
+    def test_input_session_close_runs_shutdown_and_destroy_on_remove_failure(self):
+        from unittest.mock import Mock
+        executor = Mock()
+        executor.remove_node.side_effect = RuntimeError("remove failed")
+        factory = Mock(return_value=executor)
+        with patch.dict(sys.modules, {'rclpy.executors': types.SimpleNamespace(SingleThreadedExecutor=factory)}):
+            transport = RosPublisher(self.ros, "pad", [], .02, lambda: None, input_session=True)
+        node = self.nodes[-1]
+        with self.assertRaisesRegex(RuntimeError, "remove failed"):
+            transport.close()
+        executor.remove_node.assert_called_once_with(node)
+        executor.shutdown.assert_called_once_with()
+        self.assertEqual(node.destroyed, 1)
+        # Second close is idempotent after teardown ran.
+        transport.close()
+        executor.remove_node.assert_called_once_with(node)
+        executor.shutdown.assert_called_once_with()
+        self.assertEqual(node.destroyed, 1)
+
+    def test_input_session_init_thread_start_failure_removes_node_and_shuts_down(self):
+        from unittest.mock import Mock
+        executor = Mock()
+        factory = Mock(return_value=executor)
+        fake_thread = Mock()
+        fake_thread.start.side_effect = RuntimeError("cannot start thread")
+        with (patch.dict(sys.modules, {'rclpy.executors': types.SimpleNamespace(SingleThreadedExecutor=factory)}),
+              patch("agilex.piper.monitor.threading.Thread", return_value=fake_thread)):
+            with self.assertRaisesRegex(RuntimeError, "cannot start thread"):
+                RosPublisher(self.ros, "pad", [], .02, lambda: None, input_session=True)
+        node = self.nodes[-1]
+        executor.add_node.assert_called_once_with(node)
+        executor.remove_node.assert_called_once_with(node)
+        executor.shutdown.assert_called_once_with()
+        self.assertEqual(node.destroyed, 1)
+
+    def test_teleop_status_strips_trailing_space_without_event_detail(self):
+        from agilex.piper.monitor import teleop_status
+        state = {
+            'hardware_state': 'disarmed', 'input_state': 'disconnected', 'input_error': None,
+            'hold_error': None, 'hold_submitted': False, 'hardware_reason': None,
+            'limits': None, 'guards': [], 'limited_joints': [], 'age_ms': None,
+            'joints_deg': None, 'gripper_mm': None, 'wrist_direction': 0, 'rotation_frame': 'base',
+            'tracking_error_deg': 0.0,
+            'recent_events': [{'ts_ms': 1000, 'event': 'input_disconnected'}],
+        }
+        frame = teleop_status({'单臂': state}, True)
+        event_text = frame['单臂']['历史事件']
+        self.assertEqual(event_text, '00:00:01Z input_disconnected')
+        self.assertFalse(event_text.endswith(' '))
+
     def test_partial_setup_failure_destroys_node(self):
         for fail in ("fail_timer", "fail_attach"):
             with self.subTest(fail=fail):
                 setattr(self, fail, True)
                 with self.assertRaises(RuntimeError):
-                    _RosPublisher(self.ros, "piper", [{"format": "data/json", "topic": "/piper/parameters"}], .1, lambda: None)
+                    RosPublisher(self.ros, "piper", [{"format": "data/json", "topic": "/piper/parameters"}], .1, lambda: None)
                 setattr(self, fail, False)
                 self.assertEqual(self.nodes[-1].destroyed, 1)
         self.assertEqual(self.added, [])

@@ -4,6 +4,11 @@ agilex-piper:
   # Host SocketCAN and loopback DDS. CAN alone needs no device nodes.
   network_mode: host
   # RealSense hotplug changes V4L2/USB node numbers. Keep cap_drop ALL.
+  # Optional piper_gamepad: verify matching DualSense nodes before adding
+  # these read-only mappings in the site override (numbers can change).
+  # devices:
+  #   - /dev/input/event8:/dev/input/event8:r
+  #   - /dev/hidraw0:/dev/hidraw0:r
   device_cgroup_rules:
     - "c 81:* rw"
     - "c 189:* rw"

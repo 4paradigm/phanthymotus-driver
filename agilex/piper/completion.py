@@ -109,12 +109,22 @@ def run_async(runtime, name, action, args, *, error_text=str):
     """Reserve once, publish one outcome, then deliver it outside the motion lock."""
     reservation = runtime.operation(name, action)
     reservation.__enter__()
+    return submit_action(runtime.completions, name, action,
+                         lambda: runtime.dispatch_sync(action, dict(args)),
+                         release=lambda: reservation.__exit__(None, None, None),
+                         cancelled=runtime.cancel.is_set, error_text=error_text,
+                         reserved=True)
+
+
+def submit_action(completions, name, action, execute, *, release, cancelled=None, error_text=str,
+                  reserved=False, owner=None):
+    """Run a pre-reserved action; release ownership even if submission fails."""
+    runtime = completions.runtime
     action_id = f'{name}_{uuid4().hex}'
-    completions = runtime.completions
     try:
         completions.reserve(action_id, name, action)
     except BaseException:
-        reservation.__exit__(None, None, None)
+        release()
         if name == 'arm_control':
             runtime._phase('failed', error='Completion delivery is busy; no action was started.')
         raise
@@ -124,19 +134,22 @@ def run_async(runtime, name, action, args, *, error_text=str):
     outcome = {}
 
     def perform():
-        runtime.worker_context.reserved = (name, action)
         try:
-            outcome.update(status='completed', result=runtime.dispatch_sync(action, dict(args)))
+            if reserved:
+                with (owner or runtime).reserved_operation(name, action):
+                    result = execute()
+            else:
+                result = execute()
+            outcome.update(status='completed', result=result)
         except BaseException as exc:
-            cancelled = runtime.cancel.is_set()
-            outcome.update(status='cancelled' if cancelled else 'error',
-                           result={'state': 'cancelled' if cancelled else 'failed', 'error': error_text(exc)})
+            was_cancelled = cancelled is not None and cancelled()
+            outcome.update(status='cancelled' if was_cancelled else 'error',
+                           result={'state': 'cancelled' if was_cancelled else 'failed', 'error': error_text(exc)})
         finally:
             try:
                 completions.finish(action_id, outcome['status'], outcome['result'])
             finally:
-                reservation.__exit__(None, None, None)
-                runtime.worker_context.reserved = None
+                release()
                 finished.set()
         published.wait()
         if outcome.get('notify'):
@@ -153,8 +166,9 @@ def run_async(runtime, name, action, args, *, error_text=str):
             with completions.lock:
                 completions.threads.discard(threading.current_thread())
 
-    thread = threading.Thread(target=work, name=action_id, daemon=True)
+    thread = None
     try:
+        thread = threading.Thread(target=work, name=action_id, daemon=True)
         with completions.lock:
             completions.threads.add(thread)
             thread.start()
@@ -163,7 +177,7 @@ def run_async(runtime, name, action, args, *, error_text=str):
             completions.threads.discard(thread)
         completions.update(action_id, status='error', delivery='not_required',
                            result={'error': 'The action worker could not start.'})
-        reservation.__exit__(None, None, None)
+        release()
         if name == 'arm_control':
             runtime._phase('failed', error='The action worker could not start.')
         raise
