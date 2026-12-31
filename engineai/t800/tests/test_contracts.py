@@ -459,6 +459,8 @@ class McpHttpContractTests(unittest.TestCase):
         bundle._motion_events = None
         bundle._motion_gate = threading.Lock()
         group = bundle._motion_interrupt_group = Mock()
+        servo = Mock(spec=["pause_for_explicit_command"])
+        bundle._streaming_servos = {"head_servo": servo}
         queued = threading.Event()
         tickets = {}
         def ticket(name):
@@ -479,7 +481,37 @@ class McpHttpContractTests(unittest.TestCase):
                 self.assertEqual(bundle.dispatch("teleop_control", {"action": "stop"}), "stop")
             self.assertEqual(pending.result(timeout=2)["code"], "motion_cancelled")
         self.assertEqual(plugin.dispatch.call_count, 1)
+        # 已取消的排队请求不得暂停头部跟随。
+        servo.pause_for_explicit_command.assert_not_called()
+        def pause(reason):
+            self.assertTrue(bundle._motion_gate.locked())
+            self.assertEqual(reason, "teleop_control.start")
+        servo.pause_for_explicit_command.side_effect = pause
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "start"}), "start")
+        servo.pause_for_explicit_command.assert_called_once_with("teleop_control.start")
+
+    def test_stop_during_head_handover_cancels_motion_before_dispatch(self):
+        """释放头控覆盖期间收到停止后，不得继续启动遥操作。"""
+        from unittest.mock import Mock
+
+        bundle = self.module.T800DeviceBundle.__new__(self.module.T800DeviceBundle)
+        bundle._motion_events = None
+        bundle._motion_gate = threading.Lock()
+        group = bundle._motion_interrupt_group = Mock()
+        tickets = {}
+        group.motion_ticket.side_effect = lambda name: tickets.setdefault(name, object())
+        group.cancel_pending.side_effect = lambda name: tickets.pop(name, None)
+        plugin = Mock(spec=["get_tool", "dispatch", "needs_exclusive_output"])
+        plugin.get_tool.return_value = {"name": "teleop_control", "type": "actuator", "inputSchema": {}}
+        plugin.needs_exclusive_output.return_value = True
+        bundle._active_plugins = [plugin]
+        servo = Mock(spec=["pause_for_explicit_command"])
+        servo.pause_for_explicit_command.side_effect = lambda _: group.cancel_pending("teleop_control")
+        bundle._streaming_servos = {"head_servo": servo}
+
+        result = bundle.dispatch("teleop_control", {"action": "start"})
+        self.assertEqual(result["code"], "motion_cancelled")
+        plugin.dispatch.assert_not_called()
 
     def test_bundle_blocks_new_motion_while_interrupt_is_settling(self):
         class MotionPlugin:

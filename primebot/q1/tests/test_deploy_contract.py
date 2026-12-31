@@ -44,6 +44,12 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / 'Dockerfile').read_text()
         self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
 
+    def test_direct_python_sees_the_ros_overlays_without_sourcing(self):
+        dockerfile = (HERE / 'Dockerfile').read_text()
+        self.assertIn('/usr/local/lib/python3.10/dist-packages/q1_ros_overlays.pth', dockerfile)
+        self.assertIn('AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:', dockerfile)
+        self.assertIn('/opt/ros/humble/lib/python3.10/site-packages', dockerfile)
+
 
 
 if __name__ == '__main__':

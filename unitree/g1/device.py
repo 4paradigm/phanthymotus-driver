@@ -1213,7 +1213,54 @@ class SmartMotionPlugin:
 from led_control import LedPlugin  # Re-export for existing bundle imports.
 
 
+# ── Per-frame / per-message error log throttling ─────────────────────────────
+
+class _ErrorLogThrottle:
+    """Log transition into error unthrottled (1st failure), then sample every `every` failures."""
+
+    def __init__(self, every: int = 100):
+        self._every = max(1, int(every))
+        self._count = 0
+
+    def record_error(self) -> tuple[bool, int]:
+        self._count += 1
+        return (self._count == 1 or self._count % self._every == 0), self._count
+
+    def record_success(self) -> int:
+        prev = self._count
+        self._count = 0
+        return prev
+
+
 # ── LocoStatePlugin (sensor) ─────────────────────────────────────────────────
+
+def _extract_body_twist(velocity, yaw_speed, yaw_rad=None, rotate_world: bool = False) -> list:
+    """Convert raw rt/odommodestate linear velocity & yaw_speed into motus.odom/1 6-axis twist.
+
+    Empirically verified on Unitree G1 (497.4 Hz rt/odommodestate, +86.4 deg yaw + 1.27 m walk):
+    `velocity[0:2]` is already in body frame (BODY RMSE 0.033 m/s vs WORLD RMSE 0.277 m/s) and
+    `yaw_speed` matches `d(imu.rpy[2])/dt` within 0.004 rad/s (86.3 deg vs 86.4 deg).
+    Unmeasured axes (vz, wx, wy) stay None (never 0.0) per motus.odom/1 Rule #1.
+    If `rotate_world` is True and `yaw_rad` is finite, rotates (vx, vy) from world
+    frame into body frame via R(-yaw).
+    """
+    vx = float(velocity[0]) if velocity is not None and len(velocity) > 0 else None
+    vy = float(velocity[1]) if velocity is not None and len(velocity) > 1 else None
+    wz = float(yaw_speed) if yaw_speed is not None else None
+    if vx is not None and not math.isfinite(vx):
+        vx = None
+    if vy is not None and not math.isfinite(vy):
+        vy = None
+    if wz is not None and not math.isfinite(wz):
+        wz = None
+    if rotate_world and vx is not None and vy is not None:
+        if yaw_rad is not None and math.isfinite(float(yaw_rad)):
+            c, s = math.cos(float(yaw_rad)), math.sin(float(yaw_rad))
+            vx, vy = c * vx + s * vy, -s * vx + c * vy
+        else:
+            vx = vy = None
+    return [vx, vy, None, None, None, wz]
+
 
 class _LocoStateNode(Node):
     """Subscribes to DDS odommodestate + sportmodestate and republishes as JSON to ROS2.
@@ -1222,18 +1269,33 @@ class _LocoStateNode(Node):
     unitree_go SportModeState_ layout (odometry/IMU), while rt/sportmodestate uses
     the much smaller unitree_hg SportModeState_ (fsm_id/fsm_mode/task_id/task_time).
     Subscribing to the latter with the go type silently never matches.
+
+    Publishes a standard `motus.odom/1` (`state/odom`) stream alongside the legacy
+    vendor-shaped `/loco/state` JSON so Navi gets averaged 10 Hz body-frame twist
+    from the 500 Hz DDS feed without breaking existing consumers.
     """
 
     _ODOM_INTERVAL = 0.1  # 10 Hz throttle
 
-    def __init__(self, odom_topic: str, motion_topic: str):
+    def __init__(self, odom_topic: str, motion_topic: str,
+                 motus_odom_topic: str = "", rotate_world_velocity: bool = False):
         super().__init__("g1_loco_state")
         self._odom_pub   = self.create_publisher(String, odom_topic,   _LOW_LAT_QOS)
         self._motion_pub = self.create_publisher(String, motion_topic, _LOW_LAT_QOS)
+        self._motus_odom_pub = (
+            self.create_publisher(String, motus_odom_topic, _LOW_LAT_QOS)
+            if motus_odom_topic else None
+        )
+        self._rotate_world_velocity = bool(rotate_world_velocity)
         self._last_state: dict = {}
         self._last_fsm: dict = {}
         self._lock       = threading.Lock()
         self._last_odom_time: float = 0.0
+        self._burst: list = []
+        self._burst_size: int = 0
+        self._samples: int = 0
+        self._stamp_ms: int = 0
+        self._stamp_provenance: dict = {}
 
         try:
             from unitree_sdk2py.core.channel import ChannelSubscriber
@@ -1271,7 +1333,76 @@ class _LocoStateNode(Node):
             },
         }
 
+    def _accumulate_odom(self, msg) -> None:
+        if self._motus_odom_pub is None:
+            return
+        try:
+            from common.odom import resolve_stamp_ms
+            imu = getattr(msg, "imu_state", None)
+            rpy = getattr(imu, "rpy", None) if imu is not None else None
+            yaw_rad = float(rpy[2]) if rpy is not None and len(rpy) >= 3 else None
+            row = _extract_body_twist(
+                getattr(msg, "velocity", None),
+                getattr(msg, "yaw_speed", None),
+                yaw_rad=yaw_rad,
+                rotate_world=self._rotate_world_velocity,
+            )
+            stamp_ms, provenance = resolve_stamp_ms(
+                vendor_ms=None,
+                received_ms=int(time.time() * 1000),
+            )
+        except Exception as exc:
+            throttle = getattr(self, "_odom_read_err", None)
+            if throttle is None:
+                throttle = self._odom_read_err = _ErrorLogThrottle(every=100)
+            should_log, n = throttle.record_error()
+            if should_log:
+                self.get_logger().warn(f"motus.odom/1 read failed (n={n}): {exc}")
+            return
+        throttle = getattr(self, "_odom_read_err", None)
+        if throttle is not None:
+            throttle.record_success()
+        self._burst.append(row)
+        self._stamp_ms = stamp_ms
+        self._stamp_provenance = provenance
+
+    def _publish_motus_odom(self, state: dict) -> None:
+        if self._motus_odom_pub is None:
+            return
+        try:
+            from common.odom import build_sample, mean_twist
+            burst, self._burst = self._burst, []
+            self._burst_size = len(burst)
+            sample = build_sample(
+                stamp_ms=self._stamp_ms or int(time.time() * 1000),
+                twist=mean_twist(burst),
+                vendor={
+                    "mode": state.get("mode"),
+                    "gait_type": state.get("gait_type"),
+                    "body_height": state.get("body_height"),
+                    "rpy": (state.get("imu") or {}).get("rpy"),
+                    "samples": self._burst_size,
+                    "velocity_rotated_from_world": self._rotate_world_velocity,
+                    **self._stamp_provenance,
+                },
+            )
+        except Exception as exc:
+            throttle = getattr(self, "_odom_pub_err", None)
+            if throttle is None:
+                throttle = self._odom_pub_err = _ErrorLogThrottle(every=100)
+            should_log, n = throttle.record_error()
+            if should_log:
+                self.get_logger().warn(f"motus.odom/1 publish failed (n={n}): {exc}")
+            return
+        throttle = getattr(self, "_odom_pub_err", None)
+        if throttle is not None:
+            throttle.record_success()
+        msg = String()
+        msg.data = json.dumps(sample)
+        self._motus_odom_pub.publish(msg)
+
     def _on_odom(self, msg) -> None:
+        self._accumulate_odom(msg)
         now = time.monotonic()
         if now - self._last_odom_time < self._ODOM_INTERVAL:
             return
@@ -1280,9 +1411,11 @@ class _LocoStateNode(Node):
         state = self._format_state(msg)
         with self._lock:
             self._last_state = state
+            self._samples += 1
         out = String()
         out.data = json.dumps(state)
         self._odom_pub.publish(out)
+        self._publish_motus_odom(state)
 
     def _on_motion(self, msg) -> None:
         state = {
@@ -1314,12 +1447,33 @@ class _LocoStateNode(Node):
 
 class LocoStatePlugin:
     PREFIX = "loco_state"
+    ODOM_AXES = ("vx", "vy", "wz")
 
     def __init__(self, plugin_config: dict, namespace: str, executor):
-        self._odom_topic   = f"/{namespace}/loco/state"
+        cfg = plugin_config or {}
+        self._odom_topic = f"/{namespace}/loco/state"
+        self._motus_odom_topic = f"/{namespace}/state/odom"
         self._motion_topic = f"/{namespace}/loco/motion_state"
-        self._node = _LocoStateNode(self._odom_topic, self._motion_topic)
+        self._rotate_world_velocity = bool(cfg.get("rotate_world_velocity", False))
+        self._node = _LocoStateNode(
+            self._odom_topic,
+            self._motion_topic,
+            motus_odom_topic=self._motus_odom_topic,
+            rotate_world_velocity=self._rotate_world_velocity,
+        )
         executor.add_node(self._node)
+
+    def _odom_interface(self) -> dict:
+        from common.odom import build_interface
+        iface = build_interface(
+            provides=self.ODOM_AXES,
+            rate_hz=10.0,
+            pose_drift="unbounded",
+            # 100 ms burst-averaging window (500 Hz -> 10 Hz) + 50 ms publish/scheduling margin.
+            timing={"stamp_source": "received", "max_measurement_delay_ms": 150.0},
+        )
+        iface["topic"] = self._motus_odom_topic
+        return iface
 
     def get_tools(self) -> list:
         return [self._odom_tool(), self._motion_tool()]
@@ -1329,9 +1483,16 @@ class LocoStatePlugin:
             "name": "loco_state",
             "type": "sensor",
             "multiInstance": False,
-            "description": f"G1 locomotion state (always active) — mode, velocity, position, body_height, foot_force, IMU. Publishes at 10Hz to {self._odom_topic}",
+            "description": (
+                f"G1 locomotion state (always active) — mode, velocity, position, body_height, "
+                f"foot_force, IMU ({self._odom_topic}) and 10Hz averaged motus.odom/1 twist "
+                f"({self._motus_odom_topic}, state/odom for Navi)."
+            ),
             "inputSchema": {"type": "object", "properties": {}},
-            "topic_out": [{"topic": self._odom_topic, "format": "data/json"}],
+            "topic_out": [
+                {"topic": self._odom_topic, "format": "data/json"},
+                {"topic": self._motus_odom_topic, "format": "state/odom"},
+            ],
         }
 
     def _motion_tool(self) -> dict:
@@ -1359,15 +1520,33 @@ class LocoStatePlugin:
         pass
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        tool_name = args.get('_tool_name', '')
         if action == "start":
-            return {"state": "running"}
+            if tool_name == 'loco_motion_state':
+                return {"state": "running", "topic_out": [{"topic": self._motion_topic, "format": "data/json"}]}
+            return {
+                "state": "running",
+                "topic_out": [
+                    {"topic": self._odom_topic, "format": "data/json"},
+                    {"topic": self._motus_odom_topic, "format": "state/odom"},
+                ],
+                "odom_interface": self._odom_interface(),
+            }
         if action == "stop":
             return {"state": "idle"}
         if action == "info":
-            tool_name = args.get('_tool_name', '')
             if tool_name == 'loco_motion_state':
                 return {"state": "running", "topic_out": [{"topic": self._motion_topic, "format": "data/json"}]}
-            return {"state": "running", "topic_out": [{"topic": self._odom_topic, "format": "data/json"}]}
+            return {
+                "state": "running",
+                "topic_out": [
+                    {"topic": self._odom_topic, "format": "data/json"},
+                    {"topic": self._motus_odom_topic, "format": "state/odom"},
+                ],
+                "odom_interface": self._odom_interface(),
+                "samples": self._node._samples,
+                "odom_burst_samples": self._node._burst_size,
+            }
         return None
 
 
@@ -1421,6 +1600,34 @@ class LocoPlugin:
         # _LowStateNode — joint-derived posture, needed to tell lying from squatting
         # once the robot is limp (FSM 0/1), where the mode carries no pose info.
         self._posture_node = posture_node
+        # Optional streaming velocity actuator (loco_servo); explicit loco actions
+        # pause it first so two cards never fight over the same base controller.
+        self._loco_servo = None
+
+    def set_loco_servo(self, servo) -> None:
+        self._loco_servo = servo
+
+    def _pause_loco_servo(self) -> None:
+        servo = getattr(self, "_loco_servo", None)
+        if servo is not None:
+            try:
+                servo.dispatch("pause", {})
+            except Exception as exc:
+                print(f"[Loco] Failed to pause loco_servo before explicit command: {exc}", flush=True)
+
+    def is_base_available(self) -> dict:
+        """Whether explicit loco is idle so loco_servo may safely own the base."""
+        smart_motion = getattr(self, "_smart_motion", None)
+        if smart_motion is not None:
+            try:
+                current = smart_motion.get_state()
+                return {**current, "available": current.get("base_available") is True}
+            except Exception:
+                return {"available": False, "reason": "smart_motion state unavailable"}
+        fallback_motion = getattr(self, "_fallback_motion", None)
+        if fallback_motion is not None and getattr(fallback_motion, "is_active", lambda: False)():
+            return {"available": False, "reason": "explicit loco timed move is active"}
+        return {"available": True}
 
     def get_tools(self) -> list:
         tools = [self._loco_tool(), self._switch_mode_tool(), self._switch_mode_expert_tool()]
@@ -1639,6 +1846,7 @@ class LocoPlugin:
                 return {"state": "running", "topic_out": [{"topic": topic, "format": "data/json"}]}
             return None
         if action == "move":
+            self._pause_loco_servo()
             from uuid import uuid4
             vx = float(args.get("vx", 0))
             vy = float(args.get("vy", 0))
@@ -1665,6 +1873,7 @@ class LocoPlugin:
                 threading.Thread(target=self._acp_wait_move, args=(action_id,), daemon=True).start()
             return result
         elif action == "stop_move":
+            self._pause_loco_servo()
             if self._smart_motion:
                 return self._smart_motion.stop()
             # Send the movement stop before waiting for navigation RPCs.
@@ -1683,6 +1892,8 @@ class LocoPlugin:
             return result
         elif action in ("switch_mode", "lie2standup", "standup2lie", "standup2squat",
                         "squat2standup", "emergency_stop", "get_current_mode"):
+            if action != "get_current_mode":
+                self._pause_loco_servo()
             # x-action-params split: action is the mode directly
             # Legacy: action == "switch_mode" with mode in args
             mode = action if action != "switch_mode" else args.get("mode", "")
@@ -1797,6 +2008,7 @@ class LocoPlugin:
                                  f"standup2squat, squat2standup, emergency_stop, "
                                  f"get_current_mode"}
         elif action == "switch_mode_expert":
+            self._pause_loco_servo()
             fid = int(args.get("fsm_id", 0))
             ret = self._client.SetFsmId(fid)
             return {"ret": ret, "fsm_id": fid}
@@ -3859,14 +4071,22 @@ class _CameraFrameNode(Node):
 
 class RealSensePlugin:
     PREFIX = "camera"
+    _INTRINSICS_WAIT_S = 2.0
 
     def __init__(self, plugin_config: dict, namespace: str, executor):
+        cfg = plugin_config or {}
         self._namespace   = namespace
         self._color_topic = f"/{namespace}/camera/rgb"
         self._depth_topic = f"/{namespace}/camera/depth"
         self._dist_topic  = f"/{namespace}/camera/distance"
+        self._body_mount_topic = f"/{namespace}/camera/depth/body_mount"
+        self._align_depth = bool(cfg.get("align_depth_to_color", True))
+        self._mount_cfg = dict(cfg.get("body_mount") or {})
         self._executor = executor
         self._proc = None
+        self._meta_q = None
+        self._meta_lock = threading.Lock()
+        self._live_meta: dict | None = None
         self._frame_node = None
         self._ensure_frame_node()
 
@@ -3919,12 +4139,56 @@ class RealSensePlugin:
         if self._proc is not None and self._proc.is_alive():
             return
         ctx = mp.get_context("spawn")
+        self._meta_q = ctx.Queue(maxsize=4)
+        with self._meta_lock:
+            self._live_meta = None
         self._proc = ctx.Process(
-            target=run_realsense_process, args=(self._namespace,),
+            target=run_realsense_process,
+            args=(self._namespace, self._meta_q, self._align_depth, self._mount_cfg),
             name="realsense", daemon=True,
         )
         self._proc.start()
         print(f"[bundle] RealSense capture forked → pid={self._proc.pid}")
+
+    def _drain_meta(self, timeout_s: float = 0.0) -> dict | None:
+        q = self._meta_q
+        if q is not None:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while True:
+                try:
+                    item = q.get_nowait()
+                    if isinstance(item, dict):
+                        with self._meta_lock:
+                            self._live_meta = item
+                except Exception:
+                    with self._meta_lock:
+                        has_meta = self._live_meta is not None
+                    if has_meta or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+        with self._meta_lock:
+            return dict(self._live_meta) if self._live_meta is not None else None
+
+    def _camera_info_for(self, tool_name: str) -> list[dict]:
+        import camera_specs
+        meta = self._drain_meta(0.0) or {}
+        color_intr = (camera_specs.Intrinsics.from_dict(meta["color"])
+                      if isinstance(meta.get("color"), dict) else None)
+        depth_intr = (camera_specs.Intrinsics.from_dict(meta["depth"])
+                      if isinstance(meta.get("depth"), dict) else None)
+        registered = bool(meta.get("registered", self._align_depth))
+        if tool_name == "camera_depth":
+            intr = color_intr if (registered and color_intr is not None) else depth_intr
+            return camera_specs.declare_depth(
+                self._depth_topic,
+                body_mount_topic=self._body_mount_topic,
+                intrinsics=intr,
+                registered_to_color=registered,
+                mount_cfg=self._mount_cfg,
+            )
+        if tool_name == "camera_rgb":
+            return camera_specs.declare_color(self._color_topic, color_intr)
+        return []
 
     def stop(self) -> None:
         if self._proc is not None and self._proc.is_alive():
@@ -3959,21 +4223,35 @@ class RealSensePlugin:
         return node.wait_for_frame(after_sequence, timeout_s)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        tool_name = args.get('_tool_name', '')
         if action == "start":
-            return {"state": "running"}
+            if self._live_meta is None:
+                self._drain_meta(timeout_s=self._INTRINSICS_WAIT_S)
+            reply = {"state": "running"}
+            if tool_name in ("camera_rgb", "camera_depth"):
+                reply["camera_info"] = self._camera_info_for(tool_name)
+            return reply
         if action == "stop":
             return {"state": "idle"}
         if action == "info":
-            tool_name = args.get('_tool_name', '')
             if tool_name == 'camera_depth':
-                return {"state": "running", "topic_out": [{"topic": self._depth_topic, "format": "image/depth-zlib"}]}
+                return {
+                    "state": "running",
+                    "topic_out": [{"topic": self._depth_topic, "format": "image/depth-zlib"}],
+                    "camera_info": self._camera_info_for("camera_depth"),
+                }
             if tool_name == 'camera_distance':
                 return {"state": "running", "topic_out": [{"topic": self._dist_topic, "format": "data/json"}]}
-            return {"state": "running", "topic_out": [{"topic": self._color_topic, "format": "image/jpeg"}]}
+            return {
+                "state": "running",
+                "topic_out": [{"topic": self._color_topic, "format": "image/jpeg"}],
+                "camera_info": self._camera_info_for("camera_rgb"),
+            }
         return None
 
 
-def run_realsense_process(namespace: str) -> None:
+def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
+                          mount_cfg: dict | None = None) -> None:
     """RealSense subprocess entry — independent GIL for full 1080p@15fps throughput.
 
     All heavy imports (cv2, numpy, pyrealsense2, sensor_msgs) happen here
@@ -4004,12 +4282,19 @@ def run_realsense_process(namespace: str) -> None:
     )
 
     class _RealSenseNode(_Node):
-        def __init__(self, color_topic, depth_topic, dist_topic):
+        def __init__(self, color_topic, depth_topic, dist_topic,
+                     mount_topic, align_depth=True, mount_cfg=None):
             super().__init__("g1_realsense")
             self._color_pub = self.create_publisher(CompressedImage, color_topic, _QOS)
             from sensor_msgs.msg import CompressedImage as _CI
             self._depth_pub = self.create_publisher(_CI, depth_topic, _QOS)
             self._dist_pub  = self.create_publisher(_String, dist_topic, _QOS)
+            self._mount_pub = self.create_publisher(_String, mount_topic, _QOS)
+            self._mount_topic = mount_topic
+            self._align_depth = bool(align_depth)
+            self._align = rs.align(rs.stream.color) if self._align_depth else None
+            self._mount_cfg = dict(mount_cfg or {})
+            self._last_mount_pub = 0.0
 
             self._pipeline = None
             self._last_ts        = 0.0
@@ -4020,21 +4305,40 @@ def run_realsense_process(namespace: str) -> None:
 
             self._color_q = queue.Queue(maxsize=1)
             self._color_worker = None
+            self._capture_worker = None
 
             self._worker_stop = threading.Event()
+            self._depth_err_log = _ErrorLogThrottle(every=100)
+            self._color_err_log = _ErrorLogThrottle(every=100)
+            self._frame_err_log = _ErrorLogThrottle(every=100)
+            self._capture_err_log = _ErrorLogThrottle(every=20)
+            self._reconnect_err_log = _ErrorLogThrottle(every=20)
+            self._nodev_err_log = _ErrorLogThrottle(every=20)
 
             self.get_logger().info(
                 f"RealSenseNode ready — color:{color_topic} depth:{depth_topic} dist:{dist_topic}"
             )
 
-        def start_capture(self):
-            if self._pipeline is not None:
-                return
+        def _open_pipeline(self, *, hw_reset: bool = False):
             ctx = rs.context()
             devs = ctx.query_devices()
             if len(devs) == 0:
-                self.get_logger().warn("RealSenseNode: no device connected")
-                return
+                should_log, n = self._nodev_err_log.record_error()
+                if should_log:
+                    self.get_logger().warn(f"RealSenseNode: no device connected (n={n})")
+                return None
+            self._nodev_err_log.record_success()
+            if hw_reset:
+                try:
+                    self.get_logger().warn("[realsense] issuing hardware_reset() to recover stream")
+                    devs[0].hardware_reset()
+                except Exception as exc:
+                    self.get_logger().warn(f"[realsense] hardware_reset failed: {exc}")
+                time.sleep(4.0)
+                ctx = rs.context()
+                devs = ctx.query_devices()
+                if len(devs) == 0:
+                    return None
             serial = devs[0].get_info(rs.camera_info.serial_number)
 
             pipeline = rs.pipeline()
@@ -4043,24 +4347,72 @@ def run_realsense_process(namespace: str) -> None:
             config.enable_stream(rs.stream.depth, RS_DEPTH_W, RS_DEPTH_H, rs.format.z16, RS_DEPTH_FPS)
             config.enable_stream(rs.stream.color, RS_COLOR_W, RS_COLOR_H, rs.format.bgr8, RS_COLOR_FPS)
 
+            # Use wait_for_frames() polling loop rather than callback mode:
+            # calling rs.align.process() inside a librealsense callback deadlocks the syncer.
+            profile = pipeline.start(config)
+            self._pipeline = pipeline
+            try:
+                import camera_specs
+                c_intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+                d_intr = profile.get_stream(rs.stream.depth).as_video_stream_profile().get_intrinsics()
+                color_spec = camera_specs.Intrinsics.from_realsense(
+                    c_intr, frame_id=camera_specs.COLOR_OPTICAL_FRAME, serial=serial)
+                depth_spec = camera_specs.Intrinsics.from_realsense(
+                    d_intr, frame_id=camera_specs.DEPTH_OPTICAL_FRAME, serial=serial)
+                if meta_q is not None:
+                    try:
+                        while not meta_q.empty():
+                            meta_q.get_nowait()
+                    except Exception:
+                        pass
+                    try:
+                        meta_q.put_nowait({
+                            "color": color_spec.to_dict(),
+                            "depth": depth_spec.to_dict(),
+                            "registered": self._align_depth,
+                        })
+                    except Exception:
+                        pass
+                self.get_logger().info(
+                    f"RealSense intrinsics ready — color {color_spec.width}x{color_spec.height} "
+                    f"fx={color_spec.fx:.1f} fy={color_spec.fy:.1f} align={self._align_depth}"
+                )
+            except Exception as exc:
+                self.get_logger().warn(f"RealSense intrinsics read failed: {exc}")
+            self.get_logger().info(f"RealSense capture started — device {serial}")
+            return pipeline
+
+        def start_capture(self):
+            if self._pipeline is not None:
+                return
             self._worker_stop.clear()
             self._depth_worker = threading.Thread(target=self._depth_loop, name="rs_depth", daemon=True)
             self._depth_worker.start()
             self._color_worker = threading.Thread(target=self._color_loop, name="rs_color", daemon=True)
             self._color_worker.start()
 
-            pipeline.start(config, self._on_frame)
-            self._pipeline = pipeline
-            self.get_logger().info(f"RealSense capture started — device {serial}")
+            try:
+                self._open_pipeline(hw_reset=False)
+            except Exception as exc:
+                self.get_logger().warn(f"[realsense] initial open failed ({exc}), retrying with hardware_reset")
+                try:
+                    self._open_pipeline(hw_reset=True)
+                except Exception as exc2:
+                    self.get_logger().warn(f"[realsense] hardware_reset open failed ({exc2}); capture loop will keep retrying")
+            self._capture_worker = threading.Thread(target=self._capture_loop, name="rs_capture", daemon=True)
+            self._capture_worker.start()
 
         def stop_capture(self):
+            self._worker_stop.set()
+            if self._capture_worker is not None:
+                self._capture_worker.join(timeout=3.0)
+                self._capture_worker = None
             if self._pipeline is not None:
                 try:
                     self._pipeline.stop()
                 except Exception:
                     pass
                 self._pipeline = None
-            self._worker_stop.set()
             if self._depth_worker is not None:
                 self._depth_worker.join(timeout=2.0)
                 self._depth_worker = None
@@ -4068,6 +4420,63 @@ def run_realsense_process(namespace: str) -> None:
                 self._color_worker.join(timeout=2.0)
                 self._color_worker = None
             self.get_logger().info("RealSense capture stopped")
+
+        def _reconnect_pipeline(self, *, hw_reset: bool = False):
+            old = self._pipeline
+            self._pipeline = None
+            if old is not None:
+                try:
+                    old.stop()
+                except Exception:
+                    pass
+            time.sleep(1.0)
+            if self._worker_stop.is_set():
+                return
+            try:
+                if self._open_pipeline(hw_reset=hw_reset) is not None:
+                    self._reconnect_err_log.record_success()
+            except Exception as exc:
+                should_log, n = self._reconnect_err_log.record_error()
+                if should_log:
+                    self.get_logger().warn(f"[realsense] reconnect failed (n={n}): {exc}")
+                time.sleep(2.0)
+
+        def _capture_loop(self):
+            consec_timeouts = 0
+            while not self._worker_stop.is_set():
+                pipe = self._pipeline
+                if pipe is None:
+                    self._reconnect_pipeline(hw_reset=False)
+                    continue
+                try:
+                    fs = pipe.wait_for_frames(timeout_ms=2000)
+                except RuntimeError as exc:
+                    if self._worker_stop.is_set():
+                        break
+                    msg = str(exc)
+                    consec_timeouts += 1
+                    should_log, n = self._capture_err_log.record_error()
+                    if should_log:
+                        self.get_logger().warn(
+                            f"[realsense] wait_for_frames error (n={n}, consec={consec_timeouts}): {msg}"
+                        )
+                    fatal = ("disconnected" in msg.lower() or "before start" in msg.lower())
+                    if fatal or consec_timeouts >= 3:
+                        consec_timeouts = 0
+                        self._reconnect_pipeline(hw_reset=(not fatal))
+                    else:
+                        time.sleep(0.2)
+                    continue
+                except Exception as exc:
+                    if not self._worker_stop.is_set():
+                        should_log, n = self._capture_err_log.record_error()
+                        if should_log:
+                            self.get_logger().error(f"[realsense] capture error (n={n}): {exc}")
+                    time.sleep(0.5)
+                    continue
+                consec_timeouts = 0
+                self._capture_err_log.record_success()
+                self._on_frame(fs)
 
         def _depth_loop(self):
             while not self._worker_stop.is_set():
@@ -4079,18 +4488,39 @@ def run_realsense_process(namespace: str) -> None:
                     # zlib 压缩，不发原始 z16：640x480 的原始帧是 ~614 KB，DDS 序列化在 ARM64 上会打满 CPU，压缩后 ~10-15 KB。转换与 agibot/A3 的 _to_zlib 同形。
                     import zlib as _zlib
                     from sensor_msgs.msg import CompressedImage as _CI
+                    if depth_np.shape != (RS_DEPTH_H, RS_DEPTH_W):
+                        depth_np = cv2.resize(
+                            depth_np, (RS_DEPTH_W, RS_DEPTH_H),
+                            interpolation=cv2.INTER_NEAREST,
+                        )
                     msg = _CI()
                     msg.header.stamp = stamp
-                    msg.header.frame_id = "camera_depth_optical_frame"
+                    msg.header.frame_id = (
+                        "camera_color_optical_frame" if self._align_depth
+                        else "camera_depth_optical_frame"
+                    )
                     msg.format = "16UC1; compressedDepth zlib"
                     # The size is the format's contract (640x480 little-endian
-                    # uint16 mm), not a field on the wire — the RealSense is
-                    # configured at exactly that, see RS_DEPTH_W/RS_DEPTH_H.
+                    # uint16 mm), not a field on the wire.
                     msg.data = _zlib.compress(
                         depth_np.astype("<u2", copy=False).tobytes(), 1)
                     self._depth_pub.publish(msg)
+                    now_m = time.monotonic()
+                    if now_m - self._last_mount_pub >= 1.0:
+                        self._last_mount_pub = now_m
+                        import camera_specs
+                        mount_msg = _String()
+                        mount_msg.data = json.dumps(camera_specs.build_static_body_mount(
+                            topic=self._mount_topic,
+                            child_frame=msg.header.frame_id,
+                            mount_cfg=self._mount_cfg,
+                        ))
+                        self._mount_pub.publish(mount_msg)
+                    self._depth_err_log.record_success()
                 except Exception as e:
-                    self.get_logger().error(f"[realsense] depth publish error: {e}")
+                    should_log, n = self._depth_err_log.record_error()
+                    if should_log:
+                        self.get_logger().error(f"[realsense] depth publish error (n={n}): {e}")
 
         def _color_loop(self):
             while not self._worker_stop.is_set():
@@ -4107,20 +4537,25 @@ def run_realsense_process(namespace: str) -> None:
                         cmsg.format = "jpeg"
                         cmsg.data = jpg.tobytes()
                         self._color_pub.publish(cmsg)
+                    self._color_err_log.record_success()
                 except Exception as e:
-                    self.get_logger().error(f"[realsense] color publish error: {e}")
+                    should_log, n = self._color_err_log.record_error()
+                    if should_log:
+                        self.get_logger().error(f"[realsense] color publish error (n={n}): {e}")
 
         def _on_frame(self, frame):
             try:
                 if not frame.is_frameset():
                     return
                 fs = frame.as_frameset()
+                if self._align is not None:
+                    fs = self._align.process(fs)
                 color_frame = fs.get_color_frame()
                 depth_frame = fs.get_depth_frame()
                 stamp = self.get_clock().now().to_msg()
 
                 if color_frame:
-                    color_np = np.asanyarray(color_frame.get_data())
+                    color_np = np.array(color_frame.get_data(), copy=True)
                     try:
                         self._color_q.get_nowait()
                     except queue.Empty:
@@ -4150,15 +4585,22 @@ def run_realsense_process(namespace: str) -> None:
                     self._dist_pub.publish(out)
                 else:
                     self._last_ts = now
+                self._frame_err_log.record_success()
             except Exception as e:
-                self.get_logger().error(f"[realsense] frame error: {e}")
+                should_log, n = self._frame_err_log.record_error()
+                if should_log:
+                    self.get_logger().error(f"[realsense] frame error (n={n}): {e}")
 
     color_topic = f"/{namespace}/camera/rgb"
     depth_topic = f"/{namespace}/camera/depth"
     dist_topic  = f"/{namespace}/camera/distance"
+    mount_topic = f"/{namespace}/camera/depth/body_mount"
 
     rclpy.init()
-    node = _RealSenseNode(color_topic, depth_topic, dist_topic)
+    node = _RealSenseNode(
+        color_topic, depth_topic, dist_topic, mount_topic,
+        align_depth=align_depth, mount_cfg=mount_cfg,
+    )
     node.start_capture()
     executor = SingleThreadedExecutor()
     executor.add_node(node)
