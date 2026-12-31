@@ -1,6 +1,6 @@
 """Franka FR3-aligned multi-instance ext_camera card for AgileX PiPER.
 
-Isolates librealsense in a spawned child process per USB serial (matching
+Isolates camera SDKs in a spawned child process per USB serial (matching
 franka/fr3, realman/rm75_6f_v, and agilex/piper/camera_worker.py) so a USB
 stall or SDK abort can never take down the PiPER CAN arm driver. Reuses
 common.camera_contract and agilex.piper.camera_depth's depth encoder and
@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from agilex.piper import dabai
 from agilex.piper.camera_depth import (
     HEIGHT as DEPTH_HEIGHT,
     WIDTH as DEPTH_WIDTH,
@@ -170,7 +171,7 @@ def _capture_worker(
     domain_id: int | None = None,
     preview_pairs: bool = False,
 ) -> None:
-    """Spawned child-process loop owning one librealsense pipeline per serial."""
+    """Spawned child-process loop owning one camera per device identity."""
     from common import logsafe
 
     logsafe.install(check_fd=False)
@@ -247,11 +248,16 @@ def _capture_once(
     domain_id: int | None = None,
     last_state: dict[str, Any] | None = None,
 ) -> None:
-    import cv2
+    state = last_state if last_state is not None else {}
+    if serial_number.startswith(dabai.PREFIX):
+        with dabai.capture(serial_number.removeprefix(dabai.PREFIX)) as read:
+            profiles = {ch: {"width": 640, "height": 480, "fps": dabai.FPS} for ch in ("rgb", "depth")}
+            state.update(profiles=profiles, device_name="Orbbec Dabai DC1", depth_scale_m=0.001)
+            _publish_streams(namespace, serial_number, routes, commands, quit_event, status_queue,
+                             domain_id, state, read, wrist=True)
+        return
+
     import pyrealsense2 as rs
-    import rclpy
-    from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import CompressedImage
 
     ctx = rs.context()
     dev = _select_realsense_by_serial(rs, ctx, serial_number)
@@ -285,9 +291,7 @@ def _capture_once(
     cfg.enable_stream(rs.stream.infrared, 1, DEPTH_WIDTH, DEPTH_HEIGHT, rs.format.y8, fps)
 
     pipeline = rs.pipeline(ctx)
-    ros_node = None
-    publishers: dict[str, tuple[str, Any]] = {}
-    rclpy_started = False
+
     try:
         profile = pipeline.start(cfg)
         metadata: dict[str, dict[str, Any]] = {}
@@ -297,9 +301,37 @@ def _capture_once(
             except Exception:
                 metadata[ch] = {}
 
-        state = last_state if last_state is not None else {}
         state.update(metadata=metadata, profiles=profiles, device_name=device_name, usb_type=usb_type, depth_scale_m=scale)
 
+        def read():
+            try:
+                return pipeline.wait_for_frames(200)
+            except RuntimeError:
+                return None
+
+        _publish_streams(namespace, serial_number, routes, commands, quit_event, status_queue,
+                         domain_id, state, read)
+    finally:
+        try:
+            pipeline.stop()
+        except Exception:
+            pass
+
+
+def _publish_streams(namespace, serial_number, routes, commands, quit_event, status_queue,
+                     domain_id, state, read, *, wrist=False):
+    import cv2
+    import rclpy
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import CompressedImage
+
+    rgb = state["profiles"]["rgb"]
+    rgb_w, rgb_h = rgb["width"], rgb["height"]
+    scale = state["depth_scale_m"]
+    ros_node = None
+    publishers = {}
+    rclpy_started = False
+    try:
         rclpy.init(domain_id=domain_id)
         rclpy_started = True
         suffix = hashlib.sha256(serial_number.encode()).hexdigest()[:12]
@@ -329,10 +361,7 @@ def _capture_once(
                         ros_node.create_publisher(CompressedImage, topic, qos_profile_sensor_data),
                     )
 
-            try:
-                frameset = pipeline.wait_for_frames(200)
-            except RuntimeError:
-                frameset = None
+            frameset = read()
 
             now_mono = time.monotonic()
             for route in routes.values():
@@ -348,17 +377,18 @@ def _capture_once(
                 needed = {r.channel for r in routes.values()}
 
                 if "rgb" in needed:
-                    cf = frameset.get_color_frame()
-                    if cf:
-                        arr = np.asanyarray(cf.get_data())
+                    cf = None if wrist else frameset.get_color_frame()
+                    if wrist or cf:
+                        arr = frameset[0] if wrist else np.asanyarray(cf.get_data())
                         if arr.ndim == 3 and arr.shape == (rgb_h, rgb_w, 3) and arr.dtype == np.uint8:
                             ok, jpg = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
                             if ok:
                                 encoded["rgb"] = ("jpeg", jpg.tobytes())
                 if "depth" in needed:
-                    df = frameset.get_depth_frame()
-                    if df:
-                        encoded["depth"] = (DEPTH_ENCODING, encode_depth(np.asanyarray(df.get_data()), scale))
+                    df = None if wrist else frameset.get_depth_frame()
+                    if wrist or df:
+                        depth = frameset[1] if wrist else np.asanyarray(df.get_data())
+                        encoded["depth"] = (DEPTH_ENCODING, encode_depth(depth, scale))
                 if "infrared" in needed:
                     irf = frameset.get_infrared_frame(1)
                     if irf:
@@ -384,11 +414,12 @@ def _capture_once(
 
             if now_mono - last_report >= 0.2:
                 report = _build_worker_status(routes, state, None)
-                if state.get("preview_pairs") and frameset is not None and {"rgb", "depth"} <= encoded.keys():
+                if not wrist and state.get("preview_pairs") and frameset is not None and {"rgb", "depth"} <= encoded.keys():
                     try:
                         from agilex.piper.grasp_anything.capture import aligned_pair
 
                         if aligner is None:
+                            import pyrealsense2 as rs
                             aligner = rs.align(rs.stream.color)
                         pair = aligned_pair(frameset, aligner, scale, stream_id, now_mono, sec * 10**9 + nsec)
                         if last_pair is not None and any(n <= old for n, old in zip(pair["frames"], last_pair)):
@@ -411,10 +442,6 @@ def _capture_once(
                 rclpy.shutdown()
             except Exception:
                 pass
-        try:
-            pipeline.stop()
-        except Exception:
-            pass
 
 
 def _terminate_process(proc: Any, *, grace_s: float = 3.0) -> Any:
@@ -431,7 +458,7 @@ def _terminate_process(proc: Any, *, grace_s: float = 3.0) -> Any:
     if proc.is_alive():
         # SIGKILL may be pending in a kernel USB wait. Retain the handle
         # without blocking shutdown or reopening the device prematurely.
-        log.error("RealSense process %s still alive after kill", proc.pid)
+        log.error("Camera process %s still alive after kill", proc.pid)
         return proc
     if hasattr(proc, "close"):
         try:
@@ -493,9 +520,9 @@ class SharedRealSenseSession:
     def register(self, instance_id: str, channel: str) -> None:
         with self._lock:
             if self._usb_busy():
-                raise RuntimeError(f"RealSense {self.serial_number} worker {self._pending.pid} still holds USB after kill")
+                raise RuntimeError(f"Camera {self.serial_number} worker {self._pending.pid} still holds USB after kill")
             if self._stop.is_set():
-                raise RuntimeError("Previous RealSense capture is still stopping")
+                raise RuntimeError("Previous camera capture is still stopping")
             current = self._routes.get(instance_id)
             if current is None or current.channel != channel:
                 self._generation += 1
@@ -539,14 +566,14 @@ class SharedRealSenseSession:
         # replace that worker if it too stops reporting (e.g. stuck in start).
         if self._status.get("error"):
             if now - self._status["reported_at"] >= STARTUP_SECONDS:
-                return "RealSense reconnect stalled"
+                return "Camera reconnect stalled"
             return None
         for route in self._routes.values():
             error = route.timeout(now)
             if error:
                 return error
         if now - self._status.get("reported_at", started) >= STARTUP_SECONDS:
-            return "RealSense worker stopped reporting"
+            return "Camera worker stopped reporting"
         return None
 
     def _supervise(self) -> None:
@@ -570,11 +597,11 @@ class SharedRealSenseSession:
                     if msg != last_logged:
                         last_logged = msg
                         repeat_count = 1
-                        log.warning("RealSense worker: %s", msg)
+                        log.warning("Camera worker: %s", msg)
                     else:
                         repeat_count += 1
                         if repeat_count % 12 == 0:
-                            log.warning("RealSense worker (repeated %dx): %s", repeat_count, msg)
+                            log.warning("Camera worker (repeated %dx): %s", repeat_count, msg)
             if self._stop.wait(self.RESTART_BACKOFF_S):
                 return
 
@@ -595,13 +622,13 @@ class SharedRealSenseSession:
             target=_capture_worker,
             args=(self.namespace, self.serial_number, initial, commands, quit_event, statuses, self.domain_id),
             kwargs={"preview_pairs": self.preview_pairs},
-            name=f"piper-realsense-{self.serial_number}", daemon=True,
+            name=f"piper-camera-{self.serial_number}", daemon=True,
         )
         try:
             proc.start()
             while not self._stop.is_set():
                 if not proc.is_alive():
-                    raise RuntimeError(f"RealSense capture worker exited ({proc.exitcode})")
+                    raise RuntimeError(f"Camera capture worker exited ({proc.exitcode})")
                 with self._lock:
                     if generation != self._generation:
                         generation, update = self._generation, self._snapshot()
@@ -626,7 +653,7 @@ class SharedRealSenseSession:
             if pending is not None:
                 with self._lock:
                     self._pending = pending
-                raise RuntimeError(f"RealSense {self.serial_number} worker {pending.pid} still holds USB after kill")
+                raise RuntimeError(f"Camera {self.serial_number} worker {pending.pid} still holds USB after kill")
 
     def aligned_snapshot(self, rgb_id, depth_id):
         with self._lock:
@@ -650,7 +677,7 @@ class SharedRealSenseSession:
             if route:
                 err = self._error or self._status.get("error") or route.timeout(now)
                 if not err and not (self._monitor and self._monitor.is_alive()):
-                    err = "RealSense supervisor exited"
+                    err = "Camera supervisor exited"
             last = route.last_frame if route else None
             fresh = last is not None and not err
             if not route:
@@ -672,7 +699,7 @@ class SharedRealSenseSession:
                 "height": prof.get("height", default_h),
                 "fps": prof.get("fps", 0) if fresh else 0,
                 "device_name": self._status.get("device_name"),
-                "serial_number": self.serial_number,
+                "serial_number": self.serial_number.removeprefix(dabai.PREFIX),
                 "usb_type": self._status.get("usb_type"),
                 "depth_scale_m": self._status.get("depth_scale_m") if channel == "depth" else None,
                 "metadata": dict(self._status.get("metadata", {}).get(channel, {})),
@@ -689,7 +716,7 @@ class SharedRealSenseSession:
 
 
 class PiperExtCameraPlugin:
-    """Multi-instance RealSense sensor card mirroring Franka FR3's ext_camera."""
+    """Multi-instance RGB-D sensor card mirroring Franka FR3's ext_camera."""
 
     PREFIX = "ext_camera"
 
@@ -743,6 +770,8 @@ class PiperExtCameraPlugin:
         def _scan() -> None:
             try:
                 devices = list(self._enumerator())
+                devices.extend({"path": dabai.PREFIX + sn, "serial_number": sn, "name": "Orbbec Dabai DC1"}
+                               for sn in dabai.devices())
             except Exception:
                 devices = []
             with self._lock:
@@ -783,7 +812,7 @@ class PiperExtCameraPlugin:
             "x-sensitive": True,
             "description": "Select a camera by serial number. Multiple cards can share a camera with different channels.",
             "oneOf": [{"const": path, "title": title} for path, title in sorted(options.items())]
-            or [{"const": "", "title": "No RealSense camera available"}],
+            or [{"const": "", "title": "No compatible camera available"}],
         }
         channel = {
             "type": "string",
@@ -803,7 +832,7 @@ class PiperExtCameraPlugin:
                 "name": self.PREFIX,
                 "type": "sensor",
                 "multiInstance": True,
-                "description": "External RealSense camera: select a device and RGB, depth or infrared channel per card.",
+                "description": "RealSense or Dabai DC1. Select RGB or native depth per card. Infrared is RealSense only.",
                 "inputSchema": {"type": "object", "properties": {}},
                 "configSchema": {
                     "type": "object",
@@ -828,9 +857,11 @@ class PiperExtCameraPlugin:
             raise ValueError("channel must be rgb, depth or infrared")
         path = cfg.get("device_path", "")
         if not isinstance(path, str) or not re.fullmatch(
-            r"realsense://[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", path
+            r"(?:realsense://[A-Za-z0-9][A-Za-z0-9_.-]{0,127}|dabai://[A-Za-z0-9]{1,128})", path
         ):
             raise ValueError("Select a camera in this card's configuration (device_path is required)")
+        if path.startswith(dabai.PREFIX) and channel == "infrared":
+            raise ValueError("Dabai DC1 supports RGB and depth only")
         serial = path.removeprefix("realsense://")
         return {"device_path": path, "channel": channel}, serial
 
@@ -856,6 +887,8 @@ class PiperExtCameraPlugin:
             serial = self._active[ids[0]]
             if self._active[ids[1]] != serial:
                 raise ValueError("CAMERA_SOURCE_MISMATCH")
+            if serial.startswith(dabai.PREFIX):
+                raise ValueError("WRIST_CAMERA_REQUIRES_EYE_IN_HAND_CALIBRATION")
             return serial, *ids
 
     def aligned_snapshot(self, serial, rgb_id, depth_id):
@@ -888,7 +921,8 @@ class PiperExtCameraPlugin:
             "camera_info": [
                 build_camera_info(
                     topic=out["topic"],
-                    id=f"intel/realsense/{channel}",
+                    id=(f"orbbec/dabai_dc1/{channel}" if cfg.get("device_path", "").startswith(dabai.PREFIX)
+                        else f"intel/realsense/{channel}"),
                     format=out["format"],
                     width=status.get("width") if status.get("fps") else None,
                     height=status.get("height") if status.get("fps") else None,
@@ -904,13 +938,13 @@ class PiperExtCameraPlugin:
         if monitor is not None:
             monitor.join(timeout=6.0)
             if monitor.is_alive():
-                raise RuntimeError("RealSense supervisor did not stop")
+                raise RuntimeError("Camera supervisor did not stop")
         with self._lock:
             if self._sessions.get(serial) is session:
                 if session.is_empty():
                     del self._sessions[serial]
                 elif monitor is not None:
-                    raise RuntimeError(f"RealSense {serial} worker still holds USB after kill; retry after release")
+                    raise RuntimeError(f"Camera {serial} worker still holds USB after kill; retry after release")
 
     def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any] | None:
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:
