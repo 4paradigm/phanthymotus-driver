@@ -28,6 +28,7 @@ class ServoTests(unittest.TestCase):
         self.node = Mock()
         self.ros = SimpleNamespace(ctx_core=object(), executor_core=Mock())
         self.enter(patch.dict(sys.modules, {
+            'rclpy.executors': SimpleNamespace(SingleThreadedExecutor=Mock()),
             'rclpy.node': SimpleNamespace(Node=Mock(return_value=self.node)),
             'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object()),
             'std_msgs.msg': SimpleNamespace(String=object())}))
@@ -65,7 +66,7 @@ class ServoTests(unittest.TestCase):
 
     def call(self, action, **kwargs):
         with patch('threading.Thread') as thread:
-            thread.return_value.is_alive.return_value = False
+            thread.side_effect = lambda *a, **kw: Mock(**{'is_alive.return_value': False})
             return self.bundle.dispatch('base_servo', {'action': action, **kwargs})
 
     def activate(self, dry=False, **kwargs):
@@ -185,7 +186,8 @@ class ServoTests(unittest.TestCase):
         self.assertIn('wired canvas', self.call('resume', input_topic=topic)['error'])
         self.assertIsNone(self.gate.owner)
 
-    def parked_canvas(self, *, mapper='MAPPING_STATE_IDLE', estop=False, charging=False, on_drive=None):
+    def parked_canvas(self, *, mapper='MAPPING_STATE_IDLE', estop=False, charging=False, on_drive=None,
+                      start=True):
         topic = '/actucore/navi/cmd'
         self.call('config', dry_run=False)
         self.status.update(mode='CHASSIS_MODE_PARKED', timestamp='1798102922054992611')
@@ -206,7 +208,8 @@ class ServoTests(unittest.TestCase):
             return response
 
         self.rpc.call.side_effect = factory
-        self.assertTrue(self.call('start', instance_id='one', input_topic=topic)['awaiting_confirmation'])
+        if start:
+            self.assertTrue(self.call('start', instance_id='one', input_topic=topic)['awaiting_confirmation'])
         self.worker.call.assert_not_called()
         return topic
 
@@ -508,7 +511,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(2, self.node.create_subscription.call_count)
         self.assertEqual('paused', self.call('config', dry_run=False)['state'])
         self.assertFalse(self.call('info')['armed'])
-        self.assertFalse(self.card.subscriptions)
+        self.assertIsNone(self.card.receiver)
         self.assertEqual('cruzr_move_1', self.gate.owner)
         self.worker.call.assert_not_called()
 
@@ -525,8 +528,8 @@ class ServoTests(unittest.TestCase):
         self.call('start', input_topic='/test/cmd')
         self.node.create_subscription.side_effect = [Mock(), RuntimeError('ROS failed')]
         self.assertIn('ROS failed', self.call('config', dry_run=True)['error'])
-        self.node.destroy_subscription.assert_called_once()
-        self.assertFalse(self.card.subscriptions)
+        self.node.destroy_node.assert_called_once()
+        self.assertIsNone(self.card.receiver)
         self.assertFalse(self.card.active)
         self.assertTrue(self.card.paused)
         self.assertIsNone(self.gate.owner)
@@ -540,7 +543,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
         self.assertTrue(self.call('info')['stop_confirmed'])
         self.assertIsNone(self.gate.owner)
-        self.assertFalse(self.card.subscriptions)
+        self.assertIsNone(self.card.receiver)
 
     def test_dry_run_never_claims_or_calls_worker_and_ignores_stale_odom(self):
         self.gate.claim('cruzr_move_1')
@@ -1426,7 +1429,7 @@ class ServoTests(unittest.TestCase):
         self.status['estop'] = False
         self.node.create_subscription.side_effect = [Mock(), RuntimeError('ROS failed')]
         self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
-        self.node.destroy_subscription.assert_called_once()
+        self.node.destroy_node.assert_called_once()
         self.assertIsNone(self.gate.owner)
         self.assertFalse(self.writes)
 
@@ -1579,7 +1582,7 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('error', results[0]['state'])
         self.assertEqual(1, self.worker.call.call_count)
         self.assertFalse(self.card.active)
-        self.assertFalse(self.card.subscriptions)
+        self.assertIsNone(self.card.receiver)
         self.assertIsNone(self.gate.owner)
 
     def test_yaw_and_sideslip_custom_limits_preserve_direction(self):
@@ -1738,7 +1741,7 @@ class ServoTests(unittest.TestCase):
         switched = self.call('config', dry_run=False)
         self.assertEqual('paused', switched['state'])
         self.assertFalse(switched['armed'])
-        self.assertFalse(self.card.subscriptions)
+        self.assertIsNone(self.card.receiver)
         self.assertEqual('error', self.call('resume')['state'])
         self.assertIsNone(self.gate.owner)
         self.worker.call.assert_not_called()

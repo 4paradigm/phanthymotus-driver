@@ -30,7 +30,11 @@ def _fields(drive: dict) -> dict:
     angular = _positive('max_angular_speed_rad_s', drive.get('max_angular_speed_rad_s', LEGACY_ANGULAR_CAP))
     fields = {
         'dry_run': {'title': '空跑模式 (dry_run)', 'type': 'boolean', 'default': True,
-                    'description': '开启后仅校验和预览。关闭后启动项目仍待命，执行 resume 才申请实控。'},
+                    'description': '开启后仅校验和预览。关闭后默认等待 resume，也可勾选下方自动切换。'},
+        'auto_arm_on_start': {
+            'title': '启动智能控制时自动切换自主模式', 'type': 'boolean', 'default': False,
+            'description': '关闭空跑且画布已连线时，启动项目会申请底盘实控。驻车时发一次零速切换，自主后可立即响应速度。'
+                           'Core 自动恢复项目也会触发，请先关闭开机自启。暂停后仍需执行 resume。'},
         'rotate_only': {'title': '仅转向模式 (rotate_only)', 'type': 'boolean', 'default': False,
                         'description': '开启后将前后和横移速度清零，保留转向。'},
         'speed_preset': {'title': '平移速度档位 (speed_preset)',
@@ -211,10 +215,11 @@ def definition(settings: dict, drive: dict, raw: dict) -> dict:
     props['instance_id'] = {'type': 'string',
                             'description': '画布在 start 时提供的实例 ID。实控 resume 若随附此 ID，将核对当前实例。'}
     schema = action_schema({
-        'start': (['input_topic', *fields], '按画布连线启动空跑或等待本次实控确认。'),
+        'start': (['input_topic', *(k for k in fields if k != 'auto_arm_on_start')],
+                  '按齿轮设置启动。已启用自动切换的实控画布会在启动时申请底盘控制权。'),
         'stop': ([], '停止订阅，实控停车确认后释放底盘。'),
         'pause': ([], '暂停速度流并确认停车，也可取消待确认状态。'),
-        'resume': ([], '仅由操作者确认后执行。画布自动附带 input_topic，实例和连线信息不能验证操作者身份。'
+        'resume': ([], '暂停或停止导航并停稳后，由操作者执行。画布自动附带 input_topic，实例和连线信息不能验证操作者身份。'
                        '关闭空跑时，执行即申请实控。若底盘处于驻车，将以一次零速请求切换到自主模式。'
                        '确认已静止且处于自主模式后才接收新指令。'),
         'info': ([], '查看控制接口、速度、时效、底盘回执和里程计反馈。'),

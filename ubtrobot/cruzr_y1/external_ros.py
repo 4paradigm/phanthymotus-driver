@@ -72,6 +72,10 @@ def message_dict(value):
         return value if math.isfinite(value) else None
     if isinstance(value, dict):
         return {name: message_dict(item) for name, item in value.items()}
+    if isinstance(value, array) and value.typecode in ('f', 'd'):
+        # LaserScan ranges and intensities contain only floats. Preserve beam
+        # positions, including missing returns, without redispatching each one.
+        return [item if math.isfinite(item) else None for item in value]
     return [message_dict(item) for item in value]
 
 

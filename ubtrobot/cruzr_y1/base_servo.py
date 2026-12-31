@@ -1,4 +1,4 @@
-"""优必选 Y1 的 Navi 连续速度卡。画布启动与实际取得底盘控制权分开。"""
+"""优必选 Y1 的 Navi 连续速度卡。按已保存的画布策略申请底盘控制权。"""
 from __future__ import annotations
 
 import copy
@@ -10,10 +10,20 @@ import uuid
 from common import odom
 from device import WorkerClient
 from telemetry import MS, ODOM_AGE_MS
+from loco_receiver import ReceiverError, ServoReceiver
 from loco_settings import configure, defaults, definition, descriptor
 from loco_stream import NaviContract, VelocityStream, finite, latency_stats, monotonic_ms, wall_ms
 
 OWNER = 'cruzr_servo'
+
+
+def _log_stop(event):
+    # One bounded record per actual Stop request, after the hardware call.
+    # A broken log pipe must never turn a stop confirmation into a failure.
+    try:
+        print('[base_servo.stop]', json.dumps(event, separators=(',', ':'), allow_nan=False), flush=True)
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def _json(message):
@@ -26,6 +36,9 @@ def _json(message):
 
 
 class BaseServoPlugin:
+    # stop/pause must reach the generation fence even before start returns.
+    MANAGES_CANVAS_LIFECYCLE = True
+
     def __init__(self, config, drive_config, namespace, ros2, worker, gate):
         self.worker = worker.with_timeout(1.) if isinstance(worker, WorkerClient) else worker
         self.gate = gate
@@ -45,9 +58,8 @@ class BaseServoPlugin:
         self.running = self.paused = self.active = False
         self.generation = self.stopping = 0
         self.error = self.config_error = None
-        self.node = self.thread = self.stream = self.feedback = None
+        self.receiver = self.thread = self.stream = self.feedback = None
         self.feedback_deadline = 0.
-        self.subscriptions = []
         self.session = None
         self.seq = 0
         self.stop_confirmed = None
@@ -82,6 +94,7 @@ class BaseServoPlugin:
     def _info(self):
         with self.lock:
             stream = self.stream
+            receiver = self.receiver
             waiting = self._awaiting_confirmation()
             armed = self.active and self.session is not None
             mode = ('故障，须检查停车结果' if self.error else '未启动' if not self.running
@@ -154,6 +167,8 @@ class BaseServoPlugin:
                 'owner': self.gate.owner, 'stop_confirmed': self.stop_confirmed,
                 'stop_reason': stream.stop_reason if stream else None,
                 'counts': dict(stream.counts) if stream else {},
+                'stop_stats': stream.stop_stats() if stream else None,
+                'receiver': receiver.status() if receiver else {'state': 'idle'},
                 'last_command': stream.last if stream else None,
                 'last_drive': stream.last_drive if stream else None,
                 'output': stream.output if stream and self.active else None,
@@ -222,16 +237,12 @@ class BaseServoPlugin:
                 }
 
     def _subscribe(self, stream):
-        from rclpy.node import Node
-        from rclpy.qos import qos_profile_sensor_data
-        from std_msgs.msg import String
-        if self.node is None:
-            node = Node('cruzr_base_servo', namespace=self.namespace, context=self.ros2.ctx_core)
-            self.ros2.executor_core.add_node(node)
-            self.node = node
-        for topic, callback in ((self.topic, self._receive), (self.odom_topic, self._odom)):
-            self.subscriptions.append(self.node.create_subscription(
-                String, topic, lambda msg, cb=callback: cb(msg, stream), qos_profile_sensor_data))
+        self.receiver = ServoReceiver(self.wake)
+        self.receiver.start(self.ros2.ctx_core, self.namespace, (
+            (self.topic, lambda msg: self._receive(msg, stream)),
+            (self.odom_topic, lambda msg: self._odom(msg, stream)),
+        ))
+        self.receiver.check()
 
     def _check_resume(self, args):
         if self.settings.keys() & args.keys():
@@ -243,7 +254,7 @@ class BaseServoPlugin:
         if 'instance_id' in args and self.canvas_instance and args['instance_id'] != self.canvas_instance:
             raise ValueError('base_servo_resume_instance_mismatch')
         # 单实例画布在 start 传卡片 ID，点击执行时只自动带入连线话题。
-        # 只有本次显式 resume 能申请实控。旧客户端明确拒绝时不可回退到画布路径。
+        # 旧客户端明确拒绝时不可回退到画布路径。
         wired_resume = self.canvas_instance is not None and args.get('input_topic') == self.topic
         if args.get('confirm_motion', wired_resume) is not True:
             raise ValueError('wired canvas resume or confirm_motion=true required')
@@ -274,11 +285,12 @@ class BaseServoPlugin:
             if self.cancel.is_set():
                 raise RuntimeError('base_servo_start_cancelled')
 
-    def _activate(self, *, resume_args=None):
+    def _activate(self, *, resume_args=None, canvas_start=False):
         if resume_args is not None:
             self._check_resume(resume_args)
         if not self.settings['dry_run']:
-            if resume_args is None:
+            if resume_args is None and not (canvas_start and self.canvas_instance
+                                            and self.settings['auto_arm_on_start']):
                 raise ValueError('base_servo_explicit_resume_required')
             self.gate.claim(OWNER)
             self.session, self.seq = uuid.uuid4().hex, 0
@@ -296,6 +308,7 @@ class BaseServoPlugin:
                 self.navi.new_stream()
                 self.stop_confirmed = None
                 self.active, self.paused = True, False
+                self.generation += 1
                 self.thread = threading.Thread(target=self._run, name='y1-loco-servo', daemon=True)
                 self.thread.start()
         except Exception as exc:
@@ -308,12 +321,14 @@ class BaseServoPlugin:
                 self.error = f'{exc}；模式未确认，核实底盘状态后执行 pause 或 stop'
                 raise RuntimeError(self.error) from exc
             self._release()
+            if self.mode_transition == 'parked_to_autonomous':
+                raise RuntimeError(f'{exc}。底盘已切换自主模式，速度流未启动，请核实现场状态') from exc
             raise
 
     def _release(self):
-        while self.subscriptions:
-            self.node.destroy_subscription(self.subscriptions[-1])
-            self.subscriptions.pop()
+        if self.receiver:
+            self.receiver.close()
+            self.receiver = None
         if self.session:
             self.gate.release(OWNER)
             self.session = None
@@ -337,24 +352,29 @@ class BaseServoPlugin:
                 self.mode_transition = 'stationary_rechecked'
                 self.stop_confirmed = True
         with self.lock:
-            needed = self.stop_confirmed is False
-            if needed:
-                self.stream.counts['stop_calls'] += 1
-        if needed:
+            if self.stop_confirmed is not False:
+                if self.stream:
+                    self.stream.brake = False
+                return
+            event = self.stream.record_stop_request()
+        try:
             result = self._write('chassis.stop', if_driver_owned=True)
             if result.get('accepted') is not True or self.worker.call('chassis.status').get('moving') is not False:
                 raise RuntimeError('base_servo_physical_stop_unconfirmed')
-        with self.lock:
-            if needed:
+            with self.lock:
                 self.stop_confirmed = True
-            if self.stream:
+                self.stream.record_stop_confirmation(result.get('not_driver_owned') is True)
                 self.stream.brake = False
+        finally:
+            _log_stop(event)
 
     def _drive_once(self, stream, values, expiry, fresh):
         with self.lock:
             sent, stamp = monotonic_ms(), wall_ms()
             if not self.active or self.tuning or stream.brake or self.cancel.is_set():
                 return
+            if self.receiver:
+                self.receiver.check()
             if min(expiry - stamp, stream.remaining()) < 20:
                 stream.counts['expired'] += 1
                 stream.hold('insufficient_watchdog_budget')
@@ -405,6 +425,8 @@ class BaseServoPlugin:
             with self.lock:
                 if not self.active or self.tuning or self.cancel.is_set():
                     return
+                if self.receiver:
+                    self.receiver.check()
                 stream = self.stream
                 command = stream.advance()
             if command:
@@ -422,7 +444,8 @@ class BaseServoPlugin:
             with self.lock:
                 self.active, self.paused = False, True
                 self.error = str(exc)
-                self.stream.hold('rpc_error')
+                self.stream.pending = None
+                self.stream.hold('receiver_error' if isinstance(exc, ReceiverError) else 'rpc_error')
             try:
                 with self.io:
                     self._brake()
@@ -437,6 +460,9 @@ class BaseServoPlugin:
                 self.running = False
                 self.canvas_instance = None
                 self.topic = ''
+                # Core replays the saved gear before each new start. Do not
+                # let a project missing this setting inherit the last opt-in.
+                self.settings = {**self.settings, 'auto_arm_on_start': False}
             if self.stream:
                 self.stream.pending = None
                 self.stream.hold('stop' if stop else f'handover:{handover}' if handover else 'pause')
@@ -510,7 +536,7 @@ class BaseServoPlugin:
         if changed:
             with self.lock:
                 active = self.active
-                if not active and (self.session or self.thread or self.subscriptions):
+                if not active and (self.session or self.thread or self.receiver):
                     raise RuntimeError('pause_or_stop_base_servo_first')
                 # 只允许待确认且尚未申请底盘的实例直接开始空跑。
                 start_dry = (candidate['dry_run'] and self._awaiting_confirmation()
@@ -541,6 +567,67 @@ class BaseServoPlugin:
                 'navi_contract': state['navi_contract'],
                 'control_interface': state['control_interface'], **self.settings}
 
+    def _start_canvas(self, args):
+        if self.running:
+            raise RuntimeError('base_servo_already_started')
+        topics = args.get('input_topics', [])
+        if not isinstance(topics, list) or len(topics) > 1:
+            raise ValueError('one_absolute_input_topic_required')
+        topic = args.get('input_topic', topics[0] if topics else None)
+        if topic is None or (isinstance(topic, str) and not topic.strip()):
+            raise ValueError('input_topic is required; connect a control/velocity source')
+        if (not isinstance(topic, str) or not re.fullmatch(r'(/[A-Za-z_]\w*)+', topic, re.ASCII)
+                or (topics and topic != topics[0])):
+            raise ValueError('one_absolute_input_topic_required')
+        # Only a prior gear configuration can opt in. A legacy start must not
+        # silently persist an opt-in or override the limits used for automatic admission.
+        overrides = {key: args[key] for key in self.settings if key in args}
+        if 'auto_arm_on_start' in overrides or (overrides and self.settings['auto_arm_on_start']):
+            raise ValueError('自动切换和实控参数请先在左侧 base_servo 齿轮中保存')
+        if overrides:
+            self._configure(overrides)
+        instance = args.get('instance_id')
+        self.canvas_instance = instance if isinstance(instance, str) and instance.strip() else None
+        self.topic, self.running, self.paused = topic, True, False
+        self.mode_transition = self.mode_recheck = None
+        self.stream = self.feedback = self.stop_confirmed = None
+        auto = (self.settings['auto_arm_on_start'] and self.canvas_instance is not None
+                and args.get('confirm_motion', True) is True)
+        if self.settings['dry_run'] or auto:
+            try:
+                self._activate(canvas_start=True)
+            except Exception:
+                # Keep an uncertain mode change reachable by pause/stop. A clean
+                # denial must allow a subsequent deliberate project start.
+                if not self.session and not self.receiver:
+                    self.running = False
+                    self.canvas_instance = None
+                    self.topic = ''
+                raise
+
+    def _end_idle_session(self, args, generation):
+        # Navi.stop_navigation cancels a target, without a separate pause on
+        # the velocity topic. Never infer that action from a zero or a timeout.
+        self._check_resume(args)
+        with self.lock:
+            if self.stopping or generation != self.generation:
+                raise RuntimeError('base_servo_start_cancelled')
+            stream = self.stream
+            if (not self.active or self.cancel.is_set() or self.error or not self.canvas_instance
+                    or args.get('input_topic') != self.topic or stream.pending or stream.deadline
+                    or stream.brake or any(stream.output) or self.stop_confirmed is False):
+                raise RuntimeError('pause_or_stop_base_servo_first')
+            if not stream.can_restart():
+                raise RuntimeError('base_servo_wait_for_navigation_stop')
+            self.receiver.check()
+            # Prevent a callback or Drive between the idle check and teardown.
+            self.cancel.set()
+        try:
+            self._halt(False)
+        except Exception as exc:
+            self.error = str(exc)
+            raise
+
     def dispatch(self, action, args):
         if action in ('info', 'read'):
             return self._info()
@@ -558,6 +645,8 @@ class BaseServoPlugin:
                 if halting:
                     return self._halt(action == 'stop', args.get('_handover_reason'))
                 if action == 'config':
+                    if args.get('auto_arm_on_start') is True and (self.stopping or generation != self.generation):
+                        raise RuntimeError('base_servo_config_cancelled')
                     result = self._configure(args)
                     if result['changed']:
                         # 排队中的旧 resume 不能替操作者确认刚变更的运动范围。
@@ -566,42 +655,16 @@ class BaseServoPlugin:
                     return result
                 if self.config_error:
                     raise ValueError(self.config_error)
-                if self.session or self.thread or self.subscriptions:
+                if action == 'resume' and self.active:
+                    self._end_idle_session(args, generation)
+                if self.session or self.thread or self.receiver:
                     raise RuntimeError('pause_or_stop_base_servo_first')
                 with self.lock:
                     if self.stopping or generation != self.generation:
                         raise RuntimeError('base_servo_start_cancelled')
                     self.cancel.clear()
                 if action == 'start':
-                    if self.running:
-                        raise RuntimeError('base_servo_already_started')
-                    topics = args.get('input_topics') or []
-                    if not isinstance(topics, list) or len(topics) > 1:
-                        raise ValueError('one_absolute_input_topic_required')
-                    topic = args.get('input_topic', topics[0] if topics else None)
-                    if topic is None or (isinstance(topic, str) and not topic.strip()):
-                        raise ValueError('input_topic is required; connect a control/velocity source')
-                    if (not isinstance(topic, str) or not re.fullmatch(r'(/[A-Za-z_]\w*)+', topic, re.ASCII)
-                            or (topics and topic != topics[0])):
-                        raise ValueError('one_absolute_input_topic_required')
-                    overrides = {key: args[key] for key in self.settings if key in args}
-                    if overrides:
-                        self._configure(overrides)
-                    instance = args.get('instance_id')
-                    self.canvas_instance = instance if isinstance(instance, str) and instance.strip() else None
-                    self.topic, self.running, self.paused = topic, True, False
-                    self.mode_transition = None
-                    self.mode_recheck = None
-                    self.stream = self.feedback = self.stop_confirmed = None
-                    # 普通画布 start 不携带本次人工确认。实控只由独立 resume 激活。
-                    if self.settings['dry_run']:
-                        try:
-                            self._activate()
-                        except Exception:
-                            self.running = False
-                            self.canvas_instance = None
-                            self.topic = ''
-                            raise
+                    self._start_canvas(args)
                 elif action == 'resume':
                     if not self.running:
                         raise RuntimeError('start_base_servo_before_resume')

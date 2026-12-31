@@ -27,6 +27,10 @@ class CanvasCard:
         return self.dispatch('stop', {})
 
     def dispatch(self, action, args):
+        # The single base servo owns its start/cancel fence. In particular, a
+        # stop during admission or after a lost mode reply cannot be skipped.
+        if getattr(type(self.card), 'MANAGES_CANVAS_LIFECYCLE', False) is True:
+            return self.card.dispatch(action, args)
         # A camera can be waiting for calibration before its first running
         # acknowledgement. A concurrent stop must not mistake that for idle.
         # Never queue a motion interrupt behind the start of an actuator.

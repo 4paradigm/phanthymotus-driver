@@ -47,12 +47,14 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 1. 在左侧 Y1 工具列表搜索 `base_servo`，从工具旁的齿轮进入共享配置。第一次保留 `dry_run=true`。共享齿轮在项目运行期间锁定。需要持久保存时，先关闭智能控制，保存后重启项目。运行中的调整见下文。
 2. 将 Navi 的 `control/velocity` 输出接到本卡。将 `loco_state` 的第二口 `state/odom` 接回 Navi，按导航任务接好目标和深度等感知输入。本卡自行旁听同一 Y1 的里程计。
 3. 启动项目，点卡片右上角的「详情」查看模式、收帧、校验和输出速度。卡面只提供 `pause` 和 `resume`。调用 `info` 可查看完整的 `input_topic`、`control_interface`、限幅后的 `output` 与 `counts`。空跑不占用底盘，不调用准入、运动或停车接口。
-4. 关闭空跑后，启动项目只会返回 `state=ready`、`armed=false`、`awaiting_confirmation=true`。此时没有订阅速度流。**在已连线的画布上执行 `resume` 即申请本次实控，驻车时会自动尝试解除机械制动、进入自主模式。** 无需填写参数或先执行 `base_drive`。执行前确认现场安全且上游任务已停止。通过准入后，底盘可能立即响应新指令。通过「详情」或 `info` 中的 `armed` 核对实控状态。
-5. `pause` 取消等待或暂停并解绑订阅，中断钩子也调用它。关闭项目会调用 `stop`。有过运动指令时，须收到停车回执且原厂状态报告 `moving=false` 才可交权。停车超时或状态未知时保留占用，处理现场异常后重试暂停或停止，核对控制权已释放。若单独重启 Navi 导致序号重置，需暂停再恢复本卡，实控要重新确认。也可一起重启项目。
+4. 实控前先停止上游任务，确认现场安全。关闭空跑后有两种启动方式。默认启动后显示 `armed=false`、`awaiting_confirmation=true`，由操作者点击 `resume`。需要直接执行 Navi 时，在齿轮勾选「启动智能控制时自动切换自主模式」并保存。之后点「开始智能控制」即申请底盘实控。两种方式都要核对 `state=ready`、`armed=true` 和 `receiver.state=running`，再下发导航目标。无需执行 `base_drive`。
+5. **自动切换是共享设置。** 已开启时，任何使用此共享配置的已连线画布都可能在启动时解除驻车，随即响应新速度。Core 手动启动和开机恢复发送相同请求，启用前请关闭项目自动启动，限制 MCP 客户端访问。驱动进程启动、配置重放和空跑本身不会解除驻车。项目关闭后驱动清除本次启动许可，下次由 Core 重放已保存的齿轮设置。
+6. **停止导航后再执行**　Navi 取消目标，未直接调用本卡的 `pause`。等底盘停稳后可以点击 `resume` 重新检查模式，再在 Navi 下发新任务。若始终处于自主且本卡仍就绪，可直接下发新任务。普通避障零速和指令到期均不强制暂停。运动在途、停车未确认或仍在连续零速保护期时拒绝重建会话。
+7. **暂停底盘后再执行**　`pause` 取消等待或暂停并解绑订阅，中断钩子也调用它。暂停底盘不会取消上游目标。恢复前先结束旧导航，确认现场安全，再点 `resume` 和新任务。关闭项目调用 `stop`，需重新开启智能控制。有过运动指令时，须收到停车回执且原厂状态报告 `moving=false` 才可交权。结果不明时保留占用，处理现场异常后重试暂停或停止。
 
 #### 实控恢复与底盘模式
 
-- 启动项目、配置重放、空跑不会切换模式。实控 `resume` 先取得控制权，检查原厂工作流、导航和建图均空闲，未充电，系统和底盘无急停，底盘静止且无故障。推行、急停、未知状态均拒绝，驱动不会复位急停。
+- 自动切换和实控 `resume` 使用同一套检查。先取得控制权，检查原厂工作流、导航和建图均空闲，未充电，系统和底盘无急停，底盘静止且无故障。推行、急停、未知状态均拒绝，驱动不会复位急停。
 - 已自主时不发送切换指令。驻车时按[优必选底盘接口说明](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/hardware-control/chassis/)调用一次全零速度的 `Drive`，看门狗不超过 100 ms。只有原厂状态时间戳推进、模式变为自主且安全检查仍通过，才创建新订阅。该准备请求独立于 Navi 指令计数。
 - `mode_transition` 记录本次准入结果。`already_autonomous` 表示已自主，`parked_to_autonomous` 表示已确认切换。它不代表实时底盘状态。核对 `loco_state` 的 `chassis_mode` 和 `chassis_moving`。暂停或停止不会自动恢复机械驻车。
 - `mode_check_required=true` 时保持占用且不接收速度。请求超时仍有可能已经解除驻车。先由现场人员核实安全和实际模式，再用 `pause` 或 `stop` 只读复核，不重发切换请求。切换写入结果未明且底盘仍回报同一健康静止快照时，单次操作最多读取 3 次，每次间隔 40 ms。只有读到更新的健康静止状态（驻车或自主）才能交还控制权。明确的固件拒绝不需要等待切换时间戳推进。
@@ -60,7 +62,7 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 
 #### 运行中调参和控制权交接
 
-- **画布配置**　空跑、速度档位、横移和转向限速、仅转向等设置均在左侧齿轮保存。`pause` 和 `resume` 均无参数表单。旧版画布若在恢复时附带调参字段，驱动会拒绝该请求，请刷新画布。保存、重放配置及启动项目均不会自动申请实控。
+- **画布配置**　空跑、自动切换、速度档位、横移和转向限速、仅转向等设置均在左侧齿轮保存。`pause` 和 `resume` 均无参数表单。旧版画布若在恢复时附带调参字段，驱动会拒绝该请求，请刷新画布。
 - **调用约定**　`inputSchema.properties` 声明画布提供的 `instance_id` 和 `input_topic`。两者不进入齿轮配置或 `resume` 表单。画布在 `start` 时提供实例 ID 和连线，单实例执行 `resume` 时自动附带同一话题。实控恢复时若附带实例 ID，须与启动时记录的 ID 一致。
 - **实控授权风险仍未消除**　按验收要求保留无参数 `resume`。已启动的画布实例存在时，可调用该卡的 MCP 客户端可以从 `info` 读取连线话题，并据此发起实控恢复。驱动无法验证是否由操作者点击，驻车时还可能切换到自主模式。只允许经操作者确认的客户端发起实控恢复，不要让智能体自动调用。强制区分调用来源仍需 Core 提供可信的授权信号。缺少画布上下文的旧客户端须本次明确传入 `confirm_motion=true`。该字段不写入配置，显式传入其他值无法恢复实控。
 - **驱动即时调参**　通过 MCP 给 `base_servo` 发送 `{"action":"config","speed_preset":"slow"}` 等配置。相同配置不打断控制，无效组合整批拒绝。运行中收紧限速、减小加速度或切到只转时，驱动清队列并停车，实控须确认停稳，随后仅接收配置变更后的新指令。保留当前来源和序号校验，从零重新加速。等待在途写入超时或停车失败时保留旧设置和控制权，先处理故障并重试暂停。
@@ -75,6 +77,7 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 
 | 配置 | 行为 |
 |---|---|
+| `auto_arm_on_start` | 默认关闭。仅在 `dry_run=false`、已保存开关、实例 ID 有效且只连一路速度话题时允许启动申请实控。显式传入的 `confirm_motion` 只有布尔值 true 才允许继续。开关只能通过配置设置，开启后 `start` 不接受临时调参。 |
 | `speed_preset` | `slow`、`normal`、`fast` 分别为 0.15、0.30、0.50 m/s。默认 normal。选择 `custom` 时使用 `max_linear_speed_mps`。所有档位都受本机 `base_drive` 平移上限约束。 |
 | `max_vy`、`wz_limit` | 分别限制横移（m/s）和转向（rad/s）。默认本机上限。`max_vy=0` 屏蔽横移。平移合速度超过档位上限时按比例缩小目标。公共 `ControlSink` 先限步，再检查各轴上限，限步后仍越界则拒绝整帧。切换方向时，中间输出也受合速上限约束。 |
 | `linear_acceleration`、`angular_acceleration` | 标称值 0.3 m/s²、0.6 rad/s²。协商步长取加速度除以期望频率，再与本轴最小有效速度取大值。转向同时覆盖原地和行进两项。加速时按期望周期、接收间隔和距上次新指令下发的时间三者中的最小值计算，续发不重置计时。排队造成的短发送间隔不收紧减速预算。平移预算按速度变化方向分配，由 `ControlSink` 统一限步，显式零轴直接归零。标定后实际步长可能超过标称加速度对应的增量。 |
@@ -118,6 +121,8 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 画布通过「详情」调用 `info`，仅展示摘要。诊断接口兼容 `read` 别名。核对 ROS 节点 `cruzr_base_servo` 和实控时的 `owner=cruzr_servo`。
 
 - `stream_scope` 标记速度流数据的归属。尚无记录为 `none`，当前会话为 `current`，暂停、停止或出错退出后保留的计数、指令、回执和延迟统计为 `history`。历史记录下 `output=null`、`lease_remaining_ms=0`。确认停车和交权应分别查看 `stop_confirmed` 和 `chassis_reserved`，仅凭历史标识无法判断是否已停稳。
+- `receiver` 显示独立 ROS 接收线程的状态、最近一次轮询距今时间和错误。轮询每次最多等待 50 ms，空闲时即使 Navi 没有发帧也会继续轮询。线程异常或超过 300 ms 未完成轮询时，伺服停止续发并对已下发的运动请求停车。故障后不自动恢复实控。先核对停车结果，再用 `pause` 或 `stop` 清理。接收线程退出后才销毁订阅，退出未确认时保留控制权。
+- `stop_stats` 按本次会话分别统计归零次数、发给底盘服务的停车请求和停稳确认，字段为 `holds_by_reason`、`requests_by_reason`、`confirmed_by_reason`。`recent` 保存最近 8 次请求的时间、原因、指令序号、TTL、帧龄、排队与 Drive 耗时。`already_idle=true` 表示服务无需向原厂再发 Stop。上游零速、限步过零、禁用轴归零分别为 `zero`、`limited_zero`、`masked_zero`。归零或请求计数不能直接当作实体急停次数。恢复会建立新会话，跨会话可在 Y1 驱动日志按 `[base_servo.stop]` 查找每次请求及确认结果。
 - `counts.received / validated / dry_run_frames` 分别统计对应会话接收、校验通过和空跑校验通过的帧数。`coalesced` 统计被更新运动帧替换的数量。
 - `drive_calls` 统计发往 worker 的速度请求，包含刷新。`accepted` 只计成功回执，`applied` 只计成功的新运动帧。`rejected / expired / refused / rpc_errors` 分别跟踪输入拒绝、时效问题、后端拒绝和调用异常。时效拒绝也可能计入输入拒绝。`stop_calls` 是停车请求次数。
 - `latency_stats` 在每次新建订阅后重新计数，每项各保留最近 512 个样本。查询时按最近秩计算 `p50 / p95 / p99`，同时给出 `count` 和 `max`。各时长单位为 ms，空窗口的分位数和最大值为 null。统计不参与限速、续发或停车判断。
@@ -169,7 +174,7 @@ Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySenso
 - `stop_nav()`、`get_pose()`、`get_localization_quality()`、info/action_status。
 - Y1补充 `relocalize(x,y,yaw,timeout_ms)`，初始位姿可选，timeout1000–120000ms。
 
-离散运动入口在driver dispatch层严格验证调用方提供的 `confirm_motion is True`：底盘move/move_relative、lifting set_position/home、chest_panel open/close、所有arm_gesture类别、导航/重定位、建图启停；检查位于资源占用、工作线程和worker RPC之前。schema按动作声明该参数并要求true，无默认true；`false`、1、字符串及缺失均拒绝。stop/cancel/status/start就绪不要求该确认。`base_servo` 在 `start` 后需单独执行 `resume` 才能取得实控权。导航不再自发填confirm，工作流不再提供关闭确认的构造选项。地图worker的confirm仅保留为地图写入意图，不作为人工运动许可；受保护操作仍另校验部署密码。CanvasCard启停与loopback都不是身份认证，confirm_motion也不是密码或可信的人类身份凭证；调用方仍须按交互流程取得操作者确认，不能自动填true或默认启用。
+离散运动入口在driver dispatch层严格验证调用方提供的 `confirm_motion is True`：底盘move/move_relative、lifting set_position/home、chest_panel open/close、所有arm_gesture类别、导航/重定位、建图启停；检查位于资源占用、工作线程和worker RPC之前。schema按动作声明该参数并要求true，无默认true；`false`、1、字符串及缺失均拒绝。stop/cancel/status/start就绪不要求该确认。`base_servo` 默认在 `start` 后需单独执行 `resume`。开启自动切换的已连线画布会在启动时申请实控。导航不再自发填confirm，工作流不再提供关闭确认的构造选项。地图worker的confirm仅保留为地图写入意图，不作为人工运动许可；受保护操作仍另校验部署密码。CanvasCard启停与loopback都不是身份认证，confirm_motion也不是密码或可信的人类身份凭证；调用方仍须按交互流程取得操作者确认，不能自动填true或默认启用。
 
 受保护建图、删除地图/标记保留天轶的password参数，但**没有默认密码**。部署时在私有 `plugins.controlled_spatial.password` 或卡片共享配置中设置；未配置或清空时拒绝受保护操作。configSchema和输入字段均标记password/sensitive，不返回配置值作为schema默认，不在info或worker请求中携带密码。升级后应重新设置私有密码，清理旧画布中可能保留的旧值。导航与地图操作仍受资源互斥、原厂空闲/定位状态和真实终态约束。
 

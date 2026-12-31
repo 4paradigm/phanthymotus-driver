@@ -77,6 +77,7 @@ plugins:
     enabled: true
     expected_hz: 10
     dry_run: true
+    auto_arm_on_start: false
     speed_preset: normal
     rotate_only: false
     linear_acceleration: 0.3

@@ -41,6 +41,11 @@ def finite(value):
         return False
 
 
+def _event_seq(seq):
+    # 诊断窗口只保留常规序号，避免异常长整数放大每一次 info 响应。
+    return seq if type(seq) is int and seq.bit_length() <= 64 else None
+
+
 def _scale(x, y, limit):
     norm = math.hypot(x, y)
     if norm > limit:
@@ -140,6 +145,10 @@ class VelocityStream:
         self._expired_stop_at = -math.inf
         self._expired_stop_seq = {}
         self.stop_reason = None
+        self._stop_category = 'unknown'
+        self._hold_counts, self._stop_requests, self._stop_confirmations = Counter(), Counter(), Counter()
+        self._recent_stops = deque(maxlen=8)
+        self._stop_frame = None
         self.brake = False
         self.output = ZERO
         self.deadline = self.expires_wall = self.refresh_at = self.hardware_deadline = 0
@@ -162,8 +171,11 @@ class VelocityStream:
         self.pending = None
         self.last = None
 
-    def hold(self, reason):
+    def hold(self, reason, *, category=None):
         self.stop_reason = reason
+        # 交接方可能由调用者提供，只按固定的动作分类做统计。
+        self._stop_category = category or reason.partition(':')[0]
+        self._hold_counts[self._stop_category] += 1
         self.brake = True
         self._restart_probe = None
         self.last_fresh_send = -math.inf
@@ -172,6 +184,34 @@ class VelocityStream:
         self.deadline = self.expires_wall = self.hardware_deadline = 0
         self.output = ZERO
         self.sink.rebase(ZERO)
+
+    def record_stop_request(self):
+        """在 chassis.stop 前记录本次请求。保持零速的重复帧只增加 hold 计数。"""
+        self.counts['stop_calls'] += 1
+        reason = self._stop_category
+        self._stop_requests[reason] += 1
+        frame, drive = self._stop_frame or {}, self.last_drive or {}
+        now = wall_ms()
+        self._recent_stops.append({
+            'stamp_ms': round(now, 3), 'reason': reason, 'confirmed': False,
+            'seq': _event_seq(frame.get('seq')), 'ttl_ms': frame.get('ttl_ms'), 'wait_ms': frame.get('wait_ms'),
+            'command_age_ms': round(now - frame['stamp_ms'], 3) if 'stamp_ms' in frame else None,
+            'observation_age_ms': round(now - frame['obs_stamp_ms'], 3) if 'obs_stamp_ms' in frame else None,
+            'drive_seq': _event_seq(drive.get('seq')), 'drive_rpc_ms': drive.get('rpc_ms'),
+        })
+        return self._recent_stops[-1]
+
+    def record_stop_confirmation(self, already_idle):
+        # Stop 由卡片的 io 锁串行化。等待 RPC 时 stop_reason 可能已被下一帧覆盖。
+        request = self._recent_stops[-1]
+        request.update(confirmed=True, already_idle=already_idle)
+        self._stop_confirmations[request['reason']] += 1
+
+    def stop_stats(self):
+        return {'holds_by_reason': dict(self._hold_counts),
+                'requests_by_reason': dict(self._stop_requests),
+                'confirmed_by_reason': dict(self._stop_confirmations),
+                'recent': list(self._recent_stops)}
 
     def reject(self, reason):
         self._restart_probe = None
@@ -305,6 +345,8 @@ class VelocityStream:
             return False
         self.counts['validated'] += 1
         self.command_seq = command['seq']
+        # 后续被拒绝的帧可以改写 last，但不能成为当前租约到期的归因依据。
+        self._stop_frame = self.last
         if self.last_validated_at is not None:
             self.latencies['validated_interval_ms'].append(now - self.last_validated_at)
         self.last_validated_at = now
@@ -328,7 +370,9 @@ class VelocityStream:
                 self._navi_zeros.append(command['stamp_ms'])
             else:
                 self._navi_zeros.clear()
-            self.hold('zero')
+            # 保持 stop_reason=zero 兼容原接口。限步过零与禁用轴归零要区分于上游主动停车。
+            category = 'limited_zero' if any(target) else 'masked_zero' if any(command['values']) else 'zero'
+            self.hold('zero', category=category)
             return True
 
         # 排队、RPC 与重发都消耗同一有效期。墙钟跳变不能延长原指令的寿命。
@@ -382,10 +426,17 @@ class VelocityStream:
         # 回调可能乱序取得锁。全局接收时间只能前进，序号只在各自来源内比较。
         self._expired_stop_at = max(self._expired_stop_at, received)
         self._expired_stop_seq[source] = seq
+        self._stop_frame = self.last
         self.hold('expired_zero')
 
     def remaining(self):
         return min(self.deadline - monotonic_ms(), self.expires_wall - wall_ms())
+
+    def can_restart(self):
+        # Don't clear a live two-frame restart guard by clicking resume during
+        # an obstacle hold. A cancelled task goes quiet on the velocity topic.
+        return (len(self._navi_zeros) < 2 or
+                monotonic_ms() - self.last_validated_at >= self.rate['max_command_ttl_ms'])
 
     def expire(self):
         self.sink.tick()

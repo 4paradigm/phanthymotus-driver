@@ -12,7 +12,7 @@
 
 | 项目 | 每轮填写，注明原始记录文件及时间段 |
 |---|---|
-| 启动与恢复 | 记录 `base_servo` 启动后的 `dry_run`、`armed` 和 `awaiting_confirmation` ____。实控启动后应等待确认。单独执行 `resume` 后，核对 `mode_transition`、`armed` 和 `loco_state` 回报的实际底盘模式 ____。 |
+| 启动与恢复 | 记录 `dry_run`、`auto_arm_on_start`、`armed` 和 `awaiting_confirmation` ____。实控默认等待确认，启用自动切换后应在启动时完成准入。核对 `mode_transition`、`receiver.state` 和 `loco_state` 回报的实际模式 ____。分别记录取消导航停稳和底盘暂停后执行 `resume` 的结果 ____。 |
 | 三轴跟踪 | 前后、左右、原地双向转动及固定平移下的双向转弯各记一行。轮次 ____，`last_command.requested` → `last_command.limited` → `last_drive.values` 与 `last_drive.accepted` → `measured` ____。取六轴的 0、1、5 位对应 vx、vy、wz（m/s、m/s、rad/s），记起步延迟、稳态偏差、方向和现场位移 ____。 |
 | 最小有效速度 | 静止噪声 ____，正反两向的无响应档、稳定档和重复次数 ____。按下文生成四项候选值 ____，记录回填后跨越最低档时有无停顿或突跳 ____。 |
 | 运动中停车 | 从已确认运动的状态分别记录零速、暂停和上游停止发帧。触发时刻 ____，末次 Drive ____，`stop_reason` ____，Stop 回执与 `moving=false` 时刻 ____，`stop_confirmed` ____，现场停稳时刻、耗时和滑行距离 ____。核对停后没有旧速度重放。 |
@@ -24,7 +24,7 @@
 
 按同一工况分别填写各项的**当前设置、样本数、P50/P95/P99/最大值（ms）、异常次数、取值理由和证据**。无独立证据时标明未验证。配置上限与实际触发停车的时限须分开记录。
 
-在恢复或重新启动前保存 [`info.latency_stats`](README.md#用-info-定位速度问题) 和本轮参数。每项最多保留 512 个样本，重复查询的窗口可能重叠，不要累加样本数或平均分位数。记录校验间隔 `validated_interval_ms`、连续运动段内的请求间隔 `drive_interval_ms` 和调用耗时 `rpc_ms`。独立核对断流、硬件超时和实际停稳时间。
+在恢复或重新启动前保存 [`info.latency_stats`](README.md#用-info-定位速度问题)、`info.stop_stats`、`info.receiver` 和本轮参数。每项延迟指标最多保留 512 个样本，重复查询的窗口可能重叠，不要累加样本数或平均分位数。记录校验间隔 `validated_interval_ms`、连续运动段内的请求间隔 `drive_interval_ms` 和调用耗时 `rpc_ms`。独立核对断流、硬件超时和实际停稳时间。
 
 | 项目 | 采样依据 | 记录 |
 |---|---|---|
