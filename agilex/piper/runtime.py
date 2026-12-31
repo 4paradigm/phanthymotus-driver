@@ -255,6 +255,14 @@ class PiperRuntime:
                 self.gate.release()
 
     @contextmanager
+    def reserved_operation(self, name, action):
+        self.worker_context.reserved = (name, action)
+        try:
+            yield
+        finally:
+            self.worker_context.reserved = None
+
+    @contextmanager
     def operation(self, name="piper_arm", action=None):
         public_call = getattr(self.worker_context, "public_call", None)
         if public_call is not None:

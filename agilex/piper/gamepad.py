@@ -8,13 +8,13 @@ import struct
 import threading
 from time import monotonic_ns
 
-from common import teleop_contract as wire
+from agilex.piper import gamepad_contract as wire
 from agilex.piper.monitor import RosPublisher
 from common.vendor_runtime import action_schema, tool
 
 NAME = 'piper_gamepad'
 # Device-side wired DualSense USB report liveness timeout, tuned independently
-# from common.teleop_contract.MAX_GAMEPAD_AGE_NS (consumer message-age budget).
+# from agilex.piper.gamepad_contract.MAX_GAMEPAD_AGE_NS (consumer message-age budget).
 USB_REPORT_TIMEOUT_NS = 150_000_000
 # Linux hid-generic sequential BTN_GAMEPAD mapping (NOT joydev indices or hid-playstation):
 # 0x130 BTN_SOUTH=square, 0x131 BTN_EAST=cross, 0x132 BTN_C=circle, 0x133 BTN_NORTH=triangle,
@@ -61,7 +61,7 @@ def _open_reports(event_fd):
     parent = Path(f'/sys/dev/char/{os.major(dev)}:{os.minor(dev)}/device/device/hidraw')
     nodes = list(parent.glob('hidraw[0-9]*'))
     if len(nodes) != 1:
-        raise RuntimeError('Expected one hidraw interface for this DualSense.')
+        raise RuntimeError(f'Expected one hidraw interface under {parent} for this DualSense.')
     node = nodes[0]
     expected = node.joinpath('dev').read_text().strip()
     fd = os.open('/dev/' + node.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -116,6 +116,8 @@ def _sample(fd):
     else:
         if not events or len(events) == 256 * EVENT.size:
             raise RuntimeError('Gamepad disconnected or input backlog.')
+        if len(events) % EVENT.size:
+            raise RuntimeError(f'Short evdev read ({len(events)} bytes); stop and restart.')
     axes = {name: _axis(fd, code) for code, name in AXES.items()}
     buttons = _keys(fd, 0x18)
     repressed = False

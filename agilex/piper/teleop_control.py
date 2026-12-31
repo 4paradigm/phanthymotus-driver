@@ -23,7 +23,7 @@ from agilex.piper.teleop_kinematics import (
     _soft_bounds_rad, follows_pivot, line_origin, path_reference, workspace_margins, workspace_violation,
 )
 from agilex.piper.user_motion import euler
-from common import teleop_contract as contract
+from agilex.piper import gamepad_contract as contract
 from common.vendor_runtime import action_schema, tool
 
 NAME = 'teleop_control'
@@ -279,39 +279,6 @@ def _opt_bool(args, key, default):
     if type(args[key]) is not bool:
         raise ValueError(f'{key} must be a boolean')
     return args[key]
-
-
-def dispatch_shutdown(arms, action, finish):
-    """Cancel before reserving ACP capacity; never queue behind active motion."""
-    primary = next(iter(arms.values()))
-    with primary.lock:
-        prior = {side: arm.is_prior_unconfirmed() for side, arm in arms.items()}
-        for arm in arms.values():
-            arm.request_cancel()
-        if primary.shutdown_pending:
-            raise RuntimeError('Teleop shutdown is already pending; check status.')
-        primary._queue_event_locked('cancel_requested', f'source=teleop_control.{action}')
-        for arm in arms.values():
-            arm.shutdown_pending = True
-    primary.flush_prints()
-
-    def release():
-        with primary.lock:
-            for arm in arms.values():
-                arm.shutdown_pending = False
-
-    def execute():
-        result = finish(prior)
-        if any(arm.hardware_state() == 'stop_unconfirmed' for arm in arms.values()):
-            raise RuntimeError('Stop unconfirmed; inspect hardware and check teleop info.')
-        return result
-
-    if primary.completions is not None:
-        return submit_action(primary.completions, NAME, action, execute, release=release)
-    try:
-        return finish(prior)
-    finally:
-        release()
 
 
 _UNSET = object()
@@ -753,7 +720,6 @@ class TeleopControl:
             nonlocal failure, switch_completed
             with self.lock:
                 self._teaching_exit_thread = threading.current_thread()
-            self.runtime.worker_context.reserved = (NAME, 'exit_teaching_and_hold')
             try:
                 with self.runtime.operation(NAME, 'exit_teaching_and_hold'):
                     check_exit()
@@ -776,8 +742,6 @@ class TeleopControl:
                     raise RuntimeError(failure) from exc
                 failure = str(exc)
                 raise
-            finally:
-                self.runtime.worker_context.reserved = None
 
         def release():
             # Release runtime ownership before updating state and waking waiters.
@@ -801,9 +765,11 @@ class TeleopControl:
             return submit_action(
                 self.completions, NAME, 'exit_teaching_and_hold', execute, release=release,
                 cancelled=lambda: not switching and (self._hw_cancel.is_set() or self.runtime.cancel.is_set()),
+                reserved=True, owner=self.runtime,
             )
         try:
-            return execute()
+            with self.runtime.reserved_operation(NAME, 'exit_teaching_and_hold'):
+                return execute()
         finally:
             release()
 
@@ -1626,6 +1592,55 @@ class TeleopControl:
                 info['settled_for_selection'] = self.is_settled()
         return info
 
+    def reserve_shutdown(self):
+        with self.lock:
+            if self.shutdown_pending:
+                raise RuntimeError('Teleop shutdown is already pending; check status.')
+            self.shutdown_pending = True
+
+    def release_shutdown(self):
+        with self.lock:
+            self.shutdown_pending = False
+
+    def disconnect_runtime(self):
+        if self.runtime is not None:
+            self.runtime.disconnect()
+
+    def submit_shutdown(self, arms, action, finish):
+        """Cancel before reserving ACP capacity; never queue behind active motion."""
+        with self.lock:
+            prior = {side: arm.is_prior_unconfirmed() for side, arm in arms.items()}
+            for arm in arms.values():
+                arm.request_cancel()
+            reserved = []
+            try:
+                for arm in arms.values():
+                    arm.reserve_shutdown()
+                    reserved.append(arm)
+            except BaseException:
+                for arm in reserved:
+                    arm.release_shutdown()
+                raise
+            self._queue_event_locked('cancel_requested', f'source=teleop_control.{action}')
+        self.flush_prints()
+
+        def release():
+            for arm in arms.values():
+                arm.release_shutdown()
+
+        def execute():
+            result = finish(prior)
+            if any(arm.hardware_state() == 'stop_unconfirmed' for arm in arms.values()):
+                raise RuntimeError('Stop unconfirmed; inspect hardware and check teleop info.')
+            return result
+
+        if self.completions is not None:
+            return submit_action(self.completions, NAME, action, execute, release=release)
+        try:
+            return finish(prior)
+        finally:
+            release()
+
     def dispatch(self, action, args):
         allowed = {
             'start': {'input_topic'},
@@ -1658,7 +1673,7 @@ class TeleopControl:
                     return {'state': 'idle', 'input_state': 'idle',
                             'hardware_state': self._hw_state, 'hold_error': self._hw_hold_error}
 
-            return dispatch_shutdown({'single': self}, action, finish)
+            return self.submit_shutdown({'single': self}, action, finish)
         if action == 'exit_teaching_and_hold':
             return self._exit_teaching(args)
         if action == 'arm':

@@ -109,20 +109,15 @@ def run_async(runtime, name, action, args, *, error_text=str):
     """Reserve once, publish one outcome, then deliver it outside the motion lock."""
     reservation = runtime.operation(name, action)
     reservation.__enter__()
-
-    def execute():
-        runtime.worker_context.reserved = (name, action)
-        try:
-            return runtime.dispatch_sync(action, dict(args))
-        finally:
-            runtime.worker_context.reserved = None
-
-    return submit_action(runtime.completions, name, action, execute,
+    return submit_action(runtime.completions, name, action,
+                         lambda: runtime.dispatch_sync(action, dict(args)),
                          release=lambda: reservation.__exit__(None, None, None),
-                         cancelled=runtime.cancel.is_set, error_text=error_text)
+                         cancelled=runtime.cancel.is_set, error_text=error_text,
+                         reserved=True)
 
 
-def submit_action(completions, name, action, execute, *, release, cancelled=None, error_text=str):
+def submit_action(completions, name, action, execute, *, release, cancelled=None, error_text=str,
+                  reserved=False, owner=None):
     """Run a pre-reserved action; release ownership even if submission fails."""
     runtime = completions.runtime
     action_id = f'{name}_{uuid4().hex}'
@@ -140,7 +135,12 @@ def submit_action(completions, name, action, execute, *, release, cancelled=None
 
     def perform():
         try:
-            outcome.update(status='completed', result=execute())
+            if reserved:
+                with (owner or runtime).reserved_operation(name, action):
+                    result = execute()
+            else:
+                result = execute()
+            outcome.update(status='completed', result=result)
         except BaseException as exc:
             was_cancelled = cancelled is not None and cancelled()
             outcome.update(status='cancelled' if was_cancelled else 'error',

@@ -2,7 +2,7 @@
 import threading
 
 from agilex.piper.runtime import PiperRuntime
-from agilex.piper.teleop_control import NAME, TeleopControl, dispatch_shutdown
+from agilex.piper.teleop_control import NAME, TeleopControl
 
 
 class _DualPeerLink:
@@ -155,7 +155,7 @@ class DualTeleopControl:
                     if unbind:
                         arm.stop(clear_unconfirmed=prior[side])
                         if side == 'right':
-                            arm.runtime.disconnect()
+                            arm.disconnect_runtime()
                     else:
                         arm.disarm()
                 except Exception as exc:
@@ -187,7 +187,7 @@ class DualTeleopControl:
                 self._stop_sessions(unbind=action == 'stop', prior=prior)
                 return self._info()
 
-            return dispatch_shutdown(self.arms, action, finish)
+            return self.left.submit_shutdown(self.arms, action, finish)
         with self.lifecycle:
             with self.lock:
                 if self._stopping:
@@ -201,11 +201,12 @@ class DualTeleopControl:
             if side not in ('left', 'right'):
                 raise ValueError('Explicit side required: left or right')
             arm = self.arms[side]
+            other = self.right if side == 'left' else self.left
             with self.lock:
                 allowed = ('disarmed', 'armed') if action == 'arm' else ('disarmed',)
-                if (arm.peer.hardware_state() not in allowed
+                if (other.hardware_state() not in allowed
                         or arm.hardware_state() != 'disarmed'
-                        or arm.peer.is_cancel_requested()):
+                        or other.is_cancel_requested()):
                     raise RuntimeError('Check both arm states before takeover.')
                 for session in self.arms.values():
                     session.require_released_input()

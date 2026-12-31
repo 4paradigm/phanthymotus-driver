@@ -293,11 +293,11 @@ def test_stop_closes_publisher_outside_lock_and_restart_advances_epoch(usb):
 
 
 def test_usb_report_timeout_is_independent_of_contract_max_age(usb, monkeypatch):
-    from common import teleop_contract
+    from agilex.piper import gamepad_contract
 
     card, _, _, clock = usb
     assert gamepad.USB_REPORT_TIMEOUT_NS == 150_000_000
-    monkeypatch.setattr(teleop_contract, 'MAX_GAMEPAD_AGE_NS', 1_000_000_000)
+    monkeypatch.setattr(gamepad_contract, 'MAX_GAMEPAD_AGE_NS', 1_000_000_000)
     card.dispatch('start', {})
     tick = gamepad.RosPublisher.call_args.args[-1]
     clock.return_value += gamepad.USB_REPORT_TIMEOUT_NS + 1
@@ -389,3 +389,81 @@ def test_info_does_not_block_behind_stop_close(usb):
         release.set()
         stopper.join(timeout=2.0)
     assert not stopper.is_alive()
+
+
+def _gamepad_args():
+    from agilex.piper.gamepad_contract import GAMEPAD_AXES, GAMEPAD_BUTTONS
+
+    return dict(
+        instance_id="pico_1", device_id="controller", clock_id="boot-test",
+        sequence=1, connection_epoch=1, received_monotonic_ns=NOW, last_event_monotonic_ns=NOW,
+        active=False, connected=True, deadman_left=False, deadman_right=False, boost=False,
+        axes=dict.fromkeys(GAMEPAD_AXES, 0), buttons=dict.fromkeys(GAMEPAD_BUTTONS, False))
+
+
+def test_gamepad_builder_requires_controls_and_preserves_extensions():
+    import copy
+    from agilex.piper.gamepad_contract import build_gamepad_input, validate_gamepad_input
+
+    options = dict(instance_id="pico_1", clock_id="boot-test", now_ns=NOW)
+    args = _gamepad_args()
+    args["axes"]["touchpad_x"] = 0.25
+    args["buttons"]["mute"] = True
+    frame = build_gamepad_input(**args)
+    assert frame["controls"]["buttons"]["mute"]["pressed"] is True
+    assert frame["controls"]["axes"]["touchpad_x"]["value"] == [0.25]
+    assert validate_gamepad_input(frame, **options) == frame
+    for group, name, bad in (("buttons", "l1", None), ("buttons", "ps", 0),
+                             ("axes", "r2", -0.1), ("axes", "dpad_x", 0.5)):
+        broken = copy.deepcopy(args)
+        broken[group][name] = bad
+        with pytest.raises(ValueError):
+            build_gamepad_input(**broken)
+        del broken[group][name]
+        with pytest.raises(ValueError):
+            build_gamepad_input(**broken)
+
+
+def test_gamepad_wire_contract():
+    import copy
+    from agilex.piper.gamepad_contract import MAX_GAMEPAD_AGE_NS, build_gamepad_input, validate_gamepad_input
+
+    options = dict(instance_id="pico_1", clock_id="boot-test", now_ns=NOW)
+    frame = build_gamepad_input(**_gamepad_args())
+    wire = json.loads(json.dumps(frame))
+    snapshot = validate_gamepad_input(wire, **options)
+    assert snapshot == frame
+    assert MAX_GAMEPAD_AGE_NS == 150_000_000
+    for key, value in (("clock_id", "other"), ("instance_id", "other"), ("connected", 1),
+                       ("received_monotonic_ns", NOW + 1),
+                       ("received_monotonic_ns", NOW - MAX_GAMEPAD_AGE_NS - 1)):
+        with pytest.raises(ValueError):
+            validate_gamepad_input({**frame, key: value}, **options)
+    for group, name, bad in (("axes", "dpad_y", [0.5]), ("axes", "l2", [-0.1]),
+                             ("axes", "lx", [0, 0]), ("buttons", "ps", 1)):
+        broken = copy.deepcopy(frame)
+        broken["controls"][group][name]["value" if group == "axes" else "pressed"] = bad
+        with pytest.raises(ValueError):
+            validate_gamepad_input(broken, **options)
+        del broken["controls"][group][name]
+        with pytest.raises(ValueError):
+            validate_gamepad_input(broken, **options)
+    wire["controls"]["axes"]["ly"]["value"][0] = 1
+    assert snapshot == frame
+
+
+def test_short_evdev_read_and_hidraw_error_include_diagnostics(monkeypatch):
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'read', lambda fd, n: b'x' * (gamepad.EVENT.size - 1))
+        with pytest.raises(RuntimeError, match='Short evdev read'):
+            gamepad._sample(10)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'fstat', lambda fd: SimpleNamespace(st_rdev=os.makedev(13, 72)))
+        mp.setattr(Path, 'glob', lambda self, pat: [])
+        with pytest.raises(RuntimeError, match='/sys/dev/char/13:72/device/device/hidraw'):
+            gamepad._open_reports(10)

@@ -6,7 +6,8 @@
 in the site configuration to register the card. Connect one same-host
 `data/teleop-gamepad` source to **Teleop Control**: either an external publisher
 or the optional PiPER sensor below, never both on the same topic.
-The [shared teleop contract](../../common/teleop_contract.py) uses `motus.teleop.command/1` (kind
+The [PiPER gamepad contract](gamepad_contract.py) extends `motus.teleop.command/1` from
+`common/teleop_contract.py` (without modifying `common/`) with kind
 `gamepad`), eight required axes, eleven buttons and a shared monotonic clock.
 The 150 ms input watchdog is an estimate, not a measured braking distance.
 `start` binds the topic for **input monitoring only** without opening CAN,
