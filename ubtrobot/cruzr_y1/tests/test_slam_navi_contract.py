@@ -12,7 +12,7 @@ from pathlib import Path
 
 from cards import LocoStatePlugin
 from common.camera_info import parse as parse_camera_info
-from device import camera_declarations
+from device import LidarSensorPlugin, camera_declarations
 from head_calibration import HEAD_FRAME
 from head_camera import HEAD_ID
 from telemetry import MS, source_timing
@@ -171,3 +171,11 @@ class CruzrY1SlamNaviContractTests(unittest.TestCase):
         self.assertIsNotNone(recv_buf)
         self.assertGreaterEqual(int(send_buf.text), 4_194_304)
         self.assertGreaterEqual(int(recv_buf.text), 4_194_304)
+
+    def test_lidar_scan_interface_declares_no_rear_coverage(self):
+        lidar = LidarSensorPlugin({}, 'cruzr', MappingWorker({}), None)
+        tool = lidar.get_tool()
+        scan_if = tool['scan_interface']
+        self.assertEqual('motus.scan/1', scan_if['schema'])
+        self.assertEqual('base_link', scan_if['frame_id'])
+        self.assertIs(scan_if['rear_coverage'], False)

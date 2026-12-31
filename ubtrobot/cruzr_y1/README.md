@@ -430,7 +430,10 @@ ordering postponed a stop for as long as one stalled status call ran (measured:
    - 仅当源时钟与本机偏差在 `MAX_CLOCK_SKEW_MS` 内时声明 `stamp_source=measurement`，相对延迟映射时诚实声明 `receipt_estimated`。
 3. **本地 DDS 缓冲区（`dds-local.xml`）**：
    - `lo_only` UDPv4 传输显式配置 4 MB `sendBufferSize` / `receiveBufferSize`，避免 150+ KB `image/depth-zlib` 帧在 loopback 触发内核 `RcvbufErrors` 丢包。
-4. **推荐画布连线**：
+4. **前向 2D 雷达与 `base_servo` 联调注意**：
+   - `laser_scan` 的 `scan_interface` 显式声明 `rear_coverage: false`（Y1 为单前向 2D 雷达，无后向覆盖）；`navi` 仅在后向扇区有真实雷达回波时才允许自动倒车脱困，因此 Y1 不会盲倒。
+   - `base_servo` 经过本地 worker RPC 转发底盘速度指令，实机联调时建议核对 `base_servo.info.latency_stats.observation_age_ms` 与单帧下发延迟，确认无跨板排队积压。
+5. **推荐画布连线**：
    - `camera`（head rgb + head depth）+ `loco_state`（`state/odom`）→ `rgbd_odometry` → `pointcloud_slam`（或将 `loco_state` + head depth + head rgb 直连 `pointcloud_slam`）；
    - `pointcloud_slam`（`data/navigation-map`）+ `camera`（head depth）+ `laser_scan`（`sensor/pointcloud`）+ `loco_state`（`state/odom`）→ `navi` → `base_servo`（`control/velocity`）。
    - `imu` 为底盘 IMU，不冒充相机 IMU，勿接入 `rgbd_odometry` 的相机 IMU 端口。

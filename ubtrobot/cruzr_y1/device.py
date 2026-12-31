@@ -1023,8 +1023,10 @@ class LidarSensorPlugin:
     def _scan_interface(self):
         # Transform and optional self-filter run before float32 encoding.
         # A consumer-side box would discard retained points rounded onto the edge.
+        # Cruzr Y1 carries a front-only 2D LiDAR with no rear-hemisphere coverage.
         return {"schema": "motus.scan/1", "frame_id": "base_link",
                 "points_topic": self._points_topic, "rate_hz": self._hz,
+                "rear_coverage": False,
                 "mount_to_base": {"x": 0., "y": 0., "yaw": 0., "source": "chassis_sdk"}}
 
     def _topics(self):
