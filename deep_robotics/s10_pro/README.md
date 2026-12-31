@@ -174,6 +174,483 @@ loco command is a synchronous stop and creates no ACP pending action. The contin
 servo has no ACP completion because it is a persistent stream: navigation pauses it
 before taking the base, and the servo refuses to start while a navigation task owns it.
 
+## S10 Pro relative motion (`loco_relative_move`)
+
+**Experimental; this revision has not passed hardware acceptance.** Earlier
+IMU-only trials showed unintended translation. Do not repeat them without
+investigating the cause. `loco_relative_move.allow_live` is false
+in `config.yaml`. By default movement requests return `LIVE_DISABLED`; this is
+not a simulated success. Even with live motion enabled, `rotation_test_only`
+restricts this card to 5–15° per `rotate` request in either direction, caps the
+command at 0.20 rad/s, uses a 5 s deadline and blocks `move`. Only an explicit
+configuration boolean `false` removes this restriction. Both modes also require
+`S10_MOTION_ENABLED=1`. For a supervised rotation trial, use a robot-local copy
+of the image config via `CONFIG_PATH` with `allow_live: true`, `rotation_test_only:
+true` and `lio_enable_command: null`. Remove the override after the trial.
+Check both flags via `status`; the limits do not apply to other chassis cards.
+`rotation_test_bias_m_s: [vx, vy]` is a robot-local standing offset for supervised
+rotation trials only. Full motion never inherits it. `standing_bias_m_s` requires
+a separate calibration against a fixed reference for that robot and gait.
+Leave unset unless stationary and repeatable in this gait; never estimate it
+from a moving robot. Slow steady translation cannot be ruled out by velocity
+alone. The optional check requires 11 consecutive standing navigation-flat
+samples spanning at least 0.4 s, offset magnitude ≤0.045 m/s, raw speed <0.05 m/s,
+residual ≤0.008 m/s and |yaw rate| <0.02 rad/s. Before driving and while settling,
+these optional checks also require ≥4 poses spanning ≥0.4 s on one LIO segment,
+within 1 cm / 0.5° of the latest pose. They never change published velocities or
+subtract an offset from the unexpected-motion guard.
+
+From rest, execute `stand_up` first, wait for `standing_confirmed`, then execute
+`prepare` to select navigation mode and gait. `move` and
+`rotate` never invoke it or start LIO. All LIO service writes are disabled
+by default. The card does not plan paths or
+avoid obstacles. It shares `loco`'s 10 Hz
+velocity worker, not a second TCP connection. No canvas input wires are needed.
+
+**Safety model.** `common.motion.relative.MotionSafety` checks one pose with
+one `odom_stamp`, one yaw and speed limits derived from the job speeds. The
+S10 samples MotionInfo velocity, body IMU and LIO independently. A fresh IMU
+must not advance the LIO clock or count the same velocity report twice. LIO
+source/segment continuity, separate heading increments, launch confirmation
+and post-zero pulse checks also determine which limits apply. Combining them
+under one timestamp would hide stale channels or miscount repeated samples.
+The S10 therefore keeps the checks local rather than fabricating a shared
+odometry sample. Any future extraction must preserve those timing semantics.
+
+| Action | Contract |
+| --- | --- |
+| `stand_up` | Step 1, `confirm=true`: stand once if resting, then verify standing and quiet feedback for 0.5 s. No mode, gait, LIO or velocity writes. |
+| `prepare` | Step 2, `confirm=true`: requires standing. Select navigation mode and navigation-flat gait, then verify stationary feedback and stable LIO. Optional shared LIO start requires deployment permission. No posture or velocity writes. |
+| `move` | `x_m` positive forward / negative backward, magnitude 0.1–3 m along the initial body X axis. Optional `yaw_deg` follows a settled move when explicitly enabled (see below). Lateral motion is unsupported. A nonzero legacy `y_m` is rejected, never silently converted into an X move. |
+| `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Heading only, not a return to the starting position. After verified response and settling, IMU and LIO must both finish within 3° of the target. No translation commands or position correction. Independent motion safety limits remain active. |
+| `status` | Current or last action, ID, `speed`, `stage`, `corrections`, `settled`, `pose_source`, measured displacement and IMU angle, `error_m`, `error_deg`, `lio_yaw_deg` and `peak_turn_drift_m`. `stop_pending` means the final zero could not be sent. |
+| `check_rotation` | Read-only snapshot of permissions, base ownership, worker and first feedback blocker. `ready` is not an authorization or a substitute for field safety checks. The actual request rechecks all gates. |
+| `check_lio` | Read-only, including with live motion disabled. Reports `/LIO_ENABLE` discovery (not activation), selected publisher and last raw receipt age for each LIO topic. `no_frames` means no callback since discovery. `lio_ready` requires a continuous, fresh control pose, not just DDS discovery. It does not indicate chassis readiness. |
+| `enable_lio` | Explicit `confirm=true` schedules a bounded readiness check. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
+| `stand_down` | Explicit `confirm=true` only, while idle and stationary on flat gait. May follow `stand_up` directly without `prepare`. Send at most one posture command and confirm fresh low posture and quiet feedback for 0.4 s. No write if already resting. Use `stand_up` then `prepare` before moving again. |
+| `stop_move` | Stop or cancel only this card, or retry its failed zero. Never change posture implicitly. Both interrupt hooks call it. `loco.stop_move` also interrupts this worker. |
+
+**Experimental combined move (off by default; [supervised test results](VALIDATION.md)).**
+`allow_move_rotate: true` in full mode exposes `yaw_deg` on `move`, as in
+[Panther #1029](https://github.com/4paradigm/phanthymotus-driver/pull/1029).
+[Q5 #1050](https://github.com/4paradigm/phanthymotus-driver/pull/1050) also
+uses one `move` and base owner. Unlike those controllers, this is **not** a
+final XY/yaw pose goal. On S10 a turn physically moves the chassis. For
+example, `{"action":"move","x_m":0.3,"yaw_deg":30,"speed":"normal","confirm":true}`
+means forward 30 cm, settle, then turn left 30° relative to the heading at
+the waypoint. Allow room for the entire turn and subsequent drift. No lateral
+command, continuous arc, automatic trim or final XY correction is requested.
+
+- Missing or zero `yaw_deg` retains the old straight move. Nonzero requires
+  both 0.1–1 m absolute X and 10–90° absolute yaw. Both are validated before
+  the first write. Use `rotate(angle_deg)` for pure turns. Disabled or
+  restricted deployments never silently execute the straight part alone.
+- `translate` → `handoff` → `rotate`: one ID, one 50 s deadline, one terminal
+  ACP. Translation must settle within 5 cm and satisfy strict turn admission,
+  then a zero write must succeed. `turn_ready_waited` records whether zero was
+  held for stricter feedback within the original settling budget. No relaxed
+  settling sample alone can authorize a yaw write.
+  Await distinct feedback received after that write for at most 350 ms at
+  zero, on the original LIO stream and segment. Movement >1 cm, heading change
+  >0.5°, loss of stationarity or feedback faults abort the handoff. Cancel
+  prevents any further segment. Both turn headings must settle within 3°.
+- `status`/ACP `segments` holds each leg's measurements. On `motion_result`,
+  `target`, `measured`, `unit` refer to the current leg. `move_error_m` is
+  waypoint error, `turn_drift_m` is additional displacement from that point,
+  `net_x_m`, `net_y_m`, `net_imu_deg`, `net_lio_deg` are relative to the original
+  start. `target_met` is not a stop acknowledgement. Combined raw events use
+  `motus.motion_event/2` and include `segment`; single actions retain v1.
+
+**Canvas actions.** Hidden fields may still be posted. Posture actions, `prepare` and `enable_lio`
+ignore old targets and speed; `move` ignores hidden `angle_deg`, `rotate` ignores
+old distances and `yaw_deg`. Only the selected action can run; explicit boolean `confirm=true`
+is still required. Remove and re-add an old card if the Y input remains visible.
+Repeating the same setup action while running reports the current stage and `current_action_id`
+without a second action or callback. A click within 2 s after termination returns
+`debounced` with the last outcome and `retry_after_ms`; an unacknowledged posture
+or mode/gait command retains its original wait window. Later requests recheck
+live feedback, skipping already satisfied steps. A successful `stand_up` allows
+an immediate `prepare` without this debounce; it never starts step 2 automatically.
+
+**Shared LIO commissioning.** This driver does not change the AOS boot sequence.
+For S10 Pro LIO 1.0.19, a single `/LIO_ENABLE` (`drdds/srv/StdSrvInt32`) request
+with integer `command=1` was verified to restore both streams on a stationary
+robot. This is the only accepted value of `lio_enable_command`; `null` disables
+all writes. Do not opt in if another task or operator manages LIO.
+
+Mode changes can stop an active stream. For a supervised session, set
+`lio_enable_command: 1`, `lio_enable_on_prepare: true` and leave
+`lio_enable_on_start: false` in the robot-local `loco_relative_move` section.
+This checks LIO **after** the final mode/gait change, with `prepare` still
+owning the base. Without this opt-in it waits for externally managed poses.
+Standalone `enable_lio` is a scheduling request, not an ACP action. Poll
+`check_lio.request` for service progress and `check_lio.lio_ready` for usable
+poses; scheduling or service success alone does not mean localization is ready.
+Standalone `enable_lio` or startup opt-in uses a 250 ms ROS
+timer. Do not combine those with prepare-time enabling: all three share one
+write budget. No startup request or `prepare` is implicit in a motion action.
+
+`check_lio.request` reports `waiting` and its reason. Before writing, the driver
+checks the exact service type, one publisher each for both LIO topics and
+`/MOTION_INFO`, no incoming LIO frames for 3 s, fresh clear `Charge`/`HES`,
+advancing motion feedback and the last 20 samples (<0.05 m/s and <0.02 rad/s).
+Historical pre-switch timestamps do not prevent detecting a stopped stream.
+An occupied base, detected movement, emergency stop, charging or incoming frames
+prevent the write. `stop_move` cancels an unsent request. Repeated calls do not
+extend the deadline. On `timeout` no request was sent; after resolving the cause,
+issue a new explicit request. There is no indefinite background retry.
+
+At most one service write is attempted per driver instance. `pending`, `replied`
+(raw `vendor_result`) or `unconfirmed` (exception or no reply in 6 s) describe
+transport only. Only `check_lio.lio_ready` verifies continuous, fresh poses.
+No disable, reset or retry after ambiguous delivery is sent.
+
+Both `stand_up` and `prepare` require live permission, exclusive control, clear `HES` and `Charge`,
+valid IMU and motion feedback, and a battery report no older than 5 s with at
+least 5% remaining (a Driver threshold, not a vendor operating recommendation). Use only on clear level
+ground, unplugged, under supervision. The observed resting state 0 requires
+fresh low height and gait 0; unknown postures are rejected. Each missing
+step is sent once, in order, only after stable feedback. `status.stage` shows
+`stand_up`, `verify_standing`, `standing` for step 1 and `mode`, `gait`, `lio`
+or `ready` for step 2. Each action has a 20 s setup budget. No command
+is repeated. If the robot is down, `prepare` returns `STAND_UP_REQUIRED`. The subsequent LIO check has 30 s. Completion requires 1 s of post-setup poses
+on one continuous segment within 1 cm and 0.5°. A service reply alone never
+completes preparation. Timeout, cancellation or lost feedback stops subsequent
+steps. `stand_down` does not require a minimum battery level or a fresh battery
+report, including during posture verification. It shares the live, posture and ownership checks
+and never preempts a moving chassis. On ordinary flat gait it requires fresh
+IMU and MotionInfo, using the all-gait speed history for a calibrated machine;
+it does not start LIO or write mode/gait. The navigation-ready path keeps its
+fresh LIO check. Assist mode, stair gaits and mode/gait changes before the
+write are rejected. A pending descent
+blocks another relative request for up to 15 s if interrupted. `stop_move` cannot
+undo an already sent posture or setting command;
+there is no automatic rollback or stand-down. Use hardware emergency stop
+if necessary. Recheck `check_lio` and `check_rotation` after preparation.
+
+`move` and `rotate` additionally require explicit boolean `confirm=true`, stationary
+standing feedback, freshly reported navigation mode and navigation-flat gait,
+clear `HES` and `Charge`, and exclusive control of the base. Stop any other
+controller first. Both actions require valid stamped `/MOTION_INFO` velocity
+and `/IMU` attitude, plus a continuous LIO pose pair from the reader below.
+The controller measures displacement relative to the initial LIO heading,
+not cumulative mileage, commanded velocity or double-integrated acceleration.
+`NO_CONTINUOUS_LIO` blocks both actions even after an earlier successful preparation.
+
+Both accept an optional `speed` tier. Linear/angular caps are `slow` 0.10 m/s
+and 0.25 rad/s, `normal` (default) 0.15 and 0.30, `fast` 0.20 and 0.40.
+Restricted trials retain the previous slow ceiling of 0.18 rad/s.
+The trial cap applies even to `fast`. Translation ramps from zero. Rotation
+uses the yaw-only plan below. Translation and restricted trials apply
+proportional and braking-distance limits. Within the last **20 cm or 12°**
+respectively, a second cap scales the tier by remaining distance or angle
+divided by the zone size (clamped to 30–100%). These caps do not apply to
+full-mode turns and are not calibrated stopping distances. Translation includes a
+small heading correction (≤0.08 rad/s) only when IMU and LIO agree on drift
+direction. Y is always zero, including during heading correction and trims.
+On `rotate`, `heading_target_met` is null before the stationary angle check
+(including early guard stops), then true or false. Use `turn_displacement_m`
+for measured displacement (`error_m` is retained as a legacy alias on turns).
+The translation accuracy setting never determines heading success. A guard
+abort still ends the action in error regardless of the instantaneous heading.
+For translation, `actual_y_m` is a drift measurement only: more than 5 cm of cross-track error
+aborts a move (`LATERAL_DRIFT`). Rotation always commands X=Y=0. The initial radial limit is 5 cm. In full mode only, after a verified yaw
+response and at least 2° of signed progress on both IMU and LIO within that
+limit, the active radial limit stays 40 cm up to 20° and then grows as
+`0.40 + 0.45 * radians(abs(target_deg) - 20)` metres. This experimental
+threshold is ≈0.95 m at 90°, ≈1.66 m at 180° and ≈3.07 m at 360°.
+It is neither measured travel nor a physical stopping bound. This is a workspace guard, not a precision
+target: allow room for the whole body, additional drift and post-stop movement.
+Restricted trials keep 5 cm. The active `turn_drift_limit_m` normally freezes
+at zero. For a full-mode turn ≤15° with confirmed motion and ≥2° signed IMU
+progress before zero, a lagging LIO can corroborate the turn within 250 ms
+of zero. Both fresh headings must then show ≥2° progress and be within final
+tolerance while still inside 5 cm. Only then is a 10 cm coast-only radius
+allowed. Exceeding the active limit aborts (`ROTATION_DRIFT`) even during settling. This guard is
+not a physical travel limit; it cannot eliminate sensor delay or coasting.
+
+`motion_response` compares the preceding primary command with fresh
+`/MOTION_INFO` X or yaw rate. Normally it requires two consecutive same-direction
+reports outside the standing deadband (0.03 m/s or 0.05 rad/s; with verified
+standing calibration, 0.015 m/s X residual or 0.02 rad/s). During a turn,
+two same-direction yaw pulses separated by quiet samples also count if within
+0.6 s, with no intervening opposite pulse and ≥0.5° of same-direction change
+on **both** IMU and LIO between pulses. `turn_pulse_pairs` counts these pairs,
+not physical footfalls. Two consecutive opposite reports abort (`MOTION_REVERSED`)
+except for one conflicting weak pair per confirmed forward move: both reverse
+residuals ≤0.04 m/s, with 5–35 mm of fresh positive LIO X progress between
+samples. Limit that tick to ≤0.03 m/s without acceleration, then require a new
+forward report above the deadband on the next driving tick or abort. No such
+exception for initial response, turns, reverse travel or trims.
+
+Admission still requires stationarity. For a small fluctuation between admission
+and first drive, full mode sends zero only while waiting up to 1 s for 0.2 s
+of quiet feedback, within 5 mm and 0.5° of the start. Sensor age, segment,
+velocity and deadline checks remain active. No restart after a motion fault.
+Actual travel behind the starting pose by
+more than 5 cm or 3° aborts even with matching velocity (`POSE_REVERSED`).
+A missing or lost response for 1.5 s aborts (`NO_MOTION_RESPONSE`); after a
+confirmed response, deliberately sub-deadband approach commands still require
+pose progress but do not time out for low speed alone. A short move without
+confirmed response cannot pass or start a trim, even if the pose looks correct.
+
+Large turns keep one initial pose, accumulated angle and deadline across gait
+adjustments. Like `loco.move` the controller streams velocity at 10 Hz, but
+never infers completion from duration. Both paths use `_velocity_frame` with
+radians per second. Only `loco.move` sends navigation mode and gait each time;
+`rotate` requires them already confirmed, never reconfigures the chassis and
+never emits nonzero X/Y. In full mode every nonzero frame requests the same
+signed yaw rate: 0.25, 0.30 or 0.40 rad/s. Theoretical `nominal_turn_s` is
+absolute target radians divided by tier rate. The nonzero command budget
+`turn_drive_budget_s` is 2.5 times nominal plus 1.5 s for response, capped
+by the overall 50 s deadline. This permits intermittent progress, not blind
+timed driving. `turn_command_s` measures the interval from the first yaw
+request to the first normal zero request or confirmed guard zero, if observed.
+
+The IMU angle remaining triggers zero when within the predicted coast margin
+(minimum 2°). An initial velocity rise estimates a first-order time constant
+`estimated_coast_s` bounded to 0–0.9 s (fallback 0.1 s). The estimate uses
+signed measured yaw speed capped at tier rate, plus an allowance for common
+feedback delay and half a control tick. During the first 0.3–0.8 s of a
+confirmed turn, if both fresh headings exceed the integrated first-order
+prediction by more than 1.5°, use the 0.1 s fallback for braking only
+(`coast_estimate_rejected`). Keep the original estimate for the zero-only
+settling budget. This model is not a hardware calibration.
+The final ±3° check is independent. For full-mode turns up to 15°, the
+controller can finish confirming a delayed response for at most 0.35 s
+following a normal zero request. This requires a report with velocity, IMU
+and LIO receipt times after the first yaw request and no later than zero,
+showing ≥0.02 rad/s and ≥0.2° on both headings in the requested direction.
+This is only a prerequisite: the usual velocity pair, dual progress, stable
+window and final angle checks still apply. `turn_confirmed_after_zero` records
+late confirmation. This read-only check never widens the drift limit, extends
+the action deadline, restarts yaw or recovers a guard stop. Missing evidence
+still fails the action.
+The trial ramp and pre-confirmation cap remain 0.25 rad/s² and 0.08 rad/s.
+Confirmation requires yaw response and ≥0.5° of signed progress on both IMU and
+LIO. Only a new pair of timestamps with ≥0.5° additional common progress
+refreshes the progress watchdog. `turn_evidence`, `turn_confirmed_ms`,
+`confirmed_progress_deg` and `launch_yaw_rate_rad_s` distinguish measured
+progress from a rate-only response and the signed full-mode launch request.
+`turn_phase`, `peak_yaw_command_rad_s` and `stop_aim_deg` describe the plan,
+not the measured outcome. In restricted trials only, the caution cap is
+0.08 rad/s during unconfirmed or paused turns, horizontal speed ≥0.075 m/s
+or peak displacement ≥2.5 cm. In full mode, displacement does not modulate
+speed; the independent safety stops still apply. No automatic
+restart follows a stop. Before confirmation, fresh horizontal speed and absolute
+longitudinal speed change both ≥0.09 m/s with <0.5° common signed progress
+trigger `launch_surge` even if a yaw-rate pulse is present. `frame_imu_deg`
+and `frame_lio_deg` describe the rejected frame, not the accepted pose.
+A fresh post-command change of ≥0.04 m/s in longitudinal
+velocity from the first stationary control tick, with |wz| <0.03 rad/s and
+both heading changes <0.2°, triggers `translation_without_yaw` in `motion_guard`.
+This is an additional veto, not a bias correction. A single report exceeding
+0.10 m/s or an absolute measured yaw rate above 1.00 rad/s (0.70 rad/s in
+restricted trials) aborts immediately, except that an established
+turn with recent dual-heading progress treats horizontal speed between
+0.10 and 0.25 m/s as advisory (`turn_speed_warnings`,
+`peak_horizontal_speed_m_s`). The independent 0.25 m/s ceiling remains.
+Launch, lost progress and post-zero observation normally retain 0.10 m/s.
+In full mode only, the separate `launch_surge` veto requires ≥3 cm of
+travel with insufficient paired yaw progress. This does not override the
+speed limit, `translation_without_yaw`, or the initial radius.
+On the first confirming full-mode frame only, up to 0.15 m/s is advisory if
+there was already a verified velocity response, fresh signed rate ≥0.08 rad/s,
+both headings have advanced ≥1° total and ≥0.5° on this frame, and the
+position is within 3.5 cm. Without prior confirmation, the current signed
+rate may complete the first consecutive pair on the same frame: up to
+0.11 m/s is advisory only when the previous tick was one positive pulse,
+|rate| ≥0.15 rad/s, IMU ≥1° and LIO ≥0.5° with fresh paired clocks and
+≤1.5 cm displacement. An isolated pulse cannot complete the pair.
+During the first 0.5 s of full-mode demand, `lagged_launch` permits one
+unchanged post-launch LIO pose aged ≤125 ms at ≤0.11 m/s with two same-sign
+rates ≥0.15 rad/s, IMU ≥2° advancing ≥0.5°, LIO ≥0.5°, disagreement ≤2° and
+radius ≤1.5 cm. It neither confirms the turn nor widens the initial radius.
+The next tick must have all clocks advancing and ≥0.5° new signed LIO progress
+within 150 ms, or stop.
+For up to 0.8 s after normal zero on a verified full-mode turn, horizontal
+speed up to 0.18 m/s is advisory only with all reports newer than zero,
+both headings in tolerance, |yaw rate| ≤0.30 rad/s and peak displacement
+from the zero pose ≤8 cm. Each pulse above 0.10 m/s clears the stationary
+window and sets `coast_spike_observed`. No restart or timeout extension.
+Within the same zero-only window, `counter_pulse` permits one opposite yaw
+rate of 0.30–0.42 rad/s at horizontal speed >0.10 and ≤0.11 m/s, with a
+quiet prior rate, fresh paired headings still at target, ≤1° heading change,
+≤2 cm step and ≤8.5 cm peak from first zero. The next tick must show fresh
+feedback, ≤0.10 m/s and ≤0.15 rad/s within 150 ms or the action fails.
+
+`lio_problem` records the selected stream's rejection reason. Only when
+already quiet and at target after a verified turn and a successful zero write,
+a pose rejected solely for age (≤300 ms on both clocks) can cause one extra
+zero-only tick (`lio_waited`). No old pose is published as fresh. The next
+sample must arrive within 150 ms with new reports on all clocks, same source
+and segment, and rebuild the full stable window within existing deadlines.
+No recovery while driving, on missing publishers or across localization resets.
+
+A fixed-rate large turn may cross its radial limit **after** zero while
+heading stays in tolerance and the stop pose is near the first-zero vector.
+In that bounded, zero-only settling the controller keeps ownership and
+observes up to 3 cm past the active limit (`coast_radius_used`); it never
+widens the drive limit, reports success early or permits a trim. New travel
+≥8 cm from the zero pose or heading leaving tolerance still aborts.
+Following that zero write,
+`guard_stop` keeps ownership for about 1.2 s of read-only coast observation,
+then reports `UNEXPECTED_MOTION`, never success or automatic resumption.
+Loss of feedback ends observation early. If the active drift limit is crossed
+**after** the fault zero, `motion_guard.drift_exceeded_after_zero` records it
+without truncating the read-only measurements. `stop_angle_deg` is the last accepted
+angle before zero and `coast_angle_deg` the change since that reading, not a
+confirmed final angle. On a planned or speed-guard stop, `turn_stop_xy_m` and
+`turn_stop_pose_age_ms` describe the last accepted LIO position and its age
+at the first zero request (guard: after the write). `turn_coast_xy_m` is the
+subsequent change from that position in the initial body axes. `turn_coast_peak_m`
+is the maximum norm of that change, not the difference of two radii. This
+interval includes feedback latency; it is not a measured physical braking
+distance. `turn_trace` retains at most 24 observations as
+`[elapsed_ms, prior_yaw_command, vx, vy, wz, imu_deg, lio_deg, x_m, y_m,
+velocity_age_ms, imu_age_ms, pose_age_ms]` (rates in m/s or rad/s). A rejected
+speed report is in `motion_guard`, not counted as a validated pose.
+`first_turn_speed_warning` and `motion_guard.frame` preserve the first advisory
+and rejected turn samples independently of the rolling trace. Both include
+start-relative XY, cumulative headings, prior yaw demand, measured velocity,
+receipt ages and source elapsed times (ms, velocity/IMU/LIO order). These
+are diagnostic snapshots, not evidence of reaching the target.
+
+See [hardware validation](VALIDATION.md) for versioned observations and remaining checks.
+
+**Built-in results, no downstream card needed.** 查看数据流 opens the first
+`data/json` port `/<namespace>/state/motion_result` directly. `target` and
+`measured` are signed: body X in cm or IMU turn in degrees (`unit`). `abs_error`
+is the planar error for moves and absolute IMU residual for turns. Check
+`state`, `reason`, `settled`, `stop_confirmed` and `lio_deg` separately. On
+interruption the pose is the last observation, **not** a settled endpoint.
+The snapshot updates during motion, repeats at 1 Hz when idle and survives
+setup/posture actions until the next move/turn or Driver restart. Repeated
+snapshots of the same `action_id` are not new actions. Until the first run
+there is no result. A saved Canvas card may need its output ports refreshed.
+
+**Optional raw stream.** The second `data/json` port
+`/<namespace>/state/motion_events` emits `std_msgs/String` on the Core domain,
+best effort. One idle `phase=heartbeat` per second warms DDS discovery and
+is not an action. Consumers must discard heartbeats before reading poses or
+counting sequences. `motus.motion_event/1` supplies `action_id`, contiguous `seq`
+(starting at 0), `phase` (`start`, `tracking`, `coasting`, `terminal`),
+`action`, `speed`, `target_x_m`, `target_yaw_deg`, `elapsed_s`, `pose_source`,
+raw world `x_m`, `y_m`, `lio_yaw_rad`, and `imu_yaw_rad`. Terminal observations
+add `state`, `reason`, `settled` and `stop_confirmed`. These are last accepted
+observations, not external ground truth. Only `move` and `rotate` produce this
+stream. A bounded queue separates DDS publication from velocity dispatch;
+gaps are possible. No subscriber, new control path or model is required.
+
+`move` and `rotate` retain flat fields and expose `requested`, `actual` and
+`target_error` (not the MCP refusal field `error`). Angle residuals are target
+minus measured. For turns `requested.x_m` and `target_error.position_m` are
+null; actual X/Y remain available for reporting.
+
+The ACP callback waits for the runtime's admission-response hook off the base
+worker (2 s fallback, not proof of remote receipt). `elapsed_s` measures from
+admission to terminal handling, `zero_commands_sent` counts successful stop
+writes including settling and final zero but not pre-launch holds. For velocity
+actions `stop_confirmed` only confirms that the final zero was sent locally;
+check `settled` and the terminal state separately before assuming a physical
+stop or target success. Failed zero writes still latch base ownership.
+
+Acceptance returns an `action_id`. Wait for the ACP terminal `completed`,
+`cancelled` or `error`. For translation or restricted trials, the controller
+estimates closing speed from LIO X or unwrapped IMU yaw over ≥0.18 s. It reserves travel for feedback age plus a
+provisional 0.45 s response allowance and limits speed against the remaining
+braking space. Zero is normally requested at 2–5 cm (1–5 cm on a verified
+slow reverse approach) or 2–3° remaining depending on
+closing speed and delay. `stop_x_m` and
+`stop_pose_age_ms` describe the observation at that request; `coast_x_m` is
+the signed change since then, not a physical brake-distance measurement.
+Reverse travel uses the same low-speed envelope in the last 6 cm for all
+presets (at most 0.03 m/s, still limited by braking and remaining distance).
+Blend the reverse gain between 10 and 6 cm remaining to avoid locking in a
+low incoming speed. During the primary approach the reverse command magnitude
+cannot increase again after entering this envelope. If a verified reverse crawl
+stalls within tolerance at less than 0.015 m/s closing speed, taper the request
+during the last 0.3 s of the existing 0.8 s stall window without extending it.
+With confirmed response, a 2 cm virtual offset (`reverse_plan_offset_m`)
+shapes the proportional request and shifts the 0.03→0.01 m/s taper to the
+last 3→1 cm. The braking calculation never uses more than the true remaining
+distance. This is not an additional drive after the stop. Verify reverse
+settling for at least 0.8 s after zero before accepting a quiet window.
+`reverse_trace` holds the latest 48 observations as `[elapsed_ms, prior_vx_command,
+x_m, measured_vx, imu_pitch_deg, pose_age_ms]`; `peak_reverse_x_m` is the most
+negative X from the zero request onward. `rebound_m` is the current forward
+change from that point, not necessarily motion of the chassis centre.
+With observed reverse response and low measured speeds, discount up to 2 cm
+of gait lead, never pose age; neither the target nor the final tolerance changes.
+For a reverse crawl commanded at ≤0.03 m/s with fresh deceleration ≥0.005 m/s
+between reports, measured reverse speed 0.06–0.10 m/s and closing speed below
+0.10 m/s, discount up to 2 cm instead, based on two ~2 cm rebounds. This
+acts like a virtual offset during braking, not a longer commanded distance.
+A secondary calibrated case allows only 1 cm of discount: previous raw
+reverse speed >0.10 m/s, current raw speed <0.105 m/s, residual reverse
+speed ≤0.09 m/s, slowdown ≥0.003 m/s and fresh LIO rearward travel. The
+10→6 cm command cap tapers toward 0.03 m/s at every reverse distance.
+`reverse_lead_credit_m` records the peak effective discount in this band.
+`reverse_stop_credit_m` records the effective credit on the actual zero frame
+for the deceleration and verified crawl paths. Only a verified, fresh crawl
+with negative X velocity and closing speed ≤0.06 m/s may reduce the 2 cm
+floor to 1 cm. Credits never stack; pose age, original target, accuracy checks,
+travel limits and zero latch still apply.
+`stop_trigger` distinguishes approach, crossing and a stalled crawl.
+
+A running move/turn stays on its initial LIO topic. Loss of that source or a
+change in segment still aborts. During preparation before LIO verification,
+a backward stage report freezes progress for at most 0.6 s, resets the still
+window and never repeats a command. Persistent regression aborts.
+
+The worker holds zero and requires at least 0.4 s of new, stationary feedback
+with stable poses (within 1 cm and 0.5° of the window start). The 2 s settling
+window adds twice the estimated coast time (up to 1.8 s) for fixed-rate turns
+with a valid estimate, without extending the global deadline. The settling
+deadline permits up to 0.6 s more **at zero only** to finish an existing
+unbroken stationary window. On a calibrated standstill, once the settling
+deadline passes while already quiet, inside tolerance and near the measured
+bias, up to 1 s of additional **zero-only** observation (`quiet_recovery`) may
+finish the window; any moving sample or trim still aborts. A confirmed
+translation crawling at ≤0.03 m/s command inside the 5 cm position tolerance
+without another 1 cm of progress for 0.8 s stops for this same final check
+instead of pushing on. On short reverse moves the stall window still accepts
+5 mm of fresh progress, and the 10→6 cm blend never accelerates on the last
+burst. Neither path can trigger a trim. On `SETTLE_TIMEOUT`, check
+`settle_wait` and `last_velocity`
+(raw X, Y in m/s and yaw rate in rad/s) before considering another attempt.
+`target_met` checks only the requested task: planar error ≤5 cm on a move,
+or both IMU and LIO errors ≤3° on a turn. A move does not require a separate
+±3° final heading check. Safety guards, response and stopping still apply.
+At target after zero, a calibrated full-mode action can use a residual of
+0.012 m/s instead of 0.008 m/s with the same velocity history, stable LIO
+and quiet window. Admission and restricted trials remain unchanged.
+Error/cancel results may contain only the last validated pre-stop pose;
+check `settled` before interpreting them. These are feedback estimates, not
+external accuracy measurements.
+
+By default a missed final tolerance fails without restarting. Only after
+commissioning, `allow_translation_trim: true` permits at most two additional
+slow approaches (≤0.05 m/s) for a settled `move` shortfall over 5 cm and at
+most 7 cm. No trim for turns, overshoot, heading failure or lost feedback.
+The original deadline and all guards remain active across these adjustments.
+Feedback older than 250 ms, a changed LIO segment, excessive tilt/heading
+drift, a control gap, no progress for 2 s during tracking, or a 50 s timeout
+abort the action. On a terminal path it attempts zero velocity.
+A TCP send is **not physical stop confirmation**;
+if the link fails use the hardware emergency stop. Do not retry blindly.
+
+Before hardware commissioning, verify mode/gait and safety feedback fields,
+IMU yaw sign, LIO origin, units and body axes against this particular robot.
+Confirm the vendor loss-of-command watchdog, emergency stop, and exclusive
+operator control in a clear, level test area. Compare feedback against an
+external ruler and angle marks, not against the same odometry. Verify stop
+and interrupt behavior at short range before longer distances. Do not test
+sensor failures by disconnecting a moving robot.
+
+Offline test: `python3 -m pytest -q tests/test_s10_relative_move.py` from the
+repository root. The tests use synthetic observations and a fake transport.
+
 ## Odom outputs
 
 One `odom` card provides both streams. Keep existing navigation connections
@@ -265,7 +742,8 @@ timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
   or an absolute yaw rate of at least 0.02 rad/s. These thresholds apply
   only to the label. Missing speed yields unknown.
 - The driver listens for existing `/LIO_ODOM` and `/LIO_ODOM_HIGH_FREQUENCY`
-  streams. It never calls `/LIO_ENABLE` or subscribes to `/ODOM` for this card.
+  streams. The `odom` card never calls `/LIO_ENABLE` or subscribes to `/ODOM`.
+  See `loco_relative_move` above for the separate opt-in commissioning path.
   Both LIO streams accept native `map` with an empty child, or `odom` or `lio_odom` with
   child `base_link`. The driver checks the native clock against MotionInfo.
   Snapshot timestamps use receipt time on the driver host. Map localization

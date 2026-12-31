@@ -1302,7 +1302,10 @@ def test_navigation_pauses_an_active_servo_before_starting_goal(monkeypatch):
     device = _load_device(monkeypatch)
     plugin = device.S10NavigationPlugin(FakeNative({"navigation_task_timeout": 1}))
     paused = []
-    plugin.attach_servo(SimpleNamespace(chassis_lifecycle=threading.RLock(), pause_for_explicit_command=paused.append))
+    def pause(reason, *, require_relative_idle):
+        assert require_relative_idle
+        paused.append(reason)
+    plugin.attach_servo(SimpleNamespace(chassis_lifecycle=threading.RLock(), pause_for_explicit_command=pause))
     plugin._acp_callback = lambda *_args: None
 
     result = plugin.dispatch("goal", {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True})

@@ -258,6 +258,12 @@ class S10LocoServoPlugin:
             return "navigation 正在控制底盘，请先停止"
         return None
 
+    def base_in_use(self):
+        """Check ownership under chassis_lifecycle, without preempting a live servo."""
+        with self._lock:
+            return bool(self._activation or self._stop_pending or self._unrestored()
+                        or (self._running and not self._paused) or self._other_chassis_owner())
+
     def _send_setting(self, field, value):
         result = self._chassis.send(field, value)
         if isinstance(result, dict) and (result.get("ErrorCode", 0) not in (0, "0")
@@ -483,8 +489,10 @@ class S10LocoServoPlugin:
                 return {"state": "paused" if paused else "running", "input": self._topic}
         return self._activate(token, None, True)
 
-    def pause_for_explicit_command(self, _reason=""):
+    def pause_for_explicit_command(self, reason="", *, require_relative_idle=False):
         with self.chassis_lifecycle, self._lock:
+            if require_relative_idle and self.motion and self.motion.relative_busy():
+                return {'state': 'error', 'code': 'BASE_BUSY', 'message': 'stop loco_relative_move first'}
             self._cancel_activation()
             if self._unrestored():
                 return {"state": "error", "code": "RESTORE_UNCONFIRMED",

@@ -15,10 +15,11 @@ class S10ChassisSettings:
     def __init__(self, native, nodes=None):
         self.native, self.nodes = native, nodes
 
-    def send(self, field, value):
+    def send(self, field, value, *, valid_until=None):
+        options = {} if valid_until is None else {'valid_until': valid_until}
         if field == "Gait":
-            return self.native.send(0x00100001, 0x00300002, {"GaitParam": value})
-        return self.native.send(0x00100002, 0x00500002, {"Mode": value})
+            return self.native.send(0x00100001, 0x00300002, {"GaitParam": value}, **options)
+        return self.native.send(0x00100002, 0x00500002, {"Mode": value}, **options)
 
     def reported(self, field):
         if self.nodes is not None and field == "Gait":

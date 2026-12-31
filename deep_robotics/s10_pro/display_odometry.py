@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -151,6 +152,14 @@ class _MileageFile:
             self.lock.close()
 
 
+class ControlPoseUnavailable(ValueError):
+    """Keep the public error code while recording the locked source's failure."""
+    def __init__(self, reason, *, briefly_stale=False):
+        super().__init__('NO_CONTINUOUS_LIO')
+        self.reason = reason
+        self.briefly_stale = briefly_stale
+
+
 class DisplayOdometry:
     """One bounded pair per source. Never join origins from different epochs."""
 
@@ -161,7 +170,10 @@ class DisplayOdometry:
         self._last_warning = {}
         self._handles = {}
         self._publishers = {}
+        self._last_rx = {}
+        self._rejections = {}
         self._latest = {}
+        self._recent = {key: deque(maxlen=64) for key in LIO_TOPICS}
         self._active = None
         self._origin = None
         self._reason = "waiting_for_odometry_frame_pose"
@@ -268,7 +280,11 @@ class DisplayOdometry:
                 self._motion_clock = None
                 self._handles.clear()
                 self._publishers.clear()
+                self._last_rx.clear()
+                self._rejections.clear()
                 self._latest.clear()
+                for history in self._recent.values():
+                    history.clear()
                 self._active = self._origin = None
                 self._reason = "odometry_reader_unavailable"
             if executor:
@@ -288,6 +304,10 @@ class DisplayOdometry:
                 with self._lock:
                     if key in self._publishers and gid != self._publishers[key]:
                         self._invalidate(key, "odometry_publisher_changed")
+                    if gid != self._publishers.get(key):
+                        self._last_rx.pop(key, None)
+                        if gid is not None:
+                            self._rejections.pop(key, None)
                     if gid is None:
                         self._publishers.pop(key, None)
                         if len(infos) > 1:
@@ -307,6 +327,8 @@ class DisplayOdometry:
 
     def _invalidate(self, key, reason):
         self._latest.pop(key, None)
+        self._recent[key].clear()
+        self._rejections[key] = reason
         if self._meter_key == key:
             self._meter_key = self._anchor = None
         if self._active == key:
@@ -362,6 +384,7 @@ class DisplayOdometry:
                 return
             try:
                 now = time.monotonic()
+                self._last_rx[key] = now
                 old, first = self._latest.get(key, (None, None))
                 # The motion display is only 20 Hz. Bound conversion work on
                 # the high-rate stream without throttling original callbacks.
@@ -375,12 +398,82 @@ class DisplayOdometry:
                     self._invalidate(key, "stale_odometry_pose" if gap else "waiting_for_continuous_odometry")
                     self._latest[key] = (sample, None)
                 else:
+                    self._rejections.pop(key, None)
                     self._latest[key] = (sample, first or old)
                     self._accumulate(key, old, sample)
+                self._recent[key].append(sample)
             except ValueError as exc:
                 self._invalidate(key, str(exc))
             except Exception:
                 self._invalidate(key, "malformed_odometry_message")
+
+    def control_diagnostics(self):
+        """Raw arrivals never renew the controller's validated pose timestamps."""
+        with self._lock:
+            now = time.monotonic()
+            streams = {}
+            for key in LIO_TOPICS:
+                rx = self._last_rx.get(key)
+                sample, first = self._latest.get(key, (None, None))
+                if key not in self._publishers:
+                    reason = self._rejections.get(key, 'no_single_publisher')
+                elif rx is None:
+                    reason = self._rejections.get(key, 'no_frames')
+                elif first is None:
+                    reason = self._rejections.get(key, 'waiting_for_continuous_odometry')
+                else:
+                    reason = self._control_problem(sample, now)
+                streams[key] = {'publisher_selected': key in self._publishers,
+                                'last_rx_ms_ago': None if rx is None else int((now-rx)*1000),
+                                'reason': reason}
+            source = next((k for k in LIO_TOPICS if streams[k]['reason'] is None), None)
+            return {'lio_ready': source is not None, 'source': source, 'streams': streams}
+
+    def _control_problem(self, sample, now):
+        clock = self._robot_now(now) if sample.frame == 'map' else time.time()
+        if clock is None:
+            return 'missing_motion_clock'
+        if not 0 <= now - sample.arrival <= .25 or not abs(clock - sample.stamp_ns / 1e9) <= .25:
+            return 'stale_control_pose'
+        return None
+
+    def stationary_pose(self, key, sample):
+        """Corroborate an independently calibrated standing bias, never infer one."""
+        with self._lock:
+            history = tuple(self._recent[key])
+        if not history or sample not in history:
+            return False
+        latest = history[-1]
+        for count, pose in enumerate(reversed(history), 1):
+            if (math.dist(latest.xyz[:2], pose.xyz[:2]) > .01
+                    or abs(_yaw(latest, pose)) > math.radians(.5)):
+                return False
+            if (count >= 4 and latest.arrival-pose.arrival >= .4
+                    and latest.stamp_ns-pose.stamp_ns >= 400_000_000):
+                return True
+        return False
+
+    def control_sample(self, *, source=None):
+        """Select at start; never switch a running controller to another origin."""
+        with self._lock:
+            now = time.monotonic()
+            for key in LIO_TOPICS:
+                if source is not None and key != source:
+                    continue
+                sample, first = self._latest.get(key, (None, None))
+                if first is None or key not in self._publishers:
+                    if source is not None:
+                        raise ControlPoseUnavailable(self._rejections.get(key, 'no_continuous_pair'))
+                    continue
+                problem = self._control_problem(sample, now)
+                if problem is None:
+                    return key, sample, first
+                if source is not None:
+                    clock = self._robot_now(now) if sample.frame == 'map' else time.time()
+                    late = (problem == 'stale_control_pose' and clock is not None
+                            and 0 <= now-sample.arrival <= .30 and 0 <= clock-sample.stamp_ns/1e9 <= .30)
+                    raise ControlPoseUnavailable(problem, briefly_stale=late)
+        raise ControlPoseUnavailable('no_control_source')
 
     def read(self, now, robot_ms=None):
         with self._lock:
