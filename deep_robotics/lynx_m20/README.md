@@ -53,12 +53,16 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 ### M20 Pro 平面扫描 `laser_scan`
 
-在画布启动该卡即可复用前后雷达的独立点云，无需启动两张三维预览卡。仅配对同为 `lidar_link`、源时间差小于 50 ms、接收时间差不超过 200 ms 的两帧。按雷达坐标系取 `|z| ≤ 0.10 m` 的截面，在水平距离 0.5–20 m 内每度保留最近回波。
+在画布启动该卡即可复用前后雷达的独立点云，无需启动两张三维预览卡。若两个输入经 ROS 名称解析和重映射后指向同一话题，本卡返回 `config_error` 并停止配对，三维预览仍可使用。
+
+仅配对同为 `lidar_link`、源时间差小于 50 ms、接收时间差不超过 200 ms 的两帧。最多缓存 6 帧的平面距离，优先匹配源时间最接近的异侧帧，每帧只使用一次。按输入坐标系取 `|z| ≤ 0.10 m` 的截面，在水平距离 0.5–20 m 内每度保留最近回波。
 
 - 端口 0 为 `/{namespace}/lynx_m20/laser_scan/points`（`sensor/pointcloud`），显示 z=0 的平面轮廓。
 - 端口 1 为 `/{namespace}/lynx_m20/laser_scan`（`data/json`）。`ranges` 共 360 项，从 −π 开始逆时针递增 π/180，索引 180 指向 +X。距离单位为米，盲区、超出截面或量程的方向为 `null`，不能据此判断可通行。
 
-用 `info` 查看 `data_state`。首次配对前为 `waiting`，有效输出为 `fresh`。任一路断流后停止更新，距上次有效配对满 3 秒变为 `stale`。`stop` 仅停止本卡并清空缓存。
+`info` 在启动前后都返回 `scan_interface`（`motus.scan/1`），指向端口 0，标称频率 10 Hz。[云深处雷达接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/lidar/)明确说明了合流点云的坐标变换。独立发送模式下两路外参尚未实机核实，保留 `lidar_link` 和 `mount_to_base.source: unverified`，不额外变换坐标。
+
+用 `info` 查看 `data_state`。首次配对前为 `waiting`，有效输出为 `fresh`。距上次有效输出满 3 秒后返回 `stale`，最近的异常原因保留在 `error` 中。只有 `fresh` 时 `query` 才返回扫描数据。`stop` 仅停止本卡并清空缓存。
 
 ## 型号边界
 

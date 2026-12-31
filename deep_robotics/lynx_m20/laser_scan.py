@@ -2,22 +2,25 @@
 
 import json
 import math
-import struct
 import threading
 import time
 from array import array
+from collections import deque
 
 import numpy as np
 
 from common.vendor_runtime import tool
+from deep_robotics.lynx_m20.pointcloud import pack_xyz
 
 
 # The split Airy sensors sweep at 10 Hz. Never reuse a ray from a previous pair.
 MAX_SKEW_NS = 50_000_000
-MAX_RECEIVE_GAP_S = 0.2
+MAX_RECEIVE_GAP_NS = 200_000_000
+FRAME_ID = "lidar_link"
 RANGE_MIN, RANGE_MAX = 0.5, 20.0
 ANGLE_STEP = math.pi / 180
 ANGLES = np.arange(-180, 180) * ANGLE_STEP
+DIRECTIONS = np.column_stack((np.cos(ANGLES), np.sin(ANGLES), np.zeros_like(ANGLES)))
 
 
 def planar_ranges(xyz):
@@ -32,7 +35,7 @@ def planar_ranges(xyz):
 
 
 class M20LaserScanPlugin:
-    def __init__(self, core, namespace, stale_after):
+    def __init__(self, core, namespace, stale_after, *, duplicate_topic=None):
         from std_msgs.msg import String, UInt8MultiArray
 
         self._core = core
@@ -40,6 +43,13 @@ class M20LaserScanPlugin:
         topic = f"/{namespace}/lynx_m20/laser_scan"
         self._outputs = [{"topic": topic + "/points", "format": "sensor/pointcloud"},
                          {"topic": topic, "format": "data/json"}]
+        self._scan_interface = {
+            "schema": "motus.scan/1", "points_topic": self._outputs[0]["topic"],
+            "frame_id": FRAME_ID, "rate_hz": 10.0,
+            # The split streams' transform to base_link has not been verified.
+            "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "unverified"},
+        }
+        self._duplicate_topic = duplicate_topic
         self._points = core.create_publisher(UInt8MultiArray, topic + "/points", 1)
         self._json = core.create_publisher(String, topic, 1)
         self._lock = threading.Lock()
@@ -47,10 +57,12 @@ class M20LaserScanPlugin:
 
     def _reset(self):
         self._started = None
-        self._pending = None
+        # 200 ms at 10 Hz spans at most three sweeps per sensor, including both endpoints.
+        self._pending = deque(maxlen=6)
         self._last_at = None
         self._last = None
         self._error = None
+        self._error_at = None
 
     def get_tool(self):
         return tool("laser_scan", "sensor", "山猫 M20 Pro 双雷达水平截面，每度最近距离（米），盲区为 null",
@@ -72,72 +84,86 @@ class M20LaserScanPlugin:
             return None
         with self._lock:
             now = time.monotonic()
+            result = {"topic_out": self._outputs, "scan_interface": self._scan_interface}
+            if self._duplicate_topic is not None:
+                return {**result, "state": "ready", "data_state": "config_error",
+                        "error": f"lidar and lidar_rear must use distinct ROS topics, both resolve to {self._duplicate_topic}"}
             if action == "start":
                 if self._started is None:
                     self._started = now
-                return {"state": "running", "topic_out": self._outputs}
+                return {**result, "state": "running"}
             if self._started is None:
-                return {"state": "ready", "data_state": "idle", "topic_out": self._outputs}
+                return {**result, "state": "ready", "data_state": "idle"}
             age = None if self._last_at is None else now - self._last_at
             errors = self._core.errors()
-            if any(port["topic"] in errors for port in self._outputs):
-                status = "publish_error"
-            elif self._error:
-                status = self._error
-            elif age is None:
-                status = "waiting"
-            else:
-                status = "stale" if age >= self._stale_after else "fresh"
-            result = {"state": "running", "topic_out": self._outputs, "data_state": status, "age_s": age}
+            # A lane's failure flag survives stop/start until the worker handles a new sample.
+            error = self._error
+            status = error or ("waiting" if age is None else "fresh")
+            for port in self._outputs:
+                failure = errors.get(port["topic"])
+                if failure == "worker_exited" or (failure and self._last_at is not None):
+                    error, status = failure, "publish_error"
+                    break
+            since = self._last_at if self._last_at is not None else self._error_at
+            if since is not None and now - since >= self._stale_after:
+                status = "stale"
+            result.update(state="running", data_state=status, age_s=age)
+            if error:
+                result["error"] = error
             if status == "fresh":
                 result["valid_points"] = self._last["valid_points"]
                 if action in ("read", "query", "laser_scan"):
                     result["data"] = self._last
             return result
 
+    def _pair(self, source, stamp, received_at, rays):
+        # Compare integer nanoseconds so exactly 200 ms is inclusive.
+        at_ns = round(received_at * 1_000_000_000)
+        best, skew = None, MAX_SKEW_NS
+        for i, (other, other_stamp, other_at, _) in enumerate(self._pending):
+            if other == source or abs(at_ns - other_at) > MAX_RECEIVE_GAP_NS:
+                continue
+            delta = abs(stamp - other_stamp)
+            if delta < skew:
+                best, skew = i, delta
+        if best is None:
+            self._pending.append((source, stamp, at_ns, rays))
+            return None
+        _, other_stamp, _, other_rays = self._pending[best]
+        del self._pending[best]
+        return max(stamp, other_stamp), np.minimum(rays, other_rays)
+
     def observe(self, source, frame, stamp, received_at, xyz):
         with self._lock:
             if self._started is None or received_at < self._started:
                 return
-            if xyz is None or stamp <= 0 or frame != "lidar_link":
-                self._pending = None
-                self._error = "invalid"
+            if xyz is None or stamp <= 0 or frame != FRAME_ID:
+                self._pending.clear()
+                self._error, self._error_at = "invalid", received_at
                 return
-            rays = planar_ranges(xyz)
-            previous = self._pending
-            self._pending = (source, stamp, received_at, rays)
-            if previous is None:
+            pair = self._pair(source, stamp, received_at, planar_ranges(xyz))
+            if pair is None:
                 return
-            other, other_stamp, other_at, other_rays = previous
-            if other == source or abs(received_at - other_at) > MAX_RECEIVE_GAP_S:
-                return
-            if abs(stamp - other_stamp) >= MAX_SKEW_NS:
-                if stamp < other_stamp:
-                    self._pending = previous
-                return
-            self._pending = None
-            ranges = np.minimum(rays, other_rays)
+            stamp, ranges = pair
             if not np.isfinite(ranges).any():
-                self._error = "empty"
+                self._error, self._error_at = "empty", received_at
                 return
             try:
-                self._last = self._publish(ranges, max(stamp, other_stamp))
+                self._last = self._publish(ranges, stamp)
             except Exception:
-                self._error = "publish_error"
+                self._error, self._error_at = "publish_error", received_at
                 return
             self._last_at = received_at
-            self._error = None
+            self._error = self._error_at = None
 
     def _publish(self, ranges, stamp):
         from std_msgs.msg import String, UInt8MultiArray
 
         valid = np.isfinite(ranges)
-        angles, r = ANGLES[valid], ranges[valid]
-        points = np.column_stack((r * np.cos(angles), r * np.sin(angles), np.zeros_like(r)))
-        packet = struct.pack("<II", 12, len(r)) + points.astype("<f4").tobytes()
-        data = {"frame_id": "lidar_link", "timestamp_ms": stamp // 1_000_000,
+        packet, count = pack_xyz(DIRECTIONS[valid] * ranges[valid, None])
+        data = {"frame_id": FRAME_ID, "timestamp_ms": stamp // 1_000_000,
                 "angle_min": -math.pi, "angle_increment": ANGLE_STEP,
-                "range_min": RANGE_MIN, "range_max": RANGE_MAX, "valid_points": len(r),
+                "range_min": RANGE_MIN, "range_max": RANGE_MAX, "valid_points": count,
                 "ranges": [v if math.isfinite(v) else None for v in ranges.tolist()]}
         self._points.publish(UInt8MultiArray(data=array("B", packet)))
         self._json.publish(String(data=json.dumps(data, allow_nan=False, separators=(",", ":"))))

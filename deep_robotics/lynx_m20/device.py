@@ -7,7 +7,6 @@ import json
 import logging
 import math
 import os
-import struct
 import threading
 import time
 from array import array
@@ -15,6 +14,7 @@ from array import array
 from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
+from deep_robotics.lynx_m20.pointcloud import pack_xyz
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -83,19 +83,6 @@ def _lidar_xyz(msg, *, reject_combined=True):
     if not valid.any():
         raise ValueError("PointCloud2 has no valid XYZ points")
     return xyz if valid.all() else xyz[valid]
-
-
-def _pack_lidar_xyz(xyz):
-    import numpy as np
-
-    if len(xyz) > MAX_LIDAR_POINTS:
-        xyz = xyz[np.arange(MAX_LIDAR_POINTS) * len(xyz) // MAX_LIDAR_POINTS]
-    return struct.pack("<II", 12, len(xyz)) + xyz.astype("<f4", copy=False).tobytes(), len(xyz)
-
-
-def pack_lidar_cloud(msg, *, reject_combined=True):
-    """Read strided PointCloud2 fields and pack the Canvas XYZ records."""
-    return _pack_lidar_xyz(_lidar_xyz(msg, reject_combined=reject_combined))
 
 
 def resolve_model_variant(config):
@@ -167,11 +154,6 @@ class M20Nodes:
         motion_topic = topics.get("motion_info", "/MOTION_INFO")
         self.streams["motion_info"] = {"robot_topic": motion_topic, "topic": None}
         self.robot.create_subscription(MotionInfo, motion_topic, self._callback("motion_info", None), 20)
-        self.laser_scan = None
-        if self.is_pro:
-            from deep_robotics.lynx_m20.laser_scan import M20LaserScanPlugin
-
-            self.laser_scan = M20LaserScanPlugin(self.core, namespace, STREAM_STALE_AFTER_S)
         streams = [
             ("imu", Imu, "/IMU", "data/json", 50),
             ("lidar", PointCloud2, "/LIDAR/POINTS", "sensor/pointcloud", 2),
@@ -181,7 +163,16 @@ class M20Nodes:
             ("gps", NavSat, "/GPS", "data/json", 10),
             ("joints", JointsData, "/JOINTS_DATA", "sensor/skeleton", 20),
         ]
+        self.laser_scan = None
         if self.is_pro:
+            from deep_robotics.lynx_m20.laser_scan import M20LaserScanPlugin
+
+            # Resolve ROS namespaces and remaps before treating the inputs as independent.
+            front, rear = (self.robot.resolve_topic_name(topics.get(key, default))
+                           for key, _, default, *_ in streams if key in LIDAR_CARDS)
+            self.laser_scan = M20LaserScanPlugin(
+                self.core, namespace, STREAM_STALE_AFTER_S, duplicate_topic=front if front == rear else None,
+            )
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
@@ -248,7 +239,7 @@ class M20Nodes:
             observed_at = received_at
             try:
                 xyz = _lidar_xyz(msg, reject_combined=reject_combined)
-                packet, value["output_points"] = _pack_lidar_xyz(xyz)
+                packet, value["output_points"] = pack_xyz(xyz, max_points=MAX_LIDAR_POINTS)
             except ValueError as exc:
                 value["error"] = str(exc)
                 xyz = None
