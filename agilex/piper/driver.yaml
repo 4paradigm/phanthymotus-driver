@@ -15,6 +15,7 @@ cards:
   - { name: piper_camera_live, type: sensor }
   - { name: piper_camera_depth, type: sensor }
   - { name: ext_camera, type: sensor }
+  - { name: grasp_anything, type: actuator }
   - { name: piper_three_view, type: sensor }
   - { name: piper_photo, type: actuator }
   - { name: model, type: resource }

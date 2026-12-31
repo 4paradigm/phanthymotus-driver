@@ -59,6 +59,10 @@ def save_case(folder, frame, result):
     (folder / "plan.json").write_text(text + "\n", encoding="utf-8")
     image = overlay(frame, result)
     (folder / "overlay.png").write_bytes(cv2.imencode(".png", image)[1].tobytes())
+    return {"name": folder.name, "plan": result, **view_data(frame, image)}
+
+
+def view_data(frame, image):
     x, y, w, h = cv2.boundingRect(frame["mask"].astype(np.uint8))
     scale = max(1.0, max(w, h) / 100.0)
     crop = cv2.getRectSubPix(image, (round(280 * scale), round(138 * scale)), (x + w / 2, y + h / 2))
@@ -66,8 +70,6 @@ def save_case(folder, frame, result):
     cloud, mask = point_cloud(frame)
     sample = cloud[mask][:: max(1, int(np.ceil(mask.sum() / 2500)))]
     return {
-        "name": folder.name,
-        "plan": result,
         "overlay": "data:image/png;base64," + data,
         "points": sample.round(2),
     }

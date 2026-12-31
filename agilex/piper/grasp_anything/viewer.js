@@ -6,7 +6,7 @@ const shapes = {cup:"直立杯",sphere:"小球",box:"长方体"};
 const parts = {base:"基座",upper:"上臂",forearm:"前臂",wrist:"腕部",palm:"掌壳",table:"桌面",
   target:"目标",knuckle_L:"左指根",knuckle_R:"右指根",
   finger_L:"左指",finger_R:"右指",pad_L:"左指垫",pad_R:"右指垫"};
-const errors = {WIDTH_EXCEEDED:"预张开超出 70 mm",IK_UNREACHABLE:"逆解未收敛",
+const errors = {WIDTH_EXCEEDED:"超出夹爪开度范围",JOINT_LIMIT:"超出关节限位",IK_UNREACHABLE:"逆解未收敛",
   IK_BRANCH_JUMP:"关节解跳变",WRIST_SINGULARITY:"腕部奇异",CLEARANCE:"净空不足",UNVERIFIED:"间隙未证实"};
 const fixed=(n,d=1)=>n.toFixed(d).replace(/^-0(\.0+)?$/, "0$1");
 const vec=a=>a.map(v=>fixed(v)).join(" / ");
@@ -102,8 +102,12 @@ function selectCase(index) {
     phases[choice.closest.phase]+"阶段，"+pair(choice.closest)+"。" :
     reason(choice)+"。本轮没有通过全部约束的方案，未生成运动路径。";
   const ordered=valid.concat(plan.candidates.filter(c=>!c.feasible));
-  byId("list").innerHTML=ordered.map(c=>"<div>#"+(c.index+1)+"　"+
-    (c.feasible ? (c===choice?"选中":"可行")+" · 评分 "+fixed(c.score,2) : reason(c))+"</div>").join("");
+  byId("list").replaceChildren(...ordered.map(c=>{
+    const row=document.createElement("div");
+    row.textContent="#"+(c.index+1)+"　"+
+      (c.feasible ? (c===choice?"选中":"可行")+" · 评分 "+fixed(c.score,2) : reason(c));
+    return row;
+  }));
   for(const [i,b] of Array.from(byId("cases").children).entries()) b.classList.toggle("active",i===index);
   const link=byId("json");
   if(link.href) URL.revokeObjectURL(link.href);

@@ -16,18 +16,19 @@ class Scene:
     obstacles: np.ndarray  # axis-aligned boxes [lo, hi] in base, mm
 
 
-def point_cloud(frame):
-    depth, mask = frame["depth_mm"], frame["mask"]
+def project_depth(frame):
+    depth = frame["depth_mm"]
     k, t = frame["K"], frame["base_from_camera"]
     if (
         depth.ndim != 2
         or depth.dtype != np.uint16
-        or mask.shape != depth.shape
+        or not depth.size
         or frame["rgb"].shape != (*depth.shape, 3)
         or frame["rgb"].dtype != np.uint8
-        or not np.isin(mask, [0, 1]).all()
     ):
-        raise ValueError("Expected aligned RGB uint8, depth uint16 mm and a binary target mask")
+        raise ValueError("Expected aligned RGB uint8 and depth uint16 mm")
+    if depth.min() == 0:
+        raise ValueError("Incomplete depth coverage in workcell")
     if (
         k.shape != (3, 3)
         or not np.isfinite(k).all()
@@ -42,6 +43,15 @@ def point_cloud(frame):
         or not np.isclose(np.linalg.det(t[:3, :3]), 1)
     ):
         raise ValueError("Invalid intrinsics or camera-to-base transform")
+    v, u = np.indices(depth.shape)
+    rays = np.stack(((u - k[0, 2]) / k[0, 0], (v - k[1, 2]) / k[1, 1], np.ones_like(u)), axis=-1)
+    return (rays * depth[..., None]) @ t[:3, :3].T + t[:3, 3]
+
+
+def point_cloud(frame):
+    mask = frame["mask"]
+    if mask.shape != frame["depth_mm"].shape or not np.isin(mask, [0, 1]).all():
+        raise ValueError("Expected binary target mask")
     mask = mask.astype(bool)
     if (
         mask.sum() < 40
@@ -50,11 +60,7 @@ def point_cloud(frame):
         or cv2.connectedComponents(mask.astype(np.uint8))[0] != 2
     ):
         raise ValueError("Select a single complete target")
-    if not depth.all():
-        raise ValueError("Incomplete depth coverage in offline workcell")
-    v, u = np.indices(depth.shape)
-    rays = np.stack(((u - k[0, 2]) / k[0, 0], (v - k[1, 2]) / k[1, 1], np.ones_like(u)), axis=-1)
-    return (rays * depth[..., None]) @ t[:3, :3].T + t[:3, 3], mask
+    return project_depth(frame), mask
 
 
 def _primitive(points, floor, pixel):

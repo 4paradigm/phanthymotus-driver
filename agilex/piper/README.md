@@ -1,8 +1,8 @@
 # PiPER arm control and monitoring
 
-For offline RGB-D grasp planning, see [grasp_anything](grasp_anything/README.md).
-It runs locally with synthetic or recorded inputs and produces a standalone 3D
-replay. It adds no canvas actions and sends no motion commands.
+See [grasp_anything](grasp_anything/README.md) for offline RGB-D planning,
+standalone 3D replay and the optional read-only canvas preview. The preview
+shares existing camera and arm feedback and sends no motion commands.
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`),

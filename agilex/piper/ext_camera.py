@@ -168,12 +168,14 @@ def _capture_worker(
     quit_event: Any,
     status_queue: Any,
     domain_id: int | None = None,
+    preview_pairs: bool = False,
 ) -> None:
     """Spawned child-process loop owning one librealsense pipeline per serial."""
     from common import logsafe
 
     logsafe.install(check_fd=False)
     last_state: dict[str, Any] = {
+        "preview_pairs": preview_pairs,
         "metadata": {},
         "profiles": {},
         "device_name": None,
@@ -307,6 +309,9 @@ def _capture_once(
         for r in routes.values():
             r.requested = now_mono
         last_report = 0.0
+        aligner = None
+        stream_id = time.monotonic_ns()
+        last_pair = None
         _push_status(status_queue, _build_worker_status(routes, state, None))
 
         while not quit_event.is_set():
@@ -378,7 +383,22 @@ def _capture_once(
                     route.last_frame = time.monotonic()
 
             if now_mono - last_report >= 0.2:
-                _push_status(status_queue, _build_worker_status(routes, state, None))
+                report = _build_worker_status(routes, state, None)
+                if state.get("preview_pairs") and frameset is not None and {"rgb", "depth"} <= encoded.keys():
+                    try:
+                        from agilex.piper.grasp_anything.capture import aligned_pair
+
+                        if aligner is None:
+                            aligner = rs.align(rs.stream.color)
+                        pair = aligned_pair(frameset, aligner, scale, stream_id, now_mono, sec * 10**9 + nsec)
+                        if last_pair is not None and any(n <= old for n, old in zip(pair["frames"], last_pair)):
+                            raise ValueError("STALE_FRAME_NUMBER")
+                        last_pair = pair["frames"]
+                        report["aligned"] = pair
+                    except Exception as exc:
+                        # Preview failure must not interrupt native camera streams.
+                        report["alignment_error"] = str(exc)
+                _push_status(status_queue, report)
                 last_report = now_mono
     finally:
         if ros_node is not None:
@@ -444,6 +464,7 @@ class SharedRealSenseSession:
     def __init__(self, namespace: str, serial_number: str, domain_id: int | None = None) -> None:
         self.namespace = namespace
         self.serial_number = serial_number
+        self.preview_pairs = False
         self.domain_id = domain_id
         self._ctx = mp.get_context("spawn")
         self._lock = threading.RLock()
@@ -573,6 +594,7 @@ class SharedRealSenseSession:
         proc = self._ctx.Process(
             target=_capture_worker,
             args=(self.namespace, self.serial_number, initial, commands, quit_event, statuses, self.domain_id),
+            kwargs={"preview_pairs": self.preview_pairs},
             name=f"piper-realsense-{self.serial_number}", daemon=True,
         )
         try:
@@ -605,6 +627,19 @@ class SharedRealSenseSession:
                 with self._lock:
                     self._pending = pending
                 raise RuntimeError(f"RealSense {self.serial_number} worker {pending.pid} still holds USB after kill")
+
+    def aligned_snapshot(self, rgb_id, depth_id):
+        with self._lock:
+            for key, channel in ((rgb_id, "rgb"), (depth_id, "depth")):
+                route = self._routes.get(key)
+                sample = self._status.get("routes", {}).get(key, {})
+                if (not route or route.channel != channel or sample.get("generation") != route.generation
+                        or not self.status_for(key)["fresh"]):
+                    raise ValueError("CAMERA_ROUTE_CHANGED")
+            pair = self._status.get("aligned")
+            if not pair:
+                raise ValueError(self._status.get("alignment_error", "NO_ALIGNED_PAIR"))
+            return dict(pair, generation=(self._routes[rgb_id].generation, self._routes[depth_id].generation))
 
     def status_for(self, instance_id: str) -> dict[str, Any]:
         with self._lock:
@@ -671,6 +706,7 @@ class PiperExtCameraPlugin:
         self._domain_id = domain_id
         self._enumerator = enumerator
         self._session_factory = session_factory
+        self.preview_serial = None
         self._enum_cache_ttl_s = max(0.0, float(enum_cache_ttl_s))
         self._lock = threading.RLock()
         self._instance_configs: dict[str, dict[str, str]] = {}
@@ -802,6 +838,12 @@ class PiperExtCameraPlugin:
         topic = f"/{self._namespace}/ext_camera/{instance_id.replace('-', '_')}/{channel}"
         return [{"topic": topic, "format": TOPIC_FORMATS[channel]}]
 
+    def aligned_snapshot(self, serial, rgb_id, depth_id):
+        with self._lock:
+            if not serial or any(self._active.get(key) != serial for key in (rgb_id, depth_id)):
+                raise ValueError("CAMERA_SOURCE_MISMATCH")
+            return self._sessions[serial].aligned_snapshot(rgb_id, depth_id)
+
     def _info(self, instance_id: str) -> dict[str, Any]:
         cfg = self._instance_configs.get(instance_id, {})
         channel = cfg.get("channel", "rgb")
@@ -886,6 +928,8 @@ class PiperExtCameraPlugin:
             if action == "start" or restart:
                 if serial not in self._sessions or self._sessions[serial].is_empty():
                     self._sessions[serial] = self._session_factory(self._namespace, serial, self._domain_id)
+                    if serial == self.preview_serial:
+                        self._sessions[serial].preview_pairs = True
                 self._sessions[serial].register(instance_id, cfg["channel"])
                 if old_serial and old_serial != serial:
                     old = self._sessions[old_serial]

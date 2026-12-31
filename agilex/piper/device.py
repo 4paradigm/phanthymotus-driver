@@ -247,5 +247,12 @@ def build_plugins(config, namespace, ros2):
     ros = config.get('ros') or {}
     configured = ros.get('core_domain_id', 42)
     core_domain = None if configured is None else int(configured)
-    plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
+    camera = PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain)
+    plugins.append(camera)
+    grasp = config.get("grasp_anything") or {}
+    if grasp.get("enabled") is True:
+        from agilex.piper.grasp_anything.card import GraspPreview
+
+        camera.preview_serial = grasp.get("serial")
+        plugins.append(GraspPreview(runtime, camera, grasp))
     return plugins

@@ -57,8 +57,8 @@ def _pregrasp(grasp, home):
     raise Rejected("IK_UNREACHABLE", "transit", at_mm=grasp.pre)
 
 
-def _trajectory(grasp, home, lift):
-    if grasp.opening > OPEN_LIMIT:
+def _trajectory(grasp, home, lift, width, opening):
+    if grasp.opening > opening[1] or grasp.width < opening[0]:
         raise Rejected("WIDTH_EXCEEDED", "open")
     pre = _pregrasp(grasp, home)
     approach = _line(pre, grasp.pre, grasp.point, grasp.rotation, "approach")
@@ -68,7 +68,7 @@ def _trajectory(grasp, home, lift):
     n = max(2, int(np.ceil(max(abs(pre - home)) / 0.035)) + 1)
     reach = np.linspace(home, pre, n)
     return {
-        "open": np.array([np.r_[home, 0.0], np.r_[home, grasp.opening]]),
+        "open": np.array([np.r_[home, width], np.r_[home, grasp.opening]]),
         "transit": np.column_stack((reach, np.full(n, grasp.opening))),
         "approach": np.column_stack((approach, np.full(len(approach), grasp.opening))),
         "close": np.array([np.r_[approach[-1], w] for w in (grasp.opening, grasp.width)]),
@@ -76,10 +76,12 @@ def _trajectory(grasp, home, lift):
     }
 
 
-def _assess(scene, grasp, home, lift):
-    stages = _trajectory(grasp, home, lift)
+def _assess(scene, grasp, home, lift, width, opening, low, high):
+    stages = _trajectory(grasp, home, lift, width, opening)
     checks = {}
     for phase, states in stages.items():
+        if (states[:, :6] < low).any() or (states[:, :6] > high).any():
+            raise Rejected("JOINT_LIMIT", phase)
         ok, report = check_path(scene, grasp.rotation, states, phase)
         if not ok:
             loc = report["segment"]
@@ -90,7 +92,7 @@ def _assess(scene, grasp, home, lift):
     nearest = min(checks.values(), key=lambda c: c["gap_mm"])
     joints = np.vstack(list(stages.values()))[:, :6]
     length = np.linalg.norm(np.diff(joints, axis=0), axis=1).sum()
-    room = np.minimum(joints - LOW, HIGH - joints).min()
+    room = np.minimum(joints - low, high - joints).min()
     score = 0.2 * min(10, nearest["gap_mm"]) + room - 0.35 * length
     return stages, {
         "score": score,
@@ -131,10 +133,20 @@ def _timeline(stages):
     return path
 
 
-def preview(frame, *, home=HOME, lift_mm=72.0):
+def preview(
+    frame, *, home=HOME, lift_mm=72.0, initial_width=0.0, opening=(0.0, OPEN_LIMIT), joint_limits=None
+):
     """Return the preview, including every rejected candidate. No dispatch."""
     scene = estimate(frame)
     home = np.asarray(home, float)
+    if not 0 <= opening[0] <= initial_width <= opening[1] <= OPEN_LIMIT:
+        raise ValueError("Invalid opening or feedback")
+    low, high = LOW, HIGH
+    if joint_limits is not None:
+        limits = np.asarray(joint_limits, float)
+        if limits.shape != (6, 2) or not np.isfinite(limits).all():
+            raise ValueError("Invalid joint limits")
+        low, high = np.maximum(LOW, limits[:, 0]), np.minimum(HIGH, limits[:, 1])
     if home.shape != (6,) or not np.isfinite(home).all() or (home < LOW).any() or (home > HIGH).any():
         raise ValueError("Invalid starting joints in radians")
     if not 1 <= lift_mm <= 200:
@@ -143,7 +155,7 @@ def preview(frame, *, home=HOME, lift_mm=72.0):
     for index, grasp in enumerate(propose(scene)):
         item = dict(index=index, **grasp.describe())
         try:
-            stages, metrics = _assess(scene, grasp, home, lift_mm)
+            stages, metrics = _assess(scene, grasp, home, lift_mm, initial_width, opening, low, high)
             paths[index] = stages
             item.update(feasible=True, ik_path_found=True, **metrics)
         except Rejected as exc:

@@ -13,6 +13,19 @@ joint_limits_deg:
   - [-70, 70]
   - [-120, 120]
 gripper_limits_mm: [0, 70]
+# Read-only preview. Bind two running ext_camera instances on one fixed device.
+grasp_anything:
+  enabled: false
+  serial: null
+  rgb_instance: null
+  depth_instance: null
+  calibration_id: null
+  base_from_camera: null  # 4x4, rectified color optical frame to base, mm
+  tcp_mm: null           # measured link6 pad centre, must match the planner
+  opening_mm: null       # measured [min, max]
+  table_z_mm: null
+  crop_xywh: null        # optional fixed workcell crop in rectified pixels
+  obstacles_mm: []
 intent_control:
   # Transform from SDK end-pose reference to the actual gripper-tip TCP.
   # [x,y,z,roll,pitch,yaw], mm/deg, Rz(yaw) Ry(pitch) Rx(roll).

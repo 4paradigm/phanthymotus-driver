@@ -1,6 +1,34 @@
-# PiPER grasp_anything 离线预览
+# PiPER grasp_anything 离线与只读抓取预览
 
-给定一帧配准的 RGB-D 数据和单个目标掩码，估计直立杯、小球或长方体的几何形状，选择夹持位置、方向和开度，预览从初始关节姿态到带物提起的完整过程。第一阶段输出仅供评审，`executable` 和 `executed` 始终为 `false`。模块不注册画布动作，不加载 PiPER SDK，不访问相机、ROS 或 CAN。
+根据配准的 RGB-D 数据估计直立杯、小球或长方体的形状，选择夹持位置、方向和开度，预览从初始关节姿态到带物提起的过程。离线命令和可选画布卡均保持 `executable=false`、`executed=false`，无执行动作。
+
+## 第二阶段只读卡
+
+在 [config.yaml](../config.yaml) 中配置 `grasp_anything`。默认关闭。设置 `enabled: true` 后重启驱动，按以下顺序验证。
+
+1. 填入字符串序列号 `serial`、彩色与深度的实例 ID `rgb_instance`、`depth_instance`。在同一序列号上启动两个 `ext_camera` 实例，分别选择 rgb 和 depth。预览复用原采集进程，同一帧组通过 RealSense SDK 对齐到彩色平面，原话题保持原格式。彩深时间域须一致，设备时间差不超过 50 ms。仅支持零畸变或标准 Brown–Conrady 彩色内参。
+2. 填入实测标定版本 `calibration_id`、彩色光学系到基座的 `base_from_camera`、桌面高度 `table_z_mm`、指垫中心 `tcp_mm` 和实测开度范围 `opening_mm`。当前仅支持与模型 TCP [0, 0, 125.8] mm 各轴差不超过 0.1 mm 的工具。请勿用仿真值代替测量。可设置校正后的工作区 `crop_xywh` 和固定障碍 `obstacles_mm`。
+3. 确认共享监控已有静止空爪的关节和夹爪反馈。卡片只调用 `read_monitor_snapshot()`，不连接 CAN，反馈超过 0.5 秒、相机帧接收超过 0.6 秒、控制忙或设备报错均拒绝。取实测、部署及模型开度的交集，轨迹还须满足运行时关节限位。
+4. 调用 `observe` 获取编号图 `image_jpeg_base64`、区域列表、原始工作区尺寸 `shape_hw` 和一次性 `observation_id`。15 秒内提交 `preview`。选择编号、工作区像素点或区域框之一。外部检测框需转换到校正、裁剪后的工作区，附与该帧匹配的十进制字符串 `image_stamp_ns`（RGB 发布戳）。当前支持调用方传入同帧检测框，未自动订阅 VOP。预览图已缩放，像素参数按 `shape_hw` 换算。
+5. `clear` 或新一次观测会丢弃旧快照。预览前后复查相机会话、实例代次、标定、起始反馈和深度。任一关节变化超过 0.005 rad、开度变化超过 0.5 mm 或任一像素深度变化超过 4 mm 均拒绝。保留严格的完整深度要求，工作区内任意深度孔洞、噪声或遮挡可能导致拒绝。阈值仅经过模拟数据测试。
+
+以下请求分别调用同一张卡。用实际返回的 ID 和目标编号替换示例值。
+
+```json
+{"action":"observe"}
+```
+```json
+{"action":"preview","observation_id":"<id>","target_id":1}
+```
+
+输入未通过时返回 `REJECTED` 和原因。规划结果含 `view.overlay` 与 `view.points`。将本卡可信的 `PREVIEW` 或 `NO_FEASIBLE_PATH` 结果对象按原样保存为 JSON，即可离线回放，无需连接硬件。
+
+```shell
+python -m agilex.piper.grasp_anything --plan result.json --output ../replay
+python -m pytest -q tests/test_piper_grasp_card.py tests/test_piper_grasp_anything.py
+```
+
+在 Linux 上运行完整注册和相机测试。合成回归以同帧数据比较卡片与离线规划，无法验证真实相机配准、USB 带宽、夹持或实体净空。
 
 ## 运行
 
