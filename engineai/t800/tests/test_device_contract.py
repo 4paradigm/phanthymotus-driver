@@ -817,6 +817,41 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertAlmostEqual(0.12, resumed["twist"][0], places=5)
         self.assertEqual(1, resumed["vendor"]["samples"])
 
+        # Frame change must clear the averaging window so cross-frame velocities never mix.
+        plugin._on_odometry(odometry_message(x=20.1, linear=(0.5, 0.0, 0.0), stamp=1.3, frame_id="odom_a"))
+        plugin._on_odometry(odometry_message(x=0.0, linear=(-0.5, 0.0, 0.0), stamp=1.4, frame_id="odom_b"))
+        plugin._publish()
+        after_frame_change = json.loads(plugin._motus_odom_publisher.messages[-1].data)
+        self.assertAlmostEqual(-0.5, after_frame_change["twist"][0], places=5)
+        self.assertEqual(1, after_frame_change["vendor"]["samples"])
+
+    def test_safety_soft_stop_halts_loco_servo(self):
+        import loco_servo
+
+        servo = loco_servo.T800LocoServoPlugin(
+            CONFIG,
+            "robot",
+            None,
+            plugin_cfg={"dry_run": False, "require_standing": False},
+            velocity_publisher=lambda vx, vy, wz: None,
+        )
+        servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        self.assertTrue(servo.output_reserved())
+
+        safety = self.device.SafetyControlPlugin(CONFIG, "robot", self.ros, self.state)
+        safety.set_controls([servo])
+        safety._body_type = lambda: types.SimpleNamespace(
+            header=types.SimpleNamespace(stamp=None, frame_id=""),
+            linear_velocity=[],
+            yaw_velocity=0.0,
+        )
+        safety._body_pub = FakePublisher()
+        res = safety.dispatch("soft_stop", {})
+        self.assertEqual("stopped", res["state"])
+        self.assertIn("T800LocoServoPlugin", res["stopped_streams"])
+        self.assertFalse(servo.output_reserved())
+        self.assertEqual("paused", servo.dispatch("info", {})["state"])
+
     def test_motion_events_is_one_shot_status_actuator_without_topic_stream(self):
         plugin = self.device.MotionEventsPlugin(CONFIG, "robot", self.ros)
         tool = plugin.get_tool()
@@ -3448,14 +3483,15 @@ class DevicePluginContractTests(unittest.TestCase):
             try:
                 with mock.patch.object(stuck_thread, "join", side_effect=lambda timeout=None: orig_join(0.01)):
                     degraded = plugin.dispatch("stop", {"_tool_name": "depth"})
-                    self.assertEqual("error", degraded["state"])
+                    self.assertEqual("running", degraded["state"])
                     self.assertTrue(degraded["stopping"])
                     self.assertIn("still stopping", degraded["error"])
                     self.assertIn("depth", plugin._enabled_tools)
                     self.assertNotIn(stuck_node, destroyed_nodes)
 
                     blocked_start = plugin.dispatch("start", {"_tool_name": "camera"})
-                    self.assertEqual("error", blocked_start["state"])
+                    self.assertEqual("idle", blocked_start["state"])
+                    self.assertIn("still stopping", blocked_start["error"])
                     self.assertNotIn("camera", plugin._enabled_tools)
             finally:
                 FakeFastExecutor.gate = None

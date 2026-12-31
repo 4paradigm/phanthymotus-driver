@@ -1657,7 +1657,6 @@ class OdometerPlugin:
         self._visual_origin: tuple[float, float] | None = None
         self._visual_pose: tuple[float, float, float] | None = None
         self._trajectory = deque(maxlen=self._trajectory_capacity)
-        self._motus_max_delay_ms = max(150.0, 1000.0 / self._publish_rate_hz + 50.0)
         self._motus_latest: dict | None = None
         self._motus_burst: list[list[float | None]] = []
         self._motus_stamp_source = "received"
@@ -1672,14 +1671,13 @@ class OdometerPlugin:
             stamp_source = self._motus_stamp_source
         # Report body-frame twist only (pose=None, pose_drift="none") so a
         # world-frame odometry pose is never mixed into a frame="body" sample.
+        # Omit max_measurement_delay_ms per README_dev.md since Odin2->DDS
+        # transport latency is not separately bounded.
         iface = build_interface(
             provides=self._MOTUS_ODOM_AXES,
             rate_hz=self._publish_rate_hz,
             pose_drift="none",
-            timing={
-                "stamp_source": stamp_source,
-                "max_measurement_delay_ms": self._motus_max_delay_ms,
-            },
+            timing={"stamp_source": stamp_source},
         )
         iface["topic"] = self._motus_odom_topic
         return iface
@@ -1841,6 +1839,7 @@ class OdometerPlugin:
             if baseline is not None and frame_id != baseline["frame_id"]:
                 self._frame_reset_count += 1
                 self._last_rejection = "frame_changed"
+                self._motus_burst.clear()
                 baseline_reset = True
             elif (
                 baseline is not None
@@ -4177,6 +4176,10 @@ class MotionInterruptGroup:
         with self._lock:
             self._tickets.pop(tool, None)
 
+    def cancel_all_pending(self) -> None:
+        with self._lock:
+            self._tickets.clear()
+
     def register(
         self,
         name: str,
@@ -5757,9 +5760,13 @@ class SafetyControlPlugin:
         self._node = Node("t800_safety_control", context=ros2.ctx_robot)
         ros2.executor_robot.add_node(self._node)
         self._controls: list = []
+        self._interrupt_group: MotionInterruptGroup | None = None
 
     def set_controls(self, controls: list) -> None:
         self._controls = list(controls)
+
+    def set_interrupt_group(self, group: MotionInterruptGroup) -> None:
+        self._interrupt_group = group
 
     def get_tool(self) -> dict:
         return {
@@ -5808,9 +5815,15 @@ class SafetyControlPlugin:
             return {"state": "idle"}
         if action not in ("soft_stop", "emergency_passive", "idle", "stand"):
             return {"error": f"unknown safety action: {action}"}
+        if self._interrupt_group is not None:
+            self._interrupt_group.cancel_all_pending()
         stopped_streams = []
         for control in self._controls:
-            if action == "soft_stop" and not isinstance(control, LocomotionPlugin):
+            if (
+                action == "soft_stop"
+                and not isinstance(control, LocomotionPlugin)
+                and getattr(control, "PREFIX", "") != "loco_servo"
+            ):
                 continue
             halt = getattr(control, "halt", None)
             if callable(halt):
@@ -7016,7 +7029,7 @@ class VisionPlugin:
                 tool_name in self._enabled_tools if tool_name else bool(self._enabled_tools)
             )
             reply = {
-                "state": "error" if lifecycle_error else ("running" if is_running else "idle"),
+                "state": "running" if is_running else "idle",
                 "source": self._source,
                 "topic_out": topic_out,
                 "frames": dict(self._frames),

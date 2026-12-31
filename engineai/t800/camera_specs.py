@@ -230,7 +230,10 @@ def load_odin2_calibration(calib_path: str | Path | None = None) -> tuple[Intrin
         parsed_list: list[Intrinsics] = []
         for key, block in sections:
             if pattern.match(key):
-                parsed = _parse_odin2_cam_block(block, frame_id=frame_id)
+                try:
+                    parsed = _parse_odin2_cam_block(block, frame_id=frame_id)
+                except (ValueError, TypeError):
+                    continue
                 if parsed is not None:
                     parsed_list.append(parsed)
         if not parsed_list:
@@ -340,7 +343,19 @@ def declare_depth(
             pipeline=[CAMERA_ID_LEFT, "pcd2depth_ros2_node", CAMERA_ID_DEPTH],
             vendor=vendor,
         )]
-    scaled = intrinsics.for_depth()
+    try:
+        scaled = intrinsics.for_depth()
+    except ValueError as exc:
+        return [build(
+            topic=topic,
+            id=CAMERA_ID_DEPTH,
+            format="image/depth-zlib",
+            width=DEPTH_W,
+            height=DEPTH_H,
+            source="unknown",
+            pipeline=[CAMERA_ID_LEFT, "pcd2depth_ros2_node", CAMERA_ID_DEPTH],
+            vendor={**vendor, "degrade_reason": str(exc)},
+        )]
     return [build(
         topic=topic,
         id=CAMERA_ID_DEPTH,

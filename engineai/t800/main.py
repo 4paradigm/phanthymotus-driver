@@ -383,6 +383,7 @@ class T800DeviceBundle:
                 print(f"[bundle] ControlledSpatialMapPlugin load skipped: {e}", flush=True)
 
         if "safety" in instances:
+            instances["safety"].set_interrupt_group(motion_interrupt_group)
             instances["safety"].set_controls(
                 [
                     instances[key]

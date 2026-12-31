@@ -263,9 +263,17 @@ class T800LocoServoPlugin:
         if not (math.isfinite(self._min_wz) and 0.0 <= self._min_wz <= max_wz):
             raise ValueError(f"loco_servo.min_wz must be in [0.0, {max_wz}]")
 
-        self._dry_run = bool(cfg.get("dry_run", True))
-        self._rotate_only = bool(cfg.get("rotate_only", False))
-        self._require_standing = bool(cfg.get("require_standing", True))
+        def _bool_cfg(key: str, default: bool) -> bool:
+            raw = cfg.get(key, default)
+            if raw is None:
+                return default
+            if not isinstance(raw, bool):
+                raise ValueError(f"loco_servo.{key} must be a boolean")
+            return raw
+
+        self._dry_run = _bool_cfg("dry_run", True)
+        self._rotate_only = _bool_cfg("rotate_only", False)
+        self._require_standing = _bool_cfg("require_standing", True)
 
         self._descriptor_raw = build_descriptor(
             self._expected_hz,
@@ -289,6 +297,7 @@ class T800LocoServoPlugin:
         self._epoch = 0
         self._lifecycle_token = 0
         self._session_id = 0
+        self._session_stamp_ms = 0
         self._submit_epoch: int | None = None
         self._holding_count = 0
 
@@ -325,6 +334,8 @@ class T800LocoServoPlugin:
         self._active_motion = False
         self._watchdog_held = False
         self._apply_rejected_posture = ""
+        self._apply_publish_error = ""
+        self._apply_rebase_values: tuple[float, ...] | None = None
         self._pub_err_streak = 0
         self._stop_err_streak = 0
         self._release_failed = False
@@ -451,8 +462,8 @@ class T800LocoServoPlugin:
                 "T800 底盘连续速度伺服（control/velocity）：接收 navi 等策略发来的 "
                 "motus.control/1 twist 流，经 ControlSink 限幅、300ms 看门狗与 "
                 "100Hz /motion/body_vel_cmd 下发给底盘。默认开启 dry_run 空跑，确认决策正常后再关闭。"
-                "注意：BodyVelCmd 不含固件 duration 字段，cmd_duration_s 仅为客户端重发租约，"
-                "容器异常退出时的原厂断发超时停车行为尚未实机验证。"
+                "注：BodyVelCmd 不含固件 duration 字段，cmd_duration_s 为客户端重发租约；"
+                "真机实测 /motion/body_vel_cmd 断流后原厂运控约 1.5s 自动停机。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -539,6 +550,11 @@ class T800LocoServoPlugin:
 
     # ── actions ──────────────────────────────────────────────────────────────
 
+    def _wall_ms(self) -> int:
+        if self._custom_clock is not None:
+            return int(self._custom_clock() * 1000)
+        return int(time.time() * 1000)
+
     def _blocking_outputs(self) -> list[str]:
         if self._interrupt_group is None:
             return []
@@ -599,6 +615,7 @@ class T800LocoServoPlugin:
                     # Invalidate any in-flight command received during dry_run
                     # and clear cached twist so live mode only executes fresh commands.
                     self._epoch += 1
+                    self._session_stamp_ms = self._wall_ms()
                     self._live_twist = None
                     self._live_deadline = 0.0
                     self._last_twist = _ZERO_TWIST
@@ -752,6 +769,7 @@ class T800LocoServoPlugin:
             if self._running and topic == self._input_topic:
                 if self._paused:
                     self._paused = False
+                    self._session_stamp_ms = self._wall_ms()
                 return self._start_reply()
             self._lifecycle_token += 1
             token = self._lifecycle_token
@@ -806,6 +824,7 @@ class T800LocoServoPlugin:
                 sink_kwargs["clock"] = clock_ms
                 sink_kwargs["wall_clock"] = clock_ms
             sink = ControlSink(self._descriptor, **sink_kwargs)
+            sink.rebase((0.0,) * 6)
 
         try:
             opened = self._open(topic, session_id)
@@ -820,6 +839,7 @@ class T800LocoServoPlugin:
             cancelled = self._shutdown or self._lifecycle_token != token
             if not cancelled:
                 self._epoch += 1
+                self._session_stamp_ms = self._wall_ms()
                 self._input_topic = topic
                 self._paused = False
                 self._watchdog_held = False
@@ -892,6 +912,7 @@ class T800LocoServoPlugin:
             else:
                 if self._paused:
                     resumed = True
+                    self._session_stamp_ms = self._wall_ms()
                 self._paused = False
         if need_hold:
             self._hold(force_live=hold_live, _pre_reserved=hold_live)
@@ -968,7 +989,7 @@ class T800LocoServoPlugin:
                 "publish_rate_hz": self._publish_rate_hz,
                 "cmd_duration_s": self._cmd_duration_s,
                 "lease_scope": "client_repeat_loop",
-                "firmware_stop_on_silence": "unverified",
+                "firmware_stop_on_silence": "measured_1.5s",
                 "control_interface": self._interface(),
             }
 
@@ -1045,6 +1066,7 @@ class T800LocoServoPlugin:
             sink = self._sink
             dry_run = self._dry_run
             epoch = self._epoch
+            session_stamp_ms = self._session_stamp_ms
             if (
                 self._shutdown
                 or not self._running
@@ -1056,6 +1078,22 @@ class T800LocoServoPlugin:
                 or (session_id is not None and self._session_id != session_id)
             ):
                 return
+        raw_stamp = command.get("stamp_ms") if isinstance(command, dict) else None
+        if (
+            session_stamp_ms > 0
+            and isinstance(raw_stamp, (int, float))
+            and not isinstance(raw_stamp, bool)
+            and raw_stamp < session_stamp_ms
+        ):
+            with self._lock:
+                if self._epoch == epoch and (session_id is None or self._session_id == session_id):
+                    self._refused += 1
+                    self._last_command = {
+                        "verdict": "REFUSED",
+                        "reason": "command predates current start/resume/live session",
+                        "at": time.time(),
+                    }
+            return
         if not dry_run:
             problem = self._posture_problem()
             if problem:
@@ -1091,6 +1129,8 @@ class T800LocoServoPlugin:
                 ):
                     return
                 self._apply_rejected_posture = ""
+                self._apply_publish_error = ""
+                self._apply_rebase_values = None
                 self._submit_epoch = epoch
             try:
                 outcome = sink.submit(command)
@@ -1098,9 +1138,10 @@ class T800LocoServoPlugin:
                 with self._lock:
                     self._submit_epoch = None
             need_rebase = False
+            rebase_values: tuple[float, ...] | None = None
             with self._lock:
                 if (
-                    (self._epoch != epoch and not self._apply_rejected_posture)
+                    (self._epoch != epoch and not self._apply_rejected_posture and not self._apply_publish_error)
                     or (session_id is not None and self._session_id != session_id)
                 ):
                     return
@@ -1111,6 +1152,13 @@ class T800LocoServoPlugin:
                         "reason": self._apply_rejected_posture,
                         "at": time.time(),
                     }
+                elif self._apply_publish_error:
+                    need_rebase = True
+                    self._last_command = {
+                        "verdict": "PUBLISH_FAILED",
+                        "reason": self._apply_publish_error,
+                        "at": time.time(),
+                    }
                 else:
                     self._last_command = {
                         "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
@@ -1119,8 +1167,24 @@ class T800LocoServoPlugin:
                     }
                     if not outcome.applied:
                         self._refused += 1
+                    else:
+                        rebase_values = self._apply_rebase_values
+                        expires_at_ms = getattr(outcome, "expires_at_ms", None)
+                        if (
+                            self._live_twist is not None
+                            and isinstance(expires_at_ms, (int, float))
+                            and not isinstance(expires_at_ms, bool)
+                        ):
+                            # outcome.expires_at_ms uses ControlSink's monotonic clock
+                            # (same epoch as self._clock()), NOT wall-clock time.time().
+                            self._live_deadline = min(self._live_deadline, float(expires_at_ms) / 1000.0)
             if need_rebase:
                 self._rebase_zero()
+            elif rebase_values is not None:
+                try:
+                    sink.rebase(rebase_values)
+                except Exception:
+                    pass
 
     def _tick(self, *, session_id: int | None = None) -> None:
         with self._lock:
@@ -1278,6 +1342,8 @@ class T800LocoServoPlugin:
                 with self._lock:
                     self._publish_errors += 1
                     self._pub_err_streak += 1
+                    self._live_twist = None
+                    self._live_deadline = 0.0
                     streak = self._pub_err_streak
                 if streak == 1 or streak % 100 == 0:
                     print(f"[loco_servo] BodyVelCmd publish failed (n={streak}): {exc}", flush=True)
@@ -1302,6 +1368,7 @@ class T800LocoServoPlugin:
             vx, vy = 0.0, 0.0
             with self._lock:
                 self._suppressed_translations += 1
+                self._apply_rebase_values = (0.0, 0.0, 0.0, 0.0, 0.0, wz)
 
         if dry_run:
             with self._lock:
@@ -1365,6 +1432,11 @@ class T800LocoServoPlugin:
                 with self._lock:
                     self._publish_errors += 1
                     self._pub_err_streak += 1
+                    # Never keep re-publishing an older non-zero twist after a
+                    # newer command fails to publish.
+                    self._live_twist = None
+                    self._live_deadline = 0.0
+                    self._apply_publish_error = str(exc)
                     streak = self._pub_err_streak
                 if streak == 1 or streak % 100 == 0:
                     print(f"[loco_servo] BodyVelCmd publish failed (n={streak}): {exc}", flush=True)

@@ -840,6 +840,105 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         self.assertFalse(plugin.output_reserved())
         self.assertFalse(plugin.pause_for_explicit_command("loco.move"))
 
+    def test_ttl_expiry_publish_failure_session_stamp_and_first_step_clamp(self):
+        plugin = self._make_plugin({"dry_run": False})
+        started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+
+        # First command is step-clamped from 0.0 baseline (0.60 -> 0.40).
+        plugin.handle_command(
+            make_cmd([0.60, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=1, ttl_ms=200, descriptor=desc)
+        )
+        self.assertEqual(self.published[-1], (0.40, 0.0, 0.0))
+
+        # Repeat publish must stop once the 200ms command TTL expires (before 500ms lease).
+        epoch = plugin._epoch
+        self.clock.advance(0.25)
+        before = len(self.published)
+        plugin._publish_live_once(epoch)
+        self.assertEqual(len(self.published), before)
+
+        # Publish failure must clear cached _live_twist so the old velocity is never re-sent.
+        plugin.handle_command(
+            make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2, ttl_ms=400, descriptor=desc)
+        )
+        self.publish_error = RuntimeError("dds drop")
+        self.clock.advance(0.05)
+        plugin.handle_command(
+            make_cmd([0.0, 0.0, 0.0, 0.0, 0.0, 0.50], ts=self.clock(), seq=3, ttl_ms=400, descriptor=desc)
+        )
+        self.publish_error = None
+        self.assertEqual(plugin.dispatch("info", {})["last"]["verdict"], "PUBLISH_FAILED")
+        self.assertIsNone(plugin._live_twist)
+        before = len(self.published)
+        plugin._publish_live_once(plugin._epoch)
+        self.assertEqual(len(self.published), before)
+
+        # Commands generated before pause/resume must be rejected after resume.
+        stale_ts = self.clock()
+        plugin.dispatch("pause", {})
+        self.clock.advance(0.1)
+        plugin.dispatch("resume", {})
+        before = len(self.published)
+        plugin.handle_command(
+            make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=stale_ts, seq=4, ttl_ms=500, descriptor=desc)
+        )
+        self.assertEqual(len(self.published), before)
+        self.assertEqual(plugin.dispatch("info", {})["last"]["verdict"], "REFUSED")
+
+    def test_real_system_clock_ttl_does_not_immediately_brake(self):
+        # Use real monotonic + wall clocks (clock=None) to prove ControlSink's
+        # monotonic expires_at_ms is never compared against wall-clock time.time().
+        published = []
+        plugin = loco_servo.T800LocoServoPlugin(
+            {
+                "control": {"velocity_rate_hz": 50.0, "max_vx": 2.0, "max_vy": 1.0, "max_vyaw": 2.0},
+                "plugins": {"loco_servo": {"dry_run": False, "require_standing": False}},
+            },
+            "t800",
+            None,
+            velocity_publisher=lambda vx, vy, wz: published.append((vx, vy, wz)),
+        )
+        try:
+            started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+            desc = started["control_interface"]
+            for seq in (1, 2, 3):
+                now_wall = time.time()
+                plugin.handle_command(
+                    make_cmd([0.40, 0.0, 0.0, 0.0, 0.0, 0.0], ts=now_wall, seq=seq, ttl_ms=300, descriptor=desc)
+                )
+                time.sleep(0.06)
+            self.assertGreaterEqual(len(published), 3)
+            self.assertTrue(all(vx > 0.35 for vx, _, _ in published))
+        finally:
+            plugin.stop()
+
+    def test_rotate_only_disable_rebases_linear_axes_and_strict_bool_config(self):
+        # Strict boolean config: None falls back to safe default; non-bool raises.
+        plugin = self._make_plugin({"dry_run": None, "require_standing": None})
+        self.assertTrue(plugin.dispatch("info", {})["dry_run"])
+        self.assertTrue(plugin.dispatch("info", {})["require_standing"])
+        with self.assertRaises(ValueError):
+            self._make_plugin({"dry_run": "false"})
+
+        # Disabling rotate_only after suppressed forward commands must not drive
+        # forward when the next command asks to move backward.
+        live = self._make_plugin({"dry_run": False, "rotate_only": True})
+        started = live.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        desc = started["control_interface"]
+        live.handle_command(
+            make_cmd([0.40, 0.10, 0.0, 0.0, 0.0, 0.50], ts=self.clock(), seq=1, descriptor=desc)
+        )
+        self.assertEqual(self.published[-1], (0.0, 0.0, 0.50))
+        live.dispatch("config", {"rotate_only": False})
+        self.clock.advance(0.05)
+        live.handle_command(
+            make_cmd([-0.40, -0.10, 0.0, 0.0, 0.0, 0.0], ts=self.clock(), seq=2, descriptor=desc)
+        )
+        vx, vy, _ = self.published[-1]
+        self.assertLessEqual(vx, 0.0)
+        self.assertLessEqual(vy, 0.0)
+
     def test_packaging_and_metadata_include_loco_servo(self):
         self.assertIn("loco_servo:", (T800_DIR / "config.yaml").read_text(encoding="utf-8"))
         self.assertIn("name: loco_servo", (T800_DIR / "driver.yaml").read_text(encoding="utf-8"))
@@ -879,6 +978,16 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         vendor = depth_decls[0]["vendor"]
         self.assertEqual(vendor["timestamp_source"], "driver_receive")
         self.assertNotIn("body_mount", vendor)
+
+        # Extreme principal point pushed outside 640x480 by center crop must
+        # degrade cleanly to source="unknown" rather than raising ValueError.
+        offcenter = camera_specs.Intrinsics(
+            width=1280, height=720, fx=700.0, fy=700.0, cx=50.0, cy=360.0,
+            distortion_model="pinhole",
+        )
+        degraded_depth = parse_camera_info(camera_specs.declare_depth("/t800/vision/depth", intrinsics=offcenter)[0])
+        self.assertEqual(degraded_depth.source, "unknown")
+        self.assertIn("degrade_reason", degraded_depth.vendor)
 
     def test_depth_projection_matches_center_crop_before_resizing(self):
         import camera_specs
@@ -940,6 +1049,26 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         self.assertEqual(fp_left.width, 640)
         self.assertEqual(fp_left.height, 544)
         self.assertAlmostEqual(fp_left.fx, 231.654591)
+
+        # An invalid unused cam_0 block (fx=0.0) must not crash loading the valid block.
+        mixed_text = (
+            "cam_width: 640\n"
+            "cam_height: 544\n"
+            "cam_0:\n"
+            "  image_width: 1280\n"
+            "  image_height: 1088\n"
+            "  fx: 0.0\n"
+            "  fy: 463.0\n"
+            "  cx: 623.0\n"
+            "  cy: 527.0\n"
+            + fishpoly_text
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            calib = Path(tmp) / "calib.yaml"
+            calib.write_text(mixed_text, encoding="utf-8")
+            valid_left, _ = camera_specs.load_odin2_calibration(calib)
+        self.assertIsNotNone(valid_left)
+        self.assertEqual(valid_left.width, 640)
 
     def test_odom_interface_and_sample_parse_with_common_odom(self):
         from common.odom import build_interface, build_sample, parse_interface
