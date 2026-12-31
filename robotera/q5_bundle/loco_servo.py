@@ -508,9 +508,12 @@ class Plugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        # `config` is handled by dispatch() from configSchema;
-                        # omitted here so the LLM cannot toggle safety switches.
-                        "enum": ["start", "stop", "pause", "resume", "info"],
+                        # Lifecycle-only enum: canvas filters out start/stop/info so
+                        # no manual action box is rendered on the card; pre-start
+                        # dry_run/preset switches stay in configSchema. dispatch()
+                        # still handles config/pause/resume for configSchema,
+                        # x-hooks, and explicit base-card arbitration.
+                        "enum": ["start", "stop", "info"],
                     },
                     "input_topic": {
                         "type": "string",
@@ -518,18 +521,6 @@ class Plugin:
                     },
                 },
                 "required": ["action"],
-                # Only expose pause/resume to the LLM (matching R1): the model
-                # does not know the canvas input_topic to restart a stopped card.
-                "x-action-params": {
-                    "pause": {
-                        "params": [],
-                        "description": "立即发送零速停止底盘并保持订阅；resume 可恢复",
-                    },
-                    "resume": {
-                        "params": [],
-                        "description": "恢复接收新的速度指令流",
-                    },
-                },
                 "x-hooks": {
                     "on_interrupt_motion": {"action": "pause"},
                     "on_interrupt_all": {"action": "pause"},

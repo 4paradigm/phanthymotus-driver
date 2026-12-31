@@ -399,8 +399,13 @@ class Plugin:
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "info", "config"]},
-                    **fields,
+                    # Lifecycle-only enum & topic inputs: canvas filters out
+                    # start/stop/info and input_topic(s) so no manual action box
+                    # or config fields render on the card; pre-start dry_run and
+                    # limit switches stay in configSchema. dispatch() still
+                    # accepts config/pause/resume for configSchema, x-hooks, and
+                    # head-card arbitration.
+                    "action": {"type": "string", "enum": ["start", "stop", "info"]},
                     "input_topic": {"type": "string", "description": "画布连接的头部角速度话题"},
                     "input_topics": {"type": "array", "items": {"type": "string"},
                                      "minItems": 1, "maxItems": 1},
@@ -409,15 +414,6 @@ class Plugin:
                 "x-is-dangerous": True,
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
-                # `start`/`stop`/`config` stay in the MCP enum (for the canvas
-                # gear form and project lifecycle) but are omitted from the LLM
-                # action list: `start` needs a canvas-wired topic and `config`
-                # can flip `dry_run` to false (matching Tianyi 2.0 head_servo).
-                "x-action-params": {
-                    "pause": {"params": [], "description": "暂停并保持当前位置"},
-                    "resume": {"params": [], "description": "重新获取控制权并恢复订阅"},
-                    "info": {"params": [], "description": "查看协议、限位及执行状态"},
-                },
             },
         }
 

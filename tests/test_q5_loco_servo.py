@@ -252,9 +252,11 @@ def test_tool_schema_follows_r1_llm_and_hook_contract():
     assert tool["type"] == "actuator"
     assert tool["multiInstance"] is False
     schema = tool["inputSchema"]
-    # LLM only sees pause/resume; start/stop stay canvas-driven.
-    assert set(schema["x-action-params"]) == {"pause", "resume"}
-    assert "config" not in schema["properties"]["action"]["enum"]
+    # Lifecycle-only schema hides the canvas action box while preserving
+    # pre-start configSchema toggles (dry_run etc.) and interrupt hooks.
+    assert "x-action-params" not in schema
+    assert schema["properties"]["action"]["enum"] == ["start", "stop", "info"]
+    assert set(schema["properties"]) == {"action", "input_topic"}
     assert schema["x-resource"] == ["base"]
     assert schema["x-is-dangerous"] is True
     assert schema["x-hooks"] == {

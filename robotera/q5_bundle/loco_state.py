@@ -231,13 +231,9 @@ class Plugin:
                 f"按 {self._hz:g} Hz 窗口平均发布标准 motus.odom/1（state/odom）"
                 f"至 {self._odom_topic} 及 JSON 状态至 {self._state_topic}，供 ActuCore navi 闭环使用。"
             ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["start", "stop", "info", "read"]},
-                },
-                "additionalProperties": False,
-            },
+            # Always-on sensor card: omit action enum so the canvas renders a
+            # clean stream card with no manual action box (matches Tianyi 2.0).
+            "inputSchema": {"type": "object", "properties": {}},
             "topic_out": self._topic_out(),
             # Ports are pushed directly onto Domain 42 by q5_media_bridge;
             # exclude from q5_bus_bridge's MCP polling loop to prevent duplicates.

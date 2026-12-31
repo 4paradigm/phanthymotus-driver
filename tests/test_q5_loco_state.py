@@ -84,6 +84,8 @@ def test_tool_and_odom_interface_conform_to_motus_odom_v1():
     assert tool["name"] == "loco_state"
     assert tool["type"] == "sensor"
     assert tool["multiInstance"] is False
+    # Always-on sensor card must omit callable actions so no canvas action box appears.
+    assert tool["inputSchema"] == {"type": "object", "properties": {}}
     assert tool["topic_out"] == [
         {"topic": "/nvidia_desktop/loco/state", "format": "data/json"},
         {"topic": "/nvidia_desktop/state/odom", "format": "state/odom"},

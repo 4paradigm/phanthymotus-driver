@@ -242,17 +242,16 @@ def test_config_schema_start_and_resume(rig):
     plugin = rig.make(max_wy=0.12)
     tool = plugin.get_tool()
     schema = tool["inputSchema"]
-    # `start`/`stop`/`config` stay in the MCP enum (for canvas/lifecycle) but are
-    # omitted from `x-action-params` so an LLM cannot arm hardware via `config`.
-    assert set(schema["x-action-params"]) == {"pause", "resume", "info"}
-    assert set(schema["properties"]["action"]["enum"]) == set(schema["x-action-params"]) | {"start", "stop", "config"}
-    assert {"input_topic", "input_topics"} <= schema["properties"].keys()
+    # Lifecycle-only schema keeps the canvas card free of manual action/config
+    # boxes while preserving pre-start dry_run/limit switches in configSchema.
+    assert "x-action-params" not in schema
+    assert schema["properties"]["action"]["enum"] == ["start", "stop", "info"]
+    assert set(schema["properties"]) == {"action", "input_topic", "input_topics"}
     for key in ("dry_run", "max_wy", "max_wz", "max_lead_deg",
                 "pitch_min_deg", "pitch_max_deg", "yaw_min_deg", "yaw_max_deg"):
         assert key in tool["configSchema"]["properties"]
         assert "default" in tool["configSchema"]["properties"][key]
-        assert key in schema["properties"]
-        assert "default" not in schema["properties"][key]
+        assert key not in schema["properties"]
     assert tool["configSchema"]["properties"]["max_wy"]["default"] == 0.12
     assert tool["configSchema"]["properties"]["yaw_min_deg"]["default"] == -15.0
     assert tool["configSchema"]["properties"]["yaw_max_deg"]["default"] == 15.0
@@ -866,10 +865,9 @@ def test_canvas_dry_run_switch_requires_inactive_servo_and_checks_hardware(rig, 
     tool = plugin.get_tool()
     field = tool["configSchema"]["properties"]["dry_run"]
     assert field["type"] == "boolean" and field["default"] is True
-    actions = tool["inputSchema"]["x-action-params"]
-    assert "config" not in actions
-    assert "config" in tool["inputSchema"]["properties"]["action"]["enum"]
-    assert "dry_run" in tool["inputSchema"]["properties"]
+    assert "x-action-params" not in tool["inputSchema"]
+    assert tool["inputSchema"]["properties"]["action"]["enum"] == ["start", "stop", "info"]
+    assert "dry_run" not in tool["inputSchema"]["properties"]
     for invalid in (0, "false", None):
         with pytest.raises(ValueError):
             plugin.dispatch("config", {"dry_run": invalid})
