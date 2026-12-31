@@ -2,12 +2,12 @@
 from copy import deepcopy
 from common.vendor_runtime import tool
 from agilex.piper.monitor import PiperMonitorPlugin
-from agilex.piper.status_card import PiperStatusCard
+from agilex.piper.status_card import PiperStatusCard, ReadOnlyReceiver
 
 
 class IntentMonitor(PiperStatusCard):
     def __init__(self, *args, joints_card=False, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, reopen_runtime=joints_card, protect_arm_control=joints_card, **kwargs)
         self.joints_card = joints_card
 
     def get_tools(self):
@@ -24,40 +24,10 @@ class IntentMonitor(PiperStatusCard):
         joints['title'] = 'Joints'
         return [joints, model]
 
-    def start(self):
-        if self.joints_card:
-            with self.runtime.lifecycle:
-                if self.runtime.closed:
-                    if self.runtime.gate.locked():
-                        raise RuntimeError('The driver is stopping; wait before starting Joints.')
-                    # Reopen only the read receiver after a global stop. The
-                    # control card still needs its own Start before any action.
-                    self.runtime.closed = False
-                    self.runtime.stopped_cards.add('arm_control')
-                    self.runtime.cancel.clear()
-        try:
-            return super().start()
-        except RuntimeError as exc:
-            if not self.joints_card:
-                raise
-            from agilex.piper.intent_control import public_error
-            raise RuntimeError(public_error(exc)) from exc
-
     def info(self):
-        if not self.joints_card:
-            return super().info()
-        result = self.monitor.info()
-        # Diagnostics remain available on demand, but never become a JSON stream.
-        error = self._connection_error
-        if self.joints_card and error:
-            from agilex.piper.intent_control import public_error
-            error = public_error(error)
-        result.update(connection_error=error,
-                      connection_stopping=bool(self._connection_stop.is_set()
-                          and self._connection_thread is not None and self._connection_thread.is_alive()))
-        if result['connection_stopping']:
-            result['state'] = 'stopping'
-        return result
+        if self.joints_card:
+            return ReadOnlyReceiver.info(self)
+        return super().info()
 
     def dispatch(self, action, args):
         if not self.joints_card:

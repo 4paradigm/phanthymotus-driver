@@ -1,0 +1,10 @@
+# Optional site overlay for the two-arm Pick and Drop configuration.
+services:
+  agilex-piper:
+    environment:
+      - CONFIG_PATH=/work/agilex/piper/site-pick.yaml
+    volumes:
+      - "${PIPER_PICK_CONFIG:?Set the full site configuration}:/work/agilex/piper/site-pick.yaml:ro"
+      - /opt/phanthy-motus/data/piper_dual/dual_world.json:/opt/phanthy-motus/data/piper_dual/dual_world.json:ro
+      - "${PIPER_PICK_LEFT_DATA:?Set the left arm ownership directory}:${PIPER_PICK_LEFT_DATA}:rw"
+      - "${PIPER_PICK_RIGHT_DATA:?Set the right arm ownership directory}:${PIPER_PICK_RIGHT_DATA}:rw"
