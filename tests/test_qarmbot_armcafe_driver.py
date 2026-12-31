@@ -20,6 +20,12 @@ from qarmbot.armcafe.coffee_client import CoffeeApiClient, CoffeeApiError, compu
 from qarmbot.armcafe.coffee_plugin import CoffeeBusyError, CoffeePlugin
 
 
+@pytest.fixture(autouse=True)
+def _legacy_free_mode_default(monkeypatch):
+    """Legacy pre-payment ArmCafe unit tests exercise unpaid brew paths (payment gate tested separately)."""
+    monkeypatch.setenv("ARMCAFE_PAYMENT_REQUIRED", "0")
+
+
 def test_main_binds_mcp_to_loopback(monkeypatch):
     from qarmbot.armcafe import main
 

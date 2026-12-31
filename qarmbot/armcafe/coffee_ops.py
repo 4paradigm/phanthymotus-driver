@@ -254,6 +254,11 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
     if action == "prices_list":
         return {"state": "ok", "overrides": plugin.price_overrides_snapshot()}
     if action == "set_price":
+        if plugin.payment_required:
+            raise ValueError(
+                "当前已启用 Agent Core 统一收款模式，定价已收口到 Agent Core 后台「设置 → 支付管理 → 商品与定价」，"
+                "禁止在 coffee_ops 重复改价以免价格冲突（若为免收费/本地演示部署，可显式设 ARMCAFE_PAYMENT_REQUIRED=0）。"
+            )
         goods_name = str(args.get("goods_name") or "").strip()
         if not goods_name:
             raise ValueError("goods_name is required")
@@ -262,6 +267,11 @@ def dispatch_ops(plugin: CoffeePlugin, action: str, args: dict[str, Any]) -> dic
         res = plugin.set_price_override(goods_name, args["price"])
         return {"state": "ok", **res}
     if action == "clear_price":
+        if plugin.payment_required:
+            raise ValueError(
+                "当前已启用 Agent Core 统一收款模式，请在 Agent Core 后台「设置 → 支付管理 → 商品与定价」管理售价"
+                "（若为免收费/本地演示部署，可显式设 ARMCAFE_PAYMENT_REQUIRED=0）。"
+            )
         res = plugin.clear_price_override(args.get("goods_name"))
         return {"state": "ok", **res}
 

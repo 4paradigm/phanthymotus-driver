@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -19,6 +20,37 @@ DEFAULT_BASE_URL = "https://coffee.qarmbot.cn/api"
 PORTAL_APP_CODE = "inCafe"
 MAX_PRINT_IMAGE_BYTES = 2 * 1024 * 1024
 DEFAULT_UPLOAD_SUBDIR = "armcafe_uploads"
+
+def yuan_to_fen(value: Any) -> int | None:
+    """Convert a yuan amount (str/int/float/Decimal) to exact integer fen using Decimal."""
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return int((dec * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _to_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
 
 def parse_equipment_id(value: Any) -> int | None:
     if value is None or isinstance(value, str) and not value.strip():
@@ -83,6 +115,132 @@ ORDER_OPERATIONS: frozenset[str] = frozenset(
         "redo",
     }
 )
+
+# QarmBot/inCafe `/api/order/place/status` `tradeState` values (spec §4.2):
+#   - `NOT_PAY` -> OPEN (unpaid)
+#   - `SUCCESS` -> PAID (settled; still track fulfillment via otdstatus / makeState)
+#   - `CLOSED`  -> CLOSED (business order closed; does NOT confirm WeChat-side revocation)
+# Additional aliases stay supported for backwards/future compatibility; unknown values fail closed.
+_HOSTED_PAID_VALUES = frozenset({
+    "SUCCESS", "PAID", "PAY_SUCCESS", "TRADE_SUCCESS", "COMPLETED", "FINISHED", "ALREADY_PAID",
+})
+_HOSTED_OPEN_VALUES = frozenset({
+    "NOT_PAY", "NOTPAY", "UNPAID", "WAIT_PAY", "WAITING_PAY", "PENDING", "PAYING", "CREATED", "OPEN", "INIT",
+})
+_HOSTED_CLOSED_VALUES = frozenset({
+    "CLOSED", "CANCELLED", "CANCELED", "REVOKED", "PAY_CANCELLED",
+})
+_HOSTED_EXPIRED_VALUES = frozenset({
+    "EXPIRED", "TIMEOUT", "OVERDUE",
+})
+_HOSTED_REFUNDED_VALUES = frozenset({
+    "REFUNDED", "REFUND_SUCCESS", "FULL_REFUNDED",
+})
+
+
+def parse_order_payment_status(
+    result: Any,
+    *,
+    expected_order_uuid: str | None = None,
+) -> dict[str, Any]:
+    """Normalize QarmBot/inCafe `POST /api/order/place/status` result into `motus.payable/1` status shape.
+
+    Aligned with QarmBot/inCafe API spec §4.2 (`tradeState`: `NOT_PAY` | `SUCCESS` | `CLOSED`,
+    `totalPrice`, `orderUUID`, `orderCode`, `makeState`, `deviceSn`).
+    Fail-Closed: unrecognized status values or mismatched `orderUUID` normalize to `"UNKNOWN"`.
+    """
+    if not isinstance(result, dict):
+        return {
+            "state": "UNKNOWN",
+            "paid_fen": 0,
+            "paid_fen_unreported": True,
+            "provider_txn_id": "",
+            "trade_state": "",
+            "make_state": "",
+            "order_code": "",
+            "wechat_close_unconfirmed": False,
+        }
+
+    resp_uuid = str(result.get("orderUUID") or "").strip()
+    if expected_order_uuid and resp_uuid and resp_uuid != str(expected_order_uuid).strip():
+        return {
+            "state": "UNKNOWN",
+            "paid_fen": 0,
+            "paid_fen_unreported": True,
+            "provider_txn_id": "",
+            "trade_state": "ORDER_UUID_MISMATCH",
+            "make_state": "",
+            "order_code": "",
+            "wechat_close_unconfirmed": False,
+        }
+
+    extra_paid = {
+        tok.strip().upper()
+        for tok in os.environ.get("ARMCAFE_PAY_STATUS_PAID_VALUES", "").split(",")
+        if tok.strip()
+    }
+    paid_values = _HOSTED_PAID_VALUES | extra_paid
+
+    state = "UNKNOWN"
+    raw_trade_state = ""
+    if result.get("isPaid") is True or result.get("paid") is True:
+        state = "PAID"
+        raw_trade_state = "PAID"
+    else:
+        raw_status = None
+        # Spec §4.2 authoritative key `tradeState` checked first.
+        for key in ("tradeState", "payStatus", "payState", "paymentStatus", "orderStatus", "status", "state"):
+            if result.get(key) not in (None, ""):
+                raw_status = result[key]
+                break
+        if raw_status is not None:
+            norm = str(raw_status).strip().upper()
+            raw_trade_state = norm
+            if norm in paid_values:
+                state = "PAID"
+            elif norm in _HOSTED_OPEN_VALUES:
+                state = "OPEN"
+            elif norm in _HOSTED_CLOSED_VALUES:
+                state = "CLOSED"
+            elif norm in _HOSTED_EXPIRED_VALUES:
+                state = "EXPIRED"
+            elif norm in _HOSTED_REFUNDED_VALUES:
+                state = "REFUNDED"
+
+    paid_fen = 0
+    paid_fen_unreported = True
+    for fen_key in ("paidFen", "paid_fen", "totalFee", "payFee"):
+        parsed_fen = _to_nonneg_int(result.get(fen_key))
+        if parsed_fen is not None:
+            paid_fen = parsed_fen
+            paid_fen_unreported = False
+            break
+    if paid_fen_unreported:
+        for yuan_key in ("paidAmount", "payAmount", "realAmount", "actualAmount", "paidPrice", "totalPrice"):
+            parsed_fen = yuan_to_fen(result.get(yuan_key))
+            if parsed_fen is not None:
+                paid_fen = parsed_fen
+                paid_fen_unreported = False
+                break
+
+    txn_id = ""
+    for txn_key in ("transactionId", "wxTransactionId", "tradeNo", "payOrderNo", "orderCode", "orderUUID"):
+        if result.get(txn_key):
+            txn_id = str(result[txn_key]).strip()
+            break
+
+    return {
+        "state": state,
+        "paid_fen": max(0, paid_fen),
+        "paid_fen_unreported": paid_fen_unreported,
+        "provider_txn_id": txn_id,
+        "trade_state": raw_trade_state,
+        "make_state": str(result.get("makeState") or "").strip(),
+        "order_code": str(result.get("orderCode") or "").strip(),
+        # Per QarmBot spec §4.2: tradeState=CLOSED only means the business order closed and
+        # does NOT confirm WeChat-side QR revocation (WeChat QR expires naturally at 330s).
+        "wechat_close_unconfirmed": state == "CLOSED",
+    }
 
 
 class CoffeeApiError(RuntimeError):
@@ -682,20 +840,61 @@ class CoffeeApiClient:
         corp_uuid: str | None = None,
         equipment_id: int | None = None,
         lang: str | None = None,
+        app_code: str | None = None,
+        device_sn: str | None = None,
+        user_id: int | None = None,
+        device_type: str | None = None,
+        table_id: str | None = None,
     ) -> dict[str, Any]:
         corp, eq_id = self._require_target(corp_uuid, equipment_id)
         if not items:
             raise ValueError("items must be a non-empty list")
         total_price = round(sum(float(item.get("sum", 0.0)) for item in items), 2)
-        payload = {
+        payload: dict[str, Any] = {
             "totalPrice": total_price,
             "items": items,
             "corpUUID": corp,
             "equipmentId": eq_id,
             "lang": (lang or self.lang or "zh_cn"),
         }
+        if app_code:
+            payload["appCode"] = str(app_code)
+        if device_sn:
+            payload["deviceSn"] = str(device_sn)
+        if user_id is not None:
+            payload["userId"] = int(user_id)
+        if device_type:
+            payload["deviceType"] = str(device_type)
+        if table_id:
+            payload["tableID"] = str(table_id)
         # Per ArmCafe API specification, /order/place/create does NOT take MD5 sign.
         data = self._call("/order/place/create", payload, sign=False)
+        return data.get("result") or {}
+
+    def query_order_payment_status(
+        self,
+        order_uuid: str,
+        *,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+        device_sn: str | None = None,
+        lang: str | None = None,
+        sign: bool = False,
+    ) -> dict[str, Any]:
+        """Poll vendor cloud payment status (`POST /api/order/place/status`, spec §4.1)."""
+        corp, eq_id = self._require_target(corp_uuid, equipment_id)
+        ouid = str(order_uuid or "").strip()
+        if not ouid:
+            raise ValueError("order_uuid is required")
+        payload: dict[str, Any] = {
+            "corpUUID": corp,
+            "equipmentId": eq_id,
+            "orderUUID": ouid,
+            "lang": (lang or self.lang or "zh_cn"),
+        }
+        if device_sn and str(device_sn).strip():
+            payload["deviceSn"] = str(device_sn).strip()
+        data = self._call("/order/place/status", payload, sign=sign)
         return data.get("result") or {}
 
     def query_otd_status(

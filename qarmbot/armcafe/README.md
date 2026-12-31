@@ -14,6 +14,7 @@
 - **云端地址约束**：`base_url` 仅支持通过环境变量 `ARMCAFE_API_BASE_URL` 配置（默认 `https://coffee.qarmbot.cn/api`，强制 HTTPS），禁止通过运行时配置接口覆盖，防止 SSRF 与凭据泄露。
 - **运维密码保护**：每次执行运维业务动作（含只读查询）都必须向当前操作者询问密码，并通过 `ops_password` 传入。密码无默认值，标记为 `x-sensitive: true`，可在 `coffee_ops` 全局设置中填写，或通过 `ARMCAFE_OPS_PASSWORD` 提供。未配置或校验失败时拒绝动作。密码用于操作确认。画布自动调用的 `info`、`start`、`stop` 和共享设置入口 `config` 按框架协议处理。
 - **价格与下单安全**：`coffee_maker` 不接受调用方传入单价，且下单下拉列表仅展示在售且可制作的饮品；运维侧 `coffee_ops.set_price` / `clear_price` 展示完整菜单下拉列表（含在售与 `[已下架]` 饮品）并受 `ops_password` 保护，也可通过启动环境变量 `ARMCAFE_PRICE_OVERRIDES_JSON` 预置。默认部署将卡面设置或清除后的覆盖保存至 `/opt/phanthy-motus/data/prices/armcafe.json`，重启和重建容器后继续生效。启动预置仅在文件不存在时使用，已保存的空对象表示清空。直接运行 Python 时可通过 `ARMCAFE_PRICES_DIR` 启用持久化。若单价覆盖与云端菜单单价均缺失则 fail-closed 拒绝下单。
+- **商业收款双闸门（`motus.payable/1`）**：`coffee_maker` 声明 `x-payable` 协议并默认开启 Fail-Closed 强验票（代码与 `deploy/service.yml` 均默认 `ARMCAFE_PAYMENT_REQUIRED=1`），要求所有付费制作动作携带 Agent Core 签发的单次 Ed25519 `_payment_grant`（容器只读挂载 `commerce/public` 公钥目录）；**升级时须先部署支持收款的 Agent Core，再更新本驱动镜像**。免费/内部演示部署需显式设置 `ARMCAFE_PAYMENT_REQUIRED=0`。
 - **拉花图片上传安全**：`print_image_path` 仅允许读取 `ARMCAFE_UPLOAD_DIR` 目录内的真实 JPEG/PNG 文件且小于 2MB；`print_image_base64` 同样校验魔数与 2MB 限位。
 - **ACP 异步完成**：`coffee_maker.make` / `make_latte_art` / `make_batch` 与 `coffee_ops.try_make` 均采用 `common/snapshot_archive.py` 的 `CompletionGate` + `acp_notify(..., verify_ack=True, require_ca_cert=True)`。
 - **DDS 隔离与日志轮转**：`deploy/service.yml` 固定 `ROS_DOMAIN_ID=42`、FastDDS loopback profile 与 `local` 10m×3 日志轮转。

@@ -2536,3 +2536,127 @@ Saved canvases wire `topic_out` by port index: keep active ports in place when
 adding a point cloud, and if legacy JSON or visualization ports are removed
 (e.g. Tianyi `laser_scan` exposing only `sensor/pointcloud` on port 0), update
 any saved canvas wired to the old ports.
+
+## Payable Devices (`motus.payable/1`)
+
+Commercial hardware cards (vending, coffee machines, printers, lockers) opt into
+Agent Core's generic payment gate by declaring `x-payable` inside their tool's
+`inputSchema`. Agent Core never embeds device-specific error prose, menu keys, or
+pricing rules; everything travels across this contract. Reference driver:
+`qarmbot/armcafe`.
+
+### Tool Schema Declaration (`x-payable`)
+
+```json
+"x-payable": {
+  "protocol": "motus.payable/1",
+  "actions": ["make", "make_latte_art", "make_batch"],
+  "catalog_action": "catalog",
+  "quote_action": "quote",
+  "fulfill_status_action": "fulfill_status",
+  "menu_action": "menu",
+  "menu_sku_field": "makeConfigId",
+  "cancel_item_action": null,
+  "currency": "CNY",
+  "require_grant": true
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `protocol` | Must be `"motus.payable/1"` |
+| `actions` | Paid execution actions hidden from the LLM and blocked from direct calls unless accompanied by a valid `_payment_grant` (or `payment_mode == "disabled"` in Core) |
+| `catalog_action` | Internal Core-only action returning `{"ok": true, "currency": "CNY", "machine_ref": "...", "items": [{"sku_id", "name", "available", "ref_price_fen"}]}` for Core pricebook sync (never exposed to the LLM) |
+| `quote_action` | Internal Core-only action validating hardware availability and returning `{"ok": true, "machine_ref": "...", "currency": "CNY", "expires_in_s": 180, "items": [{"item_key", "sku_id", "name", "qty", "spec"}], "canonical_request": {...}}` without creating a physical fulfillment order. Must accept both `items: [{"sku_id", "qty"}]` (generic/external-OMS) and native params |
+| `fulfill_status_action` | Read-only authoritative fulfillment check `{"action": "fulfill_status", "order_id": "..."}` returning `{"ok": true, "order_id": "...", "status": "not_found" \| "running" \| "ambiguous" \| "completed" \| "partial_failed" \| "failed", "item_outcomes": [{"item_key", "vendor_ref", "status": "succeeded" \| "failed" \| "pending"}]}`. Used by Core reconciler and as secondary verification before any automatic refund (`ambiguous` tells Core to escalate to `MANUAL_REVIEW` when hardware dispatch failed mid-flight without returning an order ID) |
+| `menu_action` | Optional read-only listing action name on which Agent Core overlays unified pricebook prices (default `"menu"`), failing closed by stripping vendor prices if overlay fails |
+| `menu_sku_field` | Optional field name on `menu` items identifying the SKU (default `"sku_id"`), so Core overlays unified prices onto `menu` results without device-specific code |
+| `require_grant` | Whether paid actions require a Core-signed single-use `_payment_grant` |
+
+### Driver Grant Verification & Structured Pre-Dispatch Errors
+
+Use `common/payment_grant.py` (`PaymentGrantVerifier`) to verify Core-issued
+**Ed25519** `_payment_grant` tokens and persist a crash-safe anti-replay ledger
+under `/opt/phanthy-motus/data/grants`.
+
+- **Key isolation & default enforcement**: Mount **only** the read-only public key directory
+  `/opt/phanthy-motus/data/commerce/public:/opt/phanthy-motus/data/commerce/public:ro`
+  into the driver container (`service.yml`) with `MOTUS_PAYMENT_GRANT_PUBLIC_KEY_FILE=/opt/phanthy-motus/data/commerce/public/grant_public.key`
+  (mounting the parent directory rather than a single file avoids Docker creating a phantom directory
+  if the driver starts before Agent Core writes `grant_public.key`), pin `cryptography==44.0.2` (matching
+  `qarmbot/armcafe/requirements.txt`) in the driver's `requirements.txt`, and default the driver's grant gate **closed**
+  (e.g. `ARMCAFE_PAYMENT_REQUIRED=${ARMCAFE_PAYMENT_REQUIRED:-1}`; free/demo
+  deployments opt out explicitly with `=0`). Never mount Core's private signing
+  key or HMAC fallback key.
+- **`canonical_request` hashing convention**: When Agent Core dispatches a paid
+  execution, it sends `{**canonical_request, "_payment_grant": ..., "_priced_items": ..., "_total_fen": ..., "_currency": ..., "_machine_ref": ...}`.
+  The driver reconstructs `canonical_request` for `compute_quote_hash()` as
+  **every top-level argument whose key does NOT start with `_`**. Core and
+  drivers MUST keep all payment/framework metadata under `_`-prefixed keys so
+  `quote_hash` binds the exact execution arguments and never drifts.
+- **Structured `error_code` on paid dispatch**: Agent Core's `FulfillmentDispatcher`
+  **never** parses driver prose strings to decide refunds. On paid calls (when
+  `_payment_grant` is present), drivers MUST distinguish pre-dispatch refusal from
+  post-dispatch ambiguity using `error_code`:
+  - `PRE_DISPATCH_BUSY`: Machine is temporarily busy (e.g. arm parking / status `423`) strictly **before** invoking hardware. Call `release_unused_reservation()` first; Core safely re-queues the order in `PAID_QUEUED`.
+  - `PRE_DISPATCH_UNAVAILABLE`: Machine offline / out of materials / not operating strictly **before** invoking hardware. Call `release_unused_reservation()`; Core safely triggers `PRE_DISPATCH_UNAVAILABLE` auto-refund.
+  - `PRE_DISPATCH_REJECTED`: Validation rejected strictly **before** invoking hardware (including quote/grant lifecycle rejections when a grant was supplied: `expired`, `quote_hash_mismatch`, `invalid_format`, `tool_mismatch`, `alg_mismatch`). Call `release_unused_reservation()`; Core triggers `DISPATCH_DEFINITELY_NOT_SENT` auto-refund.
+  - `AMBIGUOUS` (or any exception / omitted `error_code`): Hardware may already have been invoked — **never** release the reservation; Core enters `NEEDS_RECONCILIATION` and queries `fulfill_status` instead of blind-refunding. Security/integrity grant failures (`missing_grant`, `bad_signature`, `grant_replayed`, `ledger_corrupt`, `ledger_write_failed`, `verifier_not_configured`) intentionally raise `PaymentGrantError` fail-closed exceptions rather than returning `PRE_DISPATCH_REJECTED`.
+- **ACP completion payload**: Paid async completions MUST echo `order_id`,
+  `fulfill_nonce` (from `_payment_grant`), and per-item `item_outcomes`.
+- **Customer display hooks**: Screen cards (e.g. `phanthy/office` `avatar_screen`)
+  may subscribe via hidden `x-hooks` to `on_order_updated` and `on_order_closed`
+  (never exposed in `action.enum`) to render dynamic QR codes, voice-confirmation
+  masks, and fulfillment progress.
+
+### Optional Vendor-Hosted Checkout (`x-payable.hosted_payment`)
+
+Some hardware vendors (such as QarmBot/inCafe cloud coffee kiosks) bundle dynamic
+QR checkout into their own cloud order-creation API, where scanning and paying the
+vendor QR settles into the vendor's configured merchant account and automatically
+starts hardware fulfillment. To support this **alongside** Core-owned payment
+gateways without adding device-specific code to Agent Core, a `motus.payable/1`
+driver may optionally declare `hosted_payment` inside `x-payable`:
+
+```json
+"hosted_payment": {
+  "supported": true,
+  "create_order_action": "hosted_create_order",
+  "query_payment_action": "hosted_query_payment",
+  "close_order_action": "hosted_close_order",
+  "refund_action": "hosted_refund",
+  "auto_fulfills_on_pay": true,
+  "supports_close": true,
+  "supports_refund": true
+}
+```
+
+All four actions are automatically added to Core's hidden framework-action list
+(blocked from LLM/HTTP/hook callers) and invoked exclusively by Core's
+`DriverHostedAdapter`:
+
+1. `hosted_create_order(order_id, out_trade_no, canonical_request, priced_items, total_fen, currency, expires_in_s)`
+   creates the vendor cloud order once, persists `(order_id -> vendor_order_id, vendor_item_refs)`
+   locally (single driver container per host `grants` directory), and returns
+   `{vendor_order_id, vendor_item_refs, qr_code_url, qr_render_mode: "encode_qr"|"image_url", expires_in_s, vendor_total_fen, is_free, auto_fulfills_on_pay}`.
+   Use `qr_render_mode: "image_url"` when the vendor returns a ready-to-display PNG URL (e.g. QarmBot's `.../qrcode.png`) so screens and chat channels display the image directly instead of double-encoding it into a QR code.
+2. `hosted_query_payment(order_id, out_trade_no, vendor_order_id)` polls vendor
+   payment status and returns `{state: "OPEN"|"PAID"|"CLOSED"|"EXPIRED"|"REFUNDED"|"UNKNOWN", paid_fen, paid_fen_unreported, currency, provider_txn_id}`.
+3. `hosted_close_order(order_id, out_trade_no, vendor_order_id)` (invoked when
+   `supports_close: true`) revokes an unpaid vendor order if supported; when the
+   vendor exposes no WeChat-side cancel API (such as QarmBot where the WeChat QR
+   naturally expires after 330 s), it MUST query payment first (`ALREADY_PAID` if
+   settled) and honestly return `{"outcome": "CLOSED_UNREVOKED"}` so Core removes
+   the QR from the screen while continuing late-payment polling until expiry.
+4. `hosted_refund(order_id, out_trade_no, out_refund_no, vendor_order_id, item_keys, vendor_item_refs, refund_fen, total_fen, reason)`
+   initiates a vendor refund (gated off for automatic refunds in Core by default
+   until real原路 refund semantics are verified with the vendor).
+5. **Anti-double-fulfill (`_vendor_order_ref`)**: When `auto_fulfills_on_pay` is
+   `true`, Core still signs and dispatches a single-use Ed25519 `_payment_grant`
+   after payment verification and attaches `_vendor_order_ref = {vendor_order_id, vendor_item_refs}`
+   (stripped from `canonical_request` and from all untrusted entry points). The
+   driver MUST verify both the Ed25519 grant AND that `vendor_order_id` matches
+   its locally recorded hosted order for `order_id`, then **skip creating a second
+   vendor order** and immediately attach fulfillment progress tracking / ACP
+   reporting to the existing vendor items.
+
