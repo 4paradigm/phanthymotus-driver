@@ -48,6 +48,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("laser_scan.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -137,6 +138,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                robot.resolve_topic_name.side_effect = lambda topic: topic
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -146,7 +148,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "gas_sensor", "laser_scan"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         for plugin in plugins:
                             if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
@@ -234,6 +236,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         }
         for name, (failure, publisher_error) in failures.items():
             nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+            nodes.laser_scan = SimpleNamespace(get_tool=lambda: {"name": "laser_scan", "type": "sensor"})
             nodes.core.create_publisher.return_value = None
             nodes.core.create_publisher.side_effect = publisher_error
             with (
@@ -248,7 +251,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 bundle = DriverBundle(plugins)
                 names = {tool["name"] for tool in bundle.get_all_tools()}
                 self.assertNotIn("gas_sensor", names)
-                self.assertTrue({"state", "motion", "navigation"} <= names)
+                self.assertTrue({"state", "motion", "navigation", "laser_scan"} <= names)
                 self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
                 nodes.core.start.assert_called_once()
                 nodes.close.assert_not_called()
