@@ -159,6 +159,7 @@ class MotionController:
             self.state = {"state": "preparing", "busy": True, "action": action}
             if action == joint_command.CIRCLE:
                 self.circle_trace.clear()
+                self.state.update(radius_mm=args["radius_mm"], radius_m=args["radius_mm"] / 1000)
             if action == "move":
                 self.state.update(requested_duration_s=args["duration"], applied_duration_s=args["publish_duration"])
             self.worker = Thread(target=self.run, args=(action, args), daemon=True)
@@ -510,7 +511,8 @@ class MotionController:
             self.wait_for_subscriber(publisher)
             if circle:
                 try:
-                    model, prepared = joint_command.prepare_circle(args["urdf_path"], start, self.cancel)
+                    model, prepared = joint_command.prepare_circle(args["urdf_path"], start, self.cancel,
+                                                                  args["radius_mm"])
                 except ValueError:
                     if self.cancel.is_set():
                         raise MotionCancelled()
@@ -602,7 +604,7 @@ class MotionController:
 
     def draw_right_circle(self, publisher, stream, model, prepared):
         """Interpolate right-arm IK directly on joint_command's 100 Hz vendor stream."""
-        from q1_ik import CLOSE_TIMEOUT_FRAMES, MAX_DURATION_S, RADIUS_M, RATE_HZ, standalone_circle_frames
+        from q1_ik import CLOSE_TIMEOUT_FRAMES, MAX_DURATION_S, RATE_HZ, standalone_circle_frames
         from teleop_kinematics import RIGHT_ARM_JOINTS
 
         def feedback():
@@ -613,7 +615,10 @@ class MotionController:
             return joint_command.checked_upper(model, live), time.monotonic() - stamp
 
         next_tick = time.monotonic()
-        deadline = next_tick + 2 + MAX_DURATION_S + CLOSE_TIMEOUT_FRAMES / RATE_HZ
+        path = prepared[1]
+        # Account for the two transfers and bounded holds when feedback lags.
+        budget_s = min(195, 2.2 * len(path.frames) / RATE_HZ) if path.approach_steps else MAX_DURATION_S
+        deadline = next_tick + 2 + budget_s + CLOSE_TIMEOUT_FRAMES / RATE_HZ
         previous = prepared[0][6:]
         closure = None
         frames = standalone_circle_frames(model, feedback, self.cancel, prepared)
@@ -635,9 +640,9 @@ class MotionController:
             previous = target
             status = {**stream["tilt"].status, "sent_count": stream["sequence"]}
             with self.lock:
-                self.circle_trace.append(dict(point, **status, stamp_ms=stamp_ms,
+                self.circle_trace.append(dict(point, **status, radius_m=path.radius_m, stamp_ms=stamp_ms,
                                               observation_ms=stamp_ms - math.ceil(age * 1000)))
-                self.state.update(status, state=point["phase"], radius_m=RADIUS_M,
+                self.state.update(status, state=point["phase"], radius_m=path.radius_m,
                                   frame_index=point["frame_index"], error_m=point["error_m"],
                                   target_m=point["target_m"], actual_m=point["actual_m"], closure=closure)
         if self.cancel.is_set():

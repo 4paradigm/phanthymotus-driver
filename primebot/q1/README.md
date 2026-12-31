@@ -511,18 +511,36 @@ motion worker as `move_joint`. It runs the Q1 wrist planner locally and sends
 the four right-arm targets at 100 Hz, keeping the other six upper-body targets
 at their starting positions. It requires the mounted Q1 URDF.
 
-1. Run `preview_right_circle` to check the current wrist posture and path.
-   This does not switch modes, enable motion or send commands.
+1. Run `preview_right_circle` with `radius_mm` between 6 and 100. The default
+   is 6 mm. For a 200 mm diameter, enter **100**. This checks the current
+   posture and the whole path without switching modes or sending commands.
+   Check `center_m`, `circle_start_m`, `approach_s` and `duration_s`. Positions
+   are in metres in the pelvis frame. Timing excludes settling and tracking holds.
 2. With the Q1 stationary in `BIPED_WALK_RUN`, both arms clear and the emergency
-   stop available, run `start`. Select `draw_right_circle` and confirm with
-   `confirm=true` to trace one horizontal circle of radius 6 mm.
+   stop available, run `start`. Select `draw_right_circle`, set the same
+   `radius_mm` and confirm with `confirm=true`. The action replans from fresh
+   feedback. A larger circle raises the arm to an outboard horizontal plane
+   before drawing and reverses the approach afterwards. Allow clearance for
+   the elbow behind the robot and for both transfers as well as the circle.
+   The model checks joint limits and lateral clearance. It cannot detect
+   people, obstacles or every possible self-collision. Stop if the body leans.
 3. Use `stop_move` to cancel. The action checks body tilt during takeover and
    execution, and stops on stale feedback or excessive tilt. The controller
    requests walk-run mode again when leaving custom upper control.
 4. Check `info` for the terminal state, `sent_count`, `peak_tilt_deg` and
    `closure`. A completed circle requires a measured wrist sweep and a stable
-   return within 2 mm of the settled starting point. Use `circle_trace` after
-   the motion ends for the planned and measured samples.
+   return within 2 mm of the settled starting point. For a raised circle,
+   `arc_end_error_m` is the wrist error at the end of the loop before returning.
+   Use `circle_trace` to compare the targets with joint-derived wrist positions.
+   Only the drawing phase contributes to the sweep.
+
+The local Q1 adaptation uses the separate minimum-jerk approach and arc-length
+sampling of [ActuCore #544](https://github.com/4paradigm/phanthymotus/pull/544)
+and the position-only arc continuation, fixed shared joints and speed-based
+timing of [ActuCore #558](https://github.com/4paradigm/phanthymotus/pull/558).
+It corrects redundant joint drift around the loop and verifies the smoothed
+samples with forward kinematics. If any segment fails, the driver refuses
+takeover and reports the error without reducing the requested radius.
 
 ### Moving one joint
 

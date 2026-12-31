@@ -1,15 +1,69 @@
 import json
+import math
+from collections import deque
 from threading import Event
 import unittest
 from unittest.mock import Mock
 
 import numpy as np
 
-from q1_ik import PLAN_SPEED_RAD_S, Q1IKCard, RATE_HZ, plan_circle
+from q1_ik import (COMMAND_SPEED_RAD_S, PLAN_SPEED_RAD_S, Q1IKCard, RATE_HZ,
+                   plan_circle, plan_command_circle, standalone_circle_frames)
 from teleop_kinematics import DUAL_ARM_INDICES, JOINT_NAMES, Q1ArmKinematics
 
 
 class Q1IKTest(unittest.TestCase):
+    def test_command_plans_true_diameters_with_reversible_approach(self):
+        model = Q1ArmKinematics(None)
+        start = [.00934, -.2104, .01856, 1.0281]
+        for radius in (.020, .050, .100):
+            with self.subTest(radius=radius):
+                path = plan_command_circle(model, start, (0, 0), Event(), radius)
+                arc = path.frames[path.approach_steps:path.last_arc_index + 1]
+                np.testing.assert_array_equal(path.frames[0], start)
+                np.testing.assert_array_equal(path.frames[-1], start)
+                np.testing.assert_array_equal(arc[0], arc[-1])
+                self.assertGreater(path.approach_steps, 0)
+                self.assertLessEqual(np.max(abs(np.diff(path.frames, axis=0))) * RATE_HZ,
+                                     COMMAND_SPEED_RAD_S + 1e-9)
+                xyz = np.array([model.fk_arm("right", q)["position"] for q in arc])
+                np.testing.assert_allclose(np.ptp(xyz, axis=0), [2 * radius, 2 * radius, 0], atol=.001)
+                np.testing.assert_allclose(np.linalg.norm(xyz[:, :2] - path.center[:2], axis=1),
+                                           radius, atol=.001)
+
+    def test_100mm_tracks_delayed_samples_and_only_counts_the_loop(self):
+        model = Q1ArmKinematics(None)
+        held = np.array([-.01659, .00538, .01026, .21071, -.00238, 1.02934,
+                         .02246678, -.21925384, .01245403, 1.04734302])
+        path = plan_command_circle(model, held[6:], held[:2], Event(), .1)
+        q = held.copy()
+        history = deque([q.copy() for _ in range(4)], maxlen=4)
+        phases = []
+        previous = held[6:]
+        frames = standalone_circle_frames(model, lambda: (history[0], .1), Event(), (held, path))
+        for i, (waist, arms, _, closure, point) in enumerate(frames):
+            if not phases or phases[-1] != point["phase"]:
+                phases.append(point["phase"])
+            if point["phase"] == "approaching":
+                self.assertEqual(point["sweep_deg"], 0)
+            np.testing.assert_array_equal(list(waist) + list(arms[:4]), held[:6])
+            target = np.asarray(arms[4:])
+            self.assertLessEqual(max(abs(target - previous)) * 100 / (3 + (i % 3 == 2)), .25)
+            previous = target
+            q[6:] += (target + [.000916, .008545, .000305, .001] - q[6:]) * (1 - math.exp(-1 / 9))
+            history.append(q.copy() if i % 2 else history[-1])
+        self.assertEqual(phases, ["settling", "approaching", "drawing", "returning", "closing"])
+        self.assertTrue(closure["ok"])
+        self.assertAlmostEqual(closure["sweep_deg"], 360, delta=2)
+        self.assertLessEqual(closure["arc_end_error_m"], .002)
+        self.assertLessEqual(closure["pelvis_error_m"], .002)
+        self.assertLess(i, 2 * len(path.frames))
+
+        frozen = standalone_circle_frames(model, lambda: (held, .01), Event(), (held, path))
+        with self.assertRaisesRegex(ValueError, "未跟上|补偿超出安全范围"):
+            for _, _, _, _, point in frozen:
+                self.assertIn(point["phase"], ("settling", "approaching"))
+
     def test_circle_closes_at_the_measured_start_under_the_speed_limit(self):
         model = Q1ArmKinematics(None)
         start = [0.005, -0.203, 0.02, 1.047]
