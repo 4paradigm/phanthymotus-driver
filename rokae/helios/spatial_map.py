@@ -20,7 +20,7 @@ import uuid
 from common.vendor_runtime import tool
 from .controlled_spatial import ControlledSpatial, NavigationCompletion, definition
 from .odometry import chassis_feedback
-from .relative_move import BaseMotion
+from .relative_move import HeliosRelativeMove, base_taken
 from .spatial_map_worker import Navigation, RPC_TIMEOUT_S
 from .spatial_cloud import MAX_POINTS, XYZ, SavedCloud, load_native_cloud, mapping_frame, save_pcd
 from . import spatial_cloud
@@ -40,10 +40,12 @@ class NavigationId(str):
         self.terminal = Future()
 
 
-class HeliosSpatialMap(BaseMotion):
+class HeliosSpatialMap:
     PREFIX = "controlled_spatial_map"
 
     def __init__(self, config, namespace="rokae_helios", ros2=None, client=None):
+        self._peers = ()
+        self._base_lock = HeliosRelativeMove._base_lock
         self._ros2 = ros2
         self._node = self._map_publisher = None
         self._last_preview = None
@@ -409,7 +411,7 @@ class HeliosSpatialMap(BaseMotion):
                 if proc is None or proc.poll() is not None:
                     raise ConnectionError("VMR worker unavailable")
                 if uses_base:
-                    blocker = self._base_taken()
+                    blocker = base_taken(self)
                     if blocker:
                         raise ValueError(blocker["error"])
                 if action == "navigate" and self._completion is None:

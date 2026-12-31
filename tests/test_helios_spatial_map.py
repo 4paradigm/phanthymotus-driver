@@ -1475,6 +1475,57 @@ def base_cards(vmr_sensor, monkeypatch):
     return [(drive, {"vx": .5, "duration_s": 2}), (relative, {"x_m": .5})]
 
 
+@pytest.fixture
+def linked_home(vmr_sensor, base_cards, monkeypatch, tmp_path):
+    from rokae.helios.home import HomeCard
+    from test_helios_home import BlockingJob, FakeCharger, FakeClient
+
+    job = BlockingJob()
+    client = FakeClient(job)
+    monkeypatch.setattr("rokae.helios.home.VmrClient", lambda config: client)
+    home = HomeCard({"db_path": str(tmp_path / "home.db"), "default_dock": "main"},
+                    notify=lambda *args: None, charger=FakeCharger())
+    HeliosRelativeMove.share_base(*(card for card, _ in base_cards), vmr_sensor, home)
+    home.start()
+    try:
+        home.dispatch("register_dock", {"name": "main"})
+        yield home, client, job
+    finally:
+        job.release.set()
+        home.stop()
+
+
+def test_home_and_navigation_share_base_in_both_directions(vmr_sensor, mcp_http, acp_posts, base_cards, linked_home):
+    home, client, job = linked_home
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    dock = {"name": "main", "confirm_move": True}
+    goal = call("navigate_to_pose", x=2, y=0, yaw=0)
+    assert "action_id" in goal
+    with pytest.raises(RuntimeError, match="stop_nav"):
+        home.dispatch("go_home", dock)
+    assert "status" in call("pause_nav")
+    with pytest.raises(RuntimeError, match="stop_nav"):
+        home.dispatch("undock", {"confirm_move": True})
+    assert client.charged is None and client.undocked is None
+    assert call("stop_nav") == {"status": "stopped"}
+    assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
+
+    reply = home.dispatch("go_home", dock)
+    home.response_sent(reply["action_id"])
+    assert job.entered.wait(3)
+    assert "another card" in call("navigate_to_pose", x=2, y=0, yaw=0)["error"]
+    assert "another card" in call("start_mapping", map_name="survey")["error"]
+    for card, move in base_cards:
+        assert "another card" in card.dispatch("move", move)["error"]
+    assert client.cancelled == [] and home.busy()
+    job.release.set()
+    wait_for(lambda: not home.busy())
+    assert "action_id" in call("navigate_to_pose", x=2, y=0, yaw=0)
+    assert call("stop_nav") == {"status": "stopped"}
+
+
 def test_navigation_and_drive_exclude_each_other_until_stopped(vmr_sensor, mcp_http, acp_posts, base_cards, monkeypatch):
     fetch = Mock(return_value=("pcd", XYZ.pack(1, 2, 3)))
     monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", fetch)
@@ -1564,11 +1615,15 @@ async_change_map = block(async_change_map)
         wait_for(lambda: not card.busy())
 
 
-def test_concurrent_base_requests_accept_only_one(vmr_sensor, mcp_http, acp_posts, base_cards, monkeypatch):
+@pytest.mark.parametrize("include_home", [False, True])
+def test_concurrent_base_requests_accept_only_one(
+        vmr_sensor, mcp_http, acp_posts, base_cards, monkeypatch, request, include_home):
+    if include_home:
+        home, _, job = request.getfixturevalue("linked_home")
     call, _ = mcp_http
     call("start")
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
-    ready = threading.Barrier(3, timeout=4)
+    ready = threading.Barrier(4 if include_home else 3, timeout=4)
     command = vmr_sensor.command
 
     def submit(action, **kwargs):
@@ -1580,11 +1635,24 @@ def test_concurrent_base_requests_accept_only_one(vmr_sensor, mcp_http, acp_post
         ready.wait()
         return card.dispatch("move", args)
 
+    def go_home():
+        ready.wait()
+        try:
+            return home.dispatch("go_home", {"name": "main", "confirm_move": True})
+        except RuntimeError as exc:
+            return {"error": str(exc)}
+
     monkeypatch.setattr(vmr_sensor, "command", submit)
     with ThreadPoolExecutor(max_workers=3) as pool:
         moves = [pool.submit(move, *pair) for pair in base_cards]
+        if include_home:
+            moves.append(pool.submit(go_home))
         goal = call("navigate_to_pose", x=2, y=0, yaw=0)
         results = [task.result(timeout=3) for task in moves]
+    if include_home and "action_id" in results[-1]:
+        home.response_sent(results[-1]["action_id"])
+        job.release.set()
+        wait_for(lambda: not home.busy())
     for (card, _), result in zip(base_cards, results):
         if "action_id" in result:
             card.response_sent(result["action_id"])
@@ -1594,10 +1662,10 @@ def test_concurrent_base_requests_accept_only_one(vmr_sensor, mcp_http, acp_post
         assert call("stop_nav") == {"status": "stopped"}
         assert acp_posts.get(timeout=4)[1]["action_id"] == goal["action_id"]
     assert sum("action_id" in r for r in [goal, *results]) == 1
-    assert sum("another card" in r.get("error", "") for r in [goal, *results]) == 2
+    assert sum("another card" in r.get("error", "") for r in [goal, *results]) == len(results)
 
 
-def test_submission_and_stop_timeout_keep_base_reserved(vmr_sensor, monkeypatch, base_cards):
+def test_submission_and_stop_timeout_keep_base_reserved(vmr_sensor, monkeypatch, base_cards, linked_home):
     reader, vmr_sensor._stop_writer = os.pipe()
     proc = vmr_sensor._process = Mock()
     proc.poll.return_value = None
@@ -1612,6 +1680,10 @@ def test_submission_and_stop_timeout_keep_base_reserved(vmr_sensor, monkeypatch,
         assert not vmr_sensor._pending and vmr_sensor._navigation_uncertain
         for card, move in base_cards:
             assert "outcome unknown" in card.dispatch("move", move)["error"]
+        home, client, _ = linked_home
+        with pytest.raises(RuntimeError, match="outcome unknown"):
+            home.dispatch("dock_here", {"name": "main", "confirm_move": True})
+        assert client.charged is None
     finally:
         os.close(reader)
 

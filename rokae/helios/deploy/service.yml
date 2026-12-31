@@ -53,6 +53,10 @@ rokae-helios:
       read_only: true
       bind:
         create_host_path: true
+    # home card: dock registry and per-dock traces; vendor VMR runtime (robot_task,
+    # map_manager, point_cloud) which the image's /opt/vmr-sdk does not carry.
+    - /opt/phanthy-motus/data/helios_home:/var/lib/helios-home
+    - /opt/phanthy-motus/vendor/vmr-runtime:/opt/vmr-runtime:ro
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw

@@ -299,6 +299,7 @@ def test_chassis_replay_expires_without_expiring_other_views(monkeypatch, settin
     assert stream._parse(raw)
     assert location.snapshot()["state"] == "stale"
     assert views["batteries"].snapshot()["batteries"][0]["soc_pct"] == 75
+    assert views["charger"].snapshot()["charger"]["soc_pct"] == 75
     stream._on_connect()
     assert not location.snapshot()["available"]
     assert stream._parse(raw) and location.snapshot()["available"]
@@ -313,19 +314,23 @@ def test_spatial_and_chassis_views_share_one_socket():
         server["chassis_frame"] = chassis_frame().SerializeToString()
         views = chassis_feedback({"battery_state_url": server["url"]})
         battery, speed = views["batteries"], views["speed_feedback"]
+        charger = views["charger"]
         sensor = HeliosSpatialMap({}, client=views["chassis"])
         try:
             battery.start()
             speed.start()
+            charger.start()
             sensor.chassis.start()
             wait_for(lambda: all(view.snapshot()["available"] for view in views.values()))
             assert sensor.chassis.snapshot()["chassis"] == {"located": True, "mapping": False}
             assert server["connections"] == 1
             sensor.chassis.stop()
             assert sensor.chassis.snapshot()["state"] == "idle"
+            assert charger.snapshot()["charger"]["soc_pct"] == 75
             assert battery.snapshot()["available"] and speed.snapshot()["available"]
         finally:
             sensor.stop()
+            charger.stop()
             speed.stop()
             battery.stop()
 

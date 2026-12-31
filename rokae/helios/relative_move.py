@@ -71,27 +71,34 @@ def _arg(args, key):
     return value
 
 
-class BaseMotion:
-    """Hold the same lock from the peer check until the new motion is visible to peers."""
-    _base_lock = threading.Lock()
-    _peers = ()
+def base_taken(card):
+    """Called under the base lock: why another linked base card keeps ``card``
+    from moving, or None.  Shared by every card linked with share_base().
 
-    @staticmethod
-    def share_base(*cards):
-        for card in cards:
-            card._peers = tuple(other for other in cards if other is not card)
+    busy() first: a worker that ends in between leaves its stop fault behind."""
+    for other in card._peers:
+        # Navigation also blocks on map changes and unknown outcomes. Its
+        # recovery is stop_nav, not the drive cards' stop_move.
+        blocker = getattr(other, "base_blocker", None)
+        if blocker is not None:
+            reason = blocker()
+            if reason:
+                return reason
+            continue
+        if other.busy():
+            return {"error": "another card is moving or stopping the base; stop it first"}
+        if other._stop_fault is not None:
+            return {"state": "error", "error": f"the last stop of {other.PREFIX} is unconfirmed; send its "
+                    "stop_move to retry zero speed and release before moving", "result": other._stop_fault}
+    return None
 
-    def _base_taken(self):
-        for card in self._peers:
-            blocker = card.base_blocker()
-            if blocker:
-                return blocker
-        return None
 
-
-class HeliosRelativeMove(BaseMotion):
+class HeliosRelativeMove:
 
     PREFIX = "loco_relative_move"
+    # Cards that drive the same base (this one and base_drive, chassis_move.py) are linked with
+    # share_base(); a move starts only while no linked card has a worker running or stopping.
+    _base_lock = threading.Lock()
 
     def __init__(self, config, namespace=None, ros2=None, *, popen=subprocess.Popen, notify=acp_notify):
         self._host = config.get("odometry_sdk_host", "192.168.0.100")
@@ -111,22 +118,24 @@ class HeliosRelativeMove(BaseMotion):
         self._stop_lock = threading.Lock()
         # action_id -> event set once the MCP response carrying it has been sent (response_sent).
         self._responses = {}
+        self._peers = ()
 
-    def _busy(self):
-        return bool(self._stopping or self._stops_pending or self._proc is not None)
+    @staticmethod
+    def share_base(*cards):
+        """Link base cards: one drives the chassis at a time.
+
+        Sets each card's peer list and makes them all use the same base lock.
+        """
+        for card in cards:
+            card._peers = tuple(other for other in cards if other is not card)
+            card._base_lock = HeliosRelativeMove._base_lock
 
     def busy(self):
         with self._lock:
-            return self._busy()
+            return bool(self._stopping or self._stops_pending or self._proc is not None)
 
-    def base_blocker(self):
-        with self._lock:
-            if self._busy():
-                return {"error": "another card is moving or stopping the base; stop it first"}
-            if self._stop_fault is not None:
-                return {"state": "error", "error": f"the last stop of {self.PREFIX} is unconfirmed; send its "
-                        "stop_move to retry zero speed and release before moving", "result": self._stop_fault}
-        return None
+    def _base_taken(self):
+        return base_taken(self)
 
     def get_tools(self):
         distance = {"type": "number", "minimum": -MAX_DISTANCE_M, "maximum": MAX_DISTANCE_M, "default": 0}
@@ -211,8 +220,8 @@ class HeliosRelativeMove(BaseMotion):
 
     def _start(self, launch, reply=None):
         action_id = f"helios_move_{uuid4().hex[:12]}"
-        with self._base_lock, self._lock:
-            if self._busy():
+        with HeliosRelativeMove._base_lock, self._lock:
+            if self._stopping or self._stops_pending or self._proc is not None:
                 return {"error": "the base is already moving or stopping; send stop_move first"}
             if self._stop_fault is not None:
                 return {"state": "error", "error": "previous stop is unconfirmed; send stop_move to retry "

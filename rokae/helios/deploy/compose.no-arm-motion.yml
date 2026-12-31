@@ -17,6 +17,9 @@ services:
       - /dev:/dev:ro
       - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
       - /run/udev:/run/udev:ro
+      # home card (auto-charge) is unaffected by the arm switch.
+      - /opt/phanthy-motus/data/helios_home:/var/lib/helios-home
+      - /opt/phanthy-motus/vendor/vmr-runtime:/opt/vmr-runtime:ro
     logging:
       driver: local
       options:
