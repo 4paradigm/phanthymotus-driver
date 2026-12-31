@@ -84,6 +84,104 @@ ORDER_OPERATIONS: frozenset[str] = frozenset(
     }
 )
 
+# TODO(incafe-status-schema): align exact field names & status enums once the vendor
+# supplies the `/api/order/place/status` request/response specification.
+_HOSTED_PAID_VALUES = frozenset({
+    "PAID", "SUCCESS", "PAY_SUCCESS", "TRADE_SUCCESS", "COMPLETED", "FINISHED", "ALREADY_PAID",
+})
+_HOSTED_OPEN_VALUES = frozenset({
+    "UNPAID", "WAIT_PAY", "WAITING_PAY", "NOTPAY", "PENDING", "PAYING", "CREATED", "OPEN", "INIT",
+})
+_HOSTED_CLOSED_VALUES = frozenset({
+    "CLOSED", "CANCELLED", "CANCELED", "REVOKED", "PAY_CANCELLED",
+})
+_HOSTED_EXPIRED_VALUES = frozenset({
+    "EXPIRED", "TIMEOUT", "OVERDUE",
+})
+_HOSTED_REFUNDED_VALUES = frozenset({
+    "REFUNDED", "REFUND_SUCCESS", "FULL_REFUNDED",
+})
+
+
+def parse_order_payment_status(result: Any) -> dict[str, Any]:
+    """Normalize `/api/order/place/status` result into Core's `motus.payable/1` payment status shape.
+
+    Fail-Closed: unrecognized status values always normalize to `"UNKNOWN"` (never guessed as `"PAID"`).
+    Once QarmBot/inCafe provides the exact `/api/order/place/status` payload schema, update the field
+    lookups here (or configure `ARMCAFE_PAY_STATUS_PAID_VALUES` as an interim comma-separated override).
+    """
+    if not isinstance(result, dict):
+        return {
+            "state": "UNKNOWN",
+            "paid_fen": 0,
+            "paid_fen_unreported": True,
+            "provider_txn_id": "",
+            "raw": result,
+        }
+
+    extra_paid = {
+        tok.strip().upper()
+        for tok in os.environ.get("ARMCAFE_PAY_STATUS_PAID_VALUES", "").split(",")
+        if tok.strip()
+    }
+    paid_values = _HOSTED_PAID_VALUES | extra_paid
+
+    state = "UNKNOWN"
+    if result.get("isPaid") is True or result.get("paid") is True:
+        state = "PAID"
+    else:
+        raw_status = None
+        for key in ("payStatus", "payState", "paymentStatus", "tradeState", "orderStatus", "status", "state"):
+            if result.get(key) not in (None, ""):
+                raw_status = result[key]
+                break
+        if raw_status is not None:
+            norm = str(raw_status).strip().upper()
+            if norm in paid_values:
+                state = "PAID"
+            elif norm in _HOSTED_OPEN_VALUES:
+                state = "OPEN"
+            elif norm in _HOSTED_CLOSED_VALUES:
+                state = "CLOSED"
+            elif norm in _HOSTED_EXPIRED_VALUES:
+                state = "EXPIRED"
+            elif norm in _HOSTED_REFUNDED_VALUES:
+                state = "REFUNDED"
+
+    paid_fen = 0
+    paid_fen_unreported = True
+    for fen_key in ("paidFen", "paid_fen", "totalFee", "payFee"):
+        if result.get(fen_key) is not None and result.get(fen_key) != "":
+            try:
+                paid_fen = int(round(float(result[fen_key])))
+                paid_fen_unreported = False
+                break
+            except (TypeError, ValueError):
+                pass
+    if paid_fen_unreported:
+        for yuan_key in ("paidAmount", "payAmount", "realAmount", "actualAmount", "paidPrice", "totalPrice"):
+            if result.get(yuan_key) is not None and result.get(yuan_key) != "":
+                try:
+                    paid_fen = int(round(float(result[yuan_key]) * 100))
+                    paid_fen_unreported = False
+                    break
+                except (TypeError, ValueError):
+                    pass
+
+    txn_id = ""
+    for txn_key in ("transactionId", "wxTransactionId", "tradeNo", "payOrderNo", "orderUUID"):
+        if result.get(txn_key):
+            txn_id = str(result[txn_key]).strip()
+            break
+
+    return {
+        "state": state,
+        "paid_fen": max(0, paid_fen),
+        "paid_fen_unreported": paid_fen_unreported,
+        "provider_txn_id": txn_id,
+        "raw": result,
+    }
+
 
 class CoffeeApiError(RuntimeError):
     """Raised when the ArmCafe cloud API returns an error or transport failure."""
@@ -682,20 +780,59 @@ class CoffeeApiClient:
         corp_uuid: str | None = None,
         equipment_id: int | None = None,
         lang: str | None = None,
+        app_code: str | None = None,
+        device_sn: str | None = None,
+        user_id: int | None = None,
+        device_type: str | None = None,
+        table_id: str | None = None,
     ) -> dict[str, Any]:
         corp, eq_id = self._require_target(corp_uuid, equipment_id)
         if not items:
             raise ValueError("items must be a non-empty list")
         total_price = round(sum(float(item.get("sum", 0.0)) for item in items), 2)
-        payload = {
+        payload: dict[str, Any] = {
             "totalPrice": total_price,
             "items": items,
             "corpUUID": corp,
             "equipmentId": eq_id,
             "lang": (lang or self.lang or "zh_cn"),
         }
+        if app_code:
+            payload["appCode"] = str(app_code)
+        if device_sn:
+            payload["deviceSn"] = str(device_sn)
+        if user_id is not None:
+            payload["userId"] = int(user_id)
+        if device_type:
+            payload["deviceType"] = str(device_type)
+        if table_id:
+            payload["tableID"] = str(table_id)
         # Per ArmCafe API specification, /order/place/create does NOT take MD5 sign.
         data = self._call("/order/place/create", payload, sign=False)
+        return data.get("result") or {}
+
+    def query_order_payment_status(
+        self,
+        order_uuid: str,
+        *,
+        corp_uuid: str | None = None,
+        equipment_id: int | None = None,
+        sign: bool = False,
+    ) -> dict[str, Any]:
+        """Poll vendor cloud payment status (`POST /api/order/place/status`) for a hosted-checkout order."""
+        corp, eq_id = self._require_target(corp_uuid, equipment_id)
+        ouid = str(order_uuid or "").strip()
+        if not ouid:
+            raise ValueError("order_uuid is required")
+        data = self._call(
+            "/order/place/status",
+            {
+                "corpUUID": corp,
+                "equipmentId": eq_id,
+                "orderUUID": ouid,
+            },
+            sign=sign,
+        )
         return data.get("result") or {}
 
     def query_otd_status(

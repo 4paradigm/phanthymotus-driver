@@ -22,18 +22,22 @@ from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
 if __package__:
     from .coffee_client import (  # noqa: TID252
         BUSY_STATUS_DESCRIPTIONS,
+        PORTAL_APP_CODE,
         CoffeeApiClient,
         CoffeeApiError,
         parse_equipment_id,
+        parse_order_payment_status,
     )
     from .coffee_ops import dispatch_ops
     from .coffee_schemas import build_coffee_tools
 else:
     from coffee_client import (  # type: ignore[no-redef]
         BUSY_STATUS_DESCRIPTIONS,
+        PORTAL_APP_CODE,
         CoffeeApiClient,
         CoffeeApiError,
         parse_equipment_id,
+        parse_order_payment_status,
     )
     from coffee_ops import dispatch_ops  # type: ignore[no-redef]
     from coffee_schemas import build_coffee_tools  # type: ignore[no-redef]
@@ -205,6 +209,16 @@ class CoffeePlugin:
                 )
                 self._payment_required = True
         self._grant_verifier = grant_verifier or PaymentGrantVerifier("qarmbot-armcafe")
+        self._hosted_orders: dict[str, dict[str, Any]] = {}
+        hosted_env = os.environ.get("ARMCAFE_HOSTED_ORDERS_PATH", "").strip()
+        if hosted_env:
+            self._hosted_orders_path: Path | None = Path(hosted_env)
+        else:
+            ledger_p = getattr(self._grant_verifier, "_ledger_path", None)
+            self._hosted_orders_path = (
+                Path(ledger_p).parent / "armcafe_hosted_orders.json" if ledger_p is not None else None
+            )
+        self._load_hosted_orders()
 
         self._menu_poll_interval_s = max(0.5, float(cfg.get("menu_poll_interval_s", 1.0) or 1.0))
         self._menu_poll_max_interval_s = max(
@@ -1558,6 +1572,253 @@ class CoffeePlugin:
                 flush=True,
             )
 
+    def _load_hosted_orders(self) -> None:
+        if self._hosted_orders_path is None or not self._hosted_orders_path.exists():
+            return
+        try:
+            raw = json.loads(self._hosted_orders_path.read_text(encoding="utf-8") or "{}")
+            if isinstance(raw, dict):
+                self._hosted_orders = {
+                    str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)
+                }
+        except Exception as exc:
+            print(f"[armcafe] WARNING: failed to load hosted orders ledger: {exc}", flush=True)
+
+    def _save_hosted_order(self, order_id: str, record: dict[str, Any]) -> None:
+        with self._lock:
+            self._hosted_orders[order_id] = dict(record)
+            while len(self._hosted_orders) > 500:
+                oldest = next(iter(self._hosted_orders))
+                self._hosted_orders.pop(oldest, None)
+            snapshot = dict(self._hosted_orders)
+        if self._hosted_orders_path is None:
+            return
+        self._hosted_orders_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".hosted_orders_", suffix=".tmp", dir=str(self._hosted_orders_path.parent),
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(snapshot, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            tmp_path.replace(self._hosted_orders_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    def _get_hosted_order(self, order_id: str | None) -> dict[str, Any] | None:
+        if not order_id:
+            return None
+        with self._lock:
+            rec = self._hosted_orders.get(str(order_id))
+            return dict(rec) if rec is not None else None
+
+    def _hosted_create_order(self, args: dict[str, Any]) -> dict[str, Any]:
+        """motus.payable/1 `hosted_create_order`: create vendor cloud order once & return WeChat QR."""
+        order_id = str(args.get("order_id") or "").strip()
+        canonical_req = args.get("canonical_request")
+        priced_items = args.get("priced_items") or []
+        if not order_id or not isinstance(canonical_req, dict):
+            return {"error": "order_id and canonical_request object are required", "error_code": "invalid_request"}
+
+        corp_uuid = canonical_req.get("corp_uuid") or args.get("corp_uuid")
+        equipment_id = parse_equipment_id(canonical_req.get("equipment_id") or args.get("equipment_id"))
+        lang = canonical_req.get("lang") or args.get("lang")
+
+        # Validate hardware online/material status (allow 423 busy so customer #2 can pay and queue).
+        busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
+        with self._lock:
+            self._last_busy = busy_info
+        if busy_info["status"] not in (200, 423):
+            return {
+                "error": f"coffee machine not ready: status={busy_info['status']} ({busy_info['status_label']})",
+                "error_code": "PRE_DISPATCH_UNAVAILABLE",
+            }
+
+        locked_prices_fen: dict[str, int] = {}
+        if isinstance(priced_items, list):
+            for it in priced_items:
+                if isinstance(it, dict) and it.get("item_key") and it.get("unit_price_fen") is not None:
+                    locked_prices_fen[str(it["item_key"])] = int(it["unit_price_fen"])
+
+        resolved_items, total_cups = self._resolve_order_items(
+            canonical_req,
+            machine_status=busy_info["status"],
+            corp_uuid=corp_uuid,
+            equipment_id=equipment_id,
+            locked_prices_fen=locked_prices_fen or None,
+        )
+        item_keys: list[str] = []
+        cloud_items: list[dict[str, Any]] = []
+        for idx, it in enumerate(resolved_items):
+            ik = str(it.get("_item_key") or f"item_{idx}")
+            cnt = int(it.get("count", 1) or 1)
+            for _ in range(cnt):
+                item_keys.append(ik)
+            cloud_items.append({k: v for k, v in it.items() if not str(k).startswith("_")})
+
+        order = self.client.create_order(
+            cloud_items,
+            corp_uuid=corp_uuid,
+            equipment_id=equipment_id,
+            lang=lang,
+            app_code=PORTAL_APP_CODE,
+            device_type="browser",
+            table_id="self-pickup",
+        )
+        vendor_order_id = str(order.get("orderUUID") or "").strip()
+        qr_code_url = str(order.get("qrCodeUrl") or "").strip()
+        is_free = bool(order.get("isFree", False))
+        duration = int(order.get("duration") or 300)
+        trade_type = str(order.get("tradeType") or "")
+        vendor_total_fen: int | None = None
+        if order.get("totalPrice") is not None:
+            try:
+                vendor_total_fen = int(round(float(order["totalPrice"]) * 100))
+            except (TypeError, ValueError):
+                vendor_total_fen = None
+
+        otd_uuids = [
+            str(it["otdUUID"])
+            for it in (order.get("items") or [])
+            if isinstance(it, dict) and it.get("otdUUID")
+        ]
+        # Map each commerce item_key to its otdUUID (comma-joined if count > 1).
+        refs_by_key: dict[str, list[str]] = {}
+        for idx, otd in enumerate(otd_uuids):
+            ik = item_keys[idx] if idx < len(item_keys) else f"item_{idx}"
+            refs_by_key.setdefault(ik, []).append(otd)
+        vendor_item_refs = {ik: ",".join(vals) for ik, vals in refs_by_key.items()}
+
+        if vendor_order_id:
+            self._save_hosted_order(order_id, {
+                "order_id": order_id,
+                "vendor_order_id": vendor_order_id,
+                "order_code": order.get("orderCode"),
+                "otd_uuids": otd_uuids,
+                "item_keys": item_keys,
+                "vendor_item_refs": vendor_item_refs,
+                "items": cloud_items,
+                "total_cups": total_cups,
+                "order": order,
+                "corp_uuid": corp_uuid,
+                "equipment_id": equipment_id,
+                "created_at": time.time(),
+            })
+
+        return {
+            "ok": True,
+            "vendor_order_id": vendor_order_id,
+            "vendor_item_refs": vendor_item_refs,
+            "qr_code_url": qr_code_url,
+            "expires_in_s": duration,
+            "is_free": is_free,
+            "vendor_total_fen": vendor_total_fen,
+            "trade_type": trade_type,
+            "auto_fulfills_on_pay": True,
+            "order_code": order.get("orderCode"),
+        }
+
+    def _hosted_query_payment(self, args: dict[str, Any]) -> dict[str, Any]:
+        """motus.payable/1 `hosted_query_payment`: poll `/api/order/place/status`."""
+        order_id = str(args.get("order_id") or "").strip()
+        hosted_rec = self._get_hosted_order(order_id)
+        vendor_order_id = str(
+            args.get("vendor_order_id") or (hosted_rec or {}).get("vendor_order_id") or ""
+        ).strip()
+        if not vendor_order_id:
+            return {"error": "vendor_order_id is required", "error_code": "missing_vendor_order_id"}
+        corp_uuid = args.get("corp_uuid") or (hosted_rec or {}).get("corp_uuid")
+        equipment_id = parse_equipment_id(args.get("equipment_id") or (hosted_rec or {}).get("equipment_id"))
+        raw = self.client.query_order_payment_status(
+            vendor_order_id, corp_uuid=corp_uuid, equipment_id=equipment_id,
+        )
+        parsed = parse_order_payment_status(raw)
+        return {
+            "ok": True,
+            "vendor_order_id": vendor_order_id,
+            "currency": "CNY",
+            **parsed,
+        }
+
+    def _hosted_close_order(self, args: dict[str, Any]) -> dict[str, Any]:
+        """motus.payable/1 `hosted_close_order`: verify payment first, then report CLOSED_UNREVOKED."""
+        q = self._hosted_query_payment(args)
+        if q.get("error"):
+            return {"error": q["error"], "outcome": "ERROR"}
+        st = str(q.get("state") or "UNKNOWN").upper()
+        if st == "PAID":
+            return {"ok": True, "outcome": "ALREADY_PAID", "detail": "Vendor payment already settled"}
+        if st in ("CLOSED", "EXPIRED"):
+            return {"ok": True, "outcome": "CLOSED", "detail": f"Vendor order already {st}"}
+        return {
+            "ok": True,
+            "outcome": "CLOSED_UNREVOKED",
+            "detail": "ArmCafe cloud has no unpaid-order cancel API; hide QR locally and keep polling for late payments",
+        }
+
+    def _hosted_refund(self, args: dict[str, Any]) -> dict[str, Any]:
+        """motus.payable/1 `hosted_refund`: refund targeted otdUUIDs via `/order/tradeDetail/refund`."""
+        order_id = str(args.get("order_id") or "").strip()
+        hosted_rec = self._get_hosted_order(order_id)
+        vendor_order_id = str(
+            args.get("vendor_order_id") or (hosted_rec or {}).get("vendor_order_id") or ""
+        ).strip()
+        if not vendor_order_id:
+            return {"ok": False, "status": "FAILED", "error": "vendor_order_id is required"}
+
+        corp_uuid = args.get("corp_uuid") or (hosted_rec or {}).get("corp_uuid")
+        target_otds: list[str] = []
+        raw_refs = args.get("vendor_item_refs")
+        if isinstance(raw_refs, dict) and raw_refs:
+            for val in raw_refs.values():
+                for part in str(val or "").split(","):
+                    part = part.strip()
+                    if part and part not in target_otds:
+                        target_otds.append(part)
+        if not target_otds and hosted_rec:
+            req_keys = set(args.get("item_keys") or [])
+            if req_keys:
+                rec_refs = hosted_rec.get("vendor_item_refs") or {}
+                for ik in req_keys:
+                    for part in str(rec_refs.get(ik) or "").split(","):
+                        part = part.strip()
+                        if part and part not in target_otds:
+                            target_otds.append(part)
+            else:
+                target_otds = [str(u) for u in (hosted_rec.get("otd_uuids") or []) if u]
+
+        if not target_otds:
+            return {"ok": False, "status": "FAILED", "error": "No otdUUIDs found to refund"}
+
+        refunded: list[str] = []
+        for otd in target_otds:
+            try:
+                self.client.refund_order(vendor_order_id, otd, refund_type="ITEM", corp_uuid=corp_uuid)
+                refunded.append(otd)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "status": "FAILED",
+                    "error": f"refund_order failed for otdUUID={otd} (succeeded={refunded}): {exc}",
+                    "refunded_otd_uuids": refunded,
+                }
+        return {
+            "ok": True,
+            "status": "SUCCEEDED",
+            "provider_refund_id": f"{vendor_order_id}:{','.join(refunded)}"[:120],
+            "refunded_otd_uuids": refunded,
+            "detail": f"Refunded {len(refunded)} cup(s) via /order/tradeDetail/refund",
+        }
+
     def _start_make(self, args: dict[str, Any]) -> dict[str, Any]:
         corp_uuid = args.get("corp_uuid")
         equipment_id = parse_equipment_id(args.get("equipment_id"))
@@ -1624,68 +1885,105 @@ class CoffeePlugin:
 
         action_id: str | None = None
         pre_dispatch_phase = True
+        vendor_order_ref = args.get("_vendor_order_ref")
         try:
-            busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
-            with self._lock:
-                self._last_busy = busy_info
-            if busy_info["status"] != 200:
-                msg = f"coffee machine not ready: status={busy_info['status']} ({busy_info['status_label']})"
-                if commerce_order_id and commerce_grant_jti:
+            if vendor_order_ref is not None:
+                # Hosted-payment anti-double-brew path: Core verified payment on a vendor order
+                # already created during `hosted_create_order`. Verify the order_id -> vendor_order_id
+                # binding against our local ledger, SKIP calling client.create_order() a second time
+                # (and skip is_busy since vendor cloud may already be brewing THIS exact order),
+                # and immediately attach otdstatus polling + ACP completion reporting!
+                ref_vid = (
+                    str(vendor_order_ref.get("vendor_order_id") or "").strip()
+                    if isinstance(vendor_order_ref, dict) else ""
+                )
+                hosted_rec = self._get_hosted_order(commerce_order_id)
+                if not (
+                    commerce_order_id
+                    and commerce_grant_jti
+                    and ref_vid
+                    and hosted_rec is not None
+                    and str(hosted_rec.get("vendor_order_id") or "") == ref_vid
+                ):
                     with self._lock:
                         self._order_in_progress = False
                         self._in_flight_commerce_order_id = None
                     self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
-                    code = "PRE_DISPATCH_BUSY" if busy_info["status"] == 423 else "PRE_DISPATCH_UNAVAILABLE"
-                    return {"error": msg, "error_code": code}
-                raise CoffeeApiError(msg, code=busy_info["status"], payload=busy_info)
+                    return {
+                        "error": (
+                            f"Hosted _vendor_order_ref mismatch or unknown for order={commerce_order_id} "
+                            f"(ref={ref_vid!r})"
+                        ),
+                        "error_code": "PRE_DISPATCH_REJECTED",
+                    }
+                order = dict(hosted_rec.get("order") or {"orderUUID": ref_vid, "orderCode": hosted_rec.get("order_code")})
+                otd_uuids = [str(u) for u in (hosted_rec.get("otd_uuids") or []) if u]
+                item_keys = [str(k) for k in (hosted_rec.get("item_keys") or [])]
+                cloud_items = list(hosted_rec.get("items") or [])
+                total_cups = int(hosted_rec.get("total_cups") or len(otd_uuids) or 1)
+                pre_dispatch_phase = False
+            else:
+                busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
+                with self._lock:
+                    self._last_busy = busy_info
+                if busy_info["status"] != 200:
+                    msg = f"coffee machine not ready: status={busy_info['status']} ({busy_info['status_label']})"
+                    if commerce_order_id and commerce_grant_jti:
+                        with self._lock:
+                            self._order_in_progress = False
+                            self._in_flight_commerce_order_id = None
+                        self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
+                        code = "PRE_DISPATCH_BUSY" if busy_info["status"] == 423 else "PRE_DISPATCH_UNAVAILABLE"
+                        return {"error": msg, "error_code": code}
+                    raise CoffeeApiError(msg, code=busy_info["status"], payload=busy_info)
 
-            try:
-                resolved_items, total_cups = self._resolve_order_items(
-                    args,
-                    machine_status=busy_info["status"],
+                try:
+                    resolved_items, total_cups = self._resolve_order_items(
+                        args,
+                        machine_status=busy_info["status"],
+                        corp_uuid=corp_uuid,
+                        equipment_id=equipment_id,
+                        locked_prices_fen=locked_prices_fen,
+                    )
+                except ValueError as exc:
+                    if commerce_order_id and commerce_grant_jti:
+                        with self._lock:
+                            self._order_in_progress = False
+                            self._in_flight_commerce_order_id = None
+                        self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
+                        return {"error": str(exc), "error_code": "PRE_DISPATCH_REJECTED"}
+                    raise
+                item_keys = []
+                cloud_items = []
+                for idx, it in enumerate(resolved_items):
+                    ik = str(it.get("_item_key") or f"item_{idx}")
+                    cnt = int(it.get("count", 1) or 1)
+                    for _ in range(cnt):
+                        item_keys.append(ik)
+                    cloud_items.append({k: v for k, v in it.items() if not str(k).startswith("_")})
+
+                # Persist 'dispatching' right before create_order, flipping pre_dispatch_phase = False
+                # only after the ledger write succeeds so a write failure still releases the unused
+                # pre-dispatch reservation cleanly (create_order has not been invoked yet).
+                if commerce_order_id:
+                    updated_rec = self._grant_verifier.update_order_record(commerce_order_id, status="dispatching")
+                    if updated_rec is None:
+                        print(
+                            f"[armcafe] WARNING: grant ledger record missing before create_order for order={commerce_order_id}",
+                            flush=True,
+                        )
+                pre_dispatch_phase = False
+                order = self.client.create_order(
+                    cloud_items,
                     corp_uuid=corp_uuid,
                     equipment_id=equipment_id,
-                    locked_prices_fen=locked_prices_fen,
+                    lang=lang,
                 )
-            except ValueError as exc:
-                if commerce_order_id and commerce_grant_jti:
-                    with self._lock:
-                        self._order_in_progress = False
-                        self._in_flight_commerce_order_id = None
-                    self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
-                    return {"error": str(exc), "error_code": "PRE_DISPATCH_REJECTED"}
-                raise
-            item_keys: list[str] = []
-            cloud_items: list[dict[str, Any]] = []
-            for idx, it in enumerate(resolved_items):
-                ik = str(it.get("_item_key") or f"item_{idx}")
-                cnt = int(it.get("count", 1) or 1)
-                for _ in range(cnt):
-                    item_keys.append(ik)
-                cloud_items.append({k: v for k, v in it.items() if not str(k).startswith("_")})
-
-            # Persist 'dispatching' right before create_order, flipping pre_dispatch_phase = False
-            # only after the ledger write succeeds so a write failure still releases the unused
-            # pre-dispatch reservation cleanly (create_order has not been invoked yet).
-            if commerce_order_id:
-                updated_rec = self._grant_verifier.update_order_record(commerce_order_id, status="dispatching")
-                if updated_rec is None:
-                    print(
-                        f"[armcafe] WARNING: grant ledger record missing before create_order for order={commerce_order_id}",
-                        flush=True,
-                    )
-            pre_dispatch_phase = False
-            order = self.client.create_order(
-                cloud_items,
-                corp_uuid=corp_uuid,
-                equipment_id=equipment_id,
-                lang=lang,
-            )
-            otd_uuids = [
-                str(it["otdUUID"])
-                for it in (order.get("items") or [])
-                if isinstance(it, dict) and it.get("otdUUID")
-            ]
+                otd_uuids = [
+                    str(it["otdUUID"])
+                    for it in (order.get("items") or [])
+                    if isinstance(it, dict) and it.get("otdUUID")
+                ]
             action_id = f"coffee_make_{uuid.uuid4().hex[:12]}"
             self._completion_gate.open(action_id)
             admitted = AdmittedAction(action_id)
@@ -2192,6 +2490,14 @@ class CoffeePlugin:
                 return self._quote_order(args)
             if action == "fulfill_status":
                 return self._fulfill_status(args)
+            if action == "hosted_create_order":
+                return self._hosted_create_order(args)
+            if action == "hosted_query_payment":
+                return self._hosted_query_payment(args)
+            if action == "hosted_close_order":
+                return self._hosted_close_order(args)
+            if action == "hosted_refund":
+                return self._hosted_refund(args)
             if action in ("make", "make_latte_art", "make_batch"):
                 return self._start_make({**args, "action": action})
             raise ValueError(f"unsupported coffee_maker action: {action}")

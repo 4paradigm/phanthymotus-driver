@@ -276,6 +276,16 @@ def build_coffee_tools(
         "cancellable_after_fulfill_start": False,
         "supports_partial_fulfill": True,
         "require_grant": True,
+        "hosted_payment": {
+            "supported": True,
+            "create_order_action": "hosted_create_order",
+            "query_payment_action": "hosted_query_payment",
+            "close_order_action": "hosted_close_order",
+            "refund_action": "hosted_refund",
+            "auto_fulfills_on_pay": True,
+            "supports_close": False,
+            "supports_refund": True,
+        },
     }
     coffee_maker_tool = tool(
         "coffee_maker",

@@ -2613,3 +2613,51 @@ under `/opt/phanthy-motus/data/grants`.
   (never exposed in `action.enum`) to render dynamic QR codes, voice-confirmation
   masks, and fulfillment progress.
 
+### Optional Vendor-Hosted Checkout (`x-payable.hosted_payment`)
+
+Some hardware vendors (such as QarmBot/inCafe cloud coffee kiosks) bundle dynamic
+QR checkout into their own cloud order-creation API, where scanning and paying the
+vendor QR settles into the vendor's configured merchant account and automatically
+starts hardware fulfillment. To support this **alongside** Core-owned payment
+gateways without adding device-specific code to Agent Core, a `motus.payable/1`
+driver may optionally declare `hosted_payment` inside `x-payable`:
+
+```json
+"hosted_payment": {
+  "supported": true,
+  "create_order_action": "hosted_create_order",
+  "query_payment_action": "hosted_query_payment",
+  "close_order_action": "hosted_close_order",
+  "refund_action": "hosted_refund",
+  "auto_fulfills_on_pay": true,
+  "supports_close": false,
+  "supports_refund": true
+}
+```
+
+All four actions are automatically added to Core's hidden framework-action list
+(blocked from LLM/HTTP/hook callers) and invoked exclusively by Core's
+`DriverHostedAdapter`:
+
+1. `hosted_create_order(order_id, out_trade_no, canonical_request, priced_items, total_fen, currency, expires_in_s)`
+   creates the vendor cloud order once, persists `(order_id -> vendor_order_id, vendor_item_refs)`
+   locally, and returns `{vendor_order_id, vendor_item_refs, qr_code_url, expires_in_s, vendor_total_fen, is_free, auto_fulfills_on_pay}`.
+2. `hosted_query_payment(order_id, out_trade_no, vendor_order_id)` polls vendor
+   payment status and returns `{state: "OPEN"|"PAID"|"CLOSED"|"EXPIRED"|"REFUNDED"|"UNKNOWN", paid_fen, paid_fen_unreported, currency, provider_txn_id}`.
+3. `hosted_close_order(order_id, out_trade_no, vendor_order_id)` revokes an unpaid
+   vendor order if supported; when the vendor exposes no unpaid-cancel API, it MUST
+   query payment first (`ALREADY_PAID` if settled) and honestly return
+   `{"outcome": "CLOSED_UNREVOKED"}` so Core removes the QR from the screen while
+   continuing late-payment polling.
+4. `hosted_refund(order_id, out_trade_no, out_refund_no, vendor_order_id, item_keys, vendor_item_refs, refund_fen, total_fen, reason)`
+   initiates a vendor refund (gated off for automatic refunds in Core by default
+   until real原路 refund semantics are verified with the vendor).
+5. **Anti-double-fulfill (`_vendor_order_ref`)**: When `auto_fulfills_on_pay` is
+   `true`, Core still signs and dispatches a single-use Ed25519 `_payment_grant`
+   after payment verification and attaches `_vendor_order_ref = {vendor_order_id, vendor_item_refs}`
+   (stripped from `canonical_request` and from all untrusted entry points). The
+   driver MUST verify both the Ed25519 grant AND that `vendor_order_id` matches
+   its locally recorded hosted order for `order_id`, then **skip creating a second
+   vendor order** and immediately attach fulfillment progress tracking / ACP
+   reporting to the existing vendor items.
+
