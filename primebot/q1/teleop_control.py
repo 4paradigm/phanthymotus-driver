@@ -162,12 +162,13 @@ def make_motion_reader(loco_state_card) -> Callable[[], dict]:
 class Q1TeleopLinkClient:
     """Adapter from Q1TeleopControlCard to VendorLink's `teleop` channel."""
 
-    def __init__(self, link, source_timeout_ms: int = 500):
+    def __init__(self, link, source_timeout_ms: int = 500, *, owner: str | None = None):
         self._link = link
         self._source_timeout_ms = int(source_timeout_ms)
+        self._owner = {"owner": owner} if owner is not None else {}
 
     def availability(self) -> dict:
-        res = self._link.request("teleop", ("availability", {}), 0.5)
+        res = self._link.request("teleop", ("availability", self._owner), 0.5)
         if not isinstance(res, dict):
             return {"available": False, "reason": "运控仲裁状态不可读"}
         if "available" in res:
@@ -176,15 +177,19 @@ class Q1TeleopLinkClient:
             return {"available": False, "reason": res.get("message") or res.get("state")}
         return {"available": False, "reason": "运控仲裁状态不可读"}
 
-    def acquire(self, cancelled=None) -> dict:
-        return self._link.request("teleop", ("acquire", {"timeout_ms": self._source_timeout_ms}), 10.0, cancelled=cancelled)
+    def acquire(self, cancelled=None, *, circle=False) -> dict:
+        args = {**self._owner, "timeout_ms": self._source_timeout_ms}
+        if circle:
+            args["circle"] = True
+        return self._link.request("teleop", ("acquire", args), 10.0, cancelled=cancelled)
 
     def send_command(self, payload: dict, send_guard) -> dict:
-        body = {**payload, "timeout_ms": self._source_timeout_ms}
+        body = {**payload, **self._owner, "timeout_ms": self._source_timeout_ms}
         return self._link.request("teleop", ("command", body), 0.35, send_guard=send_guard)
 
     def release(self, *, restore_walk: bool = True) -> dict:
-        return self._link.request("teleop", ("release", {"restore_walk": bool(restore_walk)}), 6.0)
+        args = {**self._owner, "restore_walk": bool(restore_walk)}
+        return self._link.request("teleop", ("release", args), 6.0)
 
 
 class Q1TeleopControlCard:

@@ -14,12 +14,24 @@ class TeleopLinkSession(LinkSession):
         self.teleop = teleop
         self._acquire_cancel = acquire_cancel
         self._next_cleanup = 0.0
+        self._owner = None
 
     def handle(self, kind, rid, payload, deadline):
         if kind == "teleop":
             action, args = payload
             if self.teleop is None:
                 self.send(("reply", rid, {"ok": False, "error": "上肢遥操后端未启用"}))
+                return
+            owner = args.get("owner", "pico")
+            if not self.teleop.active:
+                self._owner = None
+            if self._owner not in (None, owner):
+                reason = "另一张卡正在占用上肢控制权"
+                self.send(("reply", rid, {"ok": False, "available": False,
+                                          "error": reason, "reason": reason}))
+                return
+            if action == "release" and owner != "pico" and self._owner != owner:
+                self.send(("reply", rid, {"ok": True}))
                 return
             if action == "availability":
                 if self.teleop.cleanup_pending:
@@ -42,9 +54,13 @@ class TeleopLinkSession(LinkSession):
                     result = {"ok": False, "error": "loco 显式移动指令正在执行"}
                 else:
                     options = {"timeout_ms": args.get("timeout_ms", 500), "deadline": deadline}
+                    if owner == "joint_servo" and args.get("circle") is True:
+                        options["circle"] = True
                     if self._acquire_cancel is not None:
                         options["cancelled"] = self._acquire_cancel
                     result = self.teleop.acquire(**options)
+                    if result.get("ok") or self.teleop.active:
+                        self._owner = owner
             elif action == "release":
                 result = self.teleop.release(restore_walk=args.get("restore_walk", True))
             elif action == "command":

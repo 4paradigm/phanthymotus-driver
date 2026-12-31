@@ -471,6 +471,130 @@ been measured. The joint leans right for positive `waist_roll_joint`, so the car
 both ways.
 `/aima/hal/joint/state` arrives at about 19 Hz.
 
+## Standalone right wrist circle with `joint_servo`
+
+Place `joint_servo` on the canvas by itself. With the Q1 URDF loaded and live joint
+feedback, `preview_right_circle` checks the current posture and plans a 6 mm radius
+horizontal circle without acquiring control. After confirming the robot is stable,
+both arms are clear and emergency stop is available, run `draw_right_circle` with
+`confirm=true`. The card acquires and releases upper-body control automatically.
+Use `pause` to stop. Check `info.last_run.closure` for measured sweep and endpoint
+error, and `info.last_error` for interruptions.
+
+The standalone action requires stationary `BIPED_WALK_RUN` and fresh body IMU
+feedback. The driver plans before takeover, holds the pre-entry joint targets
+for 1–2 seconds while the arms settle, then varies only the four right-arm
+targets. The Q1 controller still switches upper-body mode. If the body leans,
+stop testing and check the trace before retrying. The driver aborts on a
+roll/pitch change above 2° or a combined tilt above 5°. These are software
+limits for this demo. They cannot prevent a balance shift during mode changes.
+
+`circle_trace` records the settling, drawing and closing phases. During drawing,
+`actual_m` uses the fixed starting waist angles to isolate right-arm motion.
+`actual_pelvis_m` uses measured waist angles. Both positions come from joint
+feedback and forward kinematics. Check `last_run.peak_tilt_deg` and
+`last_run.sent_count` for the current attempt. Completion requires the measured
+arm sweep and a stable return within 2 mm in both frames. The reference is the
+settled start of the circle. The initial `acquiring` response only acknowledges
+the request.
+
+The Q1 planner uses position-only IK, minimum-jerk timing and zero-phase smoothing
+from [ActuCore PR #544](https://github.com/4paradigm/phanthymotus/pull/544)
+and the measured arc start and singularity-aware damping from
+[PR #558](https://github.com/4paradigm/phanthymotus/pull/558). The Q1 arm uses
+four joints and retains its own workspace and tracking limits.
+
+## Right-hand circle and single-joint control with `joint_command`
+
+Use one `joint_command` card with no connections. The action uses the same
+motion worker as `move_joint`. It runs the Q1 wrist planner locally and sends
+the four right-arm targets at 100 Hz, keeping the other six upper-body targets
+at their starting positions. It requires the mounted Q1 URDF.
+
+1. Run `preview_right_circle` with `radius_mm` between 6 and 100. The default
+   is 6 mm. For a 200 mm diameter, enter **100**. This checks the current
+   posture and the whole path without switching modes or sending commands.
+   Check `center_m`, `circle_start_m`, `approach_s` and `duration_s`. Positions
+   are in metres in the pelvis frame. Timing excludes settling and tracking holds.
+2. With the Q1 stationary in `BIPED_WALK_RUN`, both arms clear and the emergency
+   stop available, run `start`. Select `draw_right_circle`, set the same
+   `radius_mm` and confirm with `confirm=true`. The action replans from fresh
+   feedback. A larger circle raises the arm to an outboard horizontal plane
+   before drawing and reverses the approach afterwards. The entry angle is
+   capped at 60° from +Y toward +X to reduce the outward reach at entry.
+   Check the new preview even if you have already tried this radius. Allow clearance for
+   the elbow behind the robot and for both transfers as well as the circle.
+   The model checks joint limits and lateral clearance. It cannot detect
+   people, obstacles or every possible self-collision. Stop if the body leans.
+3. Use `stop_move` to cancel. The action checks body tilt during takeover and
+   execution, and stops on stale feedback or excessive tilt. The controller
+   requests walk-run mode again when leaving custom upper control.
+4. Check `info` for the terminal state, `sent_count`, `peak_tilt_deg` and
+   `closure`. A completed circle requires a measured wrist sweep and a stable
+   return within 2 mm of the settled starting point. For a raised circle,
+   `arc_end_error_m` is the wrist error at the end of the loop before returning.
+   Use `circle_trace` to compare the targets with joint-derived wrist positions.
+   Only the drawing phase contributes to the sweep.
+
+The switch from `BIPED_WALK_RUN` to `BIPED_CUSTOM_UPPER` can shift body
+attitude even while all ten targets are held. The driver waits for the IMU
+and joints to settle before reaching. The pre-switch IMU reference stays
+active throughout the motion. A change over 2° or combined tilt over 5°
+aborts the action. These checks do not prevent motion during the switch.
+
+`info.phase` identifies the last stage. `sent_count` includes 100 Hz hold
+and transfer commands. `drawing_frames` counts 30 Hz drawing samples only,
+including waits. Zero means that the wrist never started tracing the loop.
+The correction is bounded to 6 mm relative to both the planned and adjusted
+wrist positions at every planner sample, regardless of the requested radius.
+`trim_limited_frames` counts bounded corrections. For raised circles the driver
+adjusts this trim while moving, using joint feedback against the goal from
+up to 100 ms earlier. A delayed wrist can catch
+up at a fixed waypoint while its error is decreasing. The driver aborts
+after one second without measurable progress or two seconds at one waypoint,
+with a separate timeout for final closure. Inspect `sweep_deg`, `closure.ok`
+and the terminal `state` before treating a run as complete.
+
+For raised circles, `error_m` is the distance to the current timed target.
+During drawing, `path_error_m` is the 3D distance to the horizontal circle,
+combining radial and height errors. The controller holds if the latter
+exceeds 2.5 mm, or if the former exceeds 8% of radius (clamped to 2.5–8 mm).
+The entry and exit still require a distance of at most 2 mm to their
+specific targets. A wrist that stalls on the circle eventually exceeds the
+target lag bound and stops. During transfers, path distance is computed
+from recent distinct waypoints. Look for `[joint_command] circle` in the
+driver container log for a compact result of each attempt.
+
+The local Q1 adaptation uses the separate minimum-jerk approach and arc-length
+sampling of [ActuCore #544](https://github.com/4paradigm/phanthymotus/pull/544)
+and the position-only arc continuation, fixed shared joints and speed-based
+timing of [ActuCore #558](https://github.com/4paradigm/phanthymotus/pull/558).
+It corrects redundant joint drift around the loop and verifies the smoothed
+samples with forward kinematics. If any segment fails, the driver refuses
+takeover and reports the error without reducing the requested radius.
+
+### Moving one joint
+
+`move_joint` accepts one exact joint name and one absolute target. It supports
+the ten waist and arm joints exposed by the SDK's `BIPED_CUSTOM_UPPER` mode.
+The card uses the shared motion worker and the waist card's mode checks,
+speed limit, and return to walk-run mode. The other upper-body joints are
+commanded to their initial measured positions. The card requires fresh joint
+feedback while streaming the movement, including the return.
+
+Use `start` to enable the card when Q1 is standing stably with clearance around
+it. For example, command the left elbow to 30 degrees with:
+
+```json
+{"action":"move_joint","name":"left_elbow_joint","angle":30,"unit":"deg","hold_s":1,"confirm":true}
+```
+
+`deg` is the default. `rad` uses the same coordinate convention as
+`joint_angles`. The completion reports the commanded target and any available
+measured angle in radians before returning. The motion holds the target for
+`hold_s` seconds, then returns to the starting pose. With fresh feedback and
+the mode still available, `stop_move` ends the excursion and returns early.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
@@ -819,6 +943,18 @@ The container needs host networking, the canonical read-only Core DDS profile, a
 ### Verification
 
 Offline tests cover joints, ROS 2 reader startup/profile selection, deployment, Jetson/skeleton and expression contracts. The pre-existing battery suite requires ROS/vendor messages. An earlier integrated image on the Orin reported `state=live`, 22 joints, `transport=ros2`, and live IMU; that predates the current locomotion merge and ROS 2-only refactor, so it is not acceptance evidence for this revision.
+
+### joint_angles card
+
+The integrated driver publishes `joint_angles` as `data/json` on
+`/<namespace>/state/joint_angles` at 20 Hz while enabled. Each entry contains
+the joint `name` and position `q` in radians. Both cards share the ROS 2 reader,
+timer, and freshness checks. If a sample is waiting, stale, or invalid, the
+projection returns an empty `joints` array and the corresponding state.
+
+`info` returns the latest projected data and output topic. `start` and `stop`
+control publication independently of the skeleton stream. The standalone Jetson
+bundle continues to expose the skeleton and model.
 
 Not verified yet: elbow-angle accuracy against the physical arm; full-mesh/overlay rendering (Core front-end change, not part of this driver).
 

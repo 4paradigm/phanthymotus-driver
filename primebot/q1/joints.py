@@ -112,9 +112,10 @@ def read_joints(domain, output, stopping, expected):
 class JointsCard:
     PREFIX = "joints"
 
-    def __init__(self, namespace, ros, robot_domain):
+    def __init__(self, namespace, ros, robot_domain, *, publish_angles=False):
         from rclpy.node import Node
         from std_msgs.msg import String
+        from joint_angles import JointAnglesCard
 
         self.message_type = String
         self.expected = model_joint_names()
@@ -123,6 +124,7 @@ class JointsCard:
         self.output = [{"topic": self.topic, "format": "sensor/skeleton"}]
         self.node = Node("primebot_q1_joints", context=ros.ctx_core)
         self.publisher = self.node.create_publisher(String, self.topic, 5)
+        self.angles = JointAnglesCard(namespace, self.node, String) if publish_angles else None
         ros.executor_core.add_node(self.node)
         ctx = multiprocessing.get_context("spawn")
         self.receiver, self.sender = ctx.Pipe(duplex=False)
@@ -138,11 +140,14 @@ class JointsCard:
     def get_tools(self):
         from common.vendor_runtime import action_schema, tool
 
-        return [tool("joints", "sensor", "启元 Q1 实时关节骨架，只读，角度单位 rad。",
+        definitions = [tool("joints", "sensor", "启元 Q1 实时关节骨架，只读，角度单位 rad。",
                      action_schema({"info": ([], "关节状态与数据话题")}, {}),
                      topic_out=self.output),
                 tool("model", "resource", "本地 Q1 运动学骨架，不含实体外形",
                      {"type": "object", "properties": {"topic": {"type": "string"}}})]
+        if self.angles is not None:
+            definitions.append(self.angles.get_tool())
+        return definitions
 
     def start(self):
         self.reader.start()
@@ -182,10 +187,12 @@ class JointsCard:
         data = attach_orientation(self.sample[1], now) if self.sample and state == "live" else {
             "joints": [], "imu_quat": None, "imu_state": "waiting"}
         error = self.error or source_error
+        stamp = data.get("stamp")
         return {**data, "state": state, "stale": state != "live",
                 "age_s": round(age, 3) if age is not None else None,
                 "source_age_s": round(max(0, source_age), 3) if source_age is not None else None,
                 "timestamp_ms": time.time_ns() // 1_000_000,
+                "stamp_ms": stamp["sec"] * 1000 + stamp["nanosec"] // 1_000_000 if stamp else None,
                 "source": JOINT_TOPIC, "position_unit": "rad",
                 "expected_count": len(self.expected), "error": error}
 
@@ -203,10 +210,18 @@ class JointsCard:
                 self.error = error
                 if data is not None:
                     self.sample = (received, data)
-            if self.enabled:
-                self.publisher.publish(self.message_type(data=json.dumps(self._payload(), allow_nan=False)))
+            publish_angles = self.angles is not None and self.angles.enabled
+            if self.enabled or publish_angles:
+                payload = self._payload()
+                if self.enabled:
+                    self.publisher.publish(self.message_type(data=json.dumps(payload, allow_nan=False)))
+                if publish_angles:
+                    self.angles.publish(payload)
 
     def dispatch(self, action, args):
+        if self.angles is not None and args.get("_tool_name") == self.angles.PREFIX:
+            with self.lock:
+                return self.angles.dispatch(action, self._payload)
         if action == "model":
             from skeleton_model import skeleton_model
             return skeleton_model(self.model_path, self.expected)

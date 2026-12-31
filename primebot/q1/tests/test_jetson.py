@@ -41,6 +41,7 @@ class JetsonContract(unittest.TestCase):
             self.assertFalse(parsed.findall(".//inertial"))
             self.assertEqual(parsed.find("joint/origin").get("xyz"), "0 0 0.1")
             card = JointsCard.__new__(JointsCard)
+            card.angles = None
             card.expected = JOINT_NAMES
             card.model_path = path
             self.assertIn("urdf", card.dispatch("model", {}))

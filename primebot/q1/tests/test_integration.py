@@ -13,11 +13,13 @@ class IntegratedEntryContract(unittest.TestCase):
         tree = ast.parse(path.read_text())
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
-        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
+        names = ("BatteryCard", "JointsCard", "JointCommandCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
                  "PresetPosturesCard", "TeleopVendorLink", "LocoCard", "WaistCard", "LocoStateCard",
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard", "ScreenMediaCard",
-                 "Q1TeleopLinkClient", "Q1TeleopControlCard", "make_joints_reader", "make_motion_reader")
+                 "Q1TeleopLinkClient", "Q1TeleopControlCard", "JointServoCard", "Q1IKCard",
+                 "make_joints_reader", "make_motion_reader")
         scope = {name: Mock(name=name, return_value=name) for name in names}
+        scope["JointServoCard"].return_value = type("JointServoCard", (), {"ik_session": Mock()})()
         # Cards whose attributes are read need named objects instead of strings.
         mic = type("MicCard", (), {})()
         mic.pulse_server = "tcp:test-mic"
@@ -52,12 +54,19 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "ActionRecordingCard", "SpeakerCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard",
-                          "JointsCard", "Q1TeleopControlCard", "ExpressionCard", "ScreenMediaCard",
+                          "JointsCard", "JointCommandCard", "Q1IKCard", "JointServoCard", "Q1TeleopControlCard", "ExpressionCard", "ScreenMediaCard",
                           "CameraRgbCard", "VisionCaptureCard"])
         link = constructors["TeleopVendorLink"].return_value
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
         constructors["WaistCard"].assert_called_once_with(link)
+        constructors["JointCommandCard"].assert_called_once_with(
+            link, constructors["make_joints_reader"].return_value, constructors["JointsCard"].return_value.model_path)
+        self.assertTrue(constructors["JointsCard"].call_args.kwargs["publish_angles"])
+        constructors["make_joints_reader"].assert_called_once_with(constructors["JointsCard"].return_value)
         self.assertIs(constructors["Q1TeleopLinkClient"].call_args.args[0], link)
+        constructors["Q1TeleopLinkClient"].assert_any_call(link, owner="joint_servo")
+        self.assertIs(constructors["JointServoCard"].call_args.args[3],
+                      constructors["make_joints_reader"].return_value)
         output = constructors["SpeakerCard"].return_value
         constructors["NativeTtsCard"].assert_called_once_with(link, speaker=output, volume=output.volume)
         speaker = constructors["SpeakerCard"].call_args

@@ -30,7 +30,7 @@ COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
 COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py waist.py acp.py action_recording.py recording_robot.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
-     joints.py joints_reader.py skeleton_model.py expression.py speech_face.py screen_speech.py \
+     joints.py joints_reader.py joint_angles.py joint_command.py joint_servo.py q1_ik.py skeleton_model.py expression.py speech_face.py screen_speech.py \
      screen_player.py screen_media.py screen_media.html \
      screen_video.py screen_transfer.py screen_fetch.py vision_capture.py config.yaml primebot/q1/
 COPY teleop_input.py teleop_vendor_link.py teleop_geometry.py teleop_arm_ik.py teleop_control.py teleop_kinematics.py teleop_robot.py primebot/q1/

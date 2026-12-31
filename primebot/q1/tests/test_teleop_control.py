@@ -171,6 +171,17 @@ class TeleopModeSharingTest(unittest.TestCase):
 
 
 class TeleopLinkSessionTest(unittest.TestCase):
+    def test_only_standalone_circle_requests_the_tilt_guard(self):
+        from teleop_control import Q1TeleopLinkClient
+
+        link = Mock()
+        client = Q1TeleopLinkClient(link, owner="joint_servo")
+        client.acquire()
+        self.assertNotIn("circle", link.request.call_args.args[1][1])
+        client.acquire(circle=True)
+        self.assertEqual(link.request.call_args.args[1], (
+            "acquire", {"owner": "joint_servo", "timeout_ms": 500, "circle": True}))
+
     def test_busy_command_defers_mode_restore_until_cleanup(self):
         from threading import Lock
         from types import SimpleNamespace
@@ -430,7 +441,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertEqual(link.acquires, 0)
         self.assertEqual(link.commands, [])
         self.assertFalse(card.info()["engaged"])
-        self.assertEqual(card._check_live_admission(), "kinematics_model_missing:/nonexistent/q1_v3.urdf")
+        self.assertEqual(card._check_live_admission(), f"kinematics_model_missing:{Path('/nonexistent/q1_v3.urdf')}")
 
     def test_explicit_builtin_model_keeps_live_available_for_offline_tests(self):
         card, _, _, _, _ = self._make_card(mode="live")
