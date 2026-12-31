@@ -83,7 +83,7 @@ def vendor(monkeypatch):
     defs.MV3D_RGBD_E_ACCESS_DENIED = DENIED
     state = SimpleNamespace(
         devices=[(MODEL, b"A"), (MODEL, b"B")], calls=[], images=[], buffers=[],
-        open_rc=0, start_rc=0, close_rc=0, fetch_rc=0, sequence=0, frame_flags=0,
+        open_rc=0, start_rc=0, stop_rc=0, close_rc=0, fetch_rc=0, sequence=0, frame_flags=0,
         zunit=1.0, param_type=defs.ParamType_Float, param_rc=0,
     )
 
@@ -116,6 +116,8 @@ def vendor(monkeypatch):
 
         def MV3D_RGBD_Start(self):
             state.calls.append("start")
+            if isinstance(state.start_rc, BaseException):
+                raise state.start_rc
             return state.start_rc
 
         def MV3D_RGBD_FetchFrame(self, target, timeout_ms):
@@ -134,11 +136,13 @@ def vendor(monkeypatch):
 
         def MV3D_RGBD_Stop(self):
             state.calls.append("stop")
-            return 0
+            if isinstance(state.stop_rc, BaseException):
+                raise state.stop_rc
+            return state.stop_rc
 
         def MV3D_RGBD_CloseDevice(self):
             state.calls.append("close")
-            if isinstance(state.close_rc, Exception):
+            if isinstance(state.close_rc, BaseException):
                 raise state.close_rc
             return state.close_rc
 
@@ -487,6 +491,42 @@ def test_failed_start_closes_open_device(vendor):
     with pytest.raises(CameraError):
         HikrobotSDK(SETTINGS).open("B")
     assert vendor.calls[-1] == "close"
+
+
+def test_start_exception_is_sanitized_after_successful_cleanup(vendor):
+    vendor.start_rc = RuntimeError("private SDK details")
+    with pytest.raises(CameraError, match="RuntimeError") as error:
+        HikrobotSDK(SETTINGS).open("A")
+    assert error.value.code == "OPEN_FAILED" and "private" not in str(error.value)
+    assert vendor.calls == [("open", b"A"), "start", "close"]
+
+
+@pytest.mark.parametrize("stop,close,primary,secondary", [
+    (OFFLINE, 0, "DEVICE_OFFLINE", None),
+    (0, DENIED, "ACCESS_DENIED", None),
+    (OFFLINE, DENIED, "DEVICE_OFFLINE", "ACCESS_DENIED"),
+    (OSError("private stop"), 0, "STOP_FAILED", None),
+    (0, RuntimeError("private close"), "CLOSE_FAILED", None),
+    (SystemExit("private stop"), OSError("private close"), "STOP_FAILED", "CLOSE_FAILED"),
+])
+def test_stop_and_close_preserve_errors_and_release_exactly_once(vendor, stop, close, primary, secondary):
+    vendor.stop_rc, vendor.close_rc = stop, close
+    stream = HikrobotSDK(SETTINGS).open("A")
+    with pytest.raises(CameraError) as error:
+        stream.close()
+    stream.close()
+    assert vendor.calls == [("open", b"A"), "start", "stop", "close"]
+    assert error.value.code == primary
+    message = str(error.value)
+    assert "private" not in message
+    assert ("STOP" in message) == bool(stop)
+    assert ("CLOSE" in message) == bool(close)
+    if secondary:
+        cleanup = error.value.close_error
+        assert cleanup.code == secondary and message.count(str(cleanup)) == 1
+        assert message.index("STOP") < message.index("CLOSE")
+    else:
+        assert error.value.close_error is None
 
 
 def test_usb_resource_failure_has_actionable_start_error(vendor):

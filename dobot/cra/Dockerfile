@@ -12,13 +12,12 @@ WORKDIR /work
 RUN --mount=type=bind,from=sdk-builder,source=/build/wheels,target=/tmp/dobot-wheels \
     python3 -m pip install --no-cache-dir --no-index /tmp/dobot-wheels/*.whl \
     && python3 -c 'from dobot_sdk.protocol.data_types import MyType; assert MyType.itemsize == 1440'
-ENV PYTHONPATH=/work
 COPY common/ /work/common/
 COPY *.py config.yaml driver.yaml /work/dobot/cra/
 COPY resource/ /work/dobot/cra/resource/
 COPY deploy/service.yml /deploy/service.yml
 
-ENV PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
+ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
     ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0
 EXPOSE 15746
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && python3 /work/dobot/cra/main.py"]

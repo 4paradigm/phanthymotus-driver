@@ -89,6 +89,18 @@ def _text(field):
     return bytes(field).split(b"\0", 1)[0].decode("utf-8", errors="strict").strip()
 
 
+def _close_device(defs, camera, primary=None):
+    """Keep a preceding START or STOP failure when releasing the handle also fails."""
+    try:
+        _check(defs, camera.MV3D_RGBD_CloseDevice(), "CLOSE")
+    except (Exception, SystemExit) as cleanup:
+        if not isinstance(cleanup, CameraError):
+            cleanup = CameraError("CLOSE_FAILED", f"SDK CLOSE 异常 ({type(cleanup).__name__})")
+        if primary is not None:
+            raise CameraError(primary.code, str(primary), close_error=cleanup) from primary
+        raise cleanup from None
+
+
 class HikrobotSDK:
     """Use the vendor-supplied structures, never an inferred native ABI."""
 
@@ -150,18 +162,11 @@ class HikrobotSDK:
             stream = _Stream(camera, defs, self.settings, entries[serial_number])
             _check(defs, camera.MV3D_RGBD_Start(), "START")
             return stream
-        except Exception as startup:
-            try:
-                _check(defs, camera.MV3D_RGBD_CloseDevice(), "CLOSE")
-            except Exception as cleanup:
-                # Retain the start diagnostic and flag the unconfirmed close separately.
-                if not isinstance(cleanup, CameraError):
-                    cleanup = CameraError("CLOSE_FAILED", f"SDK CLOSE 异常 ({type(cleanup).__name__})")
-                if isinstance(startup, CameraError):
-                    raise CameraError(startup.code, str(startup), close_error=cleanup) from startup
-                raise CameraError("OPEN_FAILED", f"相机启动异常 ({type(startup).__name__})",
-                                  close_error=cleanup) from startup
-            raise
+        except (Exception, SystemExit) as startup:
+            if not isinstance(startup, CameraError):
+                startup = CameraError("OPEN_FAILED", f"相机启动异常 ({type(startup).__name__})")
+            _close_device(defs, camera, startup)
+            raise startup from None
 
 
 class _Stream:
@@ -225,10 +230,17 @@ class _Stream:
         camera, self.camera = self.camera, None
         if camera is None:
             return
+        failure = None
         try:
             _check(self.defs, camera.MV3D_RGBD_Stop(), "STOP")
+        except CameraError as exc:
+            failure = exc
+        except (Exception, SystemExit) as exc:
+            failure = CameraError("STOP_FAILED", f"SDK STOP 异常 ({type(exc).__name__})")
         finally:
-            _check(self.defs, camera.MV3D_RGBD_CloseDevice(), "CLOSE")
+            _close_device(self.defs, camera, failure)
+        if failure is not None:
+            raise failure
 
     def _format(self, kind):
         for symbol, fmt in (

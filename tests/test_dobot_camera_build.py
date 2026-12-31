@@ -20,5 +20,6 @@ def test_build_does_not_embed_or_fetch_camera_sdk():
 def test_driver_image_keeps_camera_library_paths_out_of_process_environment():
     contents = (CRA / "Dockerfile").read_text().replace("\\\n", " ")
     env = "\n".join(re.findall(r"^ENV\s+(.+)$", contents, re.M | re.I))
+    assert "ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0" in contents
     assert re.findall(r"\bPYTHONPATH=(\S+)", env) == ["/work"]
     assert not re.search(r"\b(?:LD_LIBRARY_PATH|MV3D_\w+|MVCAM_\w+|DOBOT_CAMERA_\w+)\b", env)

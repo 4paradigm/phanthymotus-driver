@@ -153,6 +153,30 @@ def test_channel_error_and_failed_start_cleanup(sdk):
     assert error.value.close_error.code == "CLOSE_FAILED"
 
 
+def test_stop_and_close_diagnostics_survive_child_protocol(sdk, tmp_path):
+    binding = tmp_path / "python/Mv3dRgbdImport/Mv3dRgbdApi.py"
+    binding.write_text(_API + """
+class Mv3dRgbd(Mv3dRgbd):
+    def MV3D_RGBD_Stop(self):
+        super().MV3D_RGBD_Stop()
+        return 0x8006000D
+
+    def MV3D_RGBD_CloseDevice(self):
+        super().MV3D_RGBD_CloseDevice()
+        raise OSError("private SDK details")
+""")
+    stream = sdk.open("A")
+    with pytest.raises(CameraError, match="STOP.*0x8006000D.*CLOSE.*OSError") as error:
+        stream.close()
+    stream.close()
+    assert error.value.code == "DEVICE_OFFLINE"
+    assert error.value.close_error.code == "CLOSE_FAILED"
+    assert str(error.value).count(str(error.value.close_error)) == 1
+    assert "private" not in str(error.value)
+    assert (tmp_path / "closed").read_text().splitlines() == [str(stream._process.pid)]
+    assert stream._process.returncode == 0
+
+
 @pytest.mark.parametrize("request_ms,detail", [
     (11, "退出码 17"),
     (12, "通信超时"),

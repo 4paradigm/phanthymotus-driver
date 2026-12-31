@@ -1025,16 +1025,23 @@ def test_failed_start_cleanup_prevents_automatic_retry_and_manual_reopen(rig):
     rig.sdk.open_error = CameraError("DEVICE_OFFLINE", "start failed",
                                      close_error=CameraError("CLOSE_FAILED", "close failed"))
     rig.call("start")
-    wait(lambda: rig.call()["error_code"] == "DEVICE_OFFLINE")
-    worker = rig.plugin._sessions["A-1"].thread
-    worker.join(1)
-    assert not worker.is_alive()
+    wait(lambda: rig.call()["error_code"] == "DEVICE_OFFLINE" and not rig.plugin._sessions)
+    rig.sdk.open_error = None
+    assert rig.call("start", "peer", device_path="hikrobot://A-1")["error_code"] == "CLOSE_FAILED"
+    assert len(rig.pubs) == 1
+    assert rig.call()["error_code"] == "DEVICE_OFFLINE"
     assert rig.call("stop")["error_code"] == "CLOSE_FAILED"
     assert rig.call("start", "peer")["error_code"] == "CLOSE_FAILED"
     assert rig.sdk.opens == ["A-1"]
+    assert rig.call("start", "auto")["serial_number"] == "B 2"
+    wait(lambda: rig.sdk.opens == ["A-1", "B 2"])
 
 
-def test_failed_close_blocks_background_scans_and_reopen_from_another_card(rig):
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_failed_close_isolates_serial_and_allows_discovery_and_reopen_of_peer(rig, disconnect):
+    a, b = rig.sdk.devices
+    rig.sdk.devices = [a]
+    rig.plugin._catalog._expires = 0
     rig.call("start")
     wait(lambda: len(rig.sdk.streams) == 1)
     stream, = rig.sdk.streams
@@ -1044,15 +1051,108 @@ def test_failed_close_blocks_background_scans_and_reopen_from_another_card(rig):
         raise RuntimeError("SDK did not confirm release")
 
     stream.close = failed_close
+    if disconnect:
+        stream.input.put(CameraError("DEVICE_OFFLINE", "unplug"))
+        wait(lambda: rig.call()["error_code"] == "CLOSE_FAILED" and not rig.plugin._sessions)
+    else:
+        assert rig.call("stop")["error_code"] == "CLOSE_FAILED"
+    assert rig.call()["available_devices"] == []
+    unbound = rig.call("start", "auto")
+    assert unbound["error_code"] == "NO_DEVICE" and not unbound["device_path"]
+    # A can still be listed by the SDK. Only newly attached B may be selected.
+    rig.sdk.devices = [a, b]
     scans = rig.sdk.scans
-    assert rig.call("stop")["error_code"] == "CLOSE_FAILED"
     rig.plugin._catalog._expires = 0
     rig.bundle.get_all_tools()
-    assert rig.call("start")["error_code"] == "CLOSE_FAILED"
-    assert rig.call("start", "peer", device_path="hikrobot://A-1")["error_code"] == "CLOSE_FAILED"
     rig.plugin._catalog.wait(1)
-    assert rig.sdk.scans == scans and rig.sdk.opens == ["A-1"]
+    assert rig.sdk.scans == scans + 1
+    assert rig.call()["available_devices"] == [b.describe()]
+    tool, = rig.bundle.get_all_tools()
+    options = tool["configSchema"]["properties"]["device_path"]["oneOf"]
+    assert options[0]["const"] == b.path
+    assert options[1]["const"] == a.path and "关闭失败" in options[1]["title"]
+    assert rig.call("start")["error_code"] == "CLOSE_FAILED"
+    assert rig.call("start", "peer", device_path=a.path)["error_code"] == "CLOSE_FAILED"
+    assert rig.sdk.opens == ["A-1"]
     assert stream.closed == 1 and len(rig.pubs) == 1
+
+    assert rig.call("start", "auto")["device_path"] == b.path
+    wait(lambda: len(rig.sdk.streams) == 2)
+    assert rig.call("start", "depth", channel="depth")["device_path"] == b.path
+    rig.sdk.streams[1].send(rgb=RGB, depth=DEPTH)
+    wait(lambda: rig.call(key="auto")["fresh"] and rig.call(key="depth")["fresh"])
+    assert rig.call("stop")["error_code"] == "CLOSE_FAILED"
+    rig.plugin._catalog._expires = 0
+    assert rig.call("stop", "auto")["state"] == "idle"
+    rig.bundle.get_all_tools()
+    assert rig.call(key="depth")["fresh"]
+    rig.plugin._catalog.wait(1)
+    assert rig.sdk.scans == scans + 1
+    assert rig.call("stop", "depth")["state"] == "idle"
+    for _ in range(2):
+        assert rig.call("stop", "")["error_code"] == "CLOSE_FAILED"
+    assert not rig.plugin._retiring and not rig.plugin._sessions
+    assert rig.call("start", "auto")["error_code"] is None
+    wait(lambda: len(rig.sdk.streams) == 3)
+    assert rig.call("config", device_path=b.path)["state"] == "idle"
+    assert rig.call("start")["device_path"] == b.path
+    assert rig.call("start", "peer")["error_code"] == "CLOSE_FAILED"
+    assert rig.sdk.opens == ["A-1", "B 2", "B 2"]
+
+
+def test_failed_serial_skipped_while_encoder_drains_without_early_scan(rig, monkeypatch):
+    from dobot.cra import camera_session
+    entered, release = threading.Event(), threading.Event()
+    encode = camera_session.encode_frame
+
+    def delay(channel, frame):
+        entered.set()
+        release.wait(4)
+        return encode(channel, frame)
+
+    monkeypatch.setattr(camera_session, "encode_frame", delay)
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stream, = rig.sdk.streams
+    worker = rig.plugin._sessions["A-1"].thread
+
+    def failed_close():
+        stream.closed += 1
+        raise RuntimeError("close failed")
+
+    stream.close = failed_close
+    try:
+        stream.send(rgb=RGB)
+        assert entered.wait(1)
+        stream.input.put(CameraError("DEVICE_OFFLINE", "unplug"))
+        wait(lambda: rig.call()["error_code"] == "CLOSE_FAILED")
+        scans = rig.sdk.scans
+        rig.plugin._catalog._expires = 0
+        assert rig.call()["available_devices"] == [rig.sdk.devices[1].describe()]
+        assert rig.call("start", "auto")["serial_number"] == "B 2"
+        wait(lambda: rig.sdk.opens == ["A-1", "B 2"])
+        assert worker.is_alive() and rig.sdk.scans == scans
+    finally:
+        release.set()
+    worker.join(1)
+    assert not worker.is_alive() and rig.call("stop")["error_code"] == "CLOSE_FAILED"
+    assert not rig.pubs[0].data
+
+
+def test_stop_and_close_errors_remain_visible_after_session_is_reaped(rig):
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stream, = rig.sdk.streams
+
+    def failed_close():
+        stream.closed += 1
+        raise CameraError("STOP_FAILED", "STOP 0x11", close_error=CameraError("CLOSE_FAILED", "CLOSE 0x22"))
+
+    stream.close = failed_close
+    for reply in (rig.call("stop"), rig.call(), rig.call("stop", ""), rig.call("start")):
+        assert reply["error_code"] == "STOP_FAILED"
+        assert reply["error"].count("STOP 0x11") == reply["error"].count("CLOSE 0x22") == 1
+    assert stream.closed == 1 and rig.sdk.opens == ["A-1"]
 
 
 def test_late_open_is_closed_and_cannot_publish_after_stop(rig):

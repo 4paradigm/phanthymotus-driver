@@ -14,12 +14,12 @@ if __package__:
     from .camera_codec import DEPTH_HEIGHT, DEPTH_WIDTH
     from .camera_session import CameraSession, Subscription, camera_error
     from .camera_worker import HikrobotSDK
-    from .hikrobot_camera import MODEL, CameraError
+    from .hikrobot_camera import MODEL, CameraError, Device
 else:
     from camera_codec import DEPTH_HEIGHT, DEPTH_WIDTH
     from camera_session import CameraSession, Subscription, camera_error
     from camera_worker import HikrobotSDK
-    from hikrobot_camera import MODEL, CameraError
+    from hikrobot_camera import MODEL, CameraError, Device
 
 
 FORMATS = {"rgb": "image/jpeg", "depth": "image/depth-zlib"}
@@ -132,6 +132,7 @@ class ExtCameraPlugin:
         self._lock = threading.RLock()
         self._configs = {}  # instance -> (Device or None, channel)
         self._sessions = {}  # serial -> CameraSession
+        self._blocked = {}  # serial-derived device path -> (Device, release error)
         self._routes = {}
         self._retiring = {}
         self._errors = {}
@@ -143,6 +144,10 @@ class ExtCameraPlugin:
         # so never schedule background USB scans while a handle may be live.
         if not self._shutdown and not self._sessions:
             self._catalog.refresh()
+
+    def _available(self, *, require_complete=False):
+        devices, error = self._catalog.snapshot(require_complete=require_complete)
+        return {p: d for p, d in devices.items() if p not in self._blocked}, error
 
     def start(self):
         # Warm the first tools/list without delaying registration on an absent SDK.
@@ -159,14 +164,16 @@ class ExtCameraPlugin:
         with self._lock:
             self._reap()
             self._refresh_catalog()
-            devices, discovery = self._catalog.snapshot()
+            devices, discovery = self._available()
             choices = {path: f"{d.name} ({d.serial_number})" for path, d in devices.items()}
             for key, (device, _) in self._configs.items():
                 if not device:
                     continue
                 route = self._routes.get(key)
                 offline = route and route.status()["error_code"] == "DEVICE_OFFLINE"
-                if offline or device.path not in choices:
+                if device.path in self._blocked:
+                    choices[device.path] = f"{device.name} ({device.serial_number}) · 关闭失败"
+                elif offline or device.path not in choices:
                     suffix = " · 离线" if offline or not route else ""
                     choices[device.path] = f"{device.name} ({device.serial_number}){suffix}"
         options = [{"const": path, "title": title} for path, title in choices.items()]
@@ -194,14 +201,17 @@ class ExtCameraPlugin:
         device, channel = self._configs.get(key, (None, "rgb"))
         serial = device.serial_number if device else None
         topic = self._topic(key, channel)
-        devices, discovery = self._catalog.snapshot()
+        devices, discovery = self._available()
         route = self._routes.get(key)
         error = self._errors.get(key)
-        if not key and self._retiring:
-            # A stop without an instance ID covers all cards. A confirmed
-            # failure takes priority over other handles that are still closing.
-            error = max((self._errors[k] for k in self._retiring),
-                        key=lambda e: e.code not in PENDING_STOP)
+        if device and device.path in self._blocked and key not in self._retiring:
+            error = self._blocked[device.path][1]
+        if not key:
+            # A confirmed release failure takes priority over pending stops.
+            error = next((self._blocked[d.path][1] for d, _ in self._configs.values()
+                          if d and d.path in self._blocked), None)
+            if not error and self._retiring:
+                error = self._errors[next(iter(self._retiring))]
         status = {"state": "idle", "fresh": False, "frames_published": 0,
                   "last_frame_age_s": None, "width": None, "height": None, "fps": None,
                   "error": None, "error_code": None}
@@ -235,13 +245,22 @@ class ExtCameraPlugin:
         for key, (route, session) in list(self._retiring.items()):
             if route.thread.is_alive() or (session and session.thread.is_alive()):
                 continue
-            if session:
-                if session.close_error:
-                    self._errors[key] = session.close_error
-                    continue  # No proof that the device was released. Do not reopen it.
+            if session and not session.close_error:
                 del self._sessions[self._configs[key][0].serial_number]
             self._retiring.pop(key)
             self._errors.pop(key, None)
+        # Cleanup can also fail during open or a disconnect, before any stop.
+        # Exclude the serial immediately, even while the encoder is draining.
+        # Keep scans paused until the worker exits, then retain no traceback.
+        for serial, session in list(self._sessions.items()):
+            error = session.close_error
+            if not error:
+                continue
+            device = Device(serial)
+            if device.path not in self._blocked:
+                self._blocked[device.path] = device, CameraError(error.code, str(error))
+            if not session.thread.is_alive():
+                del self._sessions[serial]
 
     def _stop(self, key):
         with self._lock:
@@ -255,8 +274,8 @@ class ExtCameraPlugin:
                 if route:
                     route.cancel()
                     device, _ = self._configs[name]
-                    session = self._sessions[device.serial_number]
-                    last = session.remove(route)
+                    session = self._sessions.get(device.serial_number)
+                    last = session is not None and session.remove(route)
                     self._retiring[name] = route, session if last else None
                 if name in self._retiring:
                     retiring.append(self._retiring[name])
@@ -279,9 +298,9 @@ class ExtCameraPlugin:
     def _subscribe(self, key, device, channel):
         serial = device.serial_number
         session = self._sessions.get(serial)
+        if session and session.close_error:
+            raise CameraError(session.close_error.code, str(session.close_error))
         if session and any(s is session for _, s in self._retiring.values()):
-            if session.close_error:
-                raise session.close_error
             raise CameraError("STOPPING", "仍在等待上次设备会话关闭")
         publisher = self._make_publisher(self._topic(key, channel), channel,
                                          optical_frame_id(self._namespace, serial, channel))
@@ -337,6 +356,7 @@ class ExtCameraPlugin:
             # Start still has to fit within the canvas startup deadline.
             self._catalog.wait(1.5 if action == "config" else 0.75)
         with self._lock:
+            self._reap()  # Another session may have failed while we waited.
             if self._shutdown or key in self._retiring:
                 raise ValueError("相机正在关闭")
             if generation != self._generation[key]:
@@ -352,25 +372,27 @@ class ExtCameraPlugin:
                 raise ValueError("instance_id collides with an existing ROS topic")
             # Recheck the current snapshot under the registry lock so a new
             # background scan cannot race the decision to open a first handle.
-            devices, discovery = self._catalog.snapshot(require_complete=needs_scan)
+            devices, discovery = self._available(require_complete=needs_scan)
             # Exclusive backends may omit an open device from the next discovery.
             # The exact live serial is still available for another instance.
-            devices = dict(devices)
             for name, route in self._routes.items():
                 shared = self._configs[name][0]
-                if route.status()["fresh"]:
+                if shared.path not in self._blocked and route.status()["fresh"]:
                     devices.setdefault(shared.path, shared)
             device = previous
             if path and (not previous or path != previous.path):
-                if path not in devices:
+                if path in self._blocked:
+                    device = self._blocked[path][0]
+                elif path in devices:
+                    device = devices[path]
+                else:
                     raise ValueError(str(discovery) if discovery else "未找到所选海康相机")
-                device = devices[path]
             if not device and action == "start":
                 device = next(iter(devices.values()), None)
             self._generation[key] += 1
             self._configs[key] = (device, channel)
             self._errors.pop(key, None)
-            if action == "start":
+            if action == "start" and not (device and device.path in self._blocked):
                 try:
                     # An exclusive SDK may omit an already open device from a scan.
                     if discovery and (not device or device.serial_number not in self._sessions):
