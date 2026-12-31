@@ -12,7 +12,7 @@ import numpy as np
 
 from common.vendor_runtime import action_schema, tool
 
-from . import wrist
+from . import box, wrist
 from .arms import ArmInputs
 from .inputs import live_pair, live_samples, ports, resolve_topics
 from .kinematics import TCP
@@ -107,6 +107,8 @@ class GraspPreview:
                 "info": ([], "Check connected streams and calibration requirements."),
                 "wrist_pose": (["pixel"], "Stationary wrist RGB-D pose. Optional native RGB pixel [x,y] returns base XYZ in mm."),
                 "wrist_sample": ([], "Read 9x6 inner chessboard corners and stationary joints for hand-eye calibration."),
+                "box_preview": ([], "Detect one tabletop box and preview grasp IK and a raised empty-grip path."),
+                "empty_preview": (["reference"], "Check the cleared table and replan from a box_preview result."),
                 "stop": ([], "Forget inputs without stopping the camera cards."),
                 "observe": ([], "Freeze the current table and list numbered regions."),
                 "preview": (
@@ -116,6 +118,7 @@ class GraspPreview:
                 "clear": ([], "Discard the observation."),
             },
             {
+                "reference": {"type": "object", "description": "Prior box_preview result."},
                 "observation_id": {"type": "string"},
                 "target_id": {"type": "integer", "minimum": 1},
                 "pixel": {"type": "string", "description": "JSON [x,y] in observed image pixels."},
@@ -365,6 +368,18 @@ class GraspPreview:
                 return {"ok": True}
         elif "arm" in args and args["arm"] != self.arms.side and action != "stop":
             raise ValueError("ARM_SELECTION_CHANGED")
+        if action in ("box_preview", "empty_preview"):
+            source = self._wrist_source()
+            if not source:
+                raise ValueError("CONNECT_WRIST_RGB_AND_DEPTH")
+            def acquire():
+                return self._stationary(source)
+
+            if action == "empty_preview":
+                result = box.empty_preview(acquire, args["reference"])
+            else:
+                result = box.preview(acquire)
+            return json.loads(json.dumps(result, default=_number, allow_nan=False))
         if action == "wrist_sample":
             source = self._wrist_source()
             if not source:
