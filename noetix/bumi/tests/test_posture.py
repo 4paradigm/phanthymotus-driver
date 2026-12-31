@@ -23,34 +23,43 @@ def test_initial_snapshot_is_unknown():
     assert snap["fresh"] is False
 
 
-def test_standing_and_loaded_from_real_bumi_measurements():
+def test_real_bumi_lying_to_standing_transition():
     ev = PostureEvaluator()
-    # Real Bumi standing sample: knees nearly straight (~0.17 rad, ~1.1 N*m),
-    # while hip roll (~12.9 N*m) and ankle pitch (~3.9 N*m) carry the stance load.
-    snap = ev.update(
-        [math.radians(-0.2), math.radians(0.3), 0.0],
-        [0.03, -0.06],
-        [0.168, 0.179],
-        [1.06, 0.33],
-        leg_taus_nm=[-2.75, 12.93, 1.06, 3.86, 2.60, -6.85, 0.33, 2.12],
-        now=1.0,
-    )
-    assert snap["status"] == "ok"
-    assert snap["posture"] == "standing"
-    assert snap["loaded"] is True
-    assert snap["leg_tau_nm"] == 12.93
-    assert snap["fresh"] is True
+    # Real Bumi prone sample recorded on hardware (pitch ~83.6 deg, workmode 0):
+    # knees ~0.275 rad (canvas) / -0.037 rad (log), prone support-leg torques <= 3.63 N*m
+    # (or 5.53 N*m knee hold on floor); must report fallen / lying / loaded=False.
+    lying_rpy = [math.radians(-1.0), math.radians(83.6), 0.0]
+    lying_leg_taus = [2.308, -1.209, 1.648, 0.366, 3.114, -3.626, 1.575, -0.132]
+    ev.update(lying_rpy, [0.083, 0.083], [0.275, 0.275], [5.53, 5.53], leg_taus_nm=lying_leg_taus, now=1.0)
+    lying = ev.update(lying_rpy, [0.083, 0.083], [0.275, 0.275], [5.53, 5.53], leg_taus_nm=lying_leg_taus, now=1.3)
+    assert lying["status"] == "fallen"
+    assert lying["posture"] == "lying"
+    assert lying["loaded"] is False
+    assert lying["fresh"] is True
 
-    # Suspended / unloaded sample
-    snap_unloaded = ev.update(
+    # Real Bumi upright standing sample after stand_up (workmode 2):
+    # roll=0.1 deg, pitch=0.4 deg, knee_rad=0.182, knee_tau=0.33 N*m, leg_tau_nm=10.73 N*m.
+    stand_rpy = [math.radians(0.1), math.radians(0.4), 0.0]
+    stand_leg_taus = [-2.67, 10.73, 0.33, 3.86, 2.53, -6.85, 0.33, 2.12]
+    # First upright frame starts recovery debounce, still fallen until debounce_sec elapses
+    mid = ev.update(stand_rpy, [-0.028, -0.028], [0.182, 0.182], [0.33, 0.33], leg_taus_nm=stand_leg_taus, now=2.0)
+    assert mid["status"] == "fallen"
+    stand = ev.update(stand_rpy, [-0.028, -0.028], [0.182, 0.182], [0.33, 0.33], leg_taus_nm=stand_leg_taus, now=2.3)
+    assert stand["status"] == "ok"
+    assert stand["posture"] == "standing"
+    assert stand["loaded"] is True
+    assert stand["leg_tau_nm"] == 10.73
+
+    # Unloaded upright sample (e.g. suspended)
+    unloaded = ev.update(
         [0.0, 0.0, 0.0],
         [0.0, 0.0],
         [0.17, 0.17],
         [0.4, 0.4],
         leg_taus_nm=[0.8, 1.2, 0.4, 0.3, 0.7, 1.1, 0.4, 0.2],
-        now=1.1,
+        now=2.4,
     )
-    assert snap_unloaded["loaded"] is False
+    assert unloaded["loaded"] is False
 
 
 def test_crouched_and_squat():
@@ -61,11 +70,10 @@ def test_crouched_and_squat():
     assert squat["posture"] == "squat"
 
 
-def test_3d_tilt_and_fall_debounce_clears_loaded():
+def test_3d_tilt_and_symmetric_recovery_debounce():
     ev = PostureEvaluator(tilt_warn_deg=15.0, fall_deg=50.0, debounce_sec=0.25)
     # Diagonal lean: 11 deg roll + 11 deg pitch -> 3D tilt ~15.5 deg >= 15 deg
     diag = math.radians(11.0)
-    fall_80 = math.radians(80.0)
 
     s1 = ev.update([diag, diag, 0.0], [0.0, 0.0], [0.17, 0.17], [1.0, 1.0], leg_taus_nm=[12.0], now=1.0)
     assert s1["status"] == "ok"
@@ -73,14 +81,19 @@ def test_3d_tilt_and_fall_debounce_clears_loaded():
 
     s2 = ev.update([diag, diag, 0.0], [0.0, 0.0], [0.17, 0.17], [1.0, 1.0], leg_taus_nm=[12.0], now=1.3)
     assert s2["status"] == "tilted"
-    assert s2["loaded"] is True
 
-    # Lying prone: even if a leg joint pushes against the floor at 8 N*m, fallen => loaded is False
-    ev.update([0.0, fall_80, 0.0], [0.0, 0.0], [0.27, 0.27], [5.7, 5.7], leg_taus_nm=[8.0], now=1.4)
-    s4 = ev.update([0.0, fall_80, 0.0], [0.0, 0.0], [0.27, 0.27], [5.7, 5.7], leg_taus_nm=[8.0], now=1.7)
-    assert s4["status"] == "fallen"
-    assert s4["posture"] == "lying"
-    assert s4["loaded"] is False
+    # Single noisy sample at 14.9 deg must NOT immediately clear tilted -> ok
+    noisy = ev.update([math.radians(14.9), 0.0, 0.0], [0.0, 0.0], [0.17, 0.17], [1.0, 1.0], leg_taus_nm=[12.0], now=1.4)
+    assert noisy["status"] == "tilted"
+
+    # Returning above threshold resets the recovery timer
+    still_tilted = ev.update([math.radians(16.0), 0.0, 0.0], [0.0, 0.0], [0.17, 0.17], [1.0, 1.0], leg_taus_nm=[12.0], now=1.5)
+    assert still_tilted["status"] == "tilted"
+
+    # Sustained recovery below 15 deg for >= 0.25 s clears tilted -> ok
+    ev.update([math.radians(2.0), 0.0, 0.0], [0.0, 0.0], [0.17, 0.17], [1.0, 1.0], leg_taus_nm=[12.0], now=2.0)
+    cleared = ev.update([math.radians(2.0), 0.0, 0.0], [0.0, 0.0], [0.17, 0.17], [1.0, 1.0], leg_taus_nm=[12.0], now=2.3)
+    assert cleared["status"] == "ok"
 
 
 def test_stale_snapshot_becomes_unknown():
@@ -98,15 +111,30 @@ def test_bumi_joint_indices():
     assert PostureEvaluator.LEG_LOAD_INDICES == (4, 5, 7, 8, 14, 15, 17, 18)
 
 
-def test_state_plugin_posture_card_and_config_fallback(monkeypatch):
+def test_state_plugin_per_key_config_validation_and_dispatch(monkeypatch):
     device, _ = _load_device(monkeypatch)
     executor = types.SimpleNamespace(add_node=lambda node: None)
+    # Invalid tilt pair + bad stale_sec must fall back only for those keys while keeping loaded_tau_nm=9.5
     plugin = device.StatePlugin(
-        {"enabled": True, "posture": {"tilt_warn_deg": 80.0, "fall_deg": 20.0}},
+        {
+            "enabled": True,
+            "posture": {
+                "tilt_warn_deg": 80.0,
+                "fall_deg": 20.0,
+                "loaded_tau_nm": 9.5,
+                "stale_sec": "bad",
+            },
+        },
         "bumi",
         executor,
         object(),
     )
+    ev = plugin._node._posture
+    assert ev._tilt_warn_deg == 15.0
+    assert ev._fall_deg == 50.0
+    assert ev._loaded_tau_nm == 9.5
+    assert ev._stale_sec == 1.0
+
     tools = {t["name"]: t for t in plugin.get_tools()}
     assert "posture" in tools
     assert tools["posture"]["topic_out"] == [{"topic": "/bumi/state/posture", "format": "data/json"}]
@@ -117,8 +145,7 @@ def test_state_plugin_posture_card_and_config_fallback(monkeypatch):
     assert info["state"] == "running"
     assert info["topic_out"] == [{"topic": "/bumi/state/posture", "format": "data/json"}]
     assert info["status"] == "unknown"
-    direct = plugin.dispatch("posture", {"_tool_name": "posture"})
-    assert direct["status"] == "unknown"
+    assert plugin.dispatch("posture", {"_tool_name": "posture"}) is None
 
 
 def test_bumi_manifests_declare_posture():

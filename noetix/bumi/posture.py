@@ -22,7 +22,7 @@ class PostureEvaluator:
         knee_folded_rad: float = 1.5,     # Mean knee pitch (rad) above which posture is "squat"
         knee_extended_rad: float = 0.6,   # Mean knee pitch (rad) below which posture is "standing" (else "crouched")
         loaded_tau_nm: float = 6.0,       # Peak support-leg torque (N*m) threshold indicating ground load
-        debounce_sec: float = 0.25,       # Minimum duration (s) tilt must persist before changing alarm status
+        debounce_sec: float = 0.25,       # Symmetric duration (s) tilt must persist to set or clear alarm status
         stale_sec: float = 1.0,           # Maximum age (s) before a snapshot is marked stale ("unknown")
     ):
         if not (0.0 < tilt_warn_deg < fall_deg):
@@ -44,6 +44,7 @@ class PostureEvaluator:
         self._status: str = "unknown"
         self._warn_since: float | None = None
         self._fall_since: float | None = None
+        self._recover_since: float | None = None
         self._latest_metrics: dict = {}
 
     def update(
@@ -64,6 +65,7 @@ class PostureEvaluator:
         if self._last_update is not None and (now - self._last_update) > self._stale_sec:
             self._warn_since = None
             self._fall_since = None
+            self._recover_since = None
             self._status = "unknown"
 
         roll_rad = float(rpy_rad[0])
@@ -79,6 +81,9 @@ class PostureEvaluator:
         support_taus = leg_taus_nm if leg_taus_nm else knee_taus_nm
         leg_tau_nm = max(abs(float(v)) for v in support_taus)
 
+        if self._status == "unknown":
+            self._status = "ok"
+
         if tilt_deg >= self._tilt_warn_deg:
             if self._warn_since is None:
                 self._warn_since = now
@@ -93,10 +98,28 @@ class PostureEvaluator:
 
         if self._fall_since is not None and (now - self._fall_since) >= self._debounce_sec:
             self._status = "fallen"
-        elif self._warn_since is not None and (now - self._warn_since) >= self._debounce_sec:
+            self._recover_since = None
+        elif self._status != "fallen" and self._warn_since is not None and (now - self._warn_since) >= self._debounce_sec:
             self._status = "tilted"
-        elif self._warn_since is None or self._status == "unknown":
-            self._status = "ok"
+            self._recover_since = None
+        elif self._status == "fallen":
+            if tilt_deg < self._fall_deg:
+                if self._recover_since is None:
+                    self._recover_since = now
+                if (now - self._recover_since) >= self._debounce_sec:
+                    self._status = "tilted" if tilt_deg >= self._tilt_warn_deg else "ok"
+                    self._recover_since = None
+            else:
+                self._recover_since = None
+        elif self._status == "tilted":
+            if tilt_deg < self._tilt_warn_deg:
+                if self._recover_since is None:
+                    self._recover_since = now
+                if (now - self._recover_since) >= self._debounce_sec:
+                    self._status = "ok"
+                    self._recover_since = None
+            else:
+                self._recover_since = None
 
         if self._status == "fallen":
             posture = "lying"

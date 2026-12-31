@@ -349,29 +349,70 @@ class _BumiStateNode(Node):
 
 
 
+_POSTURE_DEFAULTS: dict[str, float] = {
+    "tilt_warn_deg": 15.0,
+    "fall_deg": 50.0,
+    "knee_folded_rad": 1.5,
+    "knee_extended_rad": 0.6,
+    "loaded_tau_nm": 6.0,
+    "debounce_sec": 0.25,
+    "stale_sec": 1.0,
+}
+
+
+def _build_posture_evaluator(raw_cfg: Any) -> PostureEvaluator:
+    params = dict(_POSTURE_DEFAULTS)
+    if raw_cfg is None:
+        return PostureEvaluator(**params)
+    if not isinstance(raw_cfg, dict):
+        print(f"[state] ignoring non-mapping posture config ({type(raw_cfg).__name__})", flush=True)
+        return PostureEvaluator(**params)
+
+    strict_positive = {"tilt_warn_deg", "fall_deg", "knee_folded_rad", "stale_sec"}
+    for key in _POSTURE_DEFAULTS:
+        if key not in raw_cfg:
+            continue
+        raw_val = raw_cfg[key]
+        try:
+            val = _finite_number(raw_val, f"posture.{key}")
+            if key in strict_positive and val <= 0.0:
+                raise ValueError("must be > 0")
+            if key not in strict_positive and val < 0.0:
+                raise ValueError("must be >= 0")
+            params[key] = val
+        except ValueError as exc:
+            print(f"[state] ignoring invalid posture.{key}={raw_val!r} ({exc}); using default {params[key]}", flush=True)
+
+    if not (params["tilt_warn_deg"] < params["fall_deg"]):
+        print(
+            f"[state] ignoring invalid posture tilt thresholds "
+            f"(tilt_warn_deg={params['tilt_warn_deg']} >= fall_deg={params['fall_deg']}); "
+            f"using defaults {_POSTURE_DEFAULTS['tilt_warn_deg']}/{_POSTURE_DEFAULTS['fall_deg']}",
+            flush=True,
+        )
+        params["tilt_warn_deg"] = _POSTURE_DEFAULTS["tilt_warn_deg"]
+        params["fall_deg"] = _POSTURE_DEFAULTS["fall_deg"]
+
+    if not (params["knee_extended_rad"] < params["knee_folded_rad"]):
+        print(
+            f"[state] ignoring invalid posture knee thresholds "
+            f"(knee_extended_rad={params['knee_extended_rad']} >= knee_folded_rad={params['knee_folded_rad']}); "
+            f"using defaults {_POSTURE_DEFAULTS['knee_extended_rad']}/{_POSTURE_DEFAULTS['knee_folded_rad']}",
+            flush=True,
+        )
+        params["knee_extended_rad"] = _POSTURE_DEFAULTS["knee_extended_rad"]
+        params["knee_folded_rad"] = _POSTURE_DEFAULTS["knee_folded_rad"]
+
+    return PostureEvaluator(**params)
+
+
 class StatePlugin:
     PREFIX = "state"
 
     def __init__(self, plugin_config: dict, namespace: str, executor, high_ctrl):
         self._namespace = namespace
         self._high_ctrl = high_ctrl
-        posture_cfg = plugin_config.get("posture") or {}
-        try:
-            posture_evaluator = PostureEvaluator(**{
-                k: posture_cfg[k]
-                for k in (
-                    "tilt_warn_deg",
-                    "fall_deg",
-                    "knee_folded_rad",
-                    "knee_extended_rad",
-                    "loaded_tau_nm",
-                    "debounce_sec",
-                    "stale_sec",
-                )
-                if k in posture_cfg
-            })
-        except (TypeError, ValueError):
-            posture_evaluator = PostureEvaluator()
+        posture_evaluator = _build_posture_evaluator(plugin_config.get("posture"))
         self._node = _BumiStateNode(namespace, high_ctrl, posture_evaluator=posture_evaluator)
         executor.add_node(self._node)
 
@@ -426,20 +467,12 @@ class StatePlugin:
         self._node.stop_polling()
 
     def dispatch(self, action: str, args: dict) -> dict | None:
-        if args.get("_tool_name") == "posture":
-            if action == "info":
-                return {
-                    "state": "running",
-                    "topic_out": [{"topic": f"/{self._namespace}/state/posture", "format": "data/json"}],
-                    **self._node.get_posture(),
-                }
-            if action == "posture":
-                return self._node.get_posture()
-            if action == "start":
-                return {"state": "running"}
-            if action == "stop":
-                return {"state": "idle"}
-            return None
+        if action == "info" and args.get("_tool_name") == "posture":
+            return {
+                "state": "running",
+                "topic_out": [{"topic": f"/{self._namespace}/state/posture", "format": "data/json"}],
+                **self._node.get_posture(),
+            }
         if action == "start":
             return {"state": "running"}
         if action == "stop":
@@ -3073,9 +3106,6 @@ class _MotionStateNode(Node):
 
     def stop_polling(self):
         self._running = False
-
-    def get_posture(self) -> dict:
-        return self._posture.snapshot()
         for thread in (self._thread, self._odom_thread):
             if thread and thread.is_alive():
                 thread.join(timeout=1.0)
