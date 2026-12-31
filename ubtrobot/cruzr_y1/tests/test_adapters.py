@@ -101,7 +101,10 @@ class AdapterTests(unittest.TestCase):
         data = card._read()
         self.assertEqual([.1, .2, None, None, None, .3], data["twist"])
         self.assertEqual("motus.odom/1", data["schema"])
-        self.assertEqual(raw["pose"], data["pose"])
+        # Incomplete raw pose (missing y/orientation) fails closed on top-level pose
+        # while preserving the full raw payload and covariance in vendor.
+        self.assertIsNone(data["pose"])
+        self.assertEqual(raw["pose"], data["vendor"]["pose"])
         self.assertEqual(raw, {k: data["vendor"][k] for k in raw})
         self.assertEqual("received", data["vendor"]["stamp_source"])
         self.assertEqual("state/odom", card.get_tool()["topic_out"][1]["format"])

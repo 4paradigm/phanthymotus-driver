@@ -417,6 +417,24 @@ ordering postponed a stop for as long as one stalled status call ran (measured:
 `chest_panel`'s, so a failed vendor call returns a card state with
 `terminal_confirmed: false` instead of escaping as a JSON-RPC error.
 
+### SLAM → Navi 平台联调（`pointcloud_slam` + `navi`）
+
+本驱动已完成通用平台建图与地点导航链路契约适配（配合 Perception `rgbd_odometry` / `pointcloud_slam` 与 ActuCore `navi`）：
+
+1. **头部 RGB-D 相机（`camera` 多实例）**：
+   - `camera-head-rgbd` 的 `rgb`（`image/jpeg`）与 `depth`（`image/depth-zlib`）按真实 ROS 畸变模型声明 `distortion_model`（`plumb_bob` / `rational_polynomial`），不再退回 `unknown`，确保 Perception `CameraModel` 与 `RgbdPreprocessor` 可直接解析未去畸变内参；
+   - `depth` 实例随 `info()` 声明 `motus.slam_input/1`（`extrinsic.mode=dynamic`）及动态 `body_mount` 话题（`/<ns>/camera/head/depth/body_mount`），按 `prismatic_joint` 升降关节实时插值发布 `base_link <- head_front_rgbd_color_frame`。
+2. **底盘里程计（`loco_state`）**：
+   - `/<ns>/state/odom`（`state/odom`）输出规范化的 `motus.odom/1` + `motus_slam/1` 位姿（`frame_id`、`child_frame_id`、`position`、`quaternion`、`covariance`、`vendor.motus_slam`、`motion_model=planar`），同时保留原始 ROS `pose` 于 `vendor.pose`；
+   - `odom_interface` 声明 `slam_pose: {available: true, profile: "motus_slam/1"}`，`input_metadata` 声明 `motus.slam_input/1`，既可接入 `rgbd_odometry` 外部里程计融合，也可直接接入 `pointcloud_slam`；
+   - 仅当源时钟与本机偏差在 `MAX_CLOCK_SKEW_MS` 内时声明 `stamp_source=measurement`，相对延迟映射时诚实声明 `receipt_estimated`。
+3. **本地 DDS 缓冲区（`dds-local.xml`）**：
+   - `lo_only` UDPv4 传输显式配置 4 MB `sendBufferSize` / `receiveBufferSize`，避免 150+ KB `image/depth-zlib` 帧在 loopback 触发内核 `RcvbufErrors` 丢包。
+4. **推荐画布连线**：
+   - `camera`（head rgb + head depth）+ `loco_state`（`state/odom`）→ `rgbd_odometry` → `pointcloud_slam`（或将 `loco_state` + head depth + head rgb 直连 `pointcloud_slam`）；
+   - `pointcloud_slam`（`data/navigation-map`）+ `camera`（head depth）+ `laser_scan`（`sensor/pointcloud`）+ `loco_state`（`state/odom`）→ `navi` → `base_servo`（`control/velocity`）。
+   - `imu` 为底盘 IMU，不冒充相机 IMU，勿接入 `rgbd_odometry` 的相机 IMU 端口。
+
 ### Tests
 
 ```bash

@@ -87,26 +87,49 @@ class LocoStatePlugin(_JsonSensorPlugin):
             provides=["vx", "vy", "wz"], rate_hz=self._hz, pose_drift="unbounded",
             timing={"stamp_source": "received"})
         self._odom_contract["topic"] = self._topic
+        self._odom_contract["slam_pose"] = {"available": True, "profile": "motus_slam/1"}
         self._odom_contract["vendor"] = {"stamp_policy": {
             "preferred": "robot", "fallback": "received", "max_skew_ms": MAX_CLOCK_SKEW_MS,
             "unverified_ros": "source_or_relative_delay", "max_age_ms": ODOM_AGE_MS}}
         self._display_topic = f"/{namespace}/loco/state"
         self._display_publisher = None
         self._source_stamp = object()
+        self._segment_id = f"cruzr_y1_odom_{uuid4().hex[:12]}"
+        self._last_slam_stamp_ns = None
+        self._last_slam_frames = None
         self._chassis_at=float("-inf")
         self._chassis_status={}
         self._chassis_error=None
+
+    def start(self):
+        self._segment_id = f"cruzr_y1_odom_{uuid4().hex[:12]}"
+        self._last_slam_stamp_ns = None
+        self._last_slam_frames = None
+        return super().start()
+
+    def _input_metadata(self):
+        return {
+            self._topic: {
+                "schema": "motus.slam_input/1",
+                "topic": self._topic,
+                "format": "state/odom",
+                "frame_id": "odom",
+                "child_frame_id": "base_link",
+                "clock_id": "host_realtime",
+            }
+        }
 
     def _topics(self):
         return [{"topic": self._display_topic, "format": "data/json",
                  "desc": "当前位姿、朝向和速度；标明定位来源与坐标系"},
                 {"topic": self._topic, "format": "state/odom",
-                 "desc": "Navi 速度反馈，motus.odom/1，body SI 单位"}]
+                 "desc": "Navi 速度反馈与 SLAM 里程计，motus.odom/1 (motus_slam/1)，body SI 单位"}]
 
     def get_tool(self):
         out = super().get_tool()
         out["topic_out"] = self._topics()
         out["odom_interface"] = self._odom_interface(self._last.get("vendor") or {})
+        out["input_metadata"] = self._input_metadata()
         return out
 
     def _odom_interface(self, vendor):
@@ -148,6 +171,49 @@ class LocoStatePlugin(_JsonSensorPlugin):
         return [vx, vy, None, None, None, wz], {
             "input_frame": source_frame, "output_frame": "body", "odom_yaw_used_rad": yaw}
 
+    @staticmethod
+    def _slam_pose(raw, stamp_ms):
+        """Normalize ROS PoseWithCovariance into motus_slam/1 pose dict."""
+        raw_pose = raw.get("pose")
+        if not isinstance(raw_pose, dict):
+            return None
+        inner = raw_pose.get("pose") if isinstance(raw_pose.get("pose"), dict) else raw_pose
+        pos = inner.get("position")
+        ori = inner.get("orientation")
+        if not isinstance(pos, dict) or not isinstance(ori, dict):
+            return None
+        try:
+            x = float(pos["x"])
+            y = float(pos["y"])
+            z = float(pos.get("z", 0.0))
+            qx = float(ori["x"])
+            qy = float(ori["y"])
+            qz = float(ori["z"])
+            qw = float(ori["w"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (x, y, z, qx, qy, qz, qw)):
+            return None
+        norm = math.hypot(qx, qy, qz, qw)
+        if norm <= 0.0:
+            return None
+        cov = raw_pose.get("covariance")
+        if (isinstance(cov, (list, tuple)) and len(cov) == 36
+                and all(type(v) in (int, float) and math.isfinite(v) for v in cov)):
+            cov = [float(v) for v in cov]
+        else:
+            cov = None
+        frame_id = (raw.get("header") or {}).get("frame_id") or raw.get("frame_id") or "odom"
+        child_frame_id = raw.get("child_frame_id") or "base_link"
+        return {
+            "frame_id": frame_id,
+            "child_frame_id": child_frame_id,
+            "stamp_ms": stamp_ms,
+            "position": [x, y, z],
+            "quaternion": [qx / norm, qy / norm, qz / norm, qw / norm],
+            "covariance": cov,
+        }
+
     def _read(self):
         # Only the preview needs chassis status. Finish its occasional slow
         # RPC before fetching the latest wheel sample from the ROS reader.
@@ -177,12 +243,16 @@ class LocoStatePlugin(_JsonSensorPlugin):
             raise ValueError('odom_reader_receipt_invalid')
         source_ms = source_ns // MS if type(source_ns) is int and source_ns > 0 else None
         stamp_ms, provenance = resolve_stamp_ms(vendor_ms=source_ms, received_ms=receipt_ns // MS)
+        stamp_ns = stamp_ms * MS
+        slam_stamp_source = "receipt_estimated"
         if ros_sample:
             if source_ms is None:
                 raise ValueError('odom_source_stamp_missing')
             if provenance['stamp_source'] == 'robot':
                 if not 0 <= receipt_ns - source_ns <= ODOM_AGE_MS * MS:
                     raise ValueError('odom_stale_or_future')
+                stamp_ns = source_ns
+                slam_stamp_source = "measurement"
             else:
                 # A known measurement may not fall back to a newer host receipt.
                 # For disjoint clocks use the reader's paired, host-based estimate.
@@ -200,11 +270,33 @@ class LocoStatePlugin(_JsonSensorPlugin):
                     raise ValueError(mapping.get('error') or 'odom_clock_unavailable')
                 if delay > ODOM_AGE_MS * MS:
                     raise ValueError('odom_stale_or_future')
-                stamp_ms = (receipt_ns - delay) // MS
+                stamp_ns = receipt_ns - delay
+                stamp_ms = stamp_ns // MS
                 provenance['stamp_reason'] = 'first reader receipt minus estimated ROS queue delay'
-        sample = build_sample(stamp_ms=stamp_ms, twist=values, pose=raw.get("pose"),
+        slam_pose = self._slam_pose(raw, stamp_ms)
+        if slam_pose is not None:
+            frames = (slam_pose["frame_id"], slam_pose["child_frame_id"])
+            if ((self._last_slam_frames is not None and frames != self._last_slam_frames)
+                    or (self._last_slam_stamp_ns is not None and stamp_ns <= self._last_slam_stamp_ns)):
+                self._segment_id = f"cruzr_y1_odom_{uuid4().hex[:12]}"
+            self._last_slam_frames = frames
+            self._last_slam_stamp_ns = stamp_ns
+        motus_slam = {
+            "status": "tracking" if slam_pose is not None else "lost",
+            "stamp_source": slam_stamp_source if slam_pose is not None else "unknown",
+            "segment_id": self._segment_id,
+            "clock_id": "host_realtime",
+            "stamp_ns": stamp_ns,
+            "pose_reference": "body",
+            "pose_source": "chassis_odometry",
+            "pose_kind": "measured",
+            "planar": True,
+        }
+        sample = build_sample(stamp_ms=stamp_ms, twist=values, pose=slam_pose,
                               vendor={**raw, 'timing': timing, **provenance,
-                                      "twist_conversion": conversion})
+                                      "twist_conversion": conversion,
+                                      "motus_slam": motus_slam})
+        sample["motion_model"] = "planar"
         # A separately received map pose may be absent/stale. Never relabel wheel
         # odometry as localization or inject map-frame position into body twist.
         localization = raw.get("localization") or {}
@@ -269,6 +361,7 @@ class LocoStatePlugin(_JsonSensorPlugin):
         out['odom_clock'].update({key: out['source_timing'].get(key)
                                   for key in ('clock_status', 'stamp_skew_ms', 'clock_mapping')})
         out["odom_interface"] = self._odom_interface(vendor)
+        out["input_metadata"] = self._input_metadata()
         return out
 
 

@@ -57,7 +57,9 @@ class Y1OdometryTests(unittest.TestCase):
         self.assertEqual(result['twist'][2:], [None, None, None, -.3])
         self.assertEqual(raw, original)
         self.assertEqual(result['vendor']['twist'], original['twist'])
-        self.assertEqual(result['pose'], original['pose'])
+        self.assertEqual(result['vendor']['pose'], original['pose'])
+        # Fixture omits position, so normalized motus_slam/1 pose fails closed to None.
+        self.assertIsNone(result['pose'])
         state = card.dispatch('info', {})
         self.assertEqual(state['ros_twist_frame'], 'odom')
         self.assertAlmostEqual(state['twist_conversion']['odom_yaw_used_rad'], math.pi / 2)

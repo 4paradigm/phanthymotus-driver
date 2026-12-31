@@ -182,6 +182,22 @@ def _sensor_ack(snapshot: dict, state: str) -> dict:
     return {**snapshot, "data_state": snapshot["state"], "state": state}
 
 
+def _resolved_distortion_model(model, d, raw, camera_id):
+    if model in ('pinhole', 'fisheye', 'equidistant'):
+        return model
+    n = len(d) if isinstance(d, (list, tuple)) else 0
+    if model == 'rational_polynomial' and n in (8, 12, 14):
+        return 'rational_polynomial'
+    if model == 'plumb_bob':
+        if n in (0, 4, 5):
+            return 'plumb_bob'
+        if n in (8, 12, 14):
+            return 'rational_polynomial'
+    if camera_id == HEAD_ID and matches_head_optics(raw) and n in (8, 12, 14):
+        return 'rational_polynomial'
+    return 'unknown'
+
+
 def camera_declarations(topic, fmt, camera_id, name, metadata):
     """Describe the published pixels, including the factory RGB-D canvas before start."""
     factory = FACTORY_RGBD.get(camera_id)
@@ -246,7 +262,7 @@ def camera_declarations(topic, fmt, camera_id, name, metadata):
     return [build_camera_info(
         topic=topic, id='ubtrobot/cruzr_y1/'+(camera_id if factory else name),
         format=fmt, width=output_width, height=output_height, K=k, D=d,
-        distortion_model=model if model in ('pinhole', 'fisheye', 'equidistant') else 'unknown',
+        distortion_model=_resolved_distortion_model(model, d, raw, camera_id),
         source='derived-from-K' if k is not None else 'unknown', vendor=vendor)]
 
 
@@ -624,6 +640,24 @@ class CameraPlugin:
             elif age is not None and age > self.MAX_RECEIPT_AGE_S:
                 status = dict(status='unavailable', reason='stream_stale')
             result['body_mount_status' if self._head.depth else 'capture_clock_status'] = status
+            if self._head.depth:
+                mount = (metadata.get('head_vendor') or {}).get('body_mount')
+                if isinstance(mount, dict):
+                    result['input_metadata'] = {
+                        self._topic: {
+                            'schema': 'motus.slam_input/1',
+                            'topic': self._topic,
+                            'format': self.FORMAT,
+                            'frame_id': mount.get('child_frame') or metadata.get('frame_id') or HEAD_FRAME,
+                            'clock_id': 'host_realtime',
+                            'extrinsic': {
+                                'mode': 'dynamic',
+                                'matrix': None,
+                                'parent_frame': mount.get('parent_frame', 'base_link'),
+                                'child_frame': mount.get('child_frame', HEAD_FRAME),
+                            },
+                        }
+                    }
         if self._last_error:
             result["message"] = self._last_error
         return result

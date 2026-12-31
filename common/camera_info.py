@@ -100,10 +100,20 @@ SCHEMA = "motus.camera/1"
 SOURCES = ("measured", "vendor-spec", "derived-from-K", "inherited", "manual",
            "unknown")
 
-# `pinhole` is what this project's consumers assume. `fisheye` is declared
-# honestly even while `D` is null, because it tells a consumer that the pinhole
-# approximation it is about to make degrades towards the edges of the frame.
-DISTORTION_MODELS = ("pinhole", "fisheye", "equidistant", "unknown")
+# `pinhole` is what this project's consumers assume for rectified cameras.
+# `plumb_bob` and `rational_polynomial` preserve standard ROS CameraInfo
+# distortion models for unrectified RGB-D streams consumed by Perception.
+# `fisheye` is declared honestly even while `D` is null, because it tells a
+# consumer that the pinhole approximation it is about to make degrades towards
+# the edges of the frame.
+DISTORTION_MODELS = (
+    "pinhole",
+    "plumb_bob",
+    "rational_polynomial",
+    "fisheye",
+    "equidistant",
+    "unknown",
+)
 
 
 class CameraInfoError(ValueError):
