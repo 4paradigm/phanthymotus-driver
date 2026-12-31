@@ -118,7 +118,7 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 - 原厂 ROS 里程计未验证时钟同步时，`loco_state` 始终以外挂板读取进程首次收帧时间发布 `stamp_ms`（`vendor.stamp_source=received`），即使两端时差小于 2 秒。`vendor.timing` 保留原始 ROS 时间、首收时间及偏差，`vendor.stamp_reason` 说明选择原因。首收时间无法反映上游采集和传输耗时。
 - 里程计 500 ms 有效期同时受选用的时间戳和本机首收时间约束。读缓存、查询底盘状态或再次收到同一帧都不能延长有效期。速度指令和看门狗沿用原有时限。
 - 030 的原厂 `/odom` 平移速度在多次不同航向的测试中与里程计坐标下的位移方向一致。随附配置选用 `plugins.loco_state.ros_twist_frame: odom`，只对原厂 ROS `odom → base_link` 反馈按同帧姿态反向旋转一次，保留原始数据和角速度。错误坐标系、缺失速度或无效姿态会阻止该帧输出。其他已报告机身速度的固件选 `body`，旧配置缺省也沿用 `body`。通过 `loco_state.info.twist_conversion` 核对。
-- 在 `loco_state.info.odom_clock`、相机 `metadata.timing`、雷达 `latest.timing` 查看 `stamp_skew_ms`（接收减源时间）。`source_offset_large` 表示绝对偏差超过 2 秒，`source_unverified` 表示偏差小但未校时，`receipt_only` 表示仅知道接收时间。跨板接收时延包含在偏差中。驱动保留原始 ROS 时间，不校准板卡时钟，也不把未经验证的源时间声明成 `host_realtime`。
+- 在 `loco_state.info.odom_clock`、相机 `metadata.timing`、雷达 `latest.timing` 查看 `stamp_skew_ms`（接收减源时间）。`source_offset_large` 表示绝对偏差超过 2 秒，`source_unverified` 表示偏差小但未校时，`receipt_only` 表示仅知道接收时间。跨板接收时延包含在偏差中。驱动保留原始 ROS 时间，不校准板卡时钟。匹配 030 标定的头部相机另行估算采集时间到 `host_realtime` 的映射，见下文「030 号头部相机动态外参」。
 
 `base_servo` 与定距移动和原厂导航共用 Y1 的 `MotionGate`。实控订阅前需确认原厂导航空闲、底盘静止且处于正常自主模式。worker 按伺服会话和递增序号拒绝该会话中迟到的速度写入。主进程和 worker 需要使用同一版镜像。此机制仅约束本驱动链路，其他控制终端仍需现场协调。
 
@@ -259,6 +259,15 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 核对 RGB、深度话题均来自同一物理相机，`camera_info[].vendor.calibration_status=ready`，深度的 `registration_to_color=registered`。原厂两路内参冲突时检查 `factory_rgbd_calibration_mismatch`。确认上游标定就绪后再让 VOP 和 Navi 读取声明，检查 `objects_frame=[640,480]` 和检测框归一化情况。配准声明只描述空间几何。
 
 运行中的相机通过 `info.max_receipt_age_s` 声明发布前的帧龄上限。所有相机通道沿用 Y1 的 500 ms 观测窗口，检查从主机首次接收到编码完成、准备发布之间的时间。这个预算不包含上游采集与传输耗时，也不表示实测延迟。具有接收时间的帧若超过窗口或接收时间在未来，驱动丢弃该帧，报告 `error` 和 `sensor_receipt_stale_or_future`。下一帧成功发布后清除此错误。
+
+#### 030 号头部相机动态外参
+
+仅当原厂头部相机的原始 640×360 尺寸、帧名、K 和 D 与 030 的出厂记录匹配时启用。匹配只核对光学参数，无法识别保留原相机但改变安装位置的情况。拆装或更换相机后须重新核实手眼标定。其他内参继续走原有相机路径，状态中给出 `head_calibration_not_matched`。双腕、底盘相机和独立录像无需升降数据。
+
+- 安装变换取自运控板 `/etc/walker/calibration/hand_eye_data/head_front_rgbd_transform.yaml`，与 `/etc/walker/calibration/motion/manipulation_configuration.yaml` 的 `head_camera` 一致。标定已包含光学轴旋转。D2C 深度的帧名沿用 `head_front_rgbd_color_frame`。
+- 地面原点采用 URDF 和车轮网格推得的名义偏移 0.0292 m。光心高度为 `1.1773393864 + prismatic_joint + 0.0292` m。单一高度下的地面拟合仍有厘米级偏差，所以 `accuracy_validated=false`。应在不同升降高度静态核验地面和已知距离的障碍物，不能用这份声明替代避障验收。
+- 两路预览共用相机独立订阅的 `/mc/joint_states`。用图像**原始采集时间**在相邻关节反馈间插值，间隔上限 80 ms，禁止外推。最近反馈超过 120 ms、时间跳变或配对失败时舍弃该帧。关节小包的最小接收时差用于估算到外挂板时钟的偏移，保留原始 `metadata.timing.source_stamp_ns`。映射仍含单程延迟，`clock_mapping.verified=false`。未修改任一板的系统时间。原有接收帧龄检查之外，映射后采集帧龄也不得超过 500 ms。
+- 启动后检查头部深度的 `body_mount_status.status=available`、`camera_info[].vendor.body_mount` 和 RGB 的 `capture_clock_status`。若下游启动时未拿到标定，待数据就绪后重新启动相关下游实例以刷新声明。画布沿用原有连线，Navi 自动订阅深度话题下的 `/body_mount`。外参先发，`stamp_ns` 与对应深度图的 ROS 头逐纳秒相等。失配时不沿用旧矩阵，恢复后用新的有效反馈重新配对。
 
 ### 雷达和里程计的时间与发布顺序
 

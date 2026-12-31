@@ -20,6 +20,8 @@ from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRed
 from common.vendor_runtime import tool
 from common.camera_info import build as build_camera_info
 from factory_ros import CAMERAS as FACTORY_RGBD, RECORD_COLOR, RECORD_FPS
+from head_calibration import HEAD_FRAME, matches_head_optics
+from head_camera import HEAD_ID, HeadCapture
 from laser_mount import checked_mount, scan_deadline
 from laser_self_filter import LaserSelfFilter, NearReturns
 from telemetry import source_timing, camera_timing, set_message_stamp, display_fields, check_receipt_age
@@ -233,6 +235,8 @@ def camera_declarations(topic, fmt, camera_id, name, metadata):
                       and frame == info_frame == factory + '_color_frame'
                       and (width, height) == (640, 360))
         vendor['registration_to_color'] = 'registered' if registered else 'unknown'
+    if camera_id == HEAD_ID and status == 'ready':
+        vendor.update(metadata.get('head_vendor', {}))
     return [build_camera_info(
         topic=topic, id='ubtrobot/cruzr_y1/'+(camera_id if factory else name),
         format=fmt, width=output_width, height=output_height, K=k, D=d,
@@ -261,6 +265,8 @@ class CameraPlugin:
         self._viewpoint = config.get("viewpoint")
         self._topic = f"/{namespace}/camera/{self._name.removeprefix('camera_')}"
         self._capture_only = config.get("capture_only", False)
+        self._head = (HeadCapture(namespace, self.FORMAT == "image/depth-zlib")
+                      if not self._capture_only and self._camera_id == HEAD_ID else None)
         self._hz = max(1.0, min(float(config.get("hz", 10.0)), 15.0))
         if self._capture_only and self._stream_type == RECORD_COLOR:
             self._hz = RECORD_FPS
@@ -304,6 +310,9 @@ class CameraPlugin:
                           context=self._ros2.ctx_core)
         self._ros2.executor_core.add_node(self._node)
         from rclpy.qos import QoSProfile, ReliabilityPolicy
+        if self._head and self._head.depth:
+            from std_msgs.msg import String
+            self._head.publisher = self._node.create_publisher(String, self._topic + '/body_mount', 5)
         self._publisher = self._node.create_publisher(CompressedImage, self._topic,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 
@@ -316,6 +325,8 @@ class CameraPlugin:
             if any(t is not None and t.is_alive() for t in (self._thread,self._encoder_thread)):
                 raise RuntimeError("previous_sensor_worker_still_stopping")
             self._camera_started = False
+            if self._head:
+                self._head.reset()
             self._latest_rgb = None
             self._stop_event = threading.Event()
             self._running = True
@@ -384,7 +395,8 @@ class CameraPlugin:
                     self._start_camera()
                 frame = self._worker.call("camera.capture_frame", camera_id=self._camera_id,
                                           stream_id=self._stream_id, timeout_ms=1000,
-                                          after_stamp_ns=source_key[1] if source_key else None)
+                                          after_stamp_ns=source_key[1] if source_key else None,
+                                          **({'head_sync': True} if self._head else {}))
                 if frame.get('frame_unchanged'):
                     self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
                     continue
@@ -428,7 +440,6 @@ class CameraPlugin:
             msg = CompressedImage()
             msg.header = Header()
             timing, computation = camera_timing(frame)
-            set_message_stamp(msg.header, timing)
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
             msg.format, msg.data = wire_format, data
             metadata = {field: frame.get(field) for field in self.FRAME_FIELDS}
@@ -445,8 +456,9 @@ class CameraPlugin:
                 status = vendor['calibration_status']
                 if status not in ('ready', 'waiting_for_camera_info'):
                     raise ValueError(status)
+                calibrated_head = bool(self._head and matches_head_optics(metadata['camera_info_raw']))
                 if status == 'ready':
-                    optics = (frame.get('frame_id'), declaration['width'], declaration['height'],
+                    optics = (calibrated_head, frame.get('frame_id'), declaration['width'], declaration['height'],
                               declaration['K'], declaration['D'], vendor['native_distortion_model'],
                               vendor.get('registration_to_color'), transform)
                 if self._pinned_optics is not None and self._pinned_optics != optics:
@@ -454,8 +466,31 @@ class CameraPlugin:
             if self._stop_event.is_set():
                 return
             check_receipt_age(timing, max_age_s=self.MAX_RECEIPT_AGE_S)
+            if wire_format == "jpeg" and self._head:
+                # Local still capture is arrival-based and does not consume poses.
+                self._cache_rgb(frame, data)
+            if self._head and optics is None and frame.get('source') == 'factory_rosbridge':
+                self._last_error = 'waiting_for_camera_info'
+                return
+            if self._head and optics is not None:
+                if calibrated_head:
+                    if (frame.get('source') != 'factory_rosbridge' or frame.get('frame_id') != HEAD_FRAME
+                            or (self._head.depth and vendor.get('registration_to_color') != 'registered')):
+                        raise ValueError('head_camera_geometry_unverified')
+                    metadata['head_vendor'] = self._head.vendor(self._topic)
+                    # A slow first joint packet must not cause Core to cache a 2D
+                    # declaration and then consume mapped timestamps as raw stamps.
+                    if self._pinned_optics is None:
+                        self._pinned_optics = optics
+                        self._metadata = metadata
+                    self._head.publish(timing, frame.get('head_sync'))
+                else:
+                    self._head.status = dict(status='unavailable', reason='head_calibration_not_matched')
+            if self._stop_event.is_set():
+                return
+            set_message_stamp(msg.header, timing)
             self._publisher.publish(msg)
-            if wire_format == "jpeg":
+            if wire_format == "jpeg" and not self._head:
                 self._cache_rgb(frame, data)
             self._pinned_optics = optics
             self._metadata = metadata
@@ -467,6 +502,11 @@ class CameraPlugin:
                 self._calibration_ready.set()
         except Exception as exc:
             self._last_error = str(exc)[:256]
+            if self._head and self._metadata.get('head_vendor'):
+                try:
+                    self._head.unavailable(self._last_error)
+                except Exception:
+                    self._last_error = 'head_mount_publish_failed'
 
     def _cache_rgb(self, frame, data):
         with self._frame_condition:
@@ -551,6 +591,15 @@ class CameraPlugin:
                   "max_receipt_age_s": self.MAX_RECEIPT_AGE_S,
                   "frames_published": self._frames, "frames_replaced": self._frames_replaced,
                   "metadata": dict(metadata), "camera_info": self._camera_info(metadata)}
+        if self._head:
+            status = self._head.status
+            if not self._running:
+                status = dict(status='unavailable', reason='stream_idle')
+            elif self._last_error:
+                status = dict(status='unavailable', reason=self._last_error)
+            elif age is not None and age > self.MAX_RECEIPT_AGE_S:
+                status = dict(status='unavailable', reason='stream_stale')
+            result['body_mount_status' if self._head.depth else 'capture_clock_status'] = status
         if self._last_error:
             result["message"] = self._last_error
         return result

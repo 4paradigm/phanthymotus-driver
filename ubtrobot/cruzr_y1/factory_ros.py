@@ -10,6 +10,8 @@ import math
 import threading
 import time
 from telemetry import source_timing
+from head_calibration import matches_head_optics
+from head_camera import HEAD_ID, HeadTimeline
 
 CAMERAS = {'camera-head-rgbd': 'head_front_rgbd',
            'camera-left-arm-rgbd': 'wrist_left_rgbd', 'camera-right-arm-rgbd': 'wrist_right_rgbd'}
@@ -47,7 +49,10 @@ def image_frame(message, stream_id, *, receipt_ns=None, receipt_monotonic_s=None
 
 
 class Subscription:
-    def __init__(self, url, topics, convert, max_age=FACTORY_MAX_AGE_S, throttle_ms=100):
+    def __init__(self, url, topics, convert, max_age=FACTORY_MAX_AGE_S, throttle_ms=100, *,
+                 head_timeline=None, head_preview=False):
+        self.head_preview = head_preview
+        self.head_timeline = head_timeline
         self.url, self.topics, self.convert = url, topics, convert
         self.max_age = max_age
         self.throttle_ms = throttle_ms
@@ -89,6 +94,10 @@ class Subscription:
                     packet = json.loads(raw)
                     if packet.get('op') != 'publish':
                         continue
+                    if self.head_timeline is not None:
+                        if packet['topic'] == '/mc/joint_states':
+                            self.head_timeline.observe(packet['msg'], wall_ns, received)
+                        continue
                     if packet['topic'].endswith('/info'):
                         with self.lock:
                             self.info = packet['msg']
@@ -102,6 +111,10 @@ class Subscription:
                         old_stamp = (self.latest or {}).get('timing', {}).get('source_stamp_ns')
                         stamp = value.get('timing', {}).get('source_stamp_ns')
                         if stamp is not None and old_stamp is not None and stamp <= old_stamp:
+                            if self.head_preview and old_stamp - stamp > 500_000_000:
+                                # A backward board-clock step needs fresh headers
+                                # and calibration, not a wait for the old epoch.
+                                raise ValueError('head_source_clock_reset')
                             continue
                         self.latest = value
                         self.received = received
@@ -110,6 +123,8 @@ class Subscription:
                 with self.lock:
                     self.error = type(exc).__name__
             finally:
+                if self.head_timeline is not None:
+                    self.head_timeline.reset()
                 if ws is not None:
                     ws.close()
                 with self.lock:
@@ -163,6 +178,7 @@ def joint_sample(message):
 class FactorySensors:
     def __init__(self, url='ws://192.168.1.112:9090'):
         self.url, self.lock, self.readers = url, threading.RLock(), {}
+        self.head_feedback = None
 
     def start(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')
@@ -176,13 +192,14 @@ class FactorySensors:
                     reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
                                                        (base+'/info', 'sensor_msgs/CameraInfo')],
                                           lambda msg, **timing: image_frame(msg, stream, **timing),
-                                          throttle_ms=1000 // RECORD_FPS if recording else 167)
+                                          throttle_ms=1000 // RECORD_FPS if recording else 167,
+                                          head_preview=camera_id == HEAD_ID and not recording)
                 else:
                     reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
                 self.readers[key] = reader.start()
         return {'streams': [stream], 'read_only': True}
 
-    def read(self, camera_id=None, stream='color'):
+    def read(self, camera_id=None, stream='color', *, head_sync=False):
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
             reader = self.readers.get(key)
@@ -203,12 +220,30 @@ class FactorySensors:
                             info.get('k', info.get('K')), info.get('d', info.get('D')))
                 if optics(color_info) != optics(depth_info):
                     raise RuntimeError('factory_rgbd_calibration_mismatch')
+        if (head_sync and camera_id == HEAD_ID and stream in ('color', 'depth')
+                and matches_head_optics(sample.get('camera_info_raw'))):
+            # Separate reader: image traffic must not bias the offset estimator.
+            # Never start, borrow, or close the joints card's own subscription.
+            with self.lock:
+                if self.readers.get(key) is not reader:
+                    raise RuntimeError('camera_stream_stopped')
+                if self.head_feedback is None:
+                    self.head_feedback = Subscription(
+                        self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], None,
+                        throttle_ms=20, head_timeline=HeadTimeline()).start()
+                timeline = self.head_feedback.head_timeline
+            sample['head_sync'] = timeline.pair(sample.get('timing', {}).get('source_stamp_ns'))
         return sample
 
     def stop(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
             reader = self.readers.pop(key, None)
+            feedback = None
+            if camera_id == HEAD_ID and not any((HEAD_ID, s) in self.readers for s in ('color', 'depth')):
+                feedback, self.head_feedback = self.head_feedback, None
+        if feedback:
+            feedback.close()
         if reader:
             reader.close()
         return {'state': 'idle', 'read_only': True}
@@ -216,5 +251,8 @@ class FactorySensors:
     def close(self):
         with self.lock:
             readers, self.readers = list(self.readers.values()), {}
+            if self.head_feedback:
+                readers.append(self.head_feedback)
+                self.head_feedback = None
         for reader in readers:
             reader.close()

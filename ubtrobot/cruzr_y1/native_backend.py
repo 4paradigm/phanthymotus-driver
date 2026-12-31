@@ -451,7 +451,10 @@ class NativeBackend:
             if method == 'camera.start':
                 return self.factory.start(camera, params.get('stream_type', 'color'))
             if method == 'camera.capture_frame':
-                frame = self.factory.read(camera, stream)
+                if params.get('head_sync') is True:
+                    frame = self.factory.read(camera, stream, head_sync=True)
+                else:
+                    frame = self.factory.read(camera, stream)
                 stamp = frame.get('timing',{}).get('source_stamp_ns')
                 if stamp is not None and stamp == params.get('after_stamp_ns'):
                     return {'frame_unchanged':True}
