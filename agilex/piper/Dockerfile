@@ -8,7 +8,7 @@ ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e413
 # The project base already contains these packages. Only an explicit alternate
 # base (for example amd64) needs to install missing packages.
 RUN missing=""; \
-    for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs; do \
+    for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs ros-humble-moveit-msgs; do \
         dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed' \
             || missing="$missing $package"; \
     done; \
@@ -30,7 +30,7 @@ COPY common/ /work/common/
 COPY main.py device.py runtime.py cards.py arm.py arm_control.py control.py mac_can.py camera_capture.py config.yaml driver.yaml /work/agilex/piper/
 COPY monitor.py monitor_bundle.py /work/agilex/piper/
 COPY status_card.py direct_control.py /work/agilex/piper/
-COPY intent_control.py intent_motion.py intent_monitor.py intent_teaching.py /work/agilex/piper/
+COPY intent_control.py intent_motion.py intent_monitor.py intent_teaching.py eef_feedback.py scene_inspect.py pick_and_drop.py joint_trajectory.py moveit_planner.py world_pick.py pick_inputs.py /work/agilex/piper/
 COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex/piper/
 COPY completion.py /work/agilex/piper/
 COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py ext_camera.py /work/agilex/piper/

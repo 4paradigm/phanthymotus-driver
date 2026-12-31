@@ -232,8 +232,43 @@ def build_plugins(config, namespace, ros2):
     from agilex.piper.intent_monitor import add_intent_monitor
     from agilex.piper.camera_live import add_camera_live
     from agilex.piper.camera_depth import PiperCameraDepth
+    from agilex.piper.eef_feedback import EefFeedback
+    from agilex.piper.scene_inspect import SceneInspect
+    from agilex.piper.pick_and_drop import PickAndDrop
 
-    runtime = UnifiedControlPlugin(config, namespace, ros2)
+    from agilex.piper.world_pick import WorldProfile
+
+    pick_config = config.get('pick_and_drop') or {}
+    world_path = pick_config.get('world_profile')
+    profile = WorldProfile(world_path) if world_path else None
+    arms = {}
+    if profile:
+        from pathlib import Path
+
+        per_arm = pick_config.get('arms', {})
+        if not isinstance(per_arm, dict) or set(per_arm) != {'left', 'right'}:
+            raise ValueError('World Pick and Drop needs left and right arm configuration.')
+        for side in ('left', 'right'):
+            arm = per_arm[side]
+            if not all(arm.get(key) for key in ('can_interface', 'data_dir', 'intent_control', 'moveit')):
+                raise ValueError(f'Configure {side} CAN, ownership directory, verified TCP and MoveIt group.')
+        if (per_arm['left']['can_interface'] == per_arm['right']['can_interface']
+                or Path(per_arm['left']['data_dir']).resolve() == Path(per_arm['right']['data_dir']).resolve()
+                or per_arm['left']['moveit'].get('namespace', '').strip('/') == per_arm['right']['moveit'].get('namespace', '').strip('/')):
+            raise ValueError('World Pick and Drop needs distinct CAN interfaces, data directories and MoveIt namespaces.')
+        primary = pick_config.get('arm')
+        if primary not in per_arm:
+            raise ValueError('Select the primary arm for the existing PiPER cards.')
+        for side, arm in per_arm.items():
+            topic = profile.sources[side + '_joints']
+            suffix = '/piper/state/joints'
+            if not topic.endswith(suffix):
+                raise ValueError(f'Unexpected calibrated {side} joints topic.')
+            runtime_config = {**config, **arm, 'pick_and_drop': {**pick_config, 'moveit': arm['moveit']}}
+            arms[side] = UnifiedControlPlugin(runtime_config, topic[:-len(suffix)].strip('/'), ros2)
+        runtime = arms[primary]
+    else:
+        runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
     plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
     three_view = config.get('three_view') or {}
@@ -248,4 +283,27 @@ def build_plugins(config, namespace, ros2):
     configured = ros.get('core_domain_id', 42)
     core_domain = None if configured is None else int(configured)
     plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
+
+    if profile:
+        from agilex.piper.intent_monitor import IntentMonitor
+        from agilex.piper.monitor import PiperMonitorPlugin
+
+        class SecondaryJoints(IntentMonitor):
+            def get_tools(self):
+                definition = super().get_tools()[0]
+                definition['name'] = 'pick_other_joints'
+                definition['title'] = 'Other arm joints'
+                return [definition]
+
+            def dispatch(self, action, args):
+                return super().dispatch('info' if action == 'pick_other_joints' else action, args)
+
+        other = arms['right' if primary == 'left' else 'left']
+        monitor = PiperMonitorPlugin(other.read_monitor_snapshot,
+            namespace=other.topic.rsplit('/', 1)[0].strip('/'),
+            device_name=other.config['can_interface'], ros2=ros2,
+            language='en', publish_parameters=False)
+        plugins.append(SecondaryJoints(other, monitor, auto_connect=True, joints_card=True))
+    scene = SceneInspect(namespace, ros2)
+    plugins.extend((scene, PickAndDrop(runtime, scene, arms, profile), EefFeedback(runtime, ros2, shared_receivers=arms)))
     return plugins

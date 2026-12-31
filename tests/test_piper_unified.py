@@ -72,7 +72,7 @@ class UnifiedTests(unittest.TestCase):
     def test_three_card_schema_topics_and_legacy_request_rejection(self):
         self.config['camera'] = {'live': {'enabled': True}}
         tools = {t['name']: t for t in self.bundle.get_all_tools()}
-        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth', 'ext_camera'})
+        self.assertEqual(set(tools), {'arm_control', 'joints', 'eef_feedback', 'scene_inspect', 'pick_and_drop', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth', 'ext_camera'})
         arm = tools['arm_control']
         self.assertEqual(arm['title'], 'Arm control')
         schema = arm['inputSchema']
@@ -86,7 +86,8 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(tools['joints']['topic_out'][0]['format'], 'sensor/skeleton')
         self.assertEqual(tools['joints']['title'], 'Joints')
         self.assertEqual(tools['joints']['type'], 'sensor')
-        self.assertFalse(any(t.get('format') == 'data/json' for tool in tools.values() for t in tool.get('topic_out', [])))
+        self.assertEqual(tools['eef_feedback']['topic_out'], [{'format': 'data/json'}])
+        self.assertFalse(any(t.get('format') == 'data/json' for name, tool in tools.items() if name != 'eef_feedback' for t in tool.get('topic_out', [])))
         self.assertEqual(len(tools['ext_camera']['topic_out']), 1)
         self.assertNotIn('format', tools['ext_camera']['topic_out'][0])
         self.assertIn('tip-relative', arm['description'])
