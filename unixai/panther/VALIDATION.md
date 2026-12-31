@@ -242,6 +242,7 @@ This follow-up adds no Docker packages, mounts or card declarations.
 
 ## Host static localization adaptation - 2026-12-23
 
+- **Machine**: Beijing 3F UniX AI Panther Pro (`10.100.129.74`).
 - **Hardware run on `ae319a3`** (one Panther, saved map): `load_map` returned `localized`; `navigate_to_tag` completed a 0.67 m goal with about 0.23 m overshoot; the next 3.6 m goal aborted about 0.7 m short. Self returns at base_link x 0.15..0.27, y -0.18..-0.08 passed the old `self_filter_box_m` and blocked the Nav2 controller and spin recovery.
 - **Filter box change**: the wider box covers all 676 near-body returns in 10 recorded `/scan` frames. On image `release.261223.cfaf1de`, 10 `/scan` frames had zero near-body returns and `p0`/`p1`/`p2` goals completed, relying on temporary on-robot Nav2 parameters (`GoalAngleCritic.threshold_to_consider=0.2`, `vx_max=0.2`). **Building a new map is not verified on hardware yet.**
 - **Navigation speed limit (2026-12-28, `d9aa4df`, image `release.261223.fde313d`)**: Nav2 `vx_max` 0.4 as shipped on the robot; `GoalAngleCritic.threshold_to_consider` still set to 0.2 by hand. Four consecutive goals completed without recovery and the operator saw no overshoot. Speeds are from logged poses; stop errors are the reported pose at rest against the tag.

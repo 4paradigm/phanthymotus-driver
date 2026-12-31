@@ -478,6 +478,16 @@ class HostLocalizationTest(unittest.TestCase):
         self.assertTrue(math.isnan(filtered.ranges[0]))
         self.assertEqual(filtered.ranges[1], 0.50)
 
+    def test_non_positive_max_bearing_is_rejected(self):
+        root = Path(self.tmp.name)
+        for bad in (0, float('nan')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ControlledSpatialPlugin({
+                    'native_slam_pcd_dir': str(root / 'maps'),
+                    'native_slam_db_path': ':memory:',
+                    'self_filter_max_bearing_deg': bad,
+                }, 'test', None)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -167,6 +167,8 @@ class ControlledSpatialPlugin:
                     or self.self_filter[0] >= self.self_filter[1] or self.self_filter[2] >= self.self_filter[3]):
                 raise ValueError('self_filter_box_m must be [xmin, xmax, ymin, ymax] in base_frame')
         self.self_filter_max_bearing = math.radians(config.get('self_filter_max_bearing_deg', math.inf))
+        if not self.self_filter_max_bearing > 0:
+            raise ValueError('self_filter_max_bearing_deg must be positive')
         self.grid = None
         self.grid_received = 0.0
         self.nav = None
