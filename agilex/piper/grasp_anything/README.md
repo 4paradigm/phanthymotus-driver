@@ -2,6 +2,30 @@
 
 根据配准的 RGB-D 数据估计直立杯、小球或长方体的形状，选择夹持位置、方向和开度，预览从初始关节姿态到带物提起的过程。离线命令和可选画布卡均保持 `executable=false`、`executed=false`，无执行动作。
 
+## 第三阶段模拟反馈验证
+
+从仓库根目录运行。依赖见下方离线运行说明。此入口只读计划，使用合成反馈，不连接驱动、CAN、相机或 ROS，也不新增画布执行动作。
+
+```shell
+python -m agilex.piper.grasp_anything.simulate --output ../stage3
+python -m agilex.piper.grasp_anything.simulate --case cup_detour --scenario slip --output ../slip
+python -m agilex.piper.grasp_anything.simulate --plan result.json --output ../imported
+python -m pytest -q tests/test_piper_grasp_feedback.py
+```
+
+用浏览器打开输出目录下的 `index.html`，选择工位和反馈类型，拖动时间轴对照开度、力矩、末端与物体高度。`summary.json` 汇总终态，各工位的 JSON 保存有效采样 `trace` 与中止后的停稳采样 `stop_trace`。无可行路径时不读取反馈。每个可行场景有 1 组正常和 18 组异常反馈。默认 7 个可行场景加上 3 个规划拒绝，共 136 组。正常组通过数和异常组误报数应分开统计。
+
+[模拟器](simulate.py) 按计划路点生成关节、开度、力矩及物体位移，在数据中注入异常。[判定器](feedback.py) 只读取反馈和计划，不读取异常类型。按 20 Hz 的测试时钟逐个检查路点，时间轴不代表控制器速度。仿真物体位移来自规划值加故障注入，未接真实视觉跟踪，也没有模拟摩擦或夹持动力学。
+
+| 阶段 | 模拟判据与中止条件 |
+| --- | --- |
+| 闭合 | 从预张开实际收窄至少 4 mm，距预计接触开度不超过 2 mm，力矩绝对值在 0.25–1.2 N·m 内。连续 0.2 秒的开度和力矩极差分别不超过 0.4 mm 与 0.15 N·m 才记录 `contact_confirmed`。空夹、卡住或超时均不提起 |
+| 提起 | 用关节反馈重算 TCP，检查轨迹跟踪与物体三维随动。无视觉证据或时间戳停止更新时报告 `FOLLOW_UNKNOWN`。末端和物体一起到达目标才记录 `lift_verified` |
+| 保持 | 持续复核开度、力矩和随动满 1 秒才记录 `hold_verified`。例如 `slip` 中末端升高 72 mm 后物体下降 6 mm，保留提起记录，抓稳判定失败 |
+| 异常 | 中止后只检查后续静止反馈，至少 0.2 秒才能确认停稳。失联、持续运动均不确认停稳。进入闭合后保留 `holding_object_possible`，异常时要求恢复，禁止自动释放。正常完成或规划被拒时 `stop_confirmed` 为空 |
+
+所有阈值均为测试假设，不能用于真机控制。真实工位仍需只读核对配准、工具、双指开度与力矩采样、目标跟踪和时间戳。实际动作执行器、运动许可、取消停稳链路和真机验收不在模拟器内。所有结果保留 `simulated=true`、`executed=false` 和 `executable=false`。
+
 ## 第二阶段只读卡
 
 在 [config.yaml](../config.yaml) 中配置 `grasp_anything`。默认关闭。设置 `enabled: true` 后重启驱动，按以下顺序验证。
