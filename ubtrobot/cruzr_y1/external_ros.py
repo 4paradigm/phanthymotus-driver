@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import ipaddress
 from array import array
+from collections import deque
+from contextlib import ExitStack
 import math
 import os
 import socket
@@ -11,7 +13,12 @@ import threading
 import time
 from pathlib import Path
 from xml.sax.saxutils import escape
-from telemetry import header_stamp_ns, source_timing
+from laser_mount import LaserMount, scan_deadline
+from telemetry import MS, ODOM_AGE_MS, OdomClock, header_stamp_ns, planar_yaw, source_timing
+
+
+_STALL_S = 5.
+_RETRY_S = 30.
 
 
 def network_settings(environ=None, address_lookup=None):
@@ -68,7 +75,51 @@ def message_dict(value):
     return [message_dict(item) for item in value]
 
 
+def _wheel_pose(data):
+    header = data.get('header') or {}
+    if header.get('frame_id') != 'odom' or data.get('child_frame_id') != 'base_link':
+        return None
+    pose = (data.get('pose') or {}).get('pose') or {}
+    p = pose.get('position') or {}
+    x, y, yaw = p.get('x'), p.get('y'), planar_yaw(pose.get('orientation'))
+    if yaw is None or not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y)):
+        return None
+    return [x, y, yaw]
+
+
+def _scan_pose(history, received, stamp):
+    """Use only wheel samples already present when this scan is first read.
+
+    Both source and host receipt must be close. The factory source clocks
+    are unverified, so this pose is for diagnostics only, never a cloud TF.
+    """
+    if stamp is None:
+        return None, None
+    before = after = None
+    for source, receipt, pose in history:
+        if abs(received - receipt) > .1 or abs(stamp - source) > 100_000_000:
+            continue
+        if source <= stamp:
+            before = source, pose
+        else:
+            after = source, pose
+            break
+    if before is None:
+        return None, None
+    t0, p0 = before
+    lag = (stamp - t0) / 1e6
+    if t0 == stamp or after is None:
+        return p0, dict(method='exact' if t0 == stamp else 'previous', before_ms=lag)
+    t1, p1 = after
+    u = (stamp - t0) / (t1 - t0)
+    xy = [a + u*(b-a) for a, b in zip(p0[:2], p1[:2])]
+    yaw = p0[2] + u * math.remainder(p1[2] - p0[2], math.tau)
+    return [*xy, math.remainder(yaw, math.tau)], dict(
+        method='interpolated', before_ms=lag, after_ms=(t1-stamp)/1e6)
+
+
 class SnapshotBackend:
+    REQUIRED = ("odom", "imu", "scan")
     METHODS = {'chassis.odometry': 'odom', 'imu.latest': 'imu', 'lidar.latest': 'scan', 'mapping.grid': 'map'}
 
     def __init__(self, max_age_s=1.0, clock=time.monotonic):
@@ -77,8 +128,61 @@ class SnapshotBackend:
             raise ValueError('max_age_s_must_be_positive')
         self.clock, self.lock, self.samples, self.sequence = clock, threading.Lock(), {}, 0
         self.source_stamps = {}
+        self._restart_stamps = {}
+        self.laser_mount = LaserMount()
+        self._wheel_poses = deque(maxlen=32)
+        self._odom_clock = OdomClock()
+
+    def reset_subscriptions(self, source=None):
+        # Called only after detaching the old subscriptions, on the spin thread.
+        # Preserve the RPC sequence: cards use it to suppress duplicate frames.
+        with self.lock:
+            if source is None:
+                # A board reboot may also reset its clock and TF history.
+                self.laser_mount = LaserMount()
+                self._restart_stamps = dict.fromkeys(self.source_stamps)
+                for key in (*self.REQUIRED, 'pose'):
+                    self.samples.pop(key, None)
+            else:
+                self.samples.pop(source, None)
+                if source in self._restart_stamps:
+                    self._restart_stamps[source] = None
+            if source is None or source == 'odom':
+                self._wheel_poses.clear()
+                self._odom_clock = OdomClock()
+
+    def _new_clock_epoch(self, source, stamp, received):
+        """After a full rebind, require a progressing stream before accepting a clock reset."""
+        if source not in self._restart_stamps:
+            return False
+        if self.source_stamps[source] - stamp <= _STALL_S * 1e9:
+            self._restart_stamps[source] = None
+            return False
+        candidate = self._restart_stamps[source]
+        if candidate:
+            first, first_stamp, prior, last_rx, count = candidate
+            elapsed = received - last_rx
+            delta = (stamp - prior) / 1e9
+            if (0 < delta <= self.max_age_s and 0 < elapsed <= self.max_age_s
+                    and abs((stamp - first_stamp) / 1e9 - (received - first)) < .05):
+                if count >= 2 and received - first >= .1:
+                    return True
+                self._restart_stamps[source] = (first, first_stamp, stamp, received, count + 1)
+                return False
+        self._restart_stamps[source] = (received, stamp, stamp, received, 1)
+        return False
+
+    def receive_laser_tf(self, message, topic):
+        # Ignore map, odometry and joint transforms before converting ROS fields.
+        for tf in message.transforms:
+            if tf.child_frame_id == 'laser':
+                with self.lock:
+                    self.laser_mount.update(message_dict(tf), topic, self.clock())
 
     def receive(self, source, message):
+        # Timestamp once on entry to the robot-domain reader. A later
+        # RPC, polling cycle or subscription callback must not renew this age.
+        received, receipt_ns = self.clock(), time.time_ns()
         if source == 'map':
             width, height = message.info.width, message.info.height
             if width*height > 4_000_000 or width*height != len(message.data):
@@ -90,19 +194,44 @@ class SnapshotBackend:
             data = message_dict(message)
         stamp = header_stamp_ns(data.get('header'))
         with self.lock:
-            if source != 'map' and stamp is not None and stamp <= self.source_stamps.get(source, -1):
-                return  # Repeated/regressed captures never renew sample freshness.
+            if source == 'odom' and stamp and source in self.samples:
+                last_rx, _, previous = self.samples[source]
+                last_stamp = previous['timing'].get('source_stamp_ns')
+                if last_stamp and stamp - last_stamp > (received - last_rx) * 1e9 + ODOM_AGE_MS * MS:
+                    # One corrupt future stamp must not suppress every subsequent
+                    # good frame. Sustained jumps require a subscription rebind.
+                    return
+            if (source != 'map' and stamp is not None and stamp <= self.source_stamps.get(source, -1)
+                    and not self._new_clock_epoch(source, stamp, received)):
+                return
             if stamp is not None:
                 self.source_stamps[source] = stamp
-            data['timing'] = source_timing(data)
+            self._restart_stamps.pop(source, None)
+            data['timing'] = source_timing(data, receipt_ns, receipt_monotonic_s=received)
+            if source == 'odom':
+                self._odom_clock.observe(data['timing'], (
+                    (key, self.samples[key][2]['timing']) for key in ('pose', 'scan')
+                    if key in self.samples))
+                pose = _wheel_pose(data)
+                if stamp is None or pose is None:
+                    self._wheel_poses.clear()
+                else:
+                    self._wheel_poses.append((stamp, received, pose))
+            if source == 'scan':
+                # Bind geometry to this capture. Later TF updates cannot relabel
+                # a cached scan or turn it into another observation.
+                data.update(self.laser_mount.for_scan(data.get('header') or {}, received, self.max_age_s))
+                # Navi's frame-less point-cloud input starts its 600 ms age
+                # window on receipt. Never inject an already expired sample.
+                data['scan_deadline'] = scan_deadline(received, self.max_age_s)
             self.sequence += 1
-            self.samples[source] = (self.clock(), self.sequence, data)
+            self.samples[source] = (received, self.sequence, data)
 
     def health(self):
         with self.lock:
             ages = {name: max(0, self.clock() - item[0]) for name, item in self.samples.items()}
         return {'state': 'ready' if all(name in ages and ages[name] <= self.max_age_s
-                                      for name in ('odom', 'imu', 'scan')) else 'loading',
+                                      for name in self.REQUIRED) else 'loading',
                 'backend': 'external_ros_readonly', 'control_available': False,
                 'sources_age_s': ages, 'max_age_s': self.max_age_s,
                 'capabilities': list(self.METHODS)}
@@ -116,6 +245,12 @@ class SnapshotBackend:
             raise RuntimeError('unsupported_snapshot_method: '+method)
         with self.lock:
             sample = self.samples.get(source)
+            if source == 'scan' and sample is not None:
+                received, _, data = sample
+                if 'diagnostic_pose' not in data:
+                    # Freeze the pair on first read without waiting for another sample.
+                    data['diagnostic_pose'], data['odom_pair'] = _scan_pose(
+                        self._wheel_poses, received, data['timing'].get('source_stamp_ns'))
         if sample is None:
             return {'source_state': 'unavailable' if source == 'map' else 'loading', 'source': source}
         received, sequence, data = sample
@@ -140,48 +275,166 @@ class SnapshotBackend:
                     'source': 'ros-adapter', 'localization': localization}
         if source == 'imu':
             return {'measurement': data, 'timestamp': sequence, 'timing': data['timing']}
-        return {'scan': {**data, 'frame_id': data.get('header', {}).get('frame_id', '')}}
+        return {'sequence': sequence,
+                'scan': {**data, 'frame_id': data.get('header', {}).get('frame_id', '')}}
+
+
+def _available_network():
+    try:
+        settings = network_settings()
+        # DHCP may leave an address assigned for several seconds after link loss.
+        interface = os.environ.get('CRUZR_Y1_ROBOT_INTERFACE', 'eno1')
+        carrier = Path('/sys/class/net') / interface / 'carrier'
+        if carrier.exists() and carrier.read_text().strip() != '1':
+            return None
+        return settings
+    except (OSError, ValueError):
+        return None
+
+
+def _spin_subscriptions(node, snapshots, bound, discovery_s):
+    """Return a new network binding for a DDS rebuild, or None on ROS shutdown."""
+    import rclpy
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
+    from nav_msgs.msg import Odometry, OccupancyGrid
+    from geometry_msgs.msg import PoseStamped
+    from sensor_msgs.msg import Imu, LaserScan
+    # Both inputs feed latest-only consumers. Do not drain old scans after
+    # a busy callback and present them as newly received observations.
+    latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+    topics = {
+        'odom': (Odometry, '/odom', latest),
+        'imu': (Imu, '/imu', qos_profile_sensor_data),
+        'scan': (LaserScan, '/scan', latest),
+        'pose': (PoseStamped, '/slam/pose', qos_profile_sensor_data),
+    }
+
+    def subscribe(source):
+        message_type, topic, qos = topics[source]
+        return node.create_subscription(message_type, topic,
+            lambda msg: snapshots.receive(source, msg), qos)
+
+    dynamic = {source: subscribe(source) for source in topics}
+    node.create_subscription(OccupancyGrid, '/map',
+        lambda msg: snapshots.receive('map', msg), QoSProfile(depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+    try:
+        from tf2_msgs.msg import TFMessage
+    except ImportError:
+        # Raw scans and the rest of the reader remain available.
+        snapshots.laser_mount.error = 'lidar_tf2_msgs_unavailable'
+    else:
+        node.create_subscription(TFMessage, '/tf_static',
+            lambda msg: snapshots.receive_laser_tf(msg, '/tf_static'), QoSProfile(depth=8,
+                reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        node.create_subscription(TFMessage, '/tf',
+            lambda msg: snapshots.receive_laser_tf(msg, '/tf'), qos_profile_sensor_data)
+
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    try:
+        started = snapshots.clock()
+        check_at = started + 1.
+        timeout = max(_STALL_S, snapshots.max_age_s * 2)
+        retry_at = {}
+        while rclpy.ok():
+            executor.spin_once(timeout_sec=.5)
+            now = snapshots.clock()
+            if now < check_at:
+                continue
+            check_at = now + 1.
+            ages = snapshots.health()['sources_age_s']
+            stale = []
+            for source in snapshots.REQUIRED:
+                if source in ages:
+                    retry_at.pop(source, None)
+                    if ages[source] >= timeout:
+                        stale.append(source)
+                elif now - started >= max(timeout, discovery_s):
+                    stale.append(source)
+            if not stale:
+                continue
+            current = _available_network()
+            if current is None:
+                continue
+            if current != bound or len(stale) == len(snapshots.REQUIRED):
+                return current
+
+            # Do not repeatedly disconnect healthy sources for one missing sensor.
+            for source in stale:
+                if now < retry_at.get(source, 0.):
+                    continue
+                print(f'[external-ros] rebuild stalled subscription /{source}', flush=True)
+                if not node.destroy_subscription(dynamic[source]):
+                    return current
+                snapshots.reset_subscriptions(source)
+                dynamic[source] = subscribe(source)
+                retry_at[source] = now + _RETRY_S
+        # rclpy.ok() became false. Link loss alone keeps the loop waiting above.
+        return None
+    finally:
+        executor.shutdown()
+
+
+def _run_reader(snapshots, settings, profile):
+    discovery_s = _STALL_S
+    while True:
+        local, peer, domain = settings
+        profile.write_text(dds_profile(local, peer))
+        os.environ['ROS_DOMAIN_ID'] = str(domain)
+        import rclpy
+        from rclpy.executors import ExternalShutdownException
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(rclpy.try_shutdown)
+                rclpy.init()
+                node = rclpy.create_node('cruzr_y1_external_reader')
+                cleanup.callback(node.destroy_node)
+                current = _spin_subscriptions(node, snapshots, settings, discovery_s)
+        except (KeyboardInterrupt, ExternalShutdownException):
+            return
+        except (OSError, RuntimeError) as error:
+            # DHCP and link state can change again during participant creation.
+            # Keep the shared RPC endpoint alive while awaiting a valid binding.
+            print(f'[external-ros] DDS unavailable ({type(error).__name__}), retrying', flush=True)
+            current = None
+            while current is None:
+                time.sleep(_STALL_S)
+                current = _available_network()
+        if current is None:
+            return
+        # A new context recreates DDS discovery and the wired UDP transport.
+        # The loopback server, camera readers and native sessions stay alive.
+        print(f'[external-ros] stalled sources, rebuild DDS on {current[0]}', flush=True)
+        # Allow longer discovery after repeated empty generations.
+        seen = any(key in snapshots.samples for key in snapshots.REQUIRED)
+        discovery_s = _STALL_S if seen else min(_RETRY_S, 2 * discovery_s)
+        snapshots.reset_subscriptions()
+        settings = current
 
 
 def main():
     from common import logsafe
     logsafe.install()
     # Set the transport before importing rclpy. This process never joins core DDS.
-    local, peer, domain = network_settings()
+    settings = network_settings()
+    local, peer, domain = settings
     import tempfile
     with tempfile.TemporaryDirectory(prefix='cruzr-dds-') as directory:
         profile = Path(directory) / 'robot.xml'
-        profile.write_text(dds_profile(local, peer))
         os.environ['ROS_DOMAIN_ID'] = str(domain)
         os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
         os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'] = str(profile)
         os.environ['FASTDDS_DEFAULT_PROFILES_FILE'] = str(profile)
         os.environ.pop('ROS_LOCALHOST_ONLY', None)
         os.environ.pop('FASTDDS_BUILTIN_TRANSPORTS', None)
-        import rclpy
-        from rclpy.qos import qos_profile_sensor_data
-        from rclpy.executors import ExternalShutdownException
-        from nav_msgs.msg import Odometry, OccupancyGrid
-        from geometry_msgs.msg import PoseStamped
-        from sensor_msgs.msg import Imu, LaserScan
-        # Loopback RPC keeps bounded, sampled access logging.
         from rpc import AsyncRunner, make_handler
         from http.server import ThreadingHTTPServer
         snapshots = SnapshotBackend(float(os.environ.get('CRUZR_Y1_SOURCE_MAX_AGE_S', '1.0')))
         from native_backend import NativeBackend
         backend = NativeBackend(snapshots)
         port = int(os.environ.get('CRUZR_Y1_WORKER_PORT', '18748'))
-        rclpy.init()
-        node = rclpy.create_node('cruzr_y1_external_reader')
-        subscriptions = []
-        for source, message_type, topic in (('odom', Odometry, '/odom'), ('imu', Imu, '/imu'),
-                                            ('scan', LaserScan, '/scan'), ('pose', PoseStamped, '/slam/pose')):
-            subscriptions.append(node.create_subscription(message_type, topic,
-                lambda msg, source=source: snapshots.receive(source, msg), qos_profile_sensor_data))
-        from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-        subscriptions.append(node.create_subscription(OccupancyGrid, '/map',
-            lambda msg: snapshots.receive('map', msg), QoSProfile(depth=1,
-                reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL)))
         runner = AsyncRunner()
         server = ThreadingHTTPServer(('127.0.0.1', port), make_handler(backend, runner))
         server.daemon_threads = True
@@ -189,17 +442,13 @@ def main():
         thread.start()
         print(f'[external-ros] {local} -> {peer} domain={domain}; factory RPC 127.0.0.1:{port}', flush=True)
         try:
-            rclpy.spin(node)
-        except (KeyboardInterrupt, ExternalShutdownException):
-            pass
+            _run_reader(snapshots, settings, profile)
         finally:
             server.shutdown()
             server.server_close()
             runner.close()
             if hasattr(backend, 'close'):
                 backend.close()
-            node.destroy_node()
-            rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

@@ -37,9 +37,13 @@ plugins:
   laser_scan:
     enabled: true
     hz: 10
+    # 首口点云按 base_link 前后左右各 35 cm 的方框过滤，原始扫描口保留全部测距。
+    self_filter_enabled: true
   loco_state:
     enabled: true
     hz: 10
+    # 030 实测原厂 /odom 的平移速度随里程计坐标轴。已输出车身速度的固件应选 body。
+    ros_twist_frame: odom
   lifting:
     enabled: true
     direct_min_position_m: -0.35
@@ -73,3 +77,18 @@ plugins:
     enabled: true
     expected_hz: 10
     dry_run: true
+    speed_preset: normal
+    rotate_only: false
+    linear_acceleration: 0.3
+    angular_acceleration: 0.6
+    # 速度下限仅用实测值。全 0 时不向 Navi 声明最小速度。
+    min_vx: 0.0
+    min_vy: 0.0
+    min_wz: 0.0
+    min_wz_moving: 0.0
+    # 030 裸底盘实测前后 0.70、左右 0.60 m。整机含双臂的运动包络待核验。
+    # 保留原有导航保护宽度，声明独立半长，避免改变宽度时连带缩短车头距离。
+    footprint_half_length: 0.35
+    footprint_half_width: 0.35
+    turn_radius_m: 0.0
+    footprint_source: estimate

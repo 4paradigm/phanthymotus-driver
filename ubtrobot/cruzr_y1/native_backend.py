@@ -2,19 +2,39 @@
 from __future__ import annotations
 import asyncio
 import base64
+from itertools import count
 import math
 import os
 import threading
 import time
 from factory_ros import CAMERAS, FactorySensors
-from firmware_rpc import FirmwareRpc
+from firmware_rpc import FirmwareError, FirmwareRpc
 from native_skills import NativeSkills
 from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
-from spatial_backend import SpatialBackend,MapTags
+from spatial_backend import AUTO, PARKED, SpatialBackend, MapTags
 from telemetry import source_timing
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
+_CHASSIS_WRITES = ('chassis.servo_admit', 'chassis.servo_unpark', 'chassis.servo_reconcile',
+                   'chassis.drive', 'chassis.stop')
+
+
+def _stationary(status, modes):
+    if (status.get('mode') not in modes or status.get('moving') is not False
+            or status.get('estop') is not False or status.get('fault') is not False):
+        raise RuntimeError('base_servo_requires_stationary_healthy_autonomous_chassis')
+
+
+def _mode_stamp(status):
+    # ChassisStatus is a state snapshot. Its timestamp may be unchanged for
+    # hours at rest. Zero also accompanies an empty proto3 status message.
+    value = status.get('timestamp')
+    if type(value) is str and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        raise RuntimeError('chassis_mode_timestamp_missing')
+    return value
 
 
 class NativeBackend:
@@ -30,6 +50,13 @@ class NativeBackend:
         self.camera_calibrations = {}
         self.opened_here = set()
         self.requested_streams = {}
+        self._chassis_lock = threading.Lock()
+        self._chassis_arrivals = count(1)
+        self._last_chassis_write = 0
+        self._servo_session = None
+        self._servo_seq = 0
+        self._park_request = None
+        self._unpark_pending = None
         self._drive_checked_at = float("-inf")
         self._drive_active=False
         self._chest_lock = threading.RLock()
@@ -48,6 +75,9 @@ class NativeBackend:
             # This is a local cached snapshot, not a blocking vendor call. Keep
             # joint telemetry out of the pool occupied by camera/network I/O.
             return self.factory.read()
+        if method in _CHASSIS_WRITES:
+            # 线程池排队不保证执行顺序，在入队前记录准入和旧卡请求的先后。
+            return await asyncio.to_thread(self._chassis_write, method, params, next(self._chassis_arrivals))
         # Do not block the ROS reader or serialize camera frames behind status RPCs.
         return await asyncio.to_thread(self.call, method, params)
 
@@ -102,46 +132,8 @@ class NativeBackend:
             if 'current' not in reply:
                 raise RuntimeError('chassis_status_stale')
             return reply['current']
-        if method == 'chassis.servo_admit':
-            if params.get('confirm_motion') is not True:
-                raise ValueError('confirm_motion=true required for base_servo admission')
-            self.spatial.idle()
-            status=self.call('chassis.status',{})
-            if (status.get('mode')!='CHASSIS_MODE_AUTONOMOUS' or status.get('moving') is not False
-                    or status.get('estop') is not False or status.get('fault') is not False):
-                raise RuntimeError('base_servo_requires_stationary_healthy_autonomous_chassis')
-            return {'admitted':True,'chassis':status,'factory_navigation_idle':True}
-        if method == 'chassis.drive':
-            values = [params[k] for k in ('vx', 'vy', 'wz')]
-            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
-                raise ValueError('finite_velocity_required')
-            watchdog = params['watchdog_ms']
-            if type(watchdog) is not int or not 20 <= watchdog <= 1000:
-                raise ValueError('watchdog_ms_out_of_range')
-            if time.monotonic()-self._drive_checked_at > .3:
-                self.spatial.idle()
-                self._drive_checked_at = time.monotonic()
-            expiry=params.get('expires_wall_ms')
-            if expiry is not None:
-                if isinstance(expiry,bool) or not isinstance(expiry,(int,float)) or not math.isfinite(expiry):
-                    raise ValueError('invalid_command_expiry')
-                remaining=int(expiry-time.time()*1000)
-                if remaining<20:
-                    if self._drive_active:
-                        self.call('chassis.stop',{'if_driver_owned':True})
-                    return {'accepted':False,'expired':True}
-                watchdog=min(watchdog,remaining)
-            self._drive_active=True  # a timeout may still have delivered the command
-            self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
-                ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog*1_000_000})
-            return {'accepted': True}
-        if method == 'chassis.stop':
-            if params.get('if_driver_owned') and not self._drive_active:
-                return {'accepted':True,'not_driver_owned':True}
-            self._drive_checked_at = float('-inf')
-            self.rpc.call('navigation', CHASSIS, 'Stop')
-            self._drive_active=False
-            return {'accepted': True}
+        if method in _CHASSIS_WRITES:
+            return self._chassis_write(method, params, next(self._chassis_arrivals))
         if method == 'joints.start':
             return self.factory.start()
         if method == 'joints.stop':
@@ -151,6 +143,214 @@ class NativeBackend:
         if method.startswith('camera.'):
             return self._camera(method, params)
         raise RuntimeError('native_method_not_yet_available: '+method)
+
+    def _servo_interlocks(self):
+        if (self.spatial.mapping_owned or self.spatial.mapping_restore_pending
+                or self.spatial.invoke('Mapper', 'GetStatus').get('value', {}).get('state') != 'MAPPING_STATE_IDLE'):
+            raise RuntimeError('base_servo_mapper_busy_or_unknown')
+        for service, method, field in [('EStopControl', 'GetStatus', 'is_active'),
+                                       ('PowerManager', 'GetBatteryStatus', 'charging')]:
+            result = self.rpc.call('navigation', 'rosanext.system.grpc.' + service, method, timeout=.15)
+            if result.get('value', {}).get(field) is not False:
+                raise RuntimeError('base_servo_admission_blocked_' + field)
+
+    def _unpark(self, session, params, arrival):
+        # A single-use request is issued only by the read-only admission check.
+        # The caller checks for pause/stop before committing it. No queued
+        # request may outlive its original idle/health checks or a newer owner.
+        request = self._park_request
+        if (not session or not request or session != request[0] or self._drive_active
+                or request[1] != self._last_chassis_write or arrival <= request[1]
+                or params.get('confirm_motion') is not True):
+            raise RuntimeError('base_servo_stale_unpark_request')
+        self._park_request = None
+        self._last_chassis_write = arrival
+        _, _, previous, checked_at = request
+        watchdog = params.get('watchdog_ms')
+        if type(watchdog) is not int or not 20 <= watchdog <= 100:
+            raise ValueError('invalid_unpark_watchdog')
+        with self.spatial.lock:
+            # Full checks just ran before the client cancellation checkpoint.
+            # Keep the final write window narrow and re-read the parked state.
+            if self.spatial.mapping_owned or self.spatial.mapping_restore_pending:
+                raise RuntimeError('base_servo_mapper_busy_or_unknown')
+            status = self.rpc.call('navigation', CHASSIS, 'ObserveStatus', timeout=.1).get('current', {})
+            _stationary(status, (PARKED,))
+            if _mode_stamp(status) != previous or not 0 <= time.monotonic() - checked_at <= .3:
+                raise RuntimeError('base_servo_stale_unpark_request')
+            # Parked -> Autonomous requires Drive, not Stop. Never accept
+            # caller-supplied velocity, retry the write or reset an E-stop.
+            self._servo_session = None
+            self._unpark_pending = (session, previous)
+            try:
+                self.rpc.call('navigation', CHASSIS, 'Drive', {
+                    'velocity': {'linear_x': 0., 'linear_y': 0., 'angular_z': 0.},
+                    'watchdog_timeout': watchdog * 1_000_000}, timeout=.2)
+            except FirmwareError:
+                # A definitive firmware refusal differs from a lost reply.
+                self._unpark_pending = None
+                raise
+            for attempt in range(8):
+                if attempt:
+                    time.sleep(.04)
+                status = self.rpc.call('navigation', CHASSIS, 'ObserveStatus', timeout=.1).get('current', {})
+                _stationary(status, (PARKED, AUTO))
+                if status['mode'] == AUTO and _mode_stamp(status) > previous:
+                    break
+            else:
+                raise RuntimeError('base_servo_autonomous_mode_unconfirmed')
+            self.spatial.idle()
+            self._servo_interlocks()
+            status = self.call('chassis.status', {})
+            _stationary(status, (AUTO,))
+            if _mode_stamp(status) <= previous:
+                raise RuntimeError('base_servo_autonomous_mode_unconfirmed')
+            self._unpark_pending = None
+            self._servo_session, self._servo_seq = session, 0
+            self._drive_checked_at = checked_at
+            return {'admitted': True, 'servo_session': session, 'chassis': status,
+                    'factory_navigation_idle': True, 'mode_switched': True}
+
+    def _reconcile_unpark(self, session, arrival):
+        # Read-only recovery after a lost reply. The same write lock also
+        # fences a timed-out unpark waiting in the executor. Never re-park
+        # blindly or overwrite another operator's mode.
+        pending = self._unpark_pending
+        if not session or (pending and pending[0] != session) or self._drive_active:
+            raise RuntimeError('base_servo_unpark_owner_mismatch')
+        if self._park_request and self._park_request[0] == session:
+            self._park_request = None
+        self._last_chassis_write = max(arrival, self._last_chassis_write)
+        # A delayed status update may follow a lost Drive reply. Poll only
+        # unchanged, healthy snapshots, within the servo client's 1 s timeout.
+        # Elapsed time and repeated reads alone cannot confirm that write.
+        for attempt in range(1, 4):
+            if attempt > 1:
+                time.sleep(.04)
+            reply = self.rpc.call('navigation', CHASSIS, 'ObserveStatus', timeout=.15)
+            status = reply.get('current')
+            if not isinstance(status, dict):
+                raise RuntimeError('chassis_status_stale')
+            _stationary(status, (PARKED, AUTO))
+            stamp = _mode_stamp(status)
+            if not pending or stamp > pending[1]:
+                break
+            if stamp < pending[1]:
+                raise RuntimeError('base_servo_autonomous_mode_unconfirmed: chassis_timestamp_regressed')
+        else:
+            raise RuntimeError('base_servo_autonomous_mode_unconfirmed: chassis_timestamp_unchanged'
+                               ' (3 次只读核验，底盘状态未更新，保留控制权)')
+        if self._servo_session == session:
+            self._servo_session = None
+        self._unpark_pending = None
+        return {'stationary': True, 'servo_session': session, 'chassis': status,
+                'attempts': attempt}
+
+    def _chassis_write(self, method, params, arrival):
+        # HTTP 超时不取消后台 RPC。只串行化底盘写操作，读数和相机不等这个锁。
+        session = params.get('servo_session')
+        if 'servo_session' in params or 'servo_seq' in params:
+            if not isinstance(session, str) or not session:
+                raise ValueError('invalid_servo_session')
+        with self._chassis_lock:
+            if method == 'chassis.servo_reconcile':
+                return self._reconcile_unpark(session, arrival)
+            if self._unpark_pending:
+                raise RuntimeError('base_servo_unpark_unconfirmed')
+            if method == 'chassis.servo_unpark':
+                return self._unpark(session, params, arrival)
+            if session is None or method == 'chassis.servo_admit':
+                if arrival < self._last_chassis_write:
+                    return {'accepted': False, 'reason': 'stale_chassis_request'}
+            if method == 'chassis.servo_admit':
+                if params.get('confirm_motion') is not True:
+                    raise ValueError('confirm_motion=true required for base_servo admission')
+                if self._drive_active or (session and session == self._servo_session):
+                    raise RuntimeError('chassis_servo_busy')
+                checked_at = time.monotonic()
+                self.spatial.idle()
+                loco = session is not None and params.get('prepare_parked') is True
+                if loco:
+                    self._servo_interlocks()
+                status = self.call('chassis.status', {})
+                if loco:
+                    stamp = _mode_stamp(status)
+                if loco and status.get('mode') == PARKED:
+                    _stationary(status, (PARKED,))
+                    # The previous owner must not wake the parked chassis with
+                    # a delayed, otherwise valid velocity during this handoff.
+                    self._servo_session = None
+                    self._park_request = (session, arrival, stamp, checked_at)
+                    self._last_chassis_write = arrival
+                    return {'admitted': False, 'servo_session': session, 'parked': True}
+                _stationary(status, (AUTO,))
+                self._park_request = None
+                self._servo_session, self._servo_seq = session, 0
+                self._last_chassis_write = arrival
+                result = {'admitted': True, 'chassis': status, 'factory_navigation_idle': True}
+                if session:
+                    # 从检查开始计时，慢准入不会延长原有的 300 ms 复查间隔。
+                    self._drive_checked_at = checked_at
+                    result['servo_session'] = session
+                return result
+
+            # 旧 base_drive 无准入调用，只能在前一位已停止后接管。
+            legacy_takeover = session is None and method == 'chassis.drive' and not self._drive_active
+            if session != self._servo_session and not legacy_takeover:
+                if method == 'chassis.stop' and not self._drive_active:
+                    return {'accepted': True, 'not_driver_owned': True}
+                return {'accepted': False, 'reason': 'stale_servo_session'}
+            if session:
+                seq = params.get('servo_seq')
+                if type(seq) is not int or seq <= self._servo_seq:
+                    return {'accepted': False, 'reason': 'stale_servo_seq'}
+                # 先登记再调用，超时也不能让更早的 Drive 越过本次 Stop。
+                self._servo_seq = seq
+            self._last_chassis_write = max(arrival, self._last_chassis_write)
+            if method == 'chassis.stop':
+                if (session or params.get('if_driver_owned')) and not self._drive_active:
+                    return {'accepted': True, 'not_driver_owned': True}
+                return self._stop_chassis()
+            return self._drive_chassis(params, session)
+
+    def _stop_chassis(self):
+        self._drive_checked_at = float('-inf')
+        self.rpc.call('navigation', CHASSIS, 'Stop')
+        self._drive_active = False
+        return {'accepted': True}
+
+    def _drive_chassis(self, params, session):
+        values = [params[k] for k in ('vx', 'vy', 'wz')]
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+            raise ValueError('finite_velocity_required')
+        watchdog = params['watchdog_ms']
+        if type(watchdog) is not int or not 20 <= watchdog <= 1000:
+            raise ValueError('watchdog_ms_out_of_range')
+        expiry = params.get('expires_wall_ms')
+        if session or expiry is not None:
+            if isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or not math.isfinite(expiry):
+                raise ValueError('invalid_command_expiry')
+        if session != self._servo_session or time.monotonic() - self._drive_checked_at > .3:
+            self.spatial.idle()
+            self._drive_checked_at = time.monotonic()
+        options = {}
+        if expiry is not None:
+            remaining = int(expiry - time.time() * 1000)
+            if remaining < 20:
+                if self._drive_active:
+                    self._stop_chassis()
+                return {'accepted': False, 'expired': True}
+            watchdog = min(watchdog, remaining)
+            if session:
+                # 限制厂商调用本身的等待时长，不能因重发而延长指令有效期。
+                options['timeout'] = min(remaining, 3000) / 1000
+        self._servo_session = session
+        self._drive_active = True  # 超时也可能已经下发，须等 Stop 成功后再交权。
+        self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
+            ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog * 1_000_000}, **options)
+        if session:
+            return {'accepted': True, 'watchdog_ms': watchdog}
+        return {'accepted': True}
 
     def _chest_panel(self, method, params=None):
         servo = 'rosanext.hardware.grpc.Servo'
@@ -266,7 +466,10 @@ class NativeBackend:
             if method == 'camera.start':
                 return self.factory.start(camera, params.get('stream_type', 'color'))
             if method == 'camera.capture_frame':
-                frame = self.factory.read(camera, stream)
+                if params.get('head_sync') is True:
+                    frame = self.factory.read(camera, stream, head_sync=True)
+                else:
+                    frame = self.factory.read(camera, stream)
                 stamp = frame.get('timing',{}).get('source_stamp_ns')
                 if stamp is not None and stamp == params.get('after_stamp_ns'):
                     return {'frame_unchanged':True}

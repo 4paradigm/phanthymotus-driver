@@ -1,4 +1,5 @@
 """Cross-driver card contracts and documented ROSA behavior adapters."""
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -8,8 +9,8 @@ import time
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
-from common.odom import build_interface, build_sample
-from telemetry import source_timing, display_fields
+from common.odom import MAX_CLOCK_SKEW_MS, build_interface, build_sample, is_fresh, resolve_stamp_ms
+from telemetry import MS, ODOM_AGE_MS, display_fields, planar_yaw, source_timing
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
 from device import (_JsonSensorPlugin, WorkerClient, WorkerError, _finite_number,
@@ -73,24 +74,69 @@ class LocoStatePlugin(_JsonSensorPlugin):
 
     def __init__(self, config, namespace, worker, ros2):
         super().__init__(config, namespace, worker, ros2)
+        # Y1 030's factory ROS /odom linear velocity follows the odom axes
+        # despite child_frame_id=base_link. Firmware reporting body twist
+        # must select "body" explicitly. Non-ROS sources already use body axes.
+        self._ros_twist_frame = config.get("ros_twist_frame", "odom")
+        if self._ros_twist_frame not in ("body", "odom"):
+            raise ValueError("loco_state.ros_twist_frame must be body or odom")
         self._topic = f"/{namespace}/state/odom"
+        # Discovery can precede the first observation. Keep the clock policy
+        # stable and identify the actual source on each sample and snapshot.
+        self._odom_contract = build_interface(
+            provides=["vx", "vy", "wz"], rate_hz=self._hz, pose_drift="unbounded",
+            timing={"stamp_source": "received"})
+        self._odom_contract["topic"] = self._topic
+        self._odom_contract["slam_pose"] = {"available": True, "profile": "motus_slam/1"}
+        self._odom_contract["vendor"] = {"stamp_policy": {
+            "preferred": "robot", "fallback": "received", "max_skew_ms": MAX_CLOCK_SKEW_MS,
+            "unverified_ros": "source_or_relative_delay", "max_age_ms": ODOM_AGE_MS}}
         self._display_topic = f"/{namespace}/loco/state"
         self._display_publisher = None
         self._source_stamp = object()
+        self._segment_id = f"cruzr_y1_odom_{uuid4().hex[:12]}"
+        self._last_slam_stamp_ns = None
+        self._last_slam_frames = None
         self._chassis_at=float("-inf")
         self._chassis_status={}
         self._chassis_error=None
+
+    def start(self):
+        self._segment_id = f"cruzr_y1_odom_{uuid4().hex[:12]}"
+        self._last_slam_stamp_ns = None
+        self._last_slam_frames = None
+        return super().start()
+
+    def _input_metadata(self):
+        return {
+            self._topic: {
+                "schema": "motus.slam_input/1",
+                "topic": self._topic,
+                "format": "state/odom",
+                "frame_id": "odom",
+                "child_frame_id": "base_link",
+                "clock_id": "host_realtime",
+            }
+        }
 
     def _topics(self):
         return [{"topic": self._display_topic, "format": "data/json",
                  "desc": "当前位姿、朝向和速度；标明定位来源与坐标系"},
                 {"topic": self._topic, "format": "state/odom",
-                 "desc": "Navi 速度反馈，motus.odom/1，body SI 单位"}]
+                 "desc": "Navi 速度反馈与 SLAM 里程计，motus.odom/1 (motus_slam/1)，body SI 单位"}]
 
     def get_tool(self):
         out = super().get_tool()
         out["topic_out"] = self._topics()
+        out["odom_interface"] = self._odom_interface(self._last.get("vendor") or {})
+        out["input_metadata"] = self._input_metadata()
         return out
+
+    def _odom_interface(self, vendor):
+        declaration = deepcopy(self._odom_contract)
+        if "stamp_source" in vendor:
+            declaration["timing"]["stamp_source"] = vendor["stamp_source"]
+        return declaration
 
     def _ensure_ros(self):
         super()._ensure_ros()
@@ -98,22 +144,159 @@ class LocoStatePlugin(_JsonSensorPlugin):
             from std_msgs.msg import String
             self._display_publisher = self._node.create_publisher(String, self._display_topic, 1)
 
+    def _body_twist(self, raw):
+        twist = (raw.get("twist") or {}).get("twist") or {}
+        linear, angular = twist.get("linear") or {}, twist.get("angular") or {}
+
+        def finite(value):
+            return value if type(value) in (int, float) and math.isfinite(value) else None
+
+        vx, vy, wz = finite(linear.get("x")), finite(linear.get("y")), finite(angular.get("z"))
+        source_frame = self._ros_twist_frame if raw.get("source") == "ros-adapter" else "body"
+        yaw = None
+        if source_frame == "odom":
+            if ((raw.get("header") or {}).get("frame_id") != "odom" or
+                    raw.get("child_frame_id") != "base_link"):
+                raise ValueError("odom_unexpected_frames")
+            # Only the orientation from this exact wheel sample transforms its
+            # velocity. The asynchronous SLAM pose may have a different origin.
+            pose = (raw.get("pose") or {}).get("pose") or {}
+            yaw = planar_yaw(pose.get("orientation"))
+            if yaw is None:
+                raise ValueError("odom_invalid_orientation")
+            if vx is None or vy is None:
+                raise ValueError("odom_incomplete_planar_velocity")
+            c, s = math.cos(yaw), math.sin(yaw)
+            vx, vy = c*vx + s*vy, -s*vx + c*vy
+        return [vx, vy, None, None, None, wz], {
+            "input_frame": source_frame, "output_frame": "body", "odom_yaw_used_rad": yaw}
+
+    @staticmethod
+    def _slam_pose(raw, stamp_ms):
+        """Normalize ROS PoseWithCovariance into motus_slam/1 pose dict."""
+        raw_pose = raw.get("pose")
+        if not isinstance(raw_pose, dict):
+            return None
+        inner = raw_pose.get("pose") if isinstance(raw_pose.get("pose"), dict) else raw_pose
+        pos = inner.get("position")
+        ori = inner.get("orientation")
+        if not isinstance(pos, dict) or not isinstance(ori, dict):
+            return None
+        try:
+            x = float(pos["x"])
+            y = float(pos["y"])
+            z = float(pos.get("z", 0.0))
+            qx = float(ori["x"])
+            qy = float(ori["y"])
+            qz = float(ori["z"])
+            qw = float(ori["w"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (x, y, z, qx, qy, qz, qw)):
+            return None
+        norm = math.hypot(qx, qy, qz, qw)
+        if norm <= 0.0:
+            return None
+        cov = raw_pose.get("covariance")
+        if (isinstance(cov, (list, tuple)) and len(cov) == 36
+                and all(type(v) in (int, float) and math.isfinite(v) for v in cov)):
+            cov = [float(v) for v in cov]
+        else:
+            cov = None
+        frame_id = (raw.get("header") or {}).get("frame_id") or raw.get("frame_id") or "odom"
+        child_frame_id = raw.get("child_frame_id") or "base_link"
+        return {
+            "frame_id": frame_id,
+            "child_frame_id": child_frame_id,
+            "stamp_ms": stamp_ms,
+            "position": [x, y, z],
+            "quaternion": [qx / norm, qy / norm, qz / norm, qw / norm],
+            "covariance": cov,
+        }
+
     def _read(self):
+        # Only the preview needs chassis status. Finish its occasional slow
+        # RPC before fetching the latest wheel sample from the ROS reader.
+        if time.monotonic() - self._chassis_at >= .5:
+            try:
+                self._chassis_status = self._worker.call("chassis.status")
+                self._chassis_error = None
+            except Exception as exc:
+                self._chassis_status = {}
+                self._chassis_error = type(exc).__name__
+            self._chassis_at = time.monotonic()
         raw = self._worker.call("chassis.odometry")
         stamp = raw.get("timestamp")
         if stamp is not None and stamp == self._source_stamp:
             return None
         if stamp is not None:
             self._source_stamp = stamp
-        twist = (raw.get("twist") or {}).get("twist") or {}
-        linear, angular = twist.get("linear") or {}, twist.get("angular") or {}
-        def finite(value):
-            return value if isinstance(value, (int, float)) and math.isfinite(value) else None
-        values = [finite(linear.get("x")), finite(linear.get("y")), None,
-                  None, None, finite(angular.get("z"))]
+        values, conversion = self._body_twist(raw)
+        # A cached ROS sample must carry its original reader receipt. Older
+        # synchronous (non-caching) adapters may only have read-completion time.
+        ros_sample = raw.get('source') == 'ros-adapter'
+        if ros_sample and not isinstance(raw.get('timing'), dict):
+            raise ValueError('odom_reader_receipt_missing')
         timing = source_timing(raw)
-        sample = build_sample(stamp_ms=timing['stamp_ns'] // 1_000_000, twist=values,
-                              pose=raw.get("pose"), vendor={**raw, 'timing': timing})
+        receipt_ns, source_ns = timing.get('receipt_stamp_ns'), timing.get('source_stamp_ns')
+        if type(receipt_ns) is not int or receipt_ns <= 0:
+            raise ValueError('odom_reader_receipt_invalid')
+        source_ms = source_ns // MS if type(source_ns) is int and source_ns > 0 else None
+        stamp_ms, provenance = resolve_stamp_ms(vendor_ms=source_ms, received_ms=receipt_ns // MS)
+        stamp_ns = stamp_ms * MS
+        slam_stamp_source = "receipt_estimated"
+        if ros_sample:
+            if source_ms is None:
+                raise ValueError('odom_source_stamp_missing')
+            if provenance['stamp_source'] == 'robot':
+                if not 0 <= receipt_ns - source_ns <= ODOM_AGE_MS * MS:
+                    raise ValueError('odom_stale_or_future')
+                stamp_ns = source_ns
+                slam_stamp_source = "measurement"
+            else:
+                # A known measurement may not fall back to a newer host receipt.
+                # For disjoint clocks use the reader's paired, host-based estimate.
+                mapping = timing.get('clock_mapping')
+                if not isinstance(mapping, dict):
+                    raise ValueError('odom_clock_unavailable')
+                if mapping.get('verified') is True:
+                    raise ValueError('odom_stale_or_future')
+                delay = mapping.get('extra_delay_ns')
+                if (mapping.get('method') != 'ros_relative_delay'
+                        or mapping.get('reference') not in ('pose', 'scan')
+                        or timing.get('receipt_monotonic_s') is None or type(delay) is not int
+                        or delay < 0 or type(mapping.get('offset_ns')) is not int
+                        or source_ns + mapping['offset_ns'] != receipt_ns - delay):
+                    raise ValueError(mapping.get('error') or 'odom_clock_unavailable')
+                if delay > ODOM_AGE_MS * MS:
+                    raise ValueError('odom_stale_or_future')
+                stamp_ns = receipt_ns - delay
+                stamp_ms = stamp_ns // MS
+                provenance['stamp_reason'] = 'first reader receipt minus estimated ROS queue delay'
+        slam_pose = self._slam_pose(raw, stamp_ms)
+        if slam_pose is not None:
+            frames = (slam_pose["frame_id"], slam_pose["child_frame_id"])
+            if ((self._last_slam_frames is not None and frames != self._last_slam_frames)
+                    or (self._last_slam_stamp_ns is not None and stamp_ns <= self._last_slam_stamp_ns)):
+                self._segment_id = f"cruzr_y1_odom_{uuid4().hex[:12]}"
+            self._last_slam_frames = frames
+            self._last_slam_stamp_ns = stamp_ns
+        motus_slam = {
+            "status": "tracking" if slam_pose is not None else "lost",
+            "stamp_source": slam_stamp_source if slam_pose is not None else "unknown",
+            "segment_id": self._segment_id,
+            "clock_id": "host_realtime",
+            "stamp_ns": stamp_ns,
+            "pose_reference": "body",
+            "pose_source": "chassis_odometry",
+            "pose_kind": "measured",
+            "planar": True,
+        }
+        sample = build_sample(stamp_ms=stamp_ms, twist=values, pose=slam_pose,
+                              vendor={**raw, 'timing': timing, **provenance,
+                                      "twist_conversion": conversion,
+                                      "motus_slam": motus_slam})
+        sample["motion_model"] = "planar"
         # A separately received map pose may be absent/stale. Never relabel wheel
         # odometry as localization or inject map-frame position into body twist.
         localization = raw.get("localization") or {}
@@ -123,24 +306,15 @@ class LocoStatePlugin(_JsonSensorPlugin):
         frame = header.get("frame_id") or raw.get("frame_id") or "odom"
         position = (pose or {}).get("position")
         orientation = (pose or {}).get("orientation")
-        yaw = None
-        if orientation and all(finite(orientation.get(k)) is not None for k in ("x", "y", "z", "w")):
-            x, y, z, w = [orientation[k] for k in ("x", "y", "z", "w")]
-            if x*x+y*y+z*z+w*w > 0:
-                yaw = math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
+        yaw = planar_yaw(orientation)
         pose_timing = source_timing(localization) if localized else timing
-        if time.monotonic()-self._chassis_at >= .5:
-            try:
-                self._chassis_status=self._worker.call('chassis.status')
-                self._chassis_error=None
-            except Exception as exc:
-                self._chassis_status={}
-                self._chassis_error=type(exc).__name__
-            self._chassis_at=time.monotonic()
+        self._check_odom_age(sample)
         self._display = {"timestamp_ms": pose_timing['stamp_ns'] // 1_000_000,
                          "timing": pose_timing, "odom_timing": timing, "frame_id": frame,
                          "pose_source": "slam" if localized else "odometry",
                          "localization_state": localization.get("source_state", "unavailable"),
+                         "twist_conversion": conversion,
+                         "odom_stamp_source": provenance["stamp_source"],
                          "position": position, "orientation": orientation,
                          "yaw_rad": yaw, "velocity_body_mps": {"x": values[0], "y": values[1]},
                          "yaw_rate_rad_s": values[5]}
@@ -148,22 +322,46 @@ class LocoStatePlugin(_JsonSensorPlugin):
                              **{'chassis_'+k:v for k,v in self._chassis_status.items()})
         return sample
 
-    def _make_message(self, payload):
+    @staticmethod
+    def _check_odom_age(sample):
+        timing = sample['vendor']['timing']
+        first = timing.get('receipt_monotonic_s')
+        now_ms = time.time_ns() // MS
+        receipt_ms = timing['receipt_stamp_ns'] // MS
+        spent = max(0, receipt_ms - sample['stamp_ms'])
+        if (not is_fresh(sample, now_ms, ODOM_AGE_MS)
+                or not 0 <= now_ms - receipt_ms <= ODOM_AGE_MS
+                or (first is not None and not 0 <= time.monotonic() - first <= (ODOM_AGE_MS - spent) / 1000)):
+            raise ValueError('odom_stale_or_future')
+
+    def _publish_payload(self, payload):
         message = super()._make_message(payload)
+        self._check_odom_age(payload)
+        self._publisher.publish(message)
         if self._display_publisher is not None:
             self._display_publisher.publish(super()._make_message(display_fields(self._display)))
-        return message
 
     def _state(self):
         out = super()._state()
         out["topic_out"] = self._topics()
         out["display"] = getattr(self, "_display", {})
-        out["odom_interface"] = build_interface(
-            provides=["vx", "vy", "wz"], rate_hz=self._hz,
-            pose_drift="unbounded", timing={"stamp_source": "robot" if
-                ((self._last.get('vendor') or {}).get('timing') or {}).get('source_stamp_ns') else "received"})
-        out['source_timing'] = ((self._last.get('vendor') or {}).get('timing') or {})
-        out["odom_interface"]["topic"] = self._topic
+        vendor = out['latest'].get('vendor') or {}
+        out['ros_twist_frame'] = self._ros_twist_frame
+        out['twist_conversion'] = vendor.get('twist_conversion')
+        out['source_timing'] = vendor.get('timing') or {}
+        if out["state"] == "running" and out["latest"]:
+            first = out["source_timing"].get("receipt_monotonic_s")
+            if first is not None:
+                out["age_s"] = time.monotonic() - first
+            try:
+                self._check_odom_age(out["latest"])
+            except ValueError as exc:
+                out.update(state="stale", message=str(exc))
+        out['odom_clock'] = {key: vendor.get(key) for key in ('stamp_source', 'stamp_reason')}
+        out['odom_clock'].update({key: out['source_timing'].get(key)
+                                  for key in ('clock_status', 'stamp_skew_ms', 'clock_mapping')})
+        out["odom_interface"] = self._odom_interface(vendor)
+        out["input_metadata"] = self._input_metadata()
         return out
 
 
@@ -172,12 +370,43 @@ class MotionGate:
     def __init__(self):
         self.lock = threading.RLock()
         self.owner = None
+        self._servo_owner = self._pause_servo = self._handover = None
+
+    def bind_servo(self, owner, pause):
+        """Only the single continuous velocity card may volunteer to yield."""
+        with self.lock:
+            if self._pause_servo is not None:
+                raise ValueError('base_servo_already_bound')
+            self._servo_owner, self._pause_servo = owner, pause
 
     def claim(self, owner):
         with self.lock:
+            if self._handover is not None:
+                raise ValueError('base_handover_pending:' + self._handover)
             if self.owner is not None:
                 raise ValueError("base_busy:" + self.owner)
             self.owner = owner
+
+    def claim_explicit(self, owner, reason):
+        """Call only after validating the requested motion and its confirmation."""
+        with self.lock:
+            if self.owner is None or self.owner != self._servo_owner or self._handover is not None:
+                return self.claim(owner)
+            # Reserve the gap between release and takeover, including against
+            # a concurrent resume. Never hold the gate lock across a stop RPC.
+            self._handover = owner
+        try:
+            try:
+                confirmed = self._pause_servo(reason)
+            except Exception as exc:
+                raise ValueError('base_servo_stop_unconfirmed') from exc
+            with self.lock:
+                if confirmed is not True or self.owner is not None:
+                    raise ValueError('base_servo_stop_unconfirmed')
+                self.owner = owner
+        finally:
+            with self.lock:
+                self._handover = None
 
     def release(self, owner):
         with self.lock:
@@ -312,26 +541,27 @@ class BaseDrivePlugin:
                     if math.hypot(velocity["vx"],velocity["vy"]) > self._max_linear + 1e-9 or abs(velocity["wz"]) > self._max_angular + 1e-9:
                         raise ValueError("velocity exceeds configured driver cap")
                     ident, cancelled = "cruzr_move_" + uuid4().hex, threading.Event()
-                    self.gate.claim(ident)
+                    self.gate.claim_explicit(ident, 'base_drive.move')
                     self._active = (ident, cancelled)
                     threading.Thread(target=self._move, args=(ident, cancelled, duration, velocity), daemon=True).start()
                     return {"state": "moving", "action_id": ident}
                 if action == 'move_relative':
-                    with self.gate.lock:
-                        if self.gate.owner:
-                            raise ValueError('base_busy:'+self.gate.owner)
                     x,y,yaw = [_finite_number(args.get(k),k) for k in ('x','y','yaw')]
                     if math.hypot(x,y)>5 or abs(yaw)>180:
                         raise ValueError('relative_target_exceeds_5m_or_180deg')
                     speed=args.get('speed','low')
                     if speed not in ('low','medium','high'):
                         raise ValueError('invalid_speed_preset')
-                    self._relative_frame=None
-                    initial=self._odom_pose()
-                    px,py,pa=initial
-                    target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
                     ident,cancelled='cruzr_move_'+uuid4().hex,threading.Event()
-                    self.gate.claim(ident)
+                    self.gate.claim_explicit(ident, 'base_drive.move_relative')
+                    # The origin must be measured after the previous owner stopped.
+                    try:
+                        self._relative_frame=None
+                        px,py,pa=self._odom_pose()
+                    except Exception:
+                        self.gate.release(ident)
+                        raise
+                    target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
                     self._active=(ident,cancelled)
                     threading.Thread(target=self._relative,args=(ident,cancelled,target,speed),daemon=True).start()
                     return {'state':'moving','action_id':ident}
@@ -448,10 +678,13 @@ class BaseDrivePlugin:
 
 class BuiltinSkillPlugin:
     """Internal workflow runner for navigation, localization and factory presets."""
-    def __init__(self, config, worker, name, skill, gate=None, notify=None):
+    def __init__(self, config, worker, name, skill, gate=None, notify=None, *,
+                 allow_servo_handover=False):
         self.config, self.worker = config, worker
         self.name, self.skill = name, skill
         self.gate, self.notify = gate, notify or _acp_notify
+        # Only the workflow constructor may opt in. Canvas arguments cannot grant ownership.
+        self._allow_servo_handover = allow_servo_handover is True
         self.lock = threading.RLock()
         self.active, self.latest = None, None
         self.cancel_requested = threading.Event()
@@ -531,7 +764,10 @@ class BuiltinSkillPlugin:
                     raise ValueError("skill_action_active")
                 ident = f"cruzr_{self.name}_{uuid4().hex}"
                 if self.gate:
-                    self.gate.claim(ident)
+                    if self._allow_servo_handover:
+                        self.gate.claim_explicit(ident, self.name + '.' + action)
+                    else:
+                        self.gate.claim(ident)
                 self.cancel_requested = threading.Event()
                 self.started = False
                 self.active = ident

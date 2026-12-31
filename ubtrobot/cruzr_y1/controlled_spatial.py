@@ -23,7 +23,8 @@ class ControlledSpatial:
     MOTION_ACTIONS = ('navigate_to_pose', 'navigate_to_tag', 'relocalize', 'start_mapping', 'stop_mapping')
     def __init__(self,config,worker,gate):
         self.worker,self.gate,self.lock=worker,gate,threading.RLock()
-        self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation',gate=gate)
+        self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation',gate=gate,
+                                           allow_servo_handover=True)
         self.localization=LocalizationWorkflow(config,worker,'controlled_spatial','Localization',gate=gate)
         password=config.get('password')
         if password is not None and not isinstance(password,str):

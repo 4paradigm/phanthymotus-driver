@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import re
 import threading
-from device import CameraPlugin, DepthCameraPlugin
+from device import CameraPlugin, DepthCameraPlugin, camera_declarations
 from factory_ros import RECORD_COLOR
 from common.vendor_runtime import tool, action_schema
 
@@ -88,6 +88,7 @@ STEREO_DEVICES = {
 
 
 class CameraCard:
+    SERIALIZE_INSTANCE_LIFECYCLE = True
     NAME = 'camera'
     DESCRIPTION = 'Y1 多实例头部/双腕 RGB-D：选择设备及 RGB/深度通道，各实例独立启停。'
     DEVICES = DEVICES
@@ -168,6 +169,11 @@ class CameraCard:
         if ident in self.config_errors:
             state={**state,'acquisition_state':state['state'],'state':'error','error':self.config_errors[ident]}
         topic = self._topic(cfg)
+        if ident not in self.nodes and cfg['device_path'] in DEVICES:
+            # Only info() knows the configured stream. Core keys these top-level
+            # declarations by the actual topic_out topic when starting VOP/Navi.
+            state['camera_info'] = camera_declarations(
+                topic, FORMATS[cfg['channel']], cfg['device_path'], self.NAME, {})
         return {**state, **cfg, 'configured':True, 'viewpoint':self.DEVICES[cfg['device_path']][2],
                 'config_error':self.config_errors.get(ident), 'topic_out':[{'topic':topic,'format':FORMATS[cfg['channel']]}],
                 'active_instances':list(self.nodes),
@@ -261,15 +267,20 @@ class CameraCard:
                         # CameraPlugin.start performs ROS-node setup and remote
                         # stream admission. Do not serialize other instances on
                         # that potentially slow operation.
+                        node = self.nodes[ident][0]
                         self.lock.release()
                         try:
-                            self.nodes[ident][0].start()
+                            node.start()
+                            node.wait_for_calibration()
                         finally:
                             self.lock.acquire()
+                        if ident not in self.nodes or self.nodes[ident][0] is not node:
+                            return {'state':'error', 'error':'camera_start_superseded', 'instance_id':ident}
                     except Exception:
                         # A failed admission must not leave a ROS node or a
                         # stream running outside the lifecycle wrapper's set.
-                        self._stop_one(ident)
+                        if ident in self.nodes and self.nodes[ident][0] is node:
+                            self._stop_one(ident)
                         raise
                 out = self._info(ident)
                 if ident in self.nodes:
