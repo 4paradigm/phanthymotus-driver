@@ -1148,9 +1148,12 @@ class TeleopControl:
                             tgt_pos, tgt_rot = cur_tgt_pos, rot
                         if not violation and not any(applied) and clamped != last_target:
                             violation = 'path_guard'
-                        if (not violation and clamped != last_target and not any(applied[:3])
-                                and not follows_pivot(cur_tgt_pos, pos, before_rot, rot, applied[3:], period, tool_tilt)):
-                            violation = 'path_guard'
+                        if not violation and clamped != last_target and not any(applied[:3]):
+                            pivot_ref = before if tool_tilt else cur_tgt_pos
+                            if not follows_pivot(pivot_ref, pos, before_rot, rot, applied[3:], period, tool_tilt):
+                                violation = 'path_guard'
+                            elif tool_tilt:
+                                tgt_pos = pos.copy()
                         if not violation and clamped != last_target and any(applied[:3]):
                             eff_vel = np.asarray(applied[:3], dtype=float)
                             ws_guarded = any(g in WORKSPACE_GUARDS for g in guards)

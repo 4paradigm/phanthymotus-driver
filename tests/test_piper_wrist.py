@@ -50,7 +50,7 @@ def test_arm_tilt_config_and_diagonal_speed():
 
 @pytest.mark.parametrize('axis,sign', [('rx', 1), ('rx', -1), ('ry', 1), ('ry', -1)])
 def test_arm_tilt_worker_uses_measured_axes_and_requires_release(monkeypatch, axis, sign):
-    from agilex.piper.teleop_kinematics import _log_so3
+    from agilex.piper.teleop_kinematics import MAX_ORIENT_TIP_SPEED_M_S, _log_so3
 
     env = _make_hw_env(monkeypatch, {'rotation_frame': 'arm', 'hardware_rate_hz': 20})
     try:
@@ -58,8 +58,8 @@ def test_arm_tilt_worker_uses_measured_axes_and_requires_release(monkeypatch, ax
         env.feed(False)
         env.bundle.dispatch(pad.NAME, dict(action='arm', workspace_clear=True, take_control=True))
         gate.wait_boundary()
-        fk = env.card._kin.fk_and_jacobian
-        p, start, _ = fk(np.radians(np.array(env.sdk.raw) / 1000))
+        fk_w = env.card._kin._fk_wrist_and_tip
+        prev_pos, start, w0, _, _ = fk_w(np.radians(np.array(env.sdk.raw) / 1000))
         j1 = env.sdk.raw[0] / 1000.0
         u_r = np.array([np.cos(np.radians(j1)), np.sin(np.radians(j1)), 0.0])
         u_t = np.array([-u_r[1], u_r[0], 0.0])
@@ -67,9 +67,18 @@ def test_arm_tilt_worker_uses_measured_axes_and_requires_release(monkeypatch, ax
         for _ in range(10):
             env.feed(True, {axis: sign})
             gate.step()
-            pos, rot, _ = fk(np.radians(np.array(env.sdk.raw) / 1000))
-            assert np.linalg.norm(pos - p) <= .00051
-        assert float(_log_so3(rot @ start.T) @ expected) > .03
+            pos, rot, w_pos, _, _ = fk_w(np.radians(np.array(env.sdk.raw) / 1000))
+            assert np.linalg.norm(pos - prev_pos) <= MAX_ORIENT_TIP_SPEED_M_S * 0.05 + 5.5e-4
+            assert np.linalg.norm(w_pos - w0) < 0.02
+            prev_pos = pos
+        assert float(_log_so3(rot @ start.T) @ expected) > .10
+        assert np.allclose(env.card._target_pos, prev_pos)
+        for _ in range(3):
+            env.feed(True, {'ly': 1})
+            gate.step()
+            pos, _, _, _, _ = fk_w(np.radians(np.array(env.sdk.raw) / 1000))
+        assert pos[0] > prev_pos[0] + 0.002
+        assert 'path_guard' not in env.card.snapshot_info()['guards']
         assert env.card.snapshot_info()['rotation_frame'] == 'arm'
         conflict = env.feed(True, {'rx': 1, 'dpad_x': -1})
         assert conflict['input_error'] == 'mixed_rotation_frames'
@@ -102,7 +111,7 @@ def test_arm_tilt_rounding_nudge_and_dpad_roll_flag_separation(monkeypatch):
         req = pad._arm_request((0.0, 0.0, 0.0, 0.0, 0.35, 0.0), start[0], 0.35)
         vel = pad._slew_twist((0.0,) * 6, req, 0.05, 0.6, 2.0, vector_rotation=True)
         qn, *_ = env.card._kin.step(np.radians(start), p0, r0, vel, 0.05, lo, hi,
-                                    tool_tilt=True, max_step_rad=math.radians(1.5), **env.card.workspace)
+                                    tool_tilt=False, max_step_rad=math.radians(1.5), **env.card.workspace)
         raw_cl, _ = pad._coordinated_target(np.degrees(qn), start, start, env.card.bounds, 1.5, 4.0)
         raw_p, _, _ = fk(np.radians(raw_cl))
         assert workspace_violation(bm, workspace_margins(raw_p, **env.card.workspace)) == 'base_guard'

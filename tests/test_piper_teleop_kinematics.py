@@ -316,7 +316,7 @@ def test_blocked_pure_rotation_reports_actual_guard_without_path_guard(monkeypat
 def test_pure_rotation_at_joint_limit_must_follow_requested_axis(ry, blocked):
     import math
     from agilex.piper.teleop_control import _arm_request, _slew_twist
-    from agilex.piper.teleop_kinematics import CROSS_TRACK_M, _log_so3
+    from agilex.piper.teleop_kinematics import CROSS_TRACK_M, MAX_ORIENT_TIP_SPEED_M_S, _log_so3
 
     kin = _PiperKinematics()
     lo, hi = _soft_bounds_rad([(-150, 150), (0, 180), (-170, 0), (-100, 100), (-69.901, 69.901), (-120, 120)], 2)
@@ -325,19 +325,32 @@ def test_pure_rotation_at_joint_limit_must_follow_requested_axis(ry, blocked):
     pivot, rot, _ = kin.fk_and_jacobian(q)
     request = _arm_request((0.0, 0.0, 0.0, 0.0, ry * .35, 0.35), q_deg[0], 0.35)
     vel = _slew_twist((0.0,) * 6, request, 0.05, 0.6, 2.0, vector_rotation=True)
+    # Fixed fingertip pivot (base/Roll/trim contract): reject off-axis motion when J4 locks.
     _, tip, after, _, _, applied, guards, limited, _ = kin.step(
-        q, pivot, rot, vel, 0.05, lo, hi, tool_tilt=True, max_step_rad=math.radians(1.5), **SITE)
+        q, pivot, rot, vel, 0.05, lo, hi, tool_tilt=False, max_step_rad=math.radians(1.5), **SITE)
     assert 'joint_limit_guard' in guards and 'J4' in limited
     if blocked:
-        # Pure RX would turn ~20 degrees off axis; do not reinterpret that as the request.
         assert 'path_guard' in guards and not any(applied)
         np.testing.assert_array_equal(after, rot)
-        return
-    assert 'path_guard' not in guards
-    assert np.linalg.norm(tip - pivot) <= CROSS_TRACK_M
+    else:
+        assert 'path_guard' not in guards
+        assert np.linalg.norm(tip - pivot) <= CROSS_TRACK_M
+        req_w = np.asarray(vel[3:])
+        assert float(_log_so3(after @ rot.T) @ req_w) > 0.0
+        assert float(np.linalg.norm(applied[3:])) <= float(np.linalg.norm(req_w)) + 1e-6
+
+    # Wrist-anchored orientation priority (tool_tilt=True): stays on axis with bounded tip sweep.
+    _, tip_t, after_t, _, _, applied_t, guards_t, limited_t, _ = kin.step(
+        q, pivot, rot, vel, 0.05, lo, hi, tool_tilt=True, max_step_rad=math.radians(1.5), **SITE)
+    assert 'joint_limit_guard' in guards_t and 'J4' in limited_t and 'path_guard' not in guards_t
+    assert np.linalg.norm(tip_t - pivot) <= MAX_ORIENT_TIP_SPEED_M_S * 0.05 + 5e-4
     req_w = np.asarray(vel[3:])
-    assert float(_log_so3(after @ rot.T) @ req_w) > 0.0
-    assert float(np.linalg.norm(applied[3:])) <= float(np.linalg.norm(req_w)) + 1e-6
+    delta_t = _log_so3(after_t @ rot.T)
+    req_dir = req_w / float(np.linalg.norm(req_w))
+    travel_t = float(delta_t @ req_dir)
+    assert travel_t > 0.0
+    assert math.degrees(math.atan2(float(np.linalg.norm(delta_t - travel_t * req_dir)), travel_t)) < 1.0
+    assert float(np.linalg.norm(applied_t[3:])) <= float(np.linalg.norm(req_w)) + 1e-6
 
 
 @pytest.mark.parametrize('sign', [-1, 1])
@@ -404,3 +417,99 @@ def test_simultaneous_reach_and_arm_tilt_reaches_vertical_down_without_path_guar
     _, r_end, _ = kin.fk_and_jacobian(np.radians(q))
     tilt_end = math.degrees(math.acos(float(np.clip(-r_end[2, 2], -1.0, 1.0))))
     assert tilt_end < 5.0
+
+
+def test_arm_orientation_priority_avoids_wrist_counter_spin_and_recruits_arm_at_j5_limit():
+    import math
+    from agilex.piper.teleop_control import _arm_request, _coordinated_target, _slew_twist
+    from agilex.piper.teleop_kinematics import _log_so3
+
+    kin = _PiperKinematics()
+    bounds = [(-150, 150), (0, 180), (-170, 0), (-100, 100), (-69.901, 69.901), (-120, 120)]
+    lo, hi = _soft_bounds_rad(bounds, 2.0)
+    ws = dict(z_min_m=0.01, r_min_m=0.15, r_max_m=0.56, base_top_m=0.22)
+    cap_rad = math.radians(1.5)
+
+    def rollout(q0, ry, ticks, vx=0.0):
+        q = q0
+        p0, r0, _ = kin.fk_and_jacobian(np.radians(q0))
+        ref, rot = p0.copy(), r0.copy()
+        v = (0.0,) * 6
+        max_tip_speed = 0.0
+        min_tilt = 180.0
+        for _ in range(ticks):
+            p, r, _ = kin.fk_and_jacobian(np.radians(q))
+            bm = workspace_margins(p, **ws)
+            req = _arm_request((vx, 0.0, 0.0, 0.0, ry * 0.35, 0.0), q[0], 0.35)
+            vel = _slew_twist(v, req, 0.05, 0.6, 2.0, vector_rotation=True)
+            tool_tilt = (vx == 0.0)
+            tgt, pn, _, ref2, rot2, app, guards, _, _ = kin.step(
+                np.radians(q), ref, rot, vel, 0.05, lo, hi,
+                tool_tilt=tool_tilt, max_step_rad=cap_rad, **ws)
+            assert 'path_guard' not in guards
+            if tool_tilt:
+                assert np.allclose(ref2, pn)
+            nxt, scale = _coordinated_target(np.degrees(tgt), q, q, bounds, 1.5, 4.0)
+            pos, r_next, _ = kin.fk_and_jacobian(np.radians(nxt))
+            assert np.all(lo - 1e-4 <= np.radians(nxt)) and np.all(np.radians(nxt) <= hi + 1e-4)
+            for name, margin in workspace_margins(pos, **ws).items():
+                assert margin >= min(0.0, bm[name]) - 1e-5
+            max_tip_speed = max(max_tip_speed, float(np.linalg.norm(pos - p)) / 0.05)
+            min_tilt = min(min_tilt, math.degrees(math.acos(float(np.clip(-r_next[2, 2], -1.0, 1.0)))))
+            v = tuple(float(x * scale) for x in app)
+            q, ref, rot = nxt, pos.copy() if tool_tilt else ref2, r_next if scale < 1 else rot2
+        p_end, r_end, _ = kin.fk_and_jacobian(np.radians(q))
+        return q, p0, r0, p_end, r_end, max_tip_speed, min_tilt, ref
+
+    # (a) #018 09:41:19 pose near J5 singularity: RY=+1 rotates >50 deg without J4/J6 counter-spin.
+    q0_a = (-3.9, 67.3, -42.6, 29.7, 16.1, -32.6)
+    qa, _, r0_a, _, re_a, vmax_a, _, _ = rollout(q0_a, 1.0, 60)
+    assert math.degrees(float(np.linalg.norm(_log_so3(re_a @ r0_a.T)))) > 50.0
+    assert abs(qa[3] - q0_a[3]) + abs(qa[5] - q0_a[5]) < 30.0
+    assert vmax_a <= 0.205
+
+    # (b) #018 09:41:10 pose at J5=+67.8 deg limit: RY=-1 recruits J2/J3 and crosses vertical down
+    # in the J1 arm plane (z.u_r crosses 0; remaining ~7.9 deg is the untouched lateral u_t offset).
+    q0_b = (-3.9, 87.6, -79.6, 8.7, 67.8, -7.2)
+    qb, _, r0_b, _, re_b, _, min_tilt_b, _ = rollout(q0_b, -1.0, 40)
+    j1r_b = math.radians(q0_b[0])
+    u_r_b = np.array([math.cos(j1r_b), math.sin(j1r_b), 0.0])
+    assert float(r0_b[:, 2] @ u_r_b) > 0.30 and float(re_b[:, 2] @ u_r_b) < -0.25
+    assert min_tilt_b < 8.5
+    assert abs(qb[1] - q0_b[1]) > 5.0 and abs(qb[2] - q0_b[2]) > 5.0
+
+    # (c) Right-stick -> left-stick handoff: zero snap-back after wrist-anchored tilt.
+    qc, _, _, pc, _, _, _, ref_c = rollout(q0_a, 1.0, 20)
+    assert np.allclose(ref_c, pc)
+    _, _, _, pc2, _, _, _, _ = rollout(qc, 0.0, 10, vx=0.06)
+    assert pc2[0] - pc[0] > 0.02
+
+
+def test_arm_orientation_priority_tip_speed_cap_and_floor_guard():
+    import math
+    from agilex.piper.teleop_control import _arm_request
+    from agilex.piper.teleop_kinematics import MAX_ORIENT_TIP_SPEED_M_S, MAX_STEP_RAD
+
+    kin = _PiperKinematics()
+    bounds = [(-150, 150), (0, 180), (-170, 0), (-100, 100), (-69.901, 69.901), (-120, 120)]
+    lo, hi = _soft_bounds_rad(bounds, 2.0)
+
+    # (a) Boosted pure right-stick rotation hits MAX_ORIENT_TIP_SPEED_M_S shrink cap without path_guard.
+    q_a = np.radians((-3.9, 67.3, -42.6, 29.7, 16.1, -32.6))
+    p0_a, r0_a, _ = kin.fk_and_jacobian(q_a)
+    ws_a = dict(z_min_m=0.01, r_min_m=0.15, r_max_m=0.56, base_top_m=0.22)
+    req_a = _arm_request((0.0, 0.0, 0.0, 0.0, 1.0, 0.0), -3.9, 1.0)
+    _, pn_a, _, _, _, app_a, guards_a, _, _ = kin.step(
+        q_a, p0_a, r0_a, req_a, 0.05, lo, hi, tool_tilt=True, max_step_rad=MAX_STEP_RAD, **ws_a)
+    assert any(app_a) and 'path_guard' not in guards_a
+    assert float(np.linalg.norm(pn_a - p0_a)) / 0.05 <= MAX_ORIENT_TIP_SPEED_M_S + 0.005
+
+    # (b) Pure tool_tilt pitching down into floor_guard blocks without misreporting path_guard.
+    q_b = np.radians((0.0, 80.0, -75.0, 0.0, 40.0, 0.0))
+    p0_b, r0_b, _ = kin.fk_and_jacobian(q_b)
+    ws_b = dict(z_min_m=float(p0_b[2]) - 1e-4, r_min_m=0.15, r_max_m=0.65)
+    req_b = _arm_request((0.0, 0.0, 0.0, 0.0, -0.35, 0.0), 0.0, 0.35)
+    _, _, _, _, _, app_b, guards_b, _, _ = kin.step(
+        q_b, p0_b, r0_b, req_b, 0.05, lo, hi, tool_tilt=True, max_step_rad=math.radians(1.5), **ws_b)
+    assert not any(app_b)
+    assert 'floor_guard' in guards_b and 'path_guard' not in guards_b

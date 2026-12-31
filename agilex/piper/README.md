@@ -24,14 +24,21 @@ set `tip_offset_z_m` for the installed fingers/tool, or `0.0` for the Joint 6 fl
 - `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
 
 Optional `teleop_control.rotation_frame: arm` (default `base`, fixed at startup):
-the right stick tilts the gripper in the **measured `J1` vertical arm plane**
-(parallel to the `J2/J3` pitch axis, independent of `J1` azimuth and `J6` wrist
-trim, with no vertical-down pole flip). Pulling `RY` down pitches the gripper
-nose toward base `−Z`; pushing `RY` up pitches up; pushing `RX` right/left tilts
-a downward-angled gripper to the arm's right/left. Translation and D-pad
-horizontal Roll stay base-relative. Mixing Roll and right-stick tilt requires
-release and recenter. Diagonal tilt is capped to the selected angular speed,
-with vector slew limiting. Before takeover, `info.twist` is a stick preview
+for pure right-stick rotation (zero translation), the solver prioritizes
+orientation in the **measured `J1` vertical arm plane** around the wrist center
+(`joint5` origin) instead of locking the fingertip to a 0.5 mm pivot — avoiding
+`J4`/`J6` counter-spin near `J5 ≈ 0°` and recruiting `J2`/`J3` near wrist
+limits, while capping modeled fingertip sweep at `0.20 m/s` (engineering cap,
+not a payload-verified rating) and enforcing the same fingertip workspace
+guards. Synced `target_pos` hands off seamlessly when resuming left-stick
+translation (left stick owns TCP position; right stick owns gripper
+orientation). Pulling `RY` down pitches the gripper nose toward base `−Z`;
+pushing `RY` up pitches up; pushing `RX` right/left tilts a downward-angled
+gripper to the arm's right/left. Translation, D-pad horizontal Roll, and
+`D-Pad Y` `J6` trim keep the `0.5 mm` fingertip pivot (base frame for
+translation/Roll; mixing Roll and right-stick tilt requires release and
+recenter). Diagonal tilt is capped to the selected angular speed, with vector
+slew limiting. Before takeover, `info.twist` is a stick preview
 (last three slots: Roll, RY, RX scaled to rad/s); during streaming and in trace
 it is base-relative. The status angle compares tool +Z to base −Z, not a
 calibrated table normal. Vertical reach depends on pose, TCP and site limits.

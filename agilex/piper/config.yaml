@@ -25,7 +25,7 @@ teleop_control:
   # Operator viewpoint axis signs (default false = standing behind the base); also toggleable per session on card arm.
   # invert_x: false
   # invert_y: false
-  # rotation_frame: base  # arm: right stick pitches down (RY down) / tilts sideways (RX) in the J1 arm plane.
+  # rotation_frame: base  # arm: wrist-anchored orientation-priority tilt in the J1 arm plane (RY down pitches down).
   # Opt-in hardware gripper buttons (Circle=open, Square=close, Cross=toggle; requires enabled gripper).
   # Also toggleable per session via arm(enable_gripper=true) on the card.
   # hardware_gripper_enabled: false

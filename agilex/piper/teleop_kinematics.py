@@ -17,6 +17,10 @@ DAMPING = 0.025              # Base DLS damping; increases adaptively near singu
 MAX_STEP_RAD = 0.05          # Direction-preserving per-step joint clamp (~2.86 deg)
 POS_PRIORITY_WEIGHT = np.array([1.0, 1.0, 1.0, 0.15, 0.15, 0.15], dtype=float)
 MAX_CONSTRAINED_POS_ERR_M = 0.0015  # 1.5 mm modeled per-tick translation residual cap under active-set joint locking
+MAX_ORIENT_TIP_SPEED_M_S = 0.20  # Fingertip sweep cap during wrist-anchored orientation priority
+ORIENT_WRIST_WEIGHT = 1.0
+ORIENT_LIMIT_WRIST_WEIGHT = 0.25
+ORIENT_DAMPING = 0.15
 SHOULDER_Z_M = 0.123         # joint1 Z origin from piper_description.urdf
 TIP_OFFSET_Z_M = 0.1358      # URDF link6/gripper_base -> joint7/joint8 origin (not calibrated TCP; verify per tool)
 WORKSPACE_GUARDS = frozenset(('floor_guard', 'base_guard', 'reach_guard'))
@@ -71,14 +75,17 @@ def path_reference(start, tip, reference, velocity, dt):
 
 
 def follows_pivot(pivot, tip, before, after, angular, dt, tool_tilt=False):
-    """Rotation around a fixed TCP must keep the pivot and follow the guarded axis."""
-    if np.linalg.norm(tip - pivot) > CROSS_TRACK_M:
+    """Rotation must follow the guarded axis and keep the tip pivot (or sweep cap for tool_tilt)."""
+    if dt <= 0:
+        return False
+    max_shift = MAX_ORIENT_TIP_SPEED_M_S * dt + 5e-4 if tool_tilt else CROSS_TRACK_M
+    if np.linalg.norm(tip - pivot) > max_shift:
         return False
     delta = _log_so3(after @ before.T)
     if not tool_tilt:
         return _progress_direction(delta, angular, dt) is not None
     speed = float(np.linalg.norm(angular))
-    if not math.isfinite(speed) or speed == 0 or dt <= 0:
+    if not math.isfinite(speed) or speed == 0:
         return False
     direction = np.asarray(angular, dtype=float) / speed
     travel = float(delta @ direction)
@@ -193,21 +200,119 @@ class _PiperKinematics:
         self._tip = np.eye(4)
         self._tip[:3, 3] = (0.0, 0.0, float(tip_offset_z_m))
 
-    def fk_and_jacobian(self, q_rad):
+    def _fk_chain(self, q_rad):
         transform = np.eye(4)
         origins = np.empty((6, 3))
-        jac = np.empty((6, 6))
+        jac_rot = np.empty((3, 6))
         rot = np.eye(4)
         for i, ((tf, axis), angle) in enumerate(zip(self._chain, q_rad, strict=True)):
             transform = transform @ tf
             origins[i] = transform[:3, 3]
-            jac[3:, i] = transform[:3, :3] @ axis
+            jac_rot[:, i] = transform[:3, :3] @ axis
             rot[:3, :3] = _rot_axis(axis, float(angle))
             transform = transform @ rot
-        tip = transform @ self._tip
+        return transform @ self._tip, origins, jac_rot
+
+    def fk_and_jacobian(self, q_rad):
+        tip, origins, jac_rot = self._fk_chain(q_rad)
         pos = tip[:3, 3]
-        jac[:3] = np.cross(jac[3:].T, pos - origins).T
+        jac = np.empty((6, 6))
+        jac[3:] = jac_rot
+        jac[:3] = np.cross(jac_rot.T, pos - origins).T
         return pos, tip[:3, :3], jac
+
+    def _fk_wrist_and_tip(self, q_rad):
+        tip, origins, jac_rot = self._fk_chain(q_rad)
+        p_wrist = origins[4].copy()
+        j_wrist = np.zeros((3, 6), dtype=float)
+        for i in range(4):
+            j_wrist[:, i] = np.cross(jac_rot[:, i], p_wrist - origins[i])
+        return tip[:3, 3], tip[:3, :3], p_wrist, j_wrist, jac_rot
+
+    def _step_orient(self, q_rad, twist, dt, lo_rad, hi_rad, p0, r0, sigma_min, workspace, *,
+                     max_step_rad=MAX_STEP_RAD):
+        """Wrist-anchored orientation-priority DLS step for right-stick arm tilt."""
+        step_cap = max(1e-6, min(MAX_STEP_RAD, float(max_step_rad)))
+        _, _, w0, jw0, jr0 = self._fk_wrist_and_tip(q_rad)
+        margins = workspace_margins(p0, **workspace)
+        req_w = np.asarray(twist[3:], dtype=float)
+        req_norm = float(np.linalg.norm(req_w))
+        lam_sq = ORIENT_DAMPING * ORIENT_DAMPING
+        last_guards, last_limited = [], []
+        pivot_rejected = False
+        for scale in (1.0, 0.5):
+            ds = dt * scale
+            guards = ['singularity_slowdown'] if sigma_min < SINGULARITY_SIGMA_MIN else []
+            r_tgt = _exp_so3(req_w * ds) @ r0
+            q_cur = q_rad.copy()
+            limited_set = set()
+            for it in range(3):
+                if it == 0:
+                    rc, wc, jw, jr = r0, w0, jw0, jr0
+                else:
+                    _, rc, wc, jw, jr = self._fk_wrist_and_tip(q_cur)
+                ew = w0 - wc
+                er = _log_so3(r_tgt @ rc.T)
+                if float(np.linalg.norm(ew)) < 1e-4 and float(np.linalg.norm(er)) < 1e-5:
+                    break
+                free = np.ones(6, dtype=bool)
+                dq = np.zeros(6, dtype=float)
+                for _as in range(4):
+                    idx = np.flatnonzero(free)
+                    if len(idx) < 3:
+                        dq = np.zeros(6, dtype=float)
+                        break
+                    ww = ORIENT_WRIST_WEIGHT if len(idx) == 6 else ORIENT_LIMIT_WRIST_WEIGHT
+                    js = np.vstack((jw[:, idx] * ww, jr[:, idx]))
+                    es = np.concatenate((ew * ww, er))
+                    dq_sub = np.linalg.solve(js.T @ js + lam_sq * np.eye(len(idx)), js.T @ es)
+                    dq = np.zeros(6, dtype=float)
+                    dq[idx] = dq_sub
+                    total = (q_cur + dq) - q_rad
+                    largest = float(np.max(np.abs(total)))
+                    if largest > step_cap:
+                        dq = q_rad + total * (step_cap / largest) - q_cur
+                    q_raw = q_cur + dq
+                    viol = [int(i) for i in idx if q_raw[i] < lo_rad[i] - 1e-6 or q_raw[i] > hi_rad[i] + 1e-6]
+                    if not viol:
+                        break
+                    for i in viol:
+                        free[i] = False
+                        limited_set.add(f'J{i + 1}')
+                else:
+                    dq = np.zeros(6, dtype=float)
+                q_cur = np.clip(q_cur + dq, lo_rad, hi_rad)
+            limited = sorted(limited_set)
+            if limited:
+                guards.append('joint_limit_guard')
+            pn, rn, _, _, _ = self._fk_wrist_and_tip(q_cur)
+            act_norm = float(np.linalg.norm(_log_so3(rn @ r0.T)))
+            tip_shift = float(np.linalg.norm(pn - p0))
+            shrink = 1.0
+            if req_norm > 0.0 and act_norm > req_norm * ds:
+                shrink = min(shrink, (req_norm * ds) / act_norm)
+            if tip_shift > MAX_ORIENT_TIP_SPEED_M_S * ds:
+                shrink = min(shrink, (MAX_ORIENT_TIP_SPEED_M_S * ds) / tip_shift)
+            if shrink < 1.0:
+                q_cur = np.clip(q_rad + (q_cur - q_rad) * shrink, lo_rad, hi_rad)
+                pn, rn, _, _, _ = self._fk_wrist_and_tip(q_cur)
+                act_norm = float(np.linalg.norm(_log_so3(rn @ r0.T)))
+            violation = workspace_violation(margins, workspace_margins(pn, **workspace))
+            if violation:
+                if violation not in guards:
+                    guards.append(violation)
+                pivot_rejected = False
+                last_guards, last_limited = guards, limited
+                continue
+            if follows_pivot(p0, pn, r0, rn, twist[3:], ds, True):
+                applied = tuple(float(x * scale) for x in twist)
+                return q_cur, pn, rn, pn.copy(), rn.copy(), applied, guards, limited, sigma_min
+            pivot_rejected = act_norm > 1e-6
+            last_guards, last_limited = guards, limited
+        no_guard = not any(g != 'singularity_slowdown' for g in last_guards)
+        if (pivot_rejected or no_guard) and 'path_guard' not in last_guards:
+            last_guards.append('path_guard')
+        return q_rad, p0, r0, p0.copy(), r0.copy(), (0.0,) * 6, last_guards, last_limited, sigma_min
 
     def step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad, *,
              z_min_m, r_min_m, r_max_m, base_top_m=None, tool_tilt=False, max_step_rad=MAX_STEP_RAD):
@@ -223,14 +328,13 @@ class _PiperKinematics:
         # Never snap back across the margin. SDK/deployment bounds remain independent.
         lo_rad = np.minimum(lo_rad, q_rad)
         hi_rad = np.maximum(hi_rad, q_rad)
+        if not speed and tool_tilt:
+            return self._step_orient(q_rad, twist, dt, lo_rad, hi_rad, pos, rot, sigma_min, workspace,
+                                     max_step_rad=max_step_rad)
 
         # A rotation-only command keeps its original pivot, even on a rejected tick.
         reference = line_origin(pos, target_pos, velocity / speed) if speed else target_pos
-        extra = {}
-        if tool_tilt:
-            extra['tool_tilt'] = True
-        if max_step_rad != MAX_STEP_RAD:
-            extra['max_step_rad'] = max_step_rad
+        extra = {'max_step_rad': max_step_rad} if max_step_rad != MAX_STEP_RAD else {}
         for scale in (1., .5):
             # Retry rotation locally if returning to the exact pivot would deepen
             # a boundary violation. Both candidates are checked against the original pivot.
@@ -242,7 +346,7 @@ class _PiperKinematics:
             if any(applied[:3]):
                 path_ref = pos if ws_guarded else reference
                 projected = path_reference(pos, tip, path_ref, applied[:3], dt * scale)
-            elif not speed and follows_pivot(reference, tip, rot, rotation, applied[3:], dt * scale, tool_tilt):
+            elif not speed and follows_pivot(reference, tip, rot, rotation, applied[3:], dt * scale):
                 projected, goal_rot = reference, rotation
             elif ws_guarded and speed:
                 return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
@@ -256,7 +360,7 @@ class _PiperKinematics:
         return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
 
     def _step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad,
-              pos, rot, jac, sigma_min, workspace, *, tool_tilt=False, max_step_rad=MAX_STEP_RAD):
+              pos, rot, jac, sigma_min, workspace, *, max_step_rad=MAX_STEP_RAD):
         base_top_m, r_min_m = workspace['base_top_m'], workspace['r_min_m']
         step_cap = max(1e-6, min(MAX_STEP_RAD, float(max_step_rad)))
         guarded_twist, guards = _guard_workspace(pos, twist, dt, **workspace)
@@ -302,17 +406,6 @@ class _PiperKinematics:
                                <= 1e-9 * np.linalg.norm(guarded_twist[3:])):
                 return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
             # Do not integrate wrist error while yielding at a joint limit.
-            next_tgt_rot = new_rot.copy()
-        elif pure_rot and tool_tilt and sigma_min < SINGULARITY_SIGMA_MIN:
-            # Bound damped rotation near a singularity without redefining the request.
-            req_w = np.asarray(guarded_twist[3:], dtype=float)
-            req_norm = float(np.linalg.norm(req_w))
-            actual_rot = _log_so3(new_rot @ rot.T)
-            act_norm = float(np.linalg.norm(actual_rot))
-            if act_norm > req_norm * dt:
-                q_cur = np.clip(q_rad + (q_cur - q_rad) * ((req_norm * dt) / act_norm), lo_rad, hi_rad)
-                new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
-            # Preserve the requested axis for both pivot checks, including after rounding.
             next_tgt_rot = new_rot.copy()
         elif any(guarded_twist[:3]) and any(guarded_twist[3:]):
             # Sync orientation target during combined motion so damped wrist lag cannot wind up.
