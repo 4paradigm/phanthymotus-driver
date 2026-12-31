@@ -17,6 +17,8 @@ RUN missing=""; \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
+COPY deploy/install_openni.py /deploy/install_openni.py
+RUN python3 /deploy/install_openni.py
 COPY requirements.txt /work/agilex/piper/requirements.txt
 # COS publication/access dependency and exact pinned artifact: SDK_ARTIFACT.md.
 # The SDK URL can be replaced by an approved COS artifact without editing code.
@@ -33,9 +35,10 @@ COPY status_card.py direct_control.py /work/agilex/piper/
 COPY intent_control.py intent_motion.py intent_monitor.py intent_teaching.py /work/agilex/piper/
 COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex/piper/
 COPY completion.py /work/agilex/piper/
-COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py ext_camera.py /work/agilex/piper/
+COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py ext_camera.py dabai.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
+COPY grasp_anything/ /work/agilex/piper/grasp_anything/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
     RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PIPER_MOTION_ENABLED=0 PIPER_CAMERA_ENABLED=0

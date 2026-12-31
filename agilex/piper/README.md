@@ -1,8 +1,15 @@
 # PiPER arm control and monitoring
 
+See [grasp_anything](grasp_anything/README.md) for offline RGB-D planning,
+standalone 3D replay and the default read-only canvas preview. Wire the RGB
+and depth outputs of two External RealSense instances or the On camera and
+Depth camera pair to its image inputs. Both sources must belong to this driver.
+The preview shares existing camera and arm feedback and sends no motion
+commands. Set `grasp_anything.enabled: false` to hide it.
+
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`),
-and **External RealSense** (`ext_camera`).
+and **External RealSense / Orbbec Dabai DC1** (`ext_camera`).
 The four sensors (`joints`, `piper_camera_live`, `piper_camera_depth`,
 `ext_camera`) are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
@@ -170,6 +177,28 @@ through the site's normal deployment process. Keep the color serial/interface
 binding; generic `video-index0` may select a depth interface. These overrides
 map exact device nodes, so after re-enumeration to a new device number,
 recreate only the PiPER service to refresh the mapping.
+
+### Wrist cameras (Orbbec Dabai DC1)
+
+Use two `ext_camera` instances per wrist. Select the same `dabai://<serial>`
+on both cards, then select `rgb` and `depth` respectively. Confirm the physical
+wrist by serial at installation. The arm selector does not switch camera inputs.
+Only RGB and depth are supported. Stop both instances to release the device.
+
+The driver matches the UVC color and OpenNI depth functions on their shared
+USB hub and checks the depth serial again after opening. The Docker image
+uses the pinned [Orbbec OpenNI2 redistributables](https://github.com/orbbec/ros_astra_camera/tree/210f530144314da7c70072215bacba12130d9b20/include/openni2_redist)
+for Linux arm64 and x64. Existing PiPER USB and video permissions suffice.
+No additional host daemon or privileged container is required.
+
+RGB is 640×480 JPEG. Native depth is 640×400 in millimetres. The canvas
+receives 640×480 little-endian uint16 zlib with 40 invalid zero rows above
+and below. Native row y maps to y+40. Frames are stamped at publication.
+This is a monitoring stream with no hardware sync or RGB registration.
+The read-only [wrist workflow](grasp_anything/README.md#腕部相机标定和定位)
+registers native depth on demand inside the grasp card. It checks the
+measurement profile against the selected arm, CAN interface and serial.
+Use `wrist_sample` for calibration and `wrist_pose` for stationary localization.
 
 ### External RealSense (`ext_camera`) and legacy `piper_camera_depth`
 

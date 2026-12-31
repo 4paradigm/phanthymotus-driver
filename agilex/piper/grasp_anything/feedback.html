@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PiPER 抓取反馈验证</title>
+<style>
+body{max-width:1050px;margin:24px auto;padding:0 16px;background:#edf3f6;color:#19394c;font:15px/1.55 "Segoe UI","Microsoft Yahei",sans-serif}
+h1{font-size:23px} small,p{color:#516d7d} select,main,article{background:white;border:1px solid #d6e1e8;border-radius:12px;padding:12px;font:inherit;color:inherit}
+select{margin:0 14px 12px 4px;max-width:90%}
+main{padding:18px} section{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+article{flex:1;min-width:95px} b{display:block;font-size:19px}
+svg{display:block;width:100%} input{width:100%;accent-color:#008170}
+#status,output{font-variant-numeric:tabular-nums;font-weight:600} output{display:block;text-align:center}
+@media(max-width:640px){main{padding:10px}#graphs{overflow:auto}svg{min-width:660px}}
+</style>
+<h1>PiPER　抓取反馈验证</h1>
+<p>离线模拟 · 无运动输出　<span id="total"></span></p>
+<label>工位 <select id="cases"></select></label>
+<label>反馈 <select id="events"></select></label>
+<section id="summary"></section>
+<main>
+<div id="status"></div>
+<div id="graphs"></div>
+<input id="seek" type="range" aria-label="采样点" min="0">
+<output id="sample"></output>
+</main>
+<p>按模拟反馈时钟显示闭合、提起和保持阶段。蓝线表示末端相对抓点的高度，橙线表示物体上升量。缺失观测留空。模拟抓稳仅表示合成反馈满足判据。</p>
+<script>
+const [runs,plots]=/* DATA */;
+const get=id=>document.getElementById(id);
+const cases=get("cases"),events=get("events"),seek=get("seek");
+const names={cup:"直立杯",cup_detour:"杯侧障碍",cup_overhead:"杯顶受阻",cup_blocked:"通道封闭",
+ ball:"小球",ball_moved:"小球换位",ball_detour:"球侧障碍",box:"长方体",box_rotated:"旋转长方体",too_wide:"超宽物体",custom:"导入计划"};
+const eventsCN={normal:"正常反馈",empty:"空夹",jam:"提前卡住",weak:"力矩不足",overload:"过载",unstable:"开度不稳",
+ stale:"过期反馈",fault:"夹爪故障",cancel_approach:"接近时取消",cancel_lift:"提起时取消",moving_after_cancel:"取消后仍在运动",
+ disconnect:"提起时失联",stalled_lift:"未能上升",no_follow:"物体未跟随",occluded:"物体被遮挡",frozen_tracker:"视觉时间戳冻结",
+ slip:"保持时滑移",drop:"保持时掉落",unstable_hold:"保持时力矩波动"};
+const stages={checking:"计划检查",approach:"接近",close:"闭合",lift:"提起",hold:"保持"};
+get("total").textContent=runs.length+" 组记录 · "+runs.filter(r=>r.hold_verified).length+" 组通过抓稳判定";
+for(const name of new Set(runs.map(r=>r.case))) cases.add(new Option(names[name],name));
+function populate(){
+ const prev=events.value;
+ events.replaceChildren();
+ runs.forEach((r,i)=>{if(r.case===cases.value)events.add(new Option(eventsCN[r.scenario],i));});
+ const j=runs.findIndex(r=>r.case===cases.value&&r.scenario===runs[prev]?.scenario);
+ if(j>=0)events.value=j;
+ show();
+}
+function show(){
+ const r=runs[events.value],rows=plots[events.value];
+ get("summary").replaceChildren();
+ for(const [k,v] of [["接触确认",r.contact_confirmed],["提起到位",r.lift_verified],["持续抓稳",r.hold_verified],
+ ["可能持物",r.holding_object_possible],["停稳确认",r.stop_confirmed],["需要恢复",r.recovery_required]]){
+  const a=document.createElement("article"),b=document.createElement("b");
+  b.textContent=v===null?"—":v?"是":"否"; a.append(k,b);get("summary").append(a);
+ }
+ get("status").textContent=stages[r.stage]+"  /  "+r.reason;
+ get("status").style.color=r.hold_verified?"#00786b":"#ab402d";
+ seek.hidden=!rows.length;get("sample").textContent="";
+ if(!rows.length){get("graphs").textContent="未进入闭合阶段。";return;}
+ const x=i=>135+815*i/Math.max(1,rows.length-1);
+ let svg='<svg viewBox="0 0 980 356" xmlns="http://www.w3.org/2000/svg">';
+ rows.forEach((row,i)=>{
+  if(i===0||rows[i-1][1]!==row[1]) svg+='<text x="'+x(i)+'" y="25">'+stages[row[1]]+'</text><path stroke="#c7d7df" stroke-dasharray="4 4" d="M'+x(i)+' 34v300"/>';
+ });
+ for(const [index,label,cols] of [[0,"开度 mm",[2]],[1,"力矩 N·m",[3]],[2,"高度 mm",[4,5]]]){
+  const base=122+index*104,top=Math.max(.1,...rows.flatMap(a=>cols.map(c=>a[c]??0)));
+  svg+='<text x="8" y="'+(base-36)+'">'+label+'</text><path stroke="#d9e5ea" d="M135 '+base+'h815"/>';
+  for(const c of cols){
+   const color=["","","#087d74","#7754bd","#2a75cb","#e08024"][c];
+   const path=rows.map((a,i)=>a[c]===null?"":((i&&rows[i-1][c]!==null?"L":"M")+x(i)+" "+(base-a[c]*78/top))).join(" ");
+   svg+='<path fill="none" stroke="'+color+'" stroke-width="3" '+(c===5?'stroke-dasharray="6 4"':'')+' d="'+path+'"/>';
+  }
+ }
+ get("graphs").innerHTML=svg+'<path id="bar" stroke="#284358" d="M0 34v300"/></svg>';
+ seek.max=rows.length-1;seek.value=seek.max;
+ seek.oninput=()=>{
+  const a=rows[+seek.value];
+  get("bar").setAttribute("transform","translate("+x(+seek.value)+" 0)");
+  get("sample").textContent=a[0]+" s　"+stages[a[1]]+"　开度 "+a[2]+" mm　力矩 "+a[3]+" N·m　末端 "+a[4]+" mm　物体 "+(a[5]===null?"未观测":a[5]+" mm");
+ };
+ seek.oninput();
+}
+cases.onchange=populate;events.onchange=show;populate();
+</script>
+</html>

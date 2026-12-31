@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import builtins
+import ctypes
 import os
 from pathlib import Path
 import queue
@@ -372,6 +373,84 @@ class EnumerationAndProcessIsolationTests(unittest.TestCase):
         self.assertNotIn("123", plugin._sessions)
 
 
+class DabaiTests(unittest.TestCase):
+    def test_match_usb_siblings_not_video_or_bus_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Build the resolved sysfs hierarchy without requiring symlink privileges.
+            rgb = root / "video9"
+            for path, pid in [(rgb, "0557"), (root / "usb1", "0657")]:
+                path.mkdir()
+                (path / "idVendor").write_text("2bc5")
+                (path / "idProduct").write_text(pid)
+                (path / "busnum").write_text("1")
+                (path / "devnum").write_text("15")
+            (rgb / "device").mkdir()
+            (rgb / "serial").write_text("W123")
+            (rgb / "index").write_text("0")
+            self.assertEqual(camera.dabai.devices(root), {"W123": ("/dev/video9", b"2bc5/0657@1/15")})
+            other = root / "other"
+            other.mkdir()
+            (other / "idVendor").write_text("2bc5")
+            (other / "idProduct").write_text("0657")
+            self.assertEqual(camera.dabai.devices(root), {})
+
+    def test_dabai_routes_and_preview_guard(self):
+        plugin = PiperExtCameraPlugin(session_factory=FakeCameraSession)
+        args = dict(device_path="dabai://W123")
+        try:
+            topics = []
+            for ch in ("rgb", "depth"):
+                info = plugin.dispatch("start", dict(args, instance_id=ch, channel=ch))
+                topics.append(info["topic_out"][0]["topic"])
+                self.assertEqual(info["frame_id"], optical_frame_id("piper", args["device_path"], ch))
+            self.assertEqual(len(plugin._sessions), 1)
+            self.assertFalse(info["depth_aligned_to_rgb"])
+            with self.assertRaisesRegex(ValueError, "EYE_IN_HAND"):
+                plugin.resolve_preview_topics(topics)
+            with self.assertRaisesRegex(ValueError, "RGB and depth"):
+                plugin.dispatch("start", dict(args, instance_id="ir", channel="infrared"))
+            plugin.dispatch("start", dict(instance_id="depth", device_path="dabai://W456", channel="depth"))
+            with self.assertRaisesRegex(ValueError, "SOURCE_MISMATCH"):
+                plugin.resolve_preview_topics(topics)
+        finally:
+            plugin.stop()
+
+    def test_reject_mismatched_usb_serial_before_stream_start(self):
+        sdk = MagicMock()
+        sdk.oniInitialize.return_value = sdk.oniDeviceOpen.return_value = sdk.oniDeviceGetProperty.return_value = 0
+        with patch.object(ctypes, "CDLL", return_value=sdk):
+            with self.assertRaisesRegex(RuntimeError, "serial mismatch"):
+                with camera.dabai.depth_stream(b"test", "W123"):
+                    self.fail("opened wrong camera")
+        sdk.oniDeviceCreateStream.assert_not_called()
+        sdk.oniDeviceClose.assert_called_once()
+        sdk.oniShutdown.assert_called_once()
+
+    def test_depth_padding_preserves_mm_and_releases_frame_on_bad_layout(self):
+        sdk = MagicMock()
+        sdk.oniWaitForAnyStream.return_value = 0
+        data = np.full((400, 640), 1234, dtype=np.uint16)
+        frame = camera.dabai._Frame(size=data.nbytes, data=data.ctypes.data, width=640, height=400, stride=1280)
+        frame.mode[0] = 100
+
+        def read(stream, out):
+            ctypes.cast(out, ctypes.POINTER(ctypes.POINTER(type(frame))))[0] = ctypes.pointer(frame)
+            return 0
+
+        sdk.oniStreamReadFrame.side_effect = read
+        stream = ctypes.c_void_p()
+        depth = camera.dabai.read_depth(sdk, stream)
+        data.fill(0)
+        self.assertEqual(depth.shape, (480, 640))
+        self.assertFalse(depth[:40].any() or depth[-40:].any())
+        self.assertTrue((depth[40:-40] == 1234).all())
+        frame.stride = 640
+        with self.assertRaisesRegex(RuntimeError, "layout"):
+            camera.dabai.read_depth(sdk, stream)
+        self.assertEqual(sdk.oniFrameRelease.call_count, 2)
+
+
 class PiperExtCameraTests(unittest.TestCase):
     def test_multi_instance_shared_session_and_topics(self):
         devices = [{"path": "realsense://263122075308", "serial_number": "263122075308", "name": "Intel RealSense D435"}]
@@ -509,9 +588,9 @@ class PiperExtCameraTests(unittest.TestCase):
 
     def check_camera_domain(self, plugins, expected):
         try:
-            names = {t["name"] for p in plugins for t in p.get_tools()}
-            self.assertIn("ext_camera", names)
-            self.assertEqual(next(p for p in plugins if isinstance(p, PiperExtCameraPlugin))._domain_id, expected)
+            plugin = next(p for p in plugins if isinstance(p, PiperExtCameraPlugin))
+            self.assertIn("ext_camera", {t["name"] for t in plugin.get_tools()})
+            self.assertEqual(plugin._domain_id, expected)
         finally:
             for p in plugins:
                 p.stop()

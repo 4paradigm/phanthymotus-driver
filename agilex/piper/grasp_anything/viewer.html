@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PiPER · 抓取预览</title>
+<style>
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+:root {font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;color:#1c3545;background:#eef3f6;
+  --teal:#007e75;--muted:#617989;--line:#dce5eb;--red:#ba4236}
+body {margin:0 auto;padding:0 3vw 24px;max-width:1660px}
+header,.row,nav,.tools,footer,.transport {display:flex;align-items:center;gap:12px}
+header {height:74px}
+header b {font-size:24px;letter-spacing:-.6px}
+h1 {font-size:18px;font-weight:600;border-left:1px solid #bfccd5;padding-left:15px}
+h2 {font-size:20px;margin:0}
+h3 {font-size:14px;margin:0 0 9px}
+small,.sub,footer {font-size:12px;color:var(--muted)}
+button,select {color:inherit;border:1px solid var(--line);border-radius:8px;padding:8px 13px;background:white;
+  font:inherit;cursor:pointer;white-space:nowrap}
+button:hover,select:hover {border-color:var(--teal)}
+button:disabled,input:disabled {cursor:default;opacity:.5}
+button.active,#play {color:white;background:#193848;border-color:#193848}
+button.active {font-weight:bold}
+.right {margin-left:auto}
+.badge {font-size:12px;padding:4px 10px;border-radius:6px;color:var(--teal);background:#daf2ec;font-weight:600}
+.bad {color:var(--red);background:#fce5e1}
+nav {gap:6px;flex-wrap:wrap;margin-bottom:15px}
+nav button {font-size:13px}
+main {display:grid;grid-template-columns:minmax(0,1fr) 345px;gap:16px;align-items:start}
+section,aside {background:white;box-shadow:0 3px 12px #21385207;border:1px solid var(--line);border-radius:16px;overflow:hidden}
+#view {position:relative;background:linear-gradient(#fcfefe,#eff5f8);isolation:isolate}
+canvas {width:100%;height:clamp(450px,61vh,810px);display:block;cursor:grab;touch-action:none}
+canvas:active {cursor:grabbing}
+.tools {position:absolute;top:17px;right:17px;gap:4px;flex-wrap:wrap}
+.tools button {font-size:12px;padding:6px 9px}
+#status,.legend,#hint {position:absolute;pointer-events:none}
+#status {left:23px;top:19px}
+#hint {right:19px;bottom:15px;font-size:11px;color:var(--muted)}
+.legend {display:flex;gap:16px;left:22px;bottom:16px;font-size:12px;flex-wrap:wrap}
+.legend i {display:inline-block;width:15px;height:4px;border-radius:2px;margin:0 5px 2px 0}
+.transport {border-top:1px solid var(--line);padding:17px 20px 10px}
+#play {min-width:86px}
+input {min-width:60px;flex:1;accent-color:var(--teal);cursor:pointer}
+time,dd,.num {font-variant-numeric:tabular-nums}
+#live {padding:0 21px 15px;display:flex;gap:18px;color:var(--muted);font-size:13px;flex-wrap:wrap}
+#notice {padding:15px 22px;color:var(--red);background:#fff6f3}
+aside {padding:18px 20px}
+#crop {display:block;width:100%;max-height:152px;object-fit:cover;margin:14px 0 6px;border-radius:9px}
+dl {margin:8px 0 14px;display:grid;grid-template-columns:auto 1fr;gap:8px;font-size:13px}
+dt {color:var(--muted)}
+dd {margin:0;text-align:right;font-weight:600}
+hr {border:0;border-top:1px solid var(--line);margin:14px 0}
+#why {font-size:13px;line-height:1.7}
+#nearest {color:var(--teal);font-size:12px;padding:5px 9px;margin:8px 0 2px}
+details {font-size:12px;margin-top:10px}
+summary {cursor:pointer;font-weight:600;color:var(--teal)}
+#list div {border-bottom:1px solid var(--line);padding:6px 0}
+footer {justify-content:space-between;margin-top:14px;flex-wrap:wrap}
+a {color:var(--teal);font-weight:600;text-decoration:none}
+@media (max-width:1030px) {main {grid-template-columns:minmax(0,1fr) 292px} #hint {display:none} #status {top:60px}}
+@media (max-width:805px) {
+  main {display:block} aside {margin-top:12px} header b {font-size:20px} h1 {font-size:16px}
+  .tools {right:8px;left:8px} .tools button {padding:5px 7px;font-size:11px}
+  canvas {height:440px} .legend {gap:9px;font-size:11px;left:12px}
+  .transport {gap:6px;padding:12px 10px} .transport button,select {padding:6px 8px}
+  #live {gap:8px;font-size:12px} #play {min-width:62px} #crop {object-fit:contain}
+}
+</style>
+<header>
+  <b>PiPER</b><h1>自适应抓取预览</h1>
+  <span class="badge right">离线模拟 · 无运动输出</span>
+</header>
+<nav id="cases" aria-label="切换场景"></nav>
+<main>
+<section>
+  <div id="view">
+    <canvas id="canvas" aria-label="三维抓取轨迹，可拖动旋转和滚轮缩放"></canvas>
+    <div id="status"><h2 id="headline"></h2><div id="caption" class="sub"></div></div>
+    <div class="tools">
+      <button id="iso">全景</button><button id="top">俯视</button>
+      <button id="detail">抓取特写</button><button id="axes">方向标记</button>
+      <button id="cloud">目标点云</button>
+    </div>
+    <div class="legend">
+      <span><i style="background:#3880e5"></i>到达预抓位</span>
+      <span><i style="background:#00877a"></i>接近</span>
+      <span><i style="background:#974eca"></i>闭合轴</span>
+      <span><i style="background:#df741f"></i>提起</span>
+    </div>
+    <div id="hint">拖动旋转 · 滚轮缩放</div>
+  </div>
+  <div id="notice" hidden></div>
+  <div id="controls">
+    <div class="transport">
+      <button id="play">▶ 回放</button>
+      <input type="range" id="seek" min="0" max="1" value="0" step=".001" aria-label="运动进度">
+      <time id="time"></time>
+      <select id="speed" aria-label="回放速度">
+        <option value=".25">0.25×</option><option value=".5">0.5×</option>
+        <option selected value="1">1×</option><option value="2">2×</option>
+      </select>
+    </div>
+    <div id="live" class="num"></div>
+  </div>
+</section>
+<aside>
+  <div class="row"><h3 style="margin:0">目标与夹持点</h3><span id="state" class="badge right"></span></div>
+  <img id="crop" alt="目标轮廓与所选接触点的彩色图投影">
+  <div class="sub" id="source"></div>
+  <dl id="stats"></dl>
+  <hr>
+  <h3 id="tally"></h3>
+  <div id="why"></div>
+  <button id="nearest">定位最小采样间隙</button>
+  <details><summary>查看全部候选与淘汰原因</summary><div id="list"></div></details>
+</aside>
+</main>
+<footer>
+  <span>基座坐标系 · 单位 mm · 理想刚体与简化碰撞体，仅供离线评估。未验证真机标定、夹持力和抓稳效果。</span>
+  <div class="row">
+    <a id="snapshot" href="#" download="view.png">保存三维视图 PNG ↓</a>
+    <a id="json" download="plan.json">下载当前计划 JSON ↓</a>
+  </div>
+</footer>
+<script>
+/* LICENSE */
+const report = /* DATA */;
+/* RENDERER */
+/* CONTROLS */
+</script>
+</html>
