@@ -1,6 +1,7 @@
 """Offline replay of the two 030 clocks. No device, DDS or network access."""
 import json
 import sys
+import threading
 import unittest
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
@@ -245,6 +246,73 @@ class HeadCameraTests(unittest.TestCase):
         pair = self.history.pair(SOURCE + 120*MS)
         self.assertEqual(OFFSET, pair['offset_ns'])
         self.assertAlmostEqual(.312, pair['lift_m'])
+
+    def test_head_frame_just_ahead_of_joint_gets_real_bracket(self):
+        f = FactorySensors()
+        self.addCleanup(f.close)
+        with patch.object(Subscription, 'start', lambda self: self):
+            for stream in ('color', 'depth'):
+                f.start(HEAD_ID, stream)
+                reader = f.readers[HEAD_ID, stream]
+                reader.latest = frame(245, stream=stream, receipt=248)
+                reader.received, reader.info = 10.248, RAW
+            f.read(HEAD_ID, 'color', head_sync=True)
+        f.head_feedback.head_timeline = self.history
+        wait = self.history._updated.wait
+
+        def deliver_joint(timeout):
+            self.assertEqual(.020, timeout)
+            self.set_clock(260)
+            # Allow scheduler slack in the test. The real wait must release
+            # the condition so an independent feedback thread can update it.
+            thread = threading.Thread(target=feedback, args=(self.history, 260, 260))
+            thread.start()
+            self.addCleanup(thread.join, 1)
+            return wait(timeout=1)
+
+        with patch.object(self.history._updated, 'wait', side_effect=deliver_joint) as waiting:
+            for stream, sensor in [('color', self.rgb), ('depth', self.depth)]:
+                sample = f.read(HEAD_ID, stream, head_sync=True)
+                self.assertEqual([SOURCE+240*MS, SOURCE+260*MS], sample['head_sync']['bracket_ns'])
+                self.assertAlmostEqual(.3245, sample['head_sync']['lift_m'])
+                self.assertEqual(SOURCE+OFFSET+248*MS, sample['timing']['receipt_stamp_ns'])
+                sensor._publish_frame(sample)
+                stamp = self.events[-1][1].header.stamp
+                self.assertEqual(SOURCE+OFFSET+245*MS, stamp.sec*10**9+stamp.nanosec)
+            waiting.assert_called_once()
+        self.assertEqual(['image', 'mount', 'image'], [kind for kind, _ in self.events])
+
+    def test_head_wait_only_for_one_missing_sample_and_never_extrapolates(self):
+        receipt = SOURCE + OFFSET + 249*MS
+        with patch.object(self.history._updated, 'wait', return_value=False) as wait:
+            self.assertIn('lift_m', self.history.pair(SOURCE+240*MS, receipt_ns=receipt))
+            for ms, received in [(-120, receipt), (245, receipt-10*MS), (245, None),
+                                 (261, SOURCE+OFFSET+262*MS)]:
+                result = self.history.pair(SOURCE+ms*MS, receipt_ns=received)
+                self.assertEqual({'error': 'capture_outside_lift_history'}, result)
+            wait.assert_not_called()
+            result = self.history.pair(SOURCE+245*MS, receipt_ns=receipt)
+            self.assertEqual({'error': 'capture_outside_lift_history'}, result)
+            wait.assert_called_once_with(.020)
+
+    def test_head_wait_rechecks_feedback_after_notification(self):
+        def disconnect(timeout):
+            self.history.reset()
+            return True
+
+        with patch.object(self.history._updated, 'wait', side_effect=disconnect):
+            pair = self.history.pair(SOURCE+245*MS, receipt_ns=SOURCE+OFFSET+249*MS)
+        self.assertEqual({'error': 'lift_feedback_disconnected'}, pair)
+
+    def test_late_wakeup_cannot_extend_joint_wait_budget(self):
+        def late(timeout):
+            self.set_clock(271)
+            feedback(self.history, first=260, last=260)
+            return True
+
+        with patch.object(self.history._updated, 'wait', side_effect=late):
+            pair = self.history.pair(SOURCE+245*MS, receipt_ns=SOURCE+OFFSET+249*MS)
+        self.assertEqual({'error': 'capture_outside_lift_history'}, pair)
 
     def test_board_clock_reset_starts_a_new_calibration_session(self):
         f = FactorySensors()

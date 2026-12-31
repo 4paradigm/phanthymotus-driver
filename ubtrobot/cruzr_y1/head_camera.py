@@ -11,6 +11,7 @@ from telemetry import header_stamp_ns
 HEAD_ID = 'camera-head-rgbd'
 MS = 1_000_000
 MAX_CAPTURE_AGE_NS = 500 * MS
+JOINT_PERIOD_MS = 20
 MAX_JOINT_GAP_NS = 80 * MS
 CLOCK_JUMP_NS = 40 * MS
 
@@ -25,16 +26,17 @@ class HeadTimeline:
     """
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._updated = threading.Condition()
         self._samples = deque(maxlen=64)
         self._reason = 'waiting_for_lift_feedback'
         self._baseline = None
 
     def reset(self, reason='lift_feedback_disconnected'):
-        with self._lock:
+        with self._updated:
             self._samples.clear()
             self._baseline = None
             self._reason = reason
+            self._updated.notify_all()
 
     def observe(self, msg, wall_ns, mono_s):
         names, values = msg.get('name'), msg.get('position')
@@ -47,7 +49,7 @@ class HeadTimeline:
         if type(q) not in (int, float) or not -.35001 < q < .40001:
             self.reset('invalid_lift_position')
             return
-        with self._lock:
+        with self._updated:
             if self._samples:
                 prev, old_q, wall, mono = self._samples[-1]
                 dt = stamp - prev
@@ -68,13 +70,29 @@ class HeadTimeline:
             delta = wall_ns - stamp
             self._baseline = delta if self._baseline is None else min(delta, self._baseline)
             self._samples.append((stamp, q, wall_ns, mono_s))
+            self._updated.notify_all()
 
-    def pair(self, source_ns):
+    def pair(self, source_ns, *, receipt_ns=None):
         """Interpolate only between actual joint samples, without extrapolation."""
-        with self._lock:
-            samples = list(self._samples)
-            reason = self._reason
-            baseline = self._baseline
+        with self._updated:
+            pair = self._pair_locked(source_ns)
+            # Independent sockets can deliver the exposure just before the
+            # closing joint sample. Wait once, only for that missing sample.
+            # Condition.wait releases the timeline for both feeds and reset.
+            if (pair.get('error') != 'capture_outside_lift_history'
+                    or type(receipt_ns) is not int or source_ns + self._baseline > receipt_ns
+                    or not 0 < source_ns - self._samples[-1][0] <= JOINT_PERIOD_MS * MS):
+                return pair
+            timeout = JOINT_PERIOD_MS / 1000
+            deadline = time.monotonic() + timeout
+            if not self._updated.wait(timeout) or time.monotonic() > deadline:
+                return pair
+            return self._pair_locked(source_ns)
+
+    def _pair_locked(self, source_ns):
+        samples = list(self._samples)
+        reason = self._reason
+        baseline = self._baseline
         if type(source_ns) is not int or source_ns <= 0:
             return {'error': 'missing_capture_stamp'}
         if len(samples) < 4 or samples[-1][0] - samples[0][0] < 50 * MS:

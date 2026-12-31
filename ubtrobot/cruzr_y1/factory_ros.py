@@ -11,7 +11,7 @@ import threading
 import time
 from telemetry import source_timing
 from head_calibration import matches_head_optics
-from head_camera import HEAD_ID, HeadTimeline
+from head_camera import HEAD_ID, JOINT_PERIOD_MS, HeadTimeline
 
 CAMERAS = {'camera-head-rgbd': 'head_front_rgbd',
            'camera-left-arm-rgbd': 'wrist_left_rgbd', 'camera-right-arm-rgbd': 'wrist_right_rgbd'}
@@ -230,9 +230,11 @@ class FactorySensors:
                 if self.head_feedback is None:
                     self.head_feedback = Subscription(
                         self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], None,
-                        throttle_ms=20, head_timeline=HeadTimeline()).start()
+                        throttle_ms=JOINT_PERIOD_MS, head_timeline=HeadTimeline()).start()
                 timeline = self.head_feedback.head_timeline
-            sample['head_sync'] = timeline.pair(sample.get('timing', {}).get('source_stamp_ns'))
+            timing = sample.get('timing', {})
+            sample['head_sync'] = timeline.pair(timing.get('source_stamp_ns'),
+                                                receipt_ns=timing.get('receipt_stamp_ns'))
         return sample
 
     def stop(self, camera_id=None, stream='color'):

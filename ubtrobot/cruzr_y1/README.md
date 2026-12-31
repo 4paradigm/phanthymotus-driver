@@ -77,7 +77,7 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 |---|---|
 | `speed_preset` | `slow`、`normal`、`fast` 分别为 0.15、0.30、0.50 m/s。默认 normal。选择 `custom` 时使用 `max_linear_speed_mps`。所有档位都受本机 `base_drive` 平移上限约束。 |
 | `max_vy`、`wz_limit` | 分别限制横移（m/s）和转向（rad/s）。默认本机上限。`max_vy=0` 屏蔽横移。平移合速度超过档位上限时按比例缩小目标。公共 `ControlSink` 先限步，再检查各轴上限，限步后仍越界则拒绝整帧。切换方向时，中间输出也受合速上限约束。 |
-| `linear_acceleration`、`angular_acceleration` | 标称值 0.3 m/s²、0.6 rad/s²。协商步长取加速度除以期望频率，再与本轴最小有效速度取大值。转向同时覆盖原地和行进两项。较快的新帧按实际接收间隔缩短加速度预算，平移预算按速度变化方向分配，仍保留各轴标定步长。由 `ControlSink` 统一限步，显式零轴直接归零。标定后实际步长可能超过标称加速度对应的增量。 |
+| `linear_acceleration`、`angular_acceleration` | 标称值 0.3 m/s²、0.6 rad/s²。协商步长取加速度除以期望频率，再与本轴最小有效速度取大值。转向同时覆盖原地和行进两项。加速时按期望周期、接收间隔和距上次新指令下发的时间三者中的最小值计算，续发不重置计时。排队造成的短发送间隔不收紧减速预算。平移预算按速度变化方向分配，由 `ControlSink` 统一限步，显式零轴直接归零。标定后实际步长可能超过标称加速度对应的增量。 |
 | `rotate_only` | 开启后强制清零前后和横移，只保留转向。与 `dry_run` 一起提供给 Navi。 |
 | `min_vx`、`min_vy`、`min_wz`、`min_wz_moving` | 依次为前后、横移、原地转向和行进转向的实测最小有效速度，单位 m/s 或 rad/s。未标定保持全 0。非零值供 Navi 规划及步长计算，执行端不会把小目标抬高到阈值。见[真机记录与离线标定](LOCO_CALIBRATION.md)。 |
 | `footprint_half_length` | 以底盘中心为参考的前后半长，默认 0.35 m。传给 Navi 的字段为 `half_length`。填 0 会由 Navi 按半宽推算半长，此时半宽至少为 0.35 m。 |
@@ -90,6 +90,10 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
 协议为 `motus.control/1`，`mode=twist`，机身坐标系 `base_link`。六轴顺序为 `[vx, vy, vz, wx, wy, wz]`，只接受前后、横移和转向。转向使用 rad/s，区别于 `base_drive.move` 的度每秒。
 
 `ControlSink` 校验消息、时效、来源和序号。默认期望 10 Hz，速度下发上限 20 Hz。非零指令取最新帧，合法零速立即锁存停车，后续运动不能覆盖。刷新沿用原速度和截止时间。硬件看门狗超时也终止旧帧刷新。
+
+**Navi 停车后恢复**　连续两帧 Navi 零速后，需同一 Navi 来源连续两条有效非零指令才恢复。两条指令的序号须相邻，发送和观测时间须晚于停车且递增。第一条只记录时序，保持零输出，不排队、不续发。第一条仍有效时才可按第二条重新限步起步。再次收到零速即取消待确认的起步。首次启动、单帧零速后的恢复和其他控制来源沿用原流程。
+
+正常 10 Hz 下，持续停车后恢复约多等 0.1 秒。若帧过期、丢序或观测时间不更新，会继续等待。可从 `last_command.reason=awaiting_navi_restart` 和 `counts.restart_wait_frames` 区分等待和底盘拒绝。减少单帧起步会合并相邻停车段，不能据此认定前方障碍已消失。
 
 **超限请求的处理**　`outside_limits` 仅提示 Navi 的原始请求超过声明值。卡片不会因此提前丢弃指令。较新的非零请求可以替换待发指令，实控下经缩放和限步后可能起步或换向。连续超限的横移或转向请求可能先执行数帧，随后因限步后仍越界而被拒绝。被拒绝的帧不续期，旧指令到期会停车，后续通过校验的新帧仍可重新起步。请按 `seq` 核对 `last_command` 和 `last_drive`。
 
@@ -273,7 +277,7 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 
 - 安装变换取自运控板 `/etc/walker/calibration/hand_eye_data/head_front_rgbd_transform.yaml`，与 `/etc/walker/calibration/motion/manipulation_configuration.yaml` 的 `head_camera` 一致。标定已包含光学轴旋转。D2C 深度的帧名沿用 `head_front_rgbd_color_frame`。
 - 地面原点采用 URDF 和车轮网格推得的名义偏移 0.0292 m。光心高度为 `1.1773393864 + prismatic_joint + 0.0292` m。单一高度下的地面拟合仍有厘米级偏差，所以 `accuracy_validated=false`。应在不同升降高度静态核验地面和已知距离的障碍物，不能用这份声明替代避障验收。
-- 两路预览共用相机独立订阅的 `/mc/joint_states`。用图像**原始采集时间**在相邻关节反馈间插值，间隔上限 80 ms，禁止外推。最近反馈超过 120 ms、时间跳变或配对失败时舍弃该帧。关节小包的最小接收时差用于估算到外挂板时钟的偏移，保留原始 `metadata.timing.source_stamp_ns`。映射仍含单程延迟，`clock_mapping.verified=false`。未修改任一板的系统时间。原有接收帧龄检查之外，映射后采集帧龄也不得超过 500 ms。
+- 两路预览共用相机独立订阅的 `/mc/joint_states`。用图像**原始采集时间**在相邻关节反馈间插值，间隔上限 80 ms，禁止外推。若图像时间领先最新反馈不超过 20 ms 且映射后不晚于接收时间，可等一次后续真实反馈，等待预算为 20 ms。已能配对的帧直接处理。最近反馈超过 120 ms、时间跳变或配对失败时舍弃该帧。关节小包的最小接收时差用于估算到外挂板时钟的偏移，保留原始 `metadata.timing.source_stamp_ns`。映射仍含单程延迟，`clock_mapping.verified=false`。未修改任一板的系统时间。原有接收帧龄检查之外，映射后采集帧龄也不得超过 500 ms。
 - 启动后检查头部深度的 `body_mount_status.status=available`、`camera_info[].vendor.body_mount` 和 RGB 的 `capture_clock_status`。若下游启动时未拿到标定，待数据就绪后重新启动相关下游实例以刷新声明。画布沿用原有连线，Navi 自动订阅深度话题下的 `/body_mount`。外参先发，`stamp_ns` 与对应深度图的 ROS 头逐纳秒相等。失配时不沿用旧矩阵，恢复后用新的有效反馈重新配对。
 
 ### 雷达和里程计的时间与发布顺序

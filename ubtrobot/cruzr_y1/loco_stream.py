@@ -11,6 +11,7 @@ from loco_settings import step_limits
 
 ZERO = (0.,) * 6
 LATENCY_WINDOW = 512
+NAVI_SOURCES = ('mcp__actucore__navi', 'navi')
 
 
 def latency_stats(samples):
@@ -94,7 +95,7 @@ class NaviContract:
             self.status = {'state': 'unknown'}
 
     def observe(self, command, received, stamp, *, requested=None):
-        if command.get('source') not in ('mcp__actucore__navi', 'navi'):
+        if command.get('source') not in NAVI_SOURCES:
             return
         seq = command.get('seq')
         info = {'seq': seq if type(seq) is int else None, 'received_ms': stamp}
@@ -132,8 +133,12 @@ class VelocityStream:
             'receive_age_ms', 'wait_ms', 'observation_age_ms', 'validated_interval_ms',
             'drive_interval_ms', 'rpc_ms')}
         self.last_validated_at = self.last_drive_at = None
+        self.last_fresh_send = -math.inf
+        self._navi_zeros = deque(maxlen=2)
+        self._restart_probe = None
         self.settings_barrier = None
-        self.stop_barrier = None
+        self._expired_stop_at = -math.inf
+        self._expired_stop_seq = {}
         self.stop_reason = None
         self.brake = False
         self.output = ZERO
@@ -160,6 +165,8 @@ class VelocityStream:
     def hold(self, reason):
         self.stop_reason = reason
         self.brake = True
+        self._restart_probe = None
+        self.last_fresh_send = -math.inf
         self.last_step = -math.inf
         self.last_drive_at = None
         self.deadline = self.expires_wall = self.hardware_deadline = 0
@@ -167,6 +174,7 @@ class VelocityStream:
         self.sink.rebase(ZERO)
 
     def reject(self, reason):
+        self._restart_probe = None
         self.counts['rejected'] += 1
         self.last = {'verdict': 'rejected', 'reason': reason}
 
@@ -183,11 +191,11 @@ class VelocityStream:
         if (command.get('frame', 'base_link') != 'base_link' or not isinstance(interface, dict)
                 or interface.get('frame', 'base_link') != 'base_link'):
             return self.reject('base_link_required')
-        if self.stop_barrier and any(values):
-            source, seq, stopped_at = self.stop_barrier
-            if (received < stopped_at or
-                    (command.get('source') == source and type(command.get('seq')) is int
-                     and command['seq'] <= seq)):
+        if any(values):
+            source, seq = command.get('source'), command.get('seq')
+            if (received < self._expired_stop_at or
+                    (isinstance(source, str) and type(seq) is int
+                     and seq <= self._expired_stop_seq.get(source, -math.inf))):
                 return self.reject('before_expired_zero')
         if self.settings_barrier and any(values):
             changed_at, changed_wall = self.settings_barrier
@@ -216,6 +224,43 @@ class VelocityStream:
             self.counts['coalesced'] += 1
         self.pending = entry
 
+    def _step_budget(self, target, dt, now):
+        dx = target[0] - self.output[0] if target[0] else 0.
+        dy = target[1] - self.output[1] if target[1] else 0.
+        steps = step_limits(self.settings, 1000 / dt, dx, dy)
+        elapsed = now - self.last_fresh_send
+        if elapsed >= dt:
+            return steps
+        # 上一帧可能在队列里等过。只收紧加速，不能让减速更慢。
+        # 换向仍可按原预算降到零，跨过零点的增量受发送间隔约束。
+        fast = step_limits(self.settings, 1000 / elapsed, dx, dy)
+        return tuple(min(full, max(abs(old), short)) if old * want < 0 else
+                     short if abs(want) > abs(old) else full
+                     for old, want, full, short in zip(self.output, target, steps, fast))
+
+    def _wait_for_restart(self, command, received, now, wall):
+        # 持续停车后，孤立的一帧非零会造成短促起步。只留校验信息，不缓存速度。
+        if len(self._navi_zeros) < 2 or command['source'] not in NAVI_SOURCES:
+            return False
+        after_stop = min(command['stamp_ms'], command['obs_stamp_ms']) > max(self._navi_zeros)
+        previous, self._restart_probe = self._restart_probe, None
+        if after_stop and previous is not None:
+            source, seq, sent, observed, receipt, deadline, expires = previous
+            if (source == command['source'] and command['seq'] == seq + 1
+                    and command['stamp_ms'] > sent and received > receipt
+                    and command['obs_stamp_ms'] > observed
+                    and now < deadline and wall < expires):
+                return False
+        if after_stop:
+            self._restart_probe = (command['source'], command['seq'], command['stamp_ms'],
+                                   command['obs_stamp_ms'], received, self.deadline, self.expires_wall)
+        self.deadline = self.expires_wall = 0
+        self.output = ZERO
+        self.sink.rebase(ZERO)
+        self.counts['restart_wait_frames'] += 1
+        self.last.update(reason='awaiting_navi_restart', limited=list(ZERO), remaining_ms=0)
+        return True
+
     def _submit(self, command, received, stamp, target):
         now, wall = monotonic_ms(), wall_ms()
         # 只调整 sink 的步长预算，不在卡内另做爬坡。显式零轴不占用另一轴的增量。
@@ -223,9 +268,9 @@ class VelocityStream:
             dt = min(self.period, received - self.last_step)
             if dt <= 0:
                 return self.reject('non_increasing_receive_time')
-            dx = target[0] - self.output[0] if target[0] else 0.
-            dy = target[1] - self.output[1] if target[1] else 0.
-            steps = step_limits(self.settings, 1000 / dt, dx, dy)
+            if now <= self.last_fresh_send:
+                return self.reject('non_increasing_send_time')
+            steps = self._step_budget(target, dt, now)
             current = self.sink.descriptor
             if steps != current.max_delta_per_step:
                 self.sink.reconfigure(replace(current, max_delta_per_step=steps))
@@ -251,6 +296,7 @@ class VelocityStream:
             if finite(value):
                 self.latencies[name].append(value)
         if not result.applied:
+            self._restart_probe = None
             self.counts['rejected'] += 1
             if result.verdict.value == 'dropped' and result.reason.startswith(('expired:', 'observation ')):
                 self.counts['expired'] += 1
@@ -258,6 +304,7 @@ class VelocityStream:
                     self._hold_on_expired_zero(command, received)
             return False
         self.counts['validated'] += 1
+        self.command_seq = command['seq']
         if self.last_validated_at is not None:
             self.latencies['validated_interval_ms'].append(now - self.last_validated_at)
         self.last_validated_at = now
@@ -277,6 +324,10 @@ class VelocityStream:
             if not self.settings_barrier or (received >= self.settings_barrier[0]
                                              and command['stamp_ms'] > self.settings_barrier[1]):
                 self.navi.observe(command, received, stamp)
+            if command['source'] in NAVI_SOURCES:
+                self._navi_zeros.append(command['stamp_ms'])
+            else:
+                self._navi_zeros.clear()
             self.hold('zero')
             return True
 
@@ -298,8 +349,11 @@ class VelocityStream:
             self.hold('insufficient_watchdog_budget')
         else:
             self.navi.observe(command, received, stamp)
+            if self._wait_for_restart(command, received, now, wall):
+                return True
+            self._navi_zeros.clear()
+            self._restart_probe = None
             self.last_step = received
-            self.command_seq = command['seq']
         return True
 
     def _hold_on_expired_zero(self, command, received):
@@ -308,20 +362,26 @@ class VelocityStream:
         source, seq = command['source'], command.get('seq')
         if type(seq) is not int or not finite(command.get('priority', 0)):
             return
-        if self.stop_barrier and source == self.stop_barrier[0] and seq <= self.stop_barrier[1]:
+        if seq <= self._expired_stop_seq.get(source, -math.inf):
             return
+        same_pending = self.pending is not None and self.pending[0].get('source') == source
         if self.deadline:
             # 排队中的其他来源尚未通过仲裁，无权打断当前来源。
             if source != self.sink.stats()['holder'] or seq <= self.command_seq:
                 return
-        elif self.pending is None or self.pending[0].get('source') != source:
-            return
-        if self.pending and self.pending[0].get('source') == source:
+        elif not same_pending:
+            # 等待起步时没有执行租约，也须拦住比过期停车更早的迟到运动。
+            if (len(self._navi_zeros) < 2 or source != self.sink.stats()['holder']
+                    or seq <= self.command_seq):
+                return
+        if same_pending:
             pending_seq = self.pending[0].get('seq')
             if type(pending_seq) is int and seq <= pending_seq:
                 return
         self.pending = None
-        self.stop_barrier = (source, seq, received)
+        # 回调可能乱序取得锁。全局接收时间只能前进，序号只在各自来源内比较。
+        self._expired_stop_at = max(self._expired_stop_at, received)
+        self._expired_stop_seq[source] = seq
         self.hold('expired_zero')
 
     def remaining(self):
@@ -353,6 +413,7 @@ class VelocityStream:
         interval = 1000 / self.rate['max_hz']
         if self.settings['dry_run']:
             if fresh:
+                self.last_fresh_send = now
                 self.next_send = now + interval
             return None
         remaining = self.remaining()

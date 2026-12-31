@@ -713,7 +713,8 @@ class ServoTests(unittest.TestCase):
 
     def test_300ms_healthy_lease_ramps_without_renewing_original_ttl(self):
         info, speeds, stops = self.replay(300)
-        self.assertAlmostEqual(.30, max(speeds))
+        # 三次新帧发送间隔只有 60 ms，不能按接收间隔各增加 0.03。
+        self.assertAlmostEqual(7 * .03 + 3 * .018, max(speeds))
         self.assertEqual(0, stops)
         self.assertEqual(10, info['counts']['applied'])
         self.assertEqual(len(speeds), info['counts']['accepted'])
@@ -728,6 +729,161 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(len(speeds), stats['rpc_ms']['count'])
         self.assertEqual(1_000_001_100, info['last_drive']['expires_wall_ms'])
         self.assertEqual(300, info['last_command']['observation_age_ms'])
+        for self.ms in range(1000, 1200, 20):
+            if self.ms % 100 == 0:
+                self.send(self.ms // 100 + 1, age=300)
+            self.card._tick()
+        self.assertAlmostEqual(.30, self.card.stream.output[0])
+
+    def test_short_send_interval_limits_growth_but_not_braking_or_zero(self):
+        self.activate(linear_acceleration=1., angular_acceleration=1.)
+        self.send(1, x=.3, w=-.5)
+        self.ms = 40
+        self.card._tick()
+        self.ms = 100
+        self.send(2, x=.3, w=-.5)
+        self.card._tick()
+        self.assertAlmostEqual(.16, self.card.stream.output[0])
+        self.assertAlmostEqual(-.16, self.card.stream.output[5])
+        self.ms = 150
+        self.card._tick()  # 看门狗续发不占用新帧加速度预算。
+        self.ms = 200
+        self.send(3, x=.3, w=-.5)
+        self.ms = 240
+        self.card._tick()
+        self.assertAlmostEqual(.26, self.card.stream.output[0])
+        self.ms = 300
+        self.send(4, x=.18, w=0)
+        self.card._tick()
+        self.assertAlmostEqual(.18, self.card.stream.output[0])
+        self.assertEqual(0, self.card.stream.output[5])
+
+    def test_sustained_navi_stop_discards_pulses_and_uses_only_new_motion(self):
+        self.activate()
+        source = 'mcp__actucore__navi'
+        for seq, x in enumerate([.3, 0, 0, .3, 0, .3, .01], 1):
+            self.ms = (seq - 1) * 80
+            self.send(seq, x=x, source=source)
+            self.card._tick()
+            if seq in (4, 6):
+                info = self.call('info')
+                self.assertEqual('awaiting_navi_restart', info['last_command']['reason'])
+                self.assertEqual(0, info['lease_remaining_ms'])
+                self.assertFalse(any(info['output']))
+                self.assertTrue(info['stop_confirmed'])
+                self.ms += 55
+                self.card._tick()
+                self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
+        self.assertEqual(['Drive', 'Stop', 'Drive'], [op for _, op, _ in self.writes])
+        self.assertEqual(7, self.card.stream.last_drive['seq'])
+        self.assertAlmostEqual(.01, self.card.stream.output[0])
+        self.assertEqual(2, self.card.stream.counts['restart_wait_frames'])
+
+    def test_restart_needs_same_source_adjacent_live_frames_and_new_observation(self):
+        self.activate()
+        for ms, seq, extra in [
+            (0, 1, dict(x=0)), (100, 2, dict(x=0)), (200, 3, dict(ttl_ms=60)),
+            (300, 4, {}), (400, 6, {}), (500, 7, dict(age=100)),
+            (600, 8, dict(source='mcp__actucore__navi')),
+            (700, 9, dict(source='mcp__actucore__navi', age=501)),
+            (800, 10, dict(source='mcp__actucore__navi')),
+        ]:
+            self.ms = ms
+            self.send(seq, **extra)
+            self.card._tick()
+            self.assertFalse(self.writes)
+        self.ms = 900
+        self.send(11, source='mcp__actucore__navi')
+        self.card._tick()
+        self.assertEqual(1, len(self.writes))
+        self.assertAlmostEqual(.03, self.card.stream.output[0])
+
+    def test_restart_cannot_use_observations_captured_before_navi_stop(self):
+        self.activate()
+        for seq, (ms, x, sent, obs) in enumerate([
+            (0, 0, 0, 0), (100, 0, 100, 100), (120, .1, 35, 30),
+            (145, .1, 85, 80), (190, .1, 170, 90), (210, .1, 210, 195)
+        ], 1):
+            self.ms = ms
+            self.send(seq, x=x, stamp_ms=1_000_000_000+sent, obs_stamp_ms=1_000_000_000+obs)
+            self.card._tick()
+            self.assertFalse(self.writes)
+        self.ms = 310
+        self.send(7)
+        self.card._tick()
+        self.assertEqual(1, len(self.writes))
+
+    def test_expired_zero_during_restart_blocks_both_delayed_motion_frames(self):
+        self.activate()
+        for ms, seq, x in [(0, 1, 0), (100, 2, 0), (200, 3, .3)]:
+            self.ms = ms
+            self.send(seq, x=x)
+            self.card._tick()
+        self.ms = 220
+        self.send(6, x=0, age=501)
+        self.card._tick()
+        self.assertEqual('expired_zero', self.card.stream.stop_reason)
+        # 另一来源撤销自己待发的指令，不能解除 Navi 的停车屏障。
+        self.ms = 223
+        self.send(1, x=.1, source='manual', priority=80)
+        self.ms = 225
+        self.send(2, x=0, source='manual', priority=80, age=501)
+        self.card._tick()
+        self.assertIsNone(self.card.stream.pending)
+        self.send(1, x=.1, source='manual', priority=80)
+        self.assertEqual('before_expired_zero', self.card.stream.last['reason'])
+        for ms, seq, stamp in [(240, 4, 205), (260, 5, 210)]:
+            self.ms = ms
+            self.send(seq, stamp_ms=1_000_000_000 + stamp)
+            self.card._tick()
+            self.assertEqual('before_expired_zero', self.card.stream.last['reason'])
+        self.assertFalse(self.writes)
+        self.ms = 300
+        self.send(7)
+        self.card._tick()
+        self.assertFalse(self.writes)
+
+    def test_restart_wait_never_schedules_an_automatic_drive_or_survives_pause(self):
+        self.activate()
+        for seq, x in enumerate([0, 0, .3], 1):
+            self.ms += 100
+            self.send(seq, x=x)
+            self.card._tick()
+        self.assertEqual('paused', self.call('pause')['state'])
+        self.ms += 300
+        self.card._tick()
+        self.assertFalse(self.writes)
+        self.call('resume', confirm_motion=True)
+        self.ms += 100
+        self.card._tick()
+        self.assertFalse(self.writes)
+
+    def test_expired_stop_can_cancel_another_pending_source_while_stationary(self):
+        self.activate()
+        for seq in (1, 2):
+            self.ms += 100
+            self.send(seq, x=0)
+            self.card._tick()
+        self.ms += 60
+        self.send(1, x=.1, source='manual', priority=80)
+        self.ms += 10
+        self.send(2, x=0, age=501, source='manual', priority=80)
+        self.card._tick()
+        self.assertEqual('expired_zero', self.card.stream.stop_reason)
+        self.assertIsNone(self.card.stream.pending)
+        self.assertFalse(self.writes)
+
+    def test_sustained_navi_stop_does_not_buffer_other_sources(self):
+        self.activate()
+        for seq, x in enumerate([0, 0, .30], 1):
+            self.ms += 100
+            self.send(seq, x=x)
+            self.card._tick()
+        self.ms += 100
+        self.send(1, x=-.02, source='manual', priority=80)
+        self.card._tick()
+        self.assertEqual(1, len(self.writes))
+        self.assertAlmostEqual(-.02, self.card.stream.output[0])
 
     def test_420ms_cannot_bridge_a_gap_longer_than_remaining_observation(self):
         info, speeds, stops = self.replay(420)

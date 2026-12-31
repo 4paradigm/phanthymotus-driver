@@ -359,6 +359,8 @@ class BaseServoPlugin:
             if stream.last_drive_at is not None:
                 stream.latencies['drive_interval_ms'].append(sent - stream.last_drive_at)
             stream.last_drive_at = sent
+            if fresh:
+                stream.last_fresh_send = sent
             stream.next_send = sent + 1000 / stream.rate['max_hz']
             stream.hardware_deadline = sent + self.watchdog
             stream.refresh_at = sent + self.watchdog / 2 if stream.remaining() > self.watchdog else stream.deadline
