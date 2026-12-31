@@ -424,6 +424,7 @@ class WholeBodyServo:
         self._stop_ev = threading.Event()
         self._pending_cmd: dict | None = None
         self._last_outcome: dict | None = None
+        self._last_tick_verdict: str | None = None
         self._applied_count = 0
         self._hold_count = 0
         self._tick_session: int | None = None
@@ -798,7 +799,7 @@ class WholeBodyServo:
                 "applied_count": self._applied_count,
                 "hold_count": self._hold_count,
                 "holding": bool(self._sink.stats().get("holding", False)) if self._sink is not None else False,
-                "hold_frame_policy": "unclamped_measured_pose",
+                "hold_frame_policy": "mechanical_stop_clamped_measured_pose",
                 "stood_down": bool(self._sink.stats().get("stood_down", False)) if self._sink is not None else False,
                 "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
             }
@@ -927,6 +928,7 @@ class WholeBodyServo:
                 self._pending_cmd = None
                 self._error = None
                 self._last_outcome = None
+                self._last_tick_verdict = None
                 self._session += 1
                 self._epoch = getattr(self.bundle, "_stop_epoch", 0)
                 self._sub_generation = new_gen
@@ -1249,6 +1251,9 @@ class WholeBodyServo:
                                 rec["resumed_from_hold"] = True
                             self._last_outcome = rec
                     if resumed:
+                        with self._lock:
+                            if self._session == session:
+                                self._last_tick_verdict = None
                         _log("resumed from watchdog hold")
                 with self._lock:
                     should_tick = self._sink is sink and not self._paused and self._session == session
@@ -1259,15 +1264,16 @@ class WholeBodyServo:
                     finally:
                         self._tick_session = None
                     if tick_out is not None:
-                        prev_verdict = None
+                        prev_tick_verdict = None
                         with self._lock:
                             if self._session == session:
-                                prev_verdict = (self._last_outcome or {}).get("verdict")
+                                prev_tick_verdict = self._last_tick_verdict
+                                self._last_tick_verdict = tick_out.verdict.value
                                 self._last_outcome = {
                                     "verdict": tick_out.verdict.value,
                                     "reason": tick_out.reason,
                                 }
-                        if tick_out.verdict.value != prev_verdict:
+                        if tick_out.verdict.value != prev_tick_verdict:
                             _log(f"tick verdict={tick_out.verdict.value} reason={tick_out.reason}")
                 check_snap = None
                 with self._lock:
@@ -1435,11 +1441,11 @@ class WholeBodyServo:
             raise exc
 
     def _hold(self, *, expected_session: int | None = None, allow_paused: bool = False) -> str | None:
-        """Publish one raw unclamped measured-pose hold frame consistently across all stop/pause/preempt/watchdog paths.
+        """Publish one measured-pose hold frame clamped to head mechanical stops (+/-25 deg).
 
-        Publishing the raw measured pose freezes the robot in place without commanding an
-        unrequested move even if a joint sagged slightly past a bound. Only marks
-        ``motion_send_uncertain`` when an actual ROS 1 publish raises.
+        Rebases ControlSink to the pulled-in soft bound (+/-22 deg) so subsequent inward
+        commands never deadlock. Only marks ``motion_send_uncertain`` when an actual ROS 1
+        publish raises.
         """
         q = self._measured_q20()
         if q is None:
