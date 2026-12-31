@@ -67,7 +67,7 @@ class SpatialTest(unittest.TestCase):
         first, second = Mock(), Mock()
         modules = {name: Mock() for name in (
             'rclpy.node', 'rclpy.callback_groups', 'rclpy.action', 'rclpy.qos',
-            'geometry_msgs.msg', 'nav_msgs.msg', 'sensor_msgs.msg', 'nav2_msgs.action',
+            'geometry_msgs.msg', 'nav_msgs.msg', 'sensor_msgs.msg', 'nav2_msgs.action', 'nav2_msgs.msg',
             'tf2_ros', 'std_srvs.srv', 'unix_msgs.srv',
         )}
         modules['rclpy.node'].Node.side_effect = [first, second]
@@ -328,7 +328,7 @@ class SpatialTest(unittest.TestCase):
 
         actions = p.get_tool()['inputSchema']['x-action-params']
         self.assertEqual(actions['load_map']['params'], ['map_name'])
-        self.assertEqual(actions['navigate_to_pose']['params'], ['x', 'y', 'yaw'])
+        self.assertEqual(actions['navigate_to_pose']['params'], ['x', 'y', 'yaw', 'speed'])
         result = p.dispatch('load_map', {'map_name': 'room'})
         self.assertEqual(p.store.tags('room'), [])
         self.assertEqual(result['state'], 'localized')

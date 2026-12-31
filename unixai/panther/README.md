@@ -241,10 +241,15 @@ another navigation stack or change controller parameters.
 - `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`: unload the active chassis map before deleting it, while preserving map-scoped
   tags, wait for a fresh pose after loading, and reject deletion of the active
   map or a map not managed by this card.
-- `navigate_to_tag(tag_name)`, `navigate_to_pose(x, y, yaw)`: require a loaded
-  map, fresh localization and live scans. Tag names match exactly. Nav2 terminal
-  results determine completion; timeout requests cancellation and retains
-  ownership until Nav2 confirms termination.
+- `navigate_to_tag(tag_name, speed?)`, `navigate_to_pose(x, y, yaw, speed?)`:
+  require a loaded map, fresh localization and live scans. Tag names match
+  exactly. Optional `speed` (m/s, default `navigation_max_speed_mps`) sets the
+  Nav2 `/speed_limit` percentage (`speed` is accurate in m/s only when
+  `navigation_max_speed_mps` matches the robot's Nav2 `vx_max`) and slows to
+  `approach_speed_mps` within `approach_distance_m` of the goal; the navigation
+  timeout remains 180 s, so low speed over a long distance may time out. Nav2
+  terminal results determine completion; timeout requests cancellation and
+  retains ownership until Nav2 confirms termination.
 - `stop_nav`: cancel the owned navigation goal, including a goal still being
   accepted. Interrupt hooks share the existing `base` resource.
 - `stop`: release the card's ROS node and scan relay once Nav2 has confirmed
@@ -281,10 +286,14 @@ The development robot has one observed live lidar topic, `/lidar_front/scan`.
 The vendor defaults start a dual-lidar merger that waits for an absent rear
 input (`rear_missing`), so `/scan` and consequently SLAM have no data.
 `controlled_spatial.single_lidar_topic` explicitly selects the live sensor and
-relays its `LaserScan` to the vendor `/scan` input. `self_filter_box_m` uses the
-TF at scan time to identify chassis returns in `base_link`. Those rays become
-invalid (`NaN`). The sensor frame, timestamps and beam geometry are preserved
-for the vendor SLAM node. `info` shows the number of filtered returns.
+relays its `LaserScan` to the vendor `/scan` input. `self_filter_box_m`
+(`[-0.28, 0.28, -0.23, 0.23]` m) uses the TF at scan time to identify chassis
+returns in `base_link`. Those rays become invalid (`NaN`), so any real obstacle
+inside that box is also ignored. `self_filter_max_bearing_deg` (`120`) also
+invalidates rays past that laser bearing because they graze the rear of the
+chassis and create false close returns beside the robot; real obstacles in that
+sector are not seen either. The sensor frame, timestamps and beam geometry
+are preserved for the vendor SLAM node. `info` shows the number of filtered returns.
 If the vendor merger starts publishing real merged scans, the relay yields.
 Set this setting to `""` on a verified dual-lidar model with working native
 fusion. A second USB serial interface is not evidence of a second physical
@@ -301,6 +310,23 @@ The driver requires fresh TF within 0.25 m and 20 degrees of the seed for one
 second before enabling navigation and tagging on a loaded map. `get_pose`
 reports `localization_verified`. The driver also checks
 `/bt_navigator/get_state` before sending a goal.
+
+When the host localization manager socket
+(`/opt/phanthy-motus/data/localization_control/control.sock`, overridable via
+`controlled_spatial.localization_manager_socket`) is present, `controlled_spatial`
+coordinates host static localization (EKF + `map_server` + AMCL) through it
+instead of calling `/unix_slam/*` for localization: `list_maps` scans archived
+`<map>/<map>.yaml` directories, `load_map` switches the host to static mode and
+seeds `/initialpose` from the saved `mapping_start_pose`, `start_mapping` switches
+to mapping mode (or to `idle` if setup fails), `stop_mapping` archives the map
+(clamping archived `free_thresh` to at most `0.196`) before switching back to
+static mode, and `unload_map` switches the host to `idle` and clears card state.
+Because AMCL accepts the initial-pose seed without proving the robot physically
+stands there, run `load_map` only when the robot is at the original mapping start
+position and heading. `delete_map` still requires the vendor `/unix_slam/delete_map` service. Each
+socket exchange sends one JSON line (`{"action": "static"|"mapping"|"idle",
+"map_name": ...}`) and reads one JSON line with `ok` and `error` on failure;
+`static` loads maps from `native_slam_pcd_dir/<map_name>/`.
 
 `model` and `joints` use the same bundled articulated display model throughout
 the session. The live `/robot_description` can encode the lift and fingers as

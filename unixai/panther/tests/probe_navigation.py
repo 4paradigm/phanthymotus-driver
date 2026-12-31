@@ -55,7 +55,7 @@ def main():
             time.sleep(1)
             for case, x in [('succeeded', 0), ('aborted', 2), ('rejected', 3), ('cancelled', 1), ('timeout', 1)]:
                 plugin.config['navigation_timeout_s'] = 0.4 if case == 'timeout' else 10
-                accepted = plugin._navigate({'x': float(x), 'y': 0.0, 'yaw': 0.0})
+                accepted = plugin._navigate({'x': float(x), 'y': 0.0, 'yaw': 0.0}, plugin.max_speed)
                 if case == 'cancelled':
                     deadline = time.monotonic()+3
                     while plugin.nav and plugin.nav['handle'] is None and time.monotonic()<deadline:
