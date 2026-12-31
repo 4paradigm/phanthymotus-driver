@@ -206,7 +206,7 @@ class HostLocalizationTest(unittest.TestCase):
         p._host_mode.assert_not_called()
         p._call.assert_not_called()
 
-    def test_start_mapping_reset_failure_rolls_back_to_previous_map(self):
+    def test_start_mapping_reset_failure_switches_host_to_idle(self):
         p = self.plugin
         self._enable_host()
         p.active_map = 'room'
@@ -218,19 +218,6 @@ class HostLocalizationTest(unittest.TestCase):
         self.assertIn('reset boom', result['error'])
         self.assertIsNone(p.active_map)
         self.assertFalse(p.mapping)
-        self.assertEqual(p._host_mode.call_args_list, [call('mapping'), call('static', 'room')])
-
-    def test_start_mapping_reset_failure_rolls_back_to_idle_without_previous_map(self):
-        p = self.plugin
-        self._enable_host()
-        p.active_map = None
-        p.scan_received = time.monotonic()
-        p._call.side_effect = RuntimeError('slam crashed')
-
-        result = p.dispatch('start_mapping', {'map_name': 'new_map'})
-        self.assertEqual(result['state'], 'error')
-        self.assertIn('slam crashed', result['error'])
-        self.assertIsNone(p.active_map)
         self.assertEqual(p._host_mode.call_args_list, [call('mapping'), call('idle')])
 
     def test_start_mapping_switch_failure_rolls_back(self):
@@ -243,17 +230,6 @@ class HostLocalizationTest(unittest.TestCase):
         res = p.dispatch('start_mapping', {'map_name': 'new_map'})
         self.assertEqual(res['state'], 'error')
         self.assertIn('mapping timeout', res['error'])
-        self.assertFalse(p.mapping)
-        self.assertIsNone(p.active_map)
-        self.assertEqual(p._host_mode.call_args_list, [call('mapping'), call('static', 'room')])
-        p._call.assert_not_called()
-
-        p._host_mode.reset_mock()
-        p.active_map = None
-        p._host_mode.side_effect = [RuntimeError('mapping refused'), {'ok': True}]
-        res2 = p.dispatch('start_mapping', {'map_name': 'new_map'})
-        self.assertEqual(res2['state'], 'error')
-        self.assertIn('mapping refused', res2['error'])
         self.assertFalse(p.mapping)
         self.assertIsNone(p.active_map)
         self.assertEqual(p._host_mode.call_args_list, [call('mapping'), call('idle')])

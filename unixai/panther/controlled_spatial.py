@@ -654,7 +654,6 @@ class ControlledSpatialPlugin:
             if exists:
                 raise ValueError('Map already exists; use a new map name')
             self._require_scan()
-            previous_map = self.active_map
             self._transition()
             try:
                 if host:
@@ -666,10 +665,7 @@ class ControlledSpatialPlugin:
             except Exception as exc:
                 if host:
                     try:
-                        if previous_map:
-                            self._host_mode('static', previous_map)
-                        else:
-                            self._host_mode('idle')
+                        self._host_mode('idle')
                     except Exception as rb_exc:
                         raise RuntimeError(f'{exc}; rollback failed: {rb_exc}') from exc
                 raise
