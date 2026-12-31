@@ -238,7 +238,25 @@ class RightCircleTest(WaistRobotFixture):
         result = self.expect(reply, "failed", card="joint_command")
         self.assertIn("倾斜", result["message"])
         self.assertGreater(result["peak_tilt_deg"], 2)
+        self.assertEqual(result["drawing_frames"], 0)
         self.assertEqual(self.mode, WALK)
+
+    def test_oscillating_body_never_starts_reach_even_below_abort_threshold(self):
+        def sway():
+            if self.mode == CUSTOM:
+                self.imu_pitch = -.01 if self.imu_pitch > 0 else .01
+
+        self.robot.create_timer(.10, sway)
+        self.call("start", "joint_command")
+        reply = self.call("draw_right_circle", "joint_command", confirm=True, radius_mm=50)
+        result = self.expect(reply, "failed", 25, card="joint_command")
+        self.assertIn("未稳定", result["message"])
+        self.assertEqual(result["phase"], "settling")
+        self.assertEqual(result["drawing_frames"], 0)
+        self.assertEqual(self.mode, WALK)
+        for _, frame, _ in self.frames():
+            for name in waist.UPPER_JOINTS:
+                self.assertAlmostEqual(frame[name], STAND[name])
 
     def test_100mm_circle_reaches_full_diameter_and_returns(self):
         card = "joint_command"
@@ -249,6 +267,8 @@ class RightCircleTest(WaistRobotFixture):
         result = self.expect(self.call("draw_right_circle", card, confirm=True, radius_mm=100),
                              "completed", 200, card=card)
         self.assertEqual(result["radius_mm"], 100)
+        self.assertGreater(result["drawing_frames"], 0)
+        self.assertEqual(result["phase"], "closing")
         self.assertEqual(self.mode_requests, [CUSTOM, WALK])
         self.assertAlmostEqual(result["closure"]["sweep_deg"], 360, delta=2)
         self.assertLessEqual(result["closure"]["arc_end_error_m"], .002)

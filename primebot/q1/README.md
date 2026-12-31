@@ -534,6 +534,23 @@ at their starting positions. It requires the mounted Q1 URDF.
    Use `circle_trace` to compare the targets with joint-derived wrist positions.
    Only the drawing phase contributes to the sweep.
 
+The switch from `BIPED_WALK_RUN` to `BIPED_CUSTOM_UPPER` can shift body
+attitude even while all ten targets are held. The driver waits for the IMU
+and joints to settle before reaching. The pre-switch IMU reference stays
+active throughout the motion. A change over 2° or combined tilt over 5°
+aborts the action. These checks do not prevent motion during the switch.
+
+`info.phase` identifies the last stage. `sent_count` includes 100 Hz hold
+and transfer commands. `drawing_frames` counts 30 Hz drawing samples only,
+including waits. Zero means that the wrist never started tracing the loop.
+The correction is bounded to 6 mm relative to both the planned and adjusted
+wrist positions at every planner sample, regardless of the requested radius.
+`trim_limited_frames` counts bounded corrections. A delayed wrist can catch
+up at a fixed waypoint while its error is decreasing. The driver aborts
+after one second without measurable progress or two seconds at one waypoint,
+with a separate timeout for final closure. Inspect `sweep_deg`, `closure.ok`
+and the terminal `state` before treating a run as complete.
+
 The local Q1 adaptation uses the separate minimum-jerk approach and arc-length
 sampling of [ActuCore #544](https://github.com/4paradigm/phanthymotus/pull/544)
 and the position-only arc continuation, fixed shared joints and speed-based

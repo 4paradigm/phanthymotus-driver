@@ -1,6 +1,7 @@
 """Q1 SDK walking mode and velocity commands, on the vendor DDS participant."""
 import math
 import time
+from collections import deque
 from contextlib import nullcontext
 from threading import Event, Lock, Thread
 
@@ -159,7 +160,8 @@ class MotionController:
             self.state = {"state": "preparing", "busy": True, "action": action}
             if action == joint_command.CIRCLE:
                 self.circle_trace.clear()
-                self.state.update(radius_mm=args["radius_mm"], radius_m=args["radius_mm"] / 1000)
+                self.state.update(radius_mm=args["radius_mm"], radius_m=args["radius_mm"] / 1000,
+                                  phase="preparing", drawing_frames=0, trim_limited_frames=0)
             if action == "move":
                 self.state.update(requested_duration_s=args["duration"], applied_duration_s=args["publish_duration"])
             self.worker = Thread(target=self.run, args=(action, args), daemon=True)
@@ -607,21 +609,33 @@ class MotionController:
         from q1_ik import CLOSE_TIMEOUT_FRAMES, MAX_DURATION_S, RATE_HZ, standalone_circle_frames
         from teleop_kinematics import RIGHT_ARM_JOINTS
 
+        attitudes = deque(maxlen=RATE_HZ // 3)
+
+        def body_stable():
+            # Do not start a reach while the mode transition is still
+            # shifting the body. Keep the original IMU baseline for aborts.
+            return (len(attitudes) == attitudes.maxlen and
+                    max(math.dist(rp, attitudes[-1]) for rp in attitudes) <= math.radians(0.15))
+
         def feedback():
             live = self.upper_sample(stream["joint_state"])
             if live is None:
                 raise RuntimeError("画圆关节反馈过期或不完整")
+            attitude = stream["tilt"].status.get("body_rp_rad")
+            if attitude is not None:
+                attitudes.append(attitude)
             stamp = stream["joint_state"]["sample"][0]
             return joint_command.checked_upper(model, live), time.monotonic() - stamp
 
         next_tick = time.monotonic()
         path = prepared[1]
         # Account for the two transfers and bounded holds when feedback lags.
-        budget_s = min(195, 2.2 * len(path.frames) / RATE_HZ) if path.approach_steps else MAX_DURATION_S
+        budget_s = min(195, max(MAX_DURATION_S, 3.0 * len(path.frames) / RATE_HZ))
         deadline = next_tick + 2 + budget_s + CLOSE_TIMEOUT_FRAMES / RATE_HZ
         previous = prepared[0][6:]
         closure = None
-        frames = standalone_circle_frames(model, feedback, self.cancel, prepared)
+        frames = standalone_circle_frames(model, feedback, self.cancel, prepared, body_stable=body_stable)
+        drawing_frames = limited_frames = 0
         for i, (_, arms, age, closure, point) in enumerate(frames):
             stamp_ms = time.time_ns() // 1_000_000
             # 30 Hz waypoints use alternating groups of 3, 3 and 4 vendor ticks.
@@ -639,10 +653,15 @@ class MotionController:
                 next_tick = self.tick(publisher, stream, next_tick)
             previous = target
             status = {**stream["tilt"].status, "sent_count": stream["sequence"]}
+            drawing_frames += int(point["phase"] == "drawing")
+            limited_frames += int(point.get("trim_limited", False))
             with self.lock:
                 self.circle_trace.append(dict(point, **status, radius_m=path.radius_m, stamp_ms=stamp_ms,
                                               observation_ms=stamp_ms - math.ceil(age * 1000)))
                 self.state.update(status, state=point["phase"], radius_m=path.radius_m,
+                                  phase=point["phase"], drawing_frames=drawing_frames,
+                                  trim_limited_frames=limited_frames, wait_frames=point.get("wait_frames", 0),
+                                  trim_m=point.get("trim_m", 0), sweep_deg=point.get("sweep_deg", 0),
                                   frame_index=point["frame_index"], error_m=point["error_m"],
                                   target_m=point["target_m"], actual_m=point["actual_m"], closure=closure)
         if self.cancel.is_set():

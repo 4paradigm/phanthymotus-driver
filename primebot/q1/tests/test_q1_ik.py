@@ -60,9 +60,56 @@ class Q1IKTest(unittest.TestCase):
         self.assertLess(i, 2 * len(path.frames))
 
         frozen = standalone_circle_frames(model, lambda: (held, .01), Event(), (held, path))
-        with self.assertRaisesRegex(ValueError, "未跟上|补偿超出安全范围"):
+        with self.assertRaisesRegex(ValueError, "未跟上"):
             for _, _, _, _, point in frozen:
                 self.assertIn(point["phase"], ("settling", "approaching"))
+
+    def test_sticky_shoulder_limits_correction_and_completes_large_circle(self):
+        # Approximate delayed, intermittent feedback and the breakaway
+        # interval observed on Q1. This used to abort during the approach.
+        model = Q1ArmKinematics(None)
+        held = np.array([-.008348, .005682, .0172, .2251, -.0035, 1.0187,
+                         .050544, -.247025, -.016844, .953957])
+        path = plan_command_circle(model, held[6:], held[:2], Event(), .100)
+        q = held.copy()
+        history = deque([q.copy() for _ in range(4)], maxlen=4)
+        limited = 0
+        previous = held[6:]
+        for i, (_, arms, _, closure, point) in enumerate(standalone_circle_frames(
+                model, lambda: (history[0], .1), Event(), (held, path))):
+            command = np.array(arms[4:])
+            self.assertLessEqual(max(abs(command - previous)) * 100 / (3 + (i % 3 == 2)), .25)
+            previous = command
+            limited += int(point.get("trim_limited", False))
+            self.assertLessEqual(math.dist(point["command_m"], point["target_m"]), .006)
+            if point["phase"] != "settling":
+                nominal = path.frames[min(point["frame_index"], len(path.frames) - 1)]
+                planned = model.fk_arm("right", nominal, waist=held[:2])["position"]
+                self.assertLessEqual(math.dist(point["command_m"], planned), .006)
+            delta = command + [.00061, .007625, 0, -.000305] - q[6:]
+            q[6:] += (delta - np.clip(delta, -.01, .01)) * (1 - math.exp(-1 / 13))
+            history.append(q.copy() if i % 2 else history[-1])
+        self.assertGreater(limited, 0)
+        self.assertTrue(closure["ok"])
+        self.assertAlmostEqual(closure["sweep_deg"], 360, delta=2)
+        self.assertLess(i, RATE_HZ * 195)
+
+    def test_rejected_trim_is_not_applied_even_if_feedback_repeats(self):
+        from q1_ik import _bounded_trim
+
+        model = Q1ArmKinematics(None)
+        waist = [-.008348, .005682]
+        nominal = np.array([.03854, -.28226, -.03376, .94291])
+        correction = np.array([-.0090, -.0090, -.0090, -.0090])
+        planned = model.fk_arm("right", nominal, waist=waist)["position"]
+        target = [.059118, -.193702, .064539]
+        for _ in range(10):
+            correction, command, limited = _bounded_trim(model, waist, nominal, correction - .0006, planned, target)
+            self.assertTrue(limited)
+            self.assertLessEqual(math.dist(command["position"], planned), .006)
+            self.assertLessEqual(math.dist(command["position"], target), .006)
+        with self.assertRaisesRegex(ValueError, "预检轨迹偏差"):
+            _bounded_trim(model, waist, nominal, correction, planned, [0, 0, 0])
 
     def test_circle_closes_at_the_measured_start_under_the_speed_limit(self):
         model = Q1ArmKinematics(None)

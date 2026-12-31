@@ -29,6 +29,9 @@ CLOSE_SETTLE_FRAMES = RATE_HZ // 2
 CLOSE_TIMEOUT_FRAMES = RATE_HZ * 4
 CLOSE_TRIM_LIMIT_RAD = 0.035
 CLOSE_TRIM_SPEED_RAD_S = 0.018
+# Independent of the requested circle radius. Both the planned XYZ and the
+# bias-adjusted target must remain within 6 mm of every command.
+MAX_TRIM_M = 0.006
 COMMANDS = {"右臂画园", "右臂画圆", "右手画园", "右手画圆"}
 
 
@@ -163,7 +166,7 @@ def plan_command_circle(model, right, waist, cancelled, radius_m):
     return CirclePath(frames, radius_m, center, angle0, lead, min(travel_limit, excursion))
 
 
-def standalone_circle_frames(model, feedback, cancel, prepared):
+def standalone_circle_frames(model, feedback, cancel, prepared, *, body_stable=None):
     """Settle on the original command before measuring right-arm progress."""
     held, _ = prepared
 
@@ -186,7 +189,8 @@ def standalone_circle_frames(model, feedback, cancel, prepared):
         if np.max(np.abs(measured - held)) > START_DRIFT_RAD:
             raise RuntimeError("接管后上肢偏移超限，已取消画圆")
         recent.append(measured)
-        if i >= RATE_HZ and np.max(np.ptp(recent, axis=0)) <= 0.002:
+        if (i >= RATE_HZ and np.max(np.ptp(recent, axis=0)) <= 0.002
+                and (body_stable is None or body_stable())):
             break
         actual = model.fk_arm("right", measured[6:], waist=measured[:2])["position"]
         yield held[:2], held[2:], age, None, {
@@ -197,8 +201,37 @@ def standalone_circle_frames(model, feedback, cancel, prepared):
             "error_m": math.dist(actual, origin),
         }
     else:
-        raise RuntimeError("接管后上肢未稳定，已取消画圆")
+        raise RuntimeError("接管后上肢或机身未稳定，已取消画圆")
     yield from circle_steps(model, sample, cancel, lambda: not cancel.is_set(), prepared=prepared)
+
+
+def _bounded_trim(model, waist, nominal, trim, planned, target):
+    """Project a proposed correction back into both Cartesian budgets.
+
+    Retain only the applied offset as integrator state. Repeated delayed
+    feedback must not accumulate a hidden step beyond the command limit.
+    """
+    def evaluate(scale):
+        offset = scale * trim
+        command = model.fk_arm("right", nominal + offset, waist=waist)
+        xyz = command["position"]
+        return offset, command, max(math.dist(xyz, planned), math.dist(xyz, target))
+
+    offset, command, distance = evaluate(1.0)
+    if distance <= MAX_TRIM_M:
+        return offset, command, False
+    best, accepted, distance = evaluate(0.0)
+    if not distance <= MAX_TRIM_M:
+        raise ValueError("右腕目标与预检轨迹偏差超过 6 毫米")
+    lo, hi = 0.0, 1.0
+    for _ in range(8):
+        mid = (lo + hi) / 2
+        offset, command, distance = evaluate(mid)
+        if distance <= MAX_TRIM_M:
+            best, accepted, lo = offset, command, mid
+        else:
+            hi = mid
+    return best, accepted, True
 
 
 def circle_steps(model, feedback, cancel, valid, *, prepared=None):
@@ -240,6 +273,8 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
     max_drawing_error = 0.0
     lower, upper = model.limits("right")
     index = stalled = 0
+    progress_at = 0
+    best_error = math.inf
     while index < len(frames) + CLOSE_TIMEOUT_FRAMES:
         if cancel.is_set():
             return
@@ -283,15 +318,22 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
         if not closing:
             if phase == "drawing":
                 max_drawing_error = max(max_drawing_error, error)
-            arc_end = offset_circle and index == path.last_arc_index
-            boundary = offset_circle and index in (path.approach_steps, path.last_arc_index)
+            arc_end = path is not None and index == path.last_arc_index
+            boundary = arc_end or (offset_circle and index == path.approach_steps)
             waiting = error > (CLOSE_TOLERANCE_M if boundary else lag_limit) or path_error > 0.0025
             if offset_circle and np.max(np.abs(goal - measured[6:])) > 0.055:
                 waiting = True
             if prepared is not None and waiting:
                 stalled += 1
-                if stalled > RATE_HZ:
-                    raise ValueError("右腕连续 1 秒未跟上目标，已停止画圆")
+                # Distinguish a slow catch-up from a frozen wrist. Only
+                # cumulative improvement on this same waypoint earns time.
+                if stalled == 1 or (path is not None and best_error - error >= 0.00025):
+                    best_error, progress_at = error, stalled
+                if stalled - progress_at >= RATE_HZ or stalled >= 2 * RATE_HZ:
+                    if path is None:
+                        raise ValueError("右腕连续 1 秒未跟上目标，已停止画圆")
+                    stage = {"approaching": "起手", "drawing": "画圆", "returning": "回程"}[phase]
+                    raise ValueError(f"右腕未跟上目标，{stage}第 {index} 帧误差 {error * 1000:.2f} mm，已停止画圆")
             else:
                 stalled = 0
                 if arc_end:
@@ -306,13 +348,20 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
             trim += np.clip((goal - measured[6:]) * 0.15, -step, step)
             trim = np.clip(trim, -CLOSE_TRIM_LIMIT_RAD, CLOSE_TRIM_LIMIT_RAD)
         elif not closing and not stalled:
-            trim -= np.clip(trim, -step, step)
+            # Avoid dropping all useful compensation as soon as an arm
+            # with friction catches up. Unwind at full rate on reversal.
+            rate = np.where((goal - measured[6:]) * trim > 0, 0.2 * step, step) if offset_circle else step
+            trim -= np.clip(trim, -rate, rate)
         trim = np.clip(nominal + trim, lower, upper) - nominal
+        limited = False
+        if path is not None:
+            trim, command, limited = _bounded_trim(model, waist, nominal, trim, planned, target)
+        else:
+            command = model.fk_arm("right", nominal + trim, waist=waist)
         frame = nominal + trim
-        command = model.fk_arm("right", frame, waist=waist)
         if prepared is not None and (np.max(np.abs(frame - right)) > travel_limit
-                                     or math.dist(command["position"], planned) > RADIUS_M
-                                     or math.dist(command["position"], target) > RADIUS_M
+                                     or math.dist(command["position"], planned) > MAX_TRIM_M
+                                     or math.dist(command["position"], target) > MAX_TRIM_M
                                      or any(p[1] > command["chain_points"][0][1] - 0.03
                                             for p in command["chain_points"][3:])):
             raise ValueError("画圆跟随补偿超出安全范围")
@@ -329,6 +378,8 @@ def circle_steps(model, feedback, cancel, valid, *, prepared=None):
                        "start_m": origin, "actual_m": actual}
         yield waist, left.tolist() + frame.tolist(), age, closure, {
             "phase": phase, "target_m": target,
+            "trim_limited": limited, "trim_m": math.dist(command["position"], target),
+            "wait_frames": stalled,
             "path_error_m": path_error, "sweep_deg": math.degrees(sweep),
             "command_m": command["position"], "actual_m": actual, "error_m": error,
             "actual_pelvis_m": pelvis, "waist_rad": measured[:2].tolist(),
