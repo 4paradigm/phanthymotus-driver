@@ -246,14 +246,27 @@ def test_read_device_zunit_before_start_on_every_open(vendor):
     vendor.images = [(DEPTH, bytes(8))]
     settings = {"depth_scale_m": None, "depth_invalid_values": None}
     sdk = HikrobotSDK(settings)
-    for mm in (1.0, 0.25):
+    for mm in (1.0, 0.25, 0.1, 100.0):
         vendor.zunit = mm
         with closing(sdk.open("A")) as stream:
             assert vendor.calls[-3:] == [("open", b"A"), ("get", "ZUnit"), "start"]
             depth = stream.read(50)["depth"]
-            assert depth.depth_scale_m == mm / 1000
+            assert depth.depth_scale_m == pytest.approx(mm / 1000)
             assert depth.invalid_values == (0,)
     assert settings == {"depth_scale_m": None, "depth_invalid_values": None}
+
+
+def test_zunit_out_of_range_does_not_reuse_previous_scale_or_override_manual_profile(vendor):
+    vendor.devices = [(MODEL, b"A", FIRMWARE)]
+    vendor.images = [(DEPTH, bytes(8))]
+    sdk = HikrobotSDK({"depth_invalid_values": [0]})
+    with closing(sdk.open("A")) as stream:
+        assert stream.read(50)["depth"].depth_scale_m == .001
+    vendor.zunit = .001
+    with closing(sdk.open("A")) as stream:
+        assert stream.read(50)["depth"].code == "DEPTH_UNIT_UNKNOWN"
+    with closing(HikrobotSDK(SETTINGS).open("A")) as stream:
+        assert stream.read(50)["depth"].depth_scale_m == .001
 
 
 @pytest.mark.parametrize("settings,firmware,scale,invalid", [
@@ -270,6 +283,7 @@ def test_zunit_preserves_explicit_depth_settings(vendor, settings, firmware, sca
 
 
 @pytest.mark.parametrize("field,value", [
+    ("zunit", .001), ("zunit", .099), ("zunit", 100.1), ("zunit", 1000),
     ("zunit", 0), ("zunit", -1), ("zunit", float("nan")), ("zunit", float("inf")),
     ("param_type", 1), ("param_rc", DENIED), ("param_rc", AttributeError("GetParam")),
     ("devices", [(MODEL, b"A", FIRMWARE + b"-other")]),

@@ -17,6 +17,8 @@
 
 默认构建依赖仓库保留上述摘要。标签变更不会切换内容，若清理来源镜像且构建机无缓存，构建会失败。建议将该摘要纳入保留策略，或迁至长期保存的独立运行库镜像。可用 `HIKROBOT_RUNTIME` 指定经核验且有相同目录布局的镜像摘要。已发布的成品镜像在运行时无需访问此来源。
 
+已独立拉取 `release.261231.107fda6`，核对了 19 个常规文件和 4 个链接，内容与默认来源一致。若原摘要无法读取，构建维护者可改用 `--build-arg HIKROBOT_RUNTIME=bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/dobot/cra@sha256:e5474e18d16e14d7f91051a1e7a4c91c1c4d6b697e098cbcb71423ee1a033fb6`。这两个摘要依赖同一镜像仓库的保留策略，均无永久保存承诺。
+
 项目 COS 尚未提供该文件的可读地址。构建机也可走 `camera-archive` 阶段。取得经授权的镜像源后，在现有 Buildx 构建参数中增加 `--build-arg HIKROBOT_RUNTIME=camera-archive --build-arg HIKROBOT_SDK_URL="$SDK_URL"`，其中 `SDK_URL` 是公开可读的 HTTPS 对象地址。不要把密钥或临时签名写入构建参数。BuildKit 先校验下载内容，[构建脚本](../deploy/build_camera_sdk.py)在断网环境复核 SHA-256 并暂存。校验失败即停止。两种来源均在最终镜像中断网检查 Python 绑定和 USB3 Vision 库能否加载。
 
 ## 运行包复核

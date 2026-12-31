@@ -115,7 +115,7 @@ class _Catalog:
         with self._lock:
             if self._work and self._work.is_alive() and time.monotonic() >= self._expires:
                 if require_complete:
-                    return {}, CameraError("ENUM_TIMEOUT", "相机枚举尚未完成")
+                    return {}, CameraError("ENUM_TIMEOUT", "相机枚举尚未完成，请稍后重试")
                 return self._devices, CameraError("DISCOVERING", "相机枚举尚未完成")
             return self._devices, self._error
 
@@ -335,7 +335,9 @@ class ExtCameraPlugin:
                 self._refresh_catalog()
 
         if needs_scan:
-            self._catalog.wait(0.75)
+            # Give a new gear-dialog binding more time on slow USB buses.
+            # Start still has to fit within the canvas startup deadline.
+            self._catalog.wait(1.5 if action == "config" else 0.75)
         with self._lock:
             if self._shutdown or key in self._retiring:
                 raise ValueError("相机正在关闭")

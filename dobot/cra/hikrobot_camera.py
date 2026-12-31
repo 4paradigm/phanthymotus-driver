@@ -157,7 +157,9 @@ class _Stream:
             if rc or param.enParamType != self.defs.ParamType_Float:
                 return
             mm = param.ParamInfo.stFloatParam.fCurValue
-            if not math.isfinite(mm) or mm <= 0:
+            # Guard auto-detection against metres or micrometres reported as
+            # millimetres. These are driver sanity limits, not calibration.
+            if not 0.1 <= mm <= 100.0:
                 return
             if need_scale:
                 self.settings["depth_scale_m"] = mm / 1000

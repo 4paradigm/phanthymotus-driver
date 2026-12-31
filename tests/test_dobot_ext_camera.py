@@ -1162,6 +1162,38 @@ def test_exclusive_device_can_still_be_shared_when_not_listed(rig):
     assert rig.sdk.opens == ["A-1"] and stream.closed == 0
 
 
+def test_slow_binding_is_retryable_and_preserves_previous_config(rig, monkeypatch):
+    catalog = rig.plugin._catalog
+    catalog.wait(1)
+    current, replacement = rig.sdk.devices[:2]
+    rig.call("config", device_path=current.path)
+    started, release = threading.Event(), threading.Event()
+    waits = []
+
+    def scan():
+        started.set()
+        release.wait(5)
+        return rig.sdk.devices
+
+    def observe_wait(timeout):
+        waits.append(timeout)
+        assert started.wait(1)
+
+    rig.sdk.enumerate = scan
+    original_wait = catalog.wait
+    monkeypatch.setattr(catalog, "wait", observe_wait)
+    catalog._expires = 0
+    try:
+        with pytest.raises(ValueError, match="请稍后重试"):
+            rig.call("config", device_path=replacement.path)
+        assert rig.call()["device_path"] == current.path
+        assert waits == [1.5] and not rig.sdk.opens
+    finally:
+        release.set()
+        original_wait(1)
+    assert rig.call("config", device_path=replacement.path)["device_path"] == replacement.path
+
+
 def test_stuck_discovery_is_single_flight_with_a_bounded_start(rig):
     started, release = threading.Event(), threading.Event()
     calls = []
