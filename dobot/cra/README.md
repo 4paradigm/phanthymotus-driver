@@ -93,7 +93,7 @@ SDK 及构建工具固定版本，源码校验 SHA-256；构建机需访问 GitH
 只启用机械臂时也会安装 Pillow。ARM64 的 Pillow 12.2.0 按发行包文件清单统计为 22.18 MiB，不代表网络传输量。海康运行库不随镜像分发。
 部署使用 `/deploy/service.yml`、host 网络、平台 DDS loopback 配置，domain 42，
 MCP 端口 `15746`，容器名 `embodied-dobot-cra`。机械臂组件无需主机 SDK 或 privileged。相机所需的厂商库、模式参数和 USB 访问条件见[外接相机说明](EXT_CAMERA.md)。
-相机依赖由设备维护方在 Jetson [一次预置](third_party/README.md)。用 GitHub 的一条部署命令启动时，服务只读挂载 SDK 和单条 USB 总线（默认 `002`），同一总线上的 USB 字符设备均可读写。缺少 SDK 时相机显示 `SDK_MISSING`，机械臂工具仍可注册。详见[标准部署](EXT_CAMERA.md#github-标准部署)。
+纯机械臂部署默认挂载空的 USB 目录。设备维护方在 Jetson [一次预置相机 SDK 并启用总线](third_party/README.md)后，日常升级使用 GitHub 原命令。启用整条总线时，同总线可见 USB 字符设备均可读写。缺少 SDK 时相机显示 `SDK_MISSING`，机械臂工具仍可注册。详见[标准部署](EXT_CAMERA.md#github-标准部署)。
 
 ```bash
 python3 -m venv .venv

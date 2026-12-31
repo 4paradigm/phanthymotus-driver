@@ -114,8 +114,29 @@ class _Worker:
             raise
         self._sock.settimeout(_IO_TIMEOUT)
         self._reader = self._sock.makefile("rb")
+        self._transport_error = None
+
+    def _failure_message(self, exc):
+        status = self._process.poll()
+        if status is None and isinstance(exc, (EOFError, ConnectionError)):
+            # The socket can close just before the kernel reports the exit.
+            try:
+                status = self._process.wait(timeout=.2)
+            except subprocess.TimeoutExpired:
+                pass
+        if status is not None:
+            detail = f"终止信号 {-status}" if status < 0 else f"退出码 {status}"
+            return f"海康相机进程异常退出（{detail}）"
+        if isinstance(exc, socket.timeout):
+            return "海康相机进程通信超时"
+        return "海康相机进程通信异常"
 
     def _call(self, op, **args):
+        code = "ENUM_FAILED" if op == "enumerate" else op.upper() + "_FAILED"
+        if self._transport_error is not None:
+            # A broken or timed-out reader cannot acknowledge another request.
+            # close() still runs finish() and reports the original failure.
+            raise CameraError(code, self._transport_error)
         try:
             _send(self._sock, dict(op=op, **args))
             reply = _receive(self._reader)
@@ -136,8 +157,8 @@ class _Worker:
                 reply["frames"][channel] = frame
             return reply
         except (OSError, EOFError, ValueError, KeyError, TypeError) as exc:
-            code = "ENUM_FAILED" if op == "enumerate" else op.upper() + "_FAILED"
-            raise CameraError(code, "海康相机进程通信超时或异常退出") from exc
+            self._transport_error = self._failure_message(exc)
+            raise CameraError(code, self._transport_error) from exc
 
     def finish(self):
         self._reader.close()

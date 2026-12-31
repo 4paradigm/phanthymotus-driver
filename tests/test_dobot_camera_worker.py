@@ -2,7 +2,9 @@
 
 from contextlib import closing
 import os
+import signal
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -38,6 +40,7 @@ _API = r"""
 import ctypes as ct
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -72,9 +75,14 @@ class Mv3dRgbd:
     def MV3D_RGBD_FetchFrame(self, target, timeout_ms):
         # Distinct requests exercise native return codes and lost workers.
         if timeout_ms == 11:
+            os.write(2, b"private SDK diagnostic\n")
+            os.close(int(sys.argv[1]))  # EOF arrives before the exit status.
+            time.sleep(.025)
             os._exit(17)
         if timeout_ms == 12:
             time.sleep(30)
+        if timeout_ms == 15:
+            os.kill(os.getpid(), signal.SIGTERM)
         return {13: 0x80060006, 14: 0x8006000A}.get(timeout_ms, 0)
 
     def MV3D_RGBD_Stop(self):
@@ -145,21 +153,32 @@ def test_channel_error_and_failed_start_cleanup(sdk):
     assert error.value.close_error.code == "CLOSE_FAILED"
 
 
-@pytest.mark.parametrize("request_ms", [11, 12], ids=["exit", "timeout"])
-def test_lost_worker_is_reaped(sdk, monkeypatch, request_ms):
+@pytest.mark.parametrize("request_ms,detail", [
+    (11, "退出码 17"),
+    (12, "通信超时"),
+    (15, f"终止信号 {int(signal.SIGTERM)}"),
+], ids=["eof-before-exit", "timeout", "signal"])
+def test_lost_worker_is_reaped(sdk, monkeypatch, capfd, request_ms, detail):
     monkeypatch.setattr(camera_worker, "_IO_TIMEOUT", 1.)
     stream = sdk.open("A")
     try:
-        with pytest.raises(CameraError) as error:
-            stream.read(request_ms)
+        with patch.object(stream._process, "wait", wraps=stream._process.wait) as wait:
+            with pytest.raises(CameraError, match=detail) as error:
+                stream.read(request_ms)
+            if request_ms == 12:
+                wait.assert_not_called()
         assert error.value.code == "READ_FAILED"
+        assert "private" not in str(error.value)
     finally:
-        with pytest.raises(CameraError) as cleanup:
+        with pytest.raises(CameraError, match=detail) as cleanup:
             stream.close()
         assert cleanup.value.code == "CLOSE_FAILED"
+    assert "private" not in str(cleanup.value) and "private" not in capfd.readouterr().err
     assert stream._reader.closed and stream._sock.fileno() == -1
     if request_ms == 11:
         assert stream._process.returncode == 17
+    elif request_ms == 15:
+        assert stream._process.returncode == -signal.SIGTERM
     else:
         assert stream._process.returncode < 0  # Hung subprocess was terminated and reaped.
 

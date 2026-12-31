@@ -94,7 +94,7 @@ def test_usb_only_targets_exact_node_and_masks_production_mounts(host, capsys):
     ]
 
 
-def test_standard_deployment_limits_usb_to_one_bus_and_keeps_sdk_env_local():
+def test_standard_deployment_has_no_host_usb_by_default_and_keeps_sdk_env_local():
     base = yaml.safe_load(Path(probe.__file__).with_name("service.yml").read_text())["dobot-cra"]
     assert base["container_name"] == "embodied-dobot-cra"
     assert base["restart"] == "always" and base["network_mode"] == "host"
@@ -103,7 +103,7 @@ def test_standard_deployment_limits_usb_to_one_bus_and_keeps_sdk_env_local():
     assert base["device_cgroup_rules"] == ["c 189:* rw"]
     assert base["cap_drop"] == ["MKNOD"]
     assert [v for v in base["volumes"] if ":/dev" in v] == [
-        "${DOBOT_CAMERA_USB_DIR:-/dev/bus/usb}/${DOBOT_CAMERA_USB_BUS:-002}"
+        "${DOBOT_CAMERA_USB_DIR:-/opt/dobot-camera-usb}/${DOBOT_CAMERA_USB_BUS:-002}"
         ":/dev/bus/usb/${DOBOT_CAMERA_USB_BUS:-002}:ro"]
     assert f"${{DOBOT_CAMERA_SDK_DIR:-{RUNTIME}}}:{RUNTIME}:ro" in base["volumes"]
     assert not any(item.startswith(("DOBOT_CAMERA_", "MV3D_", "MVCAM_", "LD_LIBRARY_PATH=",
@@ -144,7 +144,10 @@ def test_compose_preserves_arm_defaults_and_only_camera_overlay_clears_ip(host, 
         assert default["environment"]["DOBOT_CONTROLLER_IP"] == expected
         mounts = {v["target"]: v for v in default["volumes"]}
         assert [path for path in mounts if path.startswith("/dev/")] == [target]
-        assert mounts[target]["source"] == (f"/dev/camera-usb/{bus}" if address else target)
+        assert mounts[target]["source"] == (f"/dev/camera-usb/{bus}" if address
+                                             else f"/opt/dobot-camera-usb/{bus}")
+        if not address:
+            assert not any(v.get("source", "").startswith("/dev/") for v in mounts.values())
         assert mounts[target]["read_only"]
         runtime = mounts["/opt/dobot-camera"]
         assert runtime["source"] == ("/opt/hik/staged" if address else "/opt/dobot-camera")
@@ -171,6 +174,14 @@ def test_compose_preserves_arm_defaults_and_only_camera_overlay_clears_ip(host, 
             else:
                 assert sdk_mounts[0]["source"] == str(root.resolve())
                 assert sdk_mounts[0]["read_only"]
+
+
+    # Explicit opt-in via the host Compose environment, including a custom bus.
+    env["DOBOT_CAMERA_USB_DIR"] = "/dev/bus/usb"
+    enabled = resolve()
+    visible = [v for v in enabled["volumes"] if v["target"].startswith("/dev/")]
+    assert len(visible) == 1 and visible[0]["read_only"]
+    assert visible[0]["source"] == visible[0]["target"] == "/dev/bus/usb/007"
 
 
 @pytest.mark.parametrize("field,value", [

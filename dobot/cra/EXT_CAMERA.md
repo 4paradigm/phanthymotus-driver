@@ -25,10 +25,10 @@
 ### GitHub 标准部署
 
 1. **每台使用相机的 Jetson 首次接入时**，按[宿主机准备说明](third_party/README.md)把已获授权的海康 SDK 放在 `/opt/dobot-camera`。仅有旧版内置 SDK 镜像或临时测试目录的设备也要核对这一步。空目录只影响相机，其他工具仍可注册。
-2. 用 `lsusb -d 2bdf:0001` 确认 Bus 编号，`lsusb -t` 核对速率，旧版实测为 5000M。默认挂载 `002`，编号不符时在部署所用 Compose 环境里设置三位数 `DOBOT_CAMERA_USB_BUS`。服务的 `DOBOT_CAMERA_USB_DIR` 是总线目录的父目录，默认 `/dev/bus/usb`。自定义 SDK 源目录可设置 `DOBOT_CAMERA_SDK_DIR`。修改挂载源或总线后需重建服务。
+2. 用 `lsusb -d 2bdf:0001` 确认三位 Bus 编号，`lsusb -t` 核对速率，旧版实测为 5000M。按[首次启用相机 USB](third_party/README.md#首次启用相机-usb)明确授权总线。旧版已预置 SDK 的主机也需确认这一步。默认使用 `/opt/dobot-camera-usb/002`，空目录不提供物理设备。部署环境可指定总线父目录 `DOBOT_CAMERA_USB_DIR`、总线号 `DOBOT_CAMERA_USB_BUS` 和 SDK 源目录 `DOBOT_CAMERA_SDK_DIR`。改变挂载源或总线后需重建服务。
 3. 停止项目，确认机械臂停稳，使用 GitHub 本次构建回执中的一条 `run-pr-image.sh` 命令。原有 PR 项目可原地更新，其他项目中的同名容器或占用 15746 的旧服务需先安排切换。刷新画布，选择设备和通道后开启智能控制。日常升级不再运行 SDK 准备脚本。
 
-[服务配置](deploy/service.yml)只读挂载 SDK 根目录和指定 USB 总线目录。**同一总线上所有可见 USB 字符设备均可读写**，`:ro` 只限制目录的文件系统写入。容器保留 `c 189:* rw`，不使用特权模式，移除 `MKNOD`。该范围允许同一总线内热插拔后设备号变化。建议相机独占一条总线。同一总线有其他敏感设备时，应使用仅含相机节点的受管目录或下述单节点配置。可为纯机械臂指定空的受管 USB 目录，或为权限要求更严格的场景只提供含指定节点的受管目录，保留三位总线子目录。
+[服务配置](deploy/service.yml)默认不挂载主机的真实 USB 总线。保留 `c 189:* rw` 用于已授权节点的字符设备访问，移除 `MKNOD`，不开启特权模式。**启用整条总线后，该总线上所有可见 USB 节点均可读写**。`:ro` 只限制目录的文件系统写入。该方式允许同一总线内重插后设备号变化，建议相机独占总线。严格隔离时可使用仅含指定相机节点的受管目录或下述单节点配置。
 
 [相机子进程](camera_worker.py)使用 `python -IB`，可加载镜像中已安装的 NumPy 等依赖，忽略用户安装目录和父进程的 Python 路径。[运行路径](camera_layout.py)由取流和临时覆盖配置共用。主进程及机械臂不使用海康的 Python 路径或 `LD_LIBRARY_PATH`。枚举使用短时子进程，同一相机的所有订阅共用一个取流子进程。进程间只通过私有套接字传递有长度限制的元数据和原始帧，增加了一次跨进程传输。持续帧率和 CPU 占用需在 Jetson 上复测。
 
@@ -124,7 +124,7 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config dobot-cra
 
 ## 诊断和恢复
 
-检查 `discovery_error` 和 `discovery_message` 确认发现阶段，再按实例查 `error_code` 和 `error`。全局插件启动只预热枚举，取流按需进行。可用 `docker logs embodied-dobot-cra` 查看打开、读取和清理错误码。连续相同的打开或读取错误去重，恢复有效帧后重新记录。
+检查 `discovery_error` 和 `discovery_message` 确认发现阶段，再按实例查 `error_code` 和 `error`。全局插件启动只预热枚举，取流按需进行。可用 `docker logs embodied-dobot-cra` 查看打开、读取和清理错误码。连续相同的打开或读取错误去重，恢复有效帧后重新记录。相机子进程异常退出时，实例错误提示在可用时附上退出码或终止信号。通信超时单独提示，不返回原始厂商日志。
 
 保存新设备绑定时最多等待枚举 1.5 秒，超时保留原绑定并提示稍后重试。启动时仍最多等待 0.75 秒。设备清单缓存 2 秒。只要仍有相机会话，包括正在重连或等待释放的会话，列卡和查询状态都沿用缓存，避免后台 USB 枚举干扰取流。判断在线状态请查实例的 `fresh` 和错误码。要发现新接入的设备，等所有会话释放且缓存到期，再刷新工具清单。
 
@@ -133,7 +133,7 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config dobot-cra
 | `SDK_MISSING` | 挂载目录内未找到绑定入口。核对只读挂载和 `Mv3dRgbdApi.py`。其他工具仍可注册 |
 | `SDK_IMPORT_FAILED` | 绑定或 Python 依赖无法导入。按提示核对模块名、绑定版本和镜像内依赖 |
 | `SDK_LOAD_FAILED` | 核对 ARM64 动态库、MVS 依赖及库搜索路径 |
-| `ENUM_FAILED`、`ENUM_TIMEOUT`、`NO_DEVICE` | 检查 USB 总线、设备型号和访问权限。枚举未结束时稍后重试 |
+| `ENUM_FAILED`、`ENUM_TIMEOUT`、`NO_DEVICE` | 确认已启用相机 USB，核对挂载内实际设备、总线、型号和访问权限。枚举未结束时稍后重试 |
 | `START_FAILED` 且提示 `MV3D_RGBD_E_RESOURCE` | 检查 USB 传输资源，以及装载的 SDK 副本是否启用了 `[U3V] TransferWays=1` |
 | `DEVICE_BUSY`、`ACCESS_DENIED` | 退出独占程序，核对进程账号和设备规则，修复后停启。厂商只返回通用拒绝时不推断被占用 |
 | `COLOR_FORMAT_UNKNOWN`、`DEPTH_UNIT_UNKNOWN`、`FRAME_INVALID` | 核对采集模式、比例、无效码、字节顺序和缓冲长度。不用伪色或未经证实的比例替代数值深度 |

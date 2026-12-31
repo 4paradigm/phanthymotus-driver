@@ -2,6 +2,7 @@ dobot-cra:
   container_name: embodied-dobot-cra
   image: __IMAGE__
   network_mode: host
+  # The default host directory is empty until an administrator enables a bus.
   # USB3 Vision uses usbfs. Camera numbers can change on replug.
   # The directory is read-only, but every USB node on this bus can be opened
   # read/write. Keep the three-digit bus number identical on both sides.
@@ -17,7 +18,7 @@ dobot-cra:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # Empty host SDK directories are allowed on arm-only systems.
     - ${DOBOT_CAMERA_SDK_DIR:-/opt/dobot-camera}:/opt/dobot-camera:ro
-    - ${DOBOT_CAMERA_USB_DIR:-/dev/bus/usb}/${DOBOT_CAMERA_USB_BUS:-002}:/dev/bus/usb/${DOBOT_CAMERA_USB_BUS:-002}:ro
+    - ${DOBOT_CAMERA_USB_DIR:-/opt/dobot-camera-usb}/${DOBOT_CAMERA_USB_BUS:-002}:/dev/bus/usb/${DOBOT_CAMERA_USB_BUS:-002}:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp

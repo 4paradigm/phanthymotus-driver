@@ -39,6 +39,41 @@
 
 已预置且可用的目录无需再处理。若同名目录为空（例如 Compose 已创建挂载点），可直接按上例准备。升级 SDK 时先在另一个新目录验证，切换挂载源后重建服务，保留旧目录供回退。其他版本先核对绑定、目录、ABI 与相机固件。
 
+## 首次启用相机 USB
+
+纯机械臂部署跳过此节，默认的 `/opt/dobot-camera-usb/002` 是空目录。**从默认直接挂载真实总线的旧版升级时，已准备好 SDK 的主机仍需核对一次总线授权。** 两种方式任选其一。
+
+- 有持久化 Compose 配置的部署可显式设置 `DOBOT_CAMERA_USB_DIR=/dev/bus/usb` 和三位数的 `DOBOT_CAMERA_USB_BUS`。严格限权时将前者指向管理员维护的、仅含目标相机节点的目录，保留三位总线子目录。
+- 使用 GitHub 原命令、相机在默认总线 `002` 时，可按下例在管理员目录中只为这条总线建立链接。先确认相机所在总线、同一总线没有无关敏感设备、SDK 已预置。此授权允许容器读写该总线上的全部 USB 设备。只应在受信任的主机上执行。
+
+```bash
+(
+  set -euo pipefail
+  bus=002
+  base=/opt/dobot-camera-usb
+  source_dir="/dev/bus/usb/$bus"
+  link="$base/$bus"
+  lsusb -d 2bdf:0001 | grep "^Bus $bus "
+  sudo test -s /opt/dobot-camera/python/Mv3dRgbdImport/Mv3dRgbdApi.py
+  sudo test -d "$source_dir"
+  if sudo test -L "$base"; then
+    echo "管理目录不能是链接" >&2
+    exit 1
+  fi
+  sudo install -d -m 0700 -o root -g root "$base"
+  if sudo test -L "$link"; then
+    test "$(sudo readlink "$link")" = "$source_dir"
+  else
+    # 仅移除 Compose 自动创建的空目录。存在文件时 rmdir 失败并停止。
+    if sudo test -d "$link"; then sudo rmdir -- "$link"; fi
+    sudo ln -sT -- "$source_dir" "$link"
+  fi
+  sudo readlink -e "$link"
+)
+```
+
+在首次部署前配置，日常升级继续使用 GitHub 提供的一条命令。若在容器已运行时变更链接，需安排重建容器并核对实际挂载，已有挂载不会随链接切换。更换总线时须保持主机与容器中的三位总线号一致。要撤销上述链接方式的授权，先停用该相机服务，确认链接确实指向原总线后只移除该链接，再以默认空目录重建容器。不要删除设备目录或设备节点。
+
 ## 目录内容
 
 - `Mv3dRgbdSDK/lib/aarch64` 存放主库与配置。
