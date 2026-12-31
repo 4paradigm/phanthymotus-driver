@@ -171,37 +171,30 @@ def _parse_odin2_cam_block(block: dict, *, frame_id: str) -> Intrinsics | None:
 
 
 def _parse_calib_sections(text: str) -> tuple[dict, list[tuple[str, dict]]]:
-    """Parse Odin2 calib.yaml preserving duplicate section keys (e.g. two `cam_0:` blocks)."""
-    import ast
-    top_level: dict = {}
-    sections: list[tuple[str, dict]] = []
-    current: dict | None = None
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].rstrip()
-        if not line.strip() or line.strip().startswith("%"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if ":" not in stripped:
-            continue
-        key, val = stripped.split(":", 1)
-        key, val = key.strip(), val.strip()
-        if indent == 0:
-            if not val:
-                current = {}
-                sections.append((key, current))
+    """Parse Odin2 calib.yaml with PyYAML while preserving duplicate keys (e.g. two `cam_0:` blocks)."""
+    import yaml
+
+    # Strip OpenCV-style `%YAML:1.0` directives that PyYAML rejects.
+    cleaned = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("%")
+    )
+    root = yaml.compose(cleaned, Loader=yaml.SafeLoader)
+    if not isinstance(root, yaml.MappingNode):
+        return {}, []
+    loader = yaml.SafeLoader("")
+    try:
+        top_level: dict = {}
+        sections: list[tuple[str, dict]] = []
+        for key_node, val_node in root.value:
+            key = str(loader.construct_object(key_node, deep=True))
+            val = loader.construct_object(val_node, deep=True)
+            if isinstance(val, dict):
+                sections.append((key, val))
             else:
-                current = None
-                try:
-                    top_level[key] = ast.literal_eval(val)
-                except Exception:
-                    top_level[key] = val.strip("'\"")
-        elif current is not None and val:
-            try:
-                current[key] = ast.literal_eval(val)
-            except Exception:
-                current[key] = val.strip("'\"")
-    return top_level, sections
+                top_level[key] = val
+        return top_level, sections
+    finally:
+        loader.dispose()
 
 
 def load_odin2_calibration(calib_path: str | Path | None = None) -> tuple[Intrinsics | None, Intrinsics | None]:
@@ -226,8 +219,12 @@ def load_odin2_calibration(calib_path: str | Path | None = None) -> tuple[Intrin
     if target is None:
         return None, None
 
-    text = target.read_text(encoding="utf-8")
-    top_level, sections = _parse_calib_sections(text)
+    try:
+        text = target.read_text(encoding="utf-8")
+        top_level, sections = _parse_calib_sections(text)
+    except Exception as exc:
+        print(f"[vision] failed to parse calib_path {target}: {exc}", flush=True)
+        return None, None
     target_w = top_level.get("cam_width")
     target_h = top_level.get("cam_height")
 
@@ -238,7 +235,11 @@ def load_odin2_calibration(calib_path: str | Path | None = None) -> tuple[Intrin
             if pattern.match(key):
                 try:
                     parsed = _parse_odin2_cam_block(block, frame_id=frame_id)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError) as exc:
+                    print(
+                        f"[vision] ignoring invalid calibration block {key!r} in {target}: {exc}",
+                        flush=True,
+                    )
                     continue
                 if parsed is not None:
                     parsed_list.append(parsed)

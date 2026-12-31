@@ -1929,6 +1929,7 @@ class OdometerPlugin:
             # A rejected jump or non-body child_frame_id must never reach the
             # body-frame navigation stream.
             child_frame_ok = self._is_body_child_frame(child_frame_id)
+            was_degraded = self._motus_frame_degraded
             self._motus_frame_degraded = not child_frame_ok
             self._motus_latest_rejected = jump_rejected or not child_frame_ok
             if self._motus_latest_rejected:
@@ -1947,6 +1948,20 @@ class OdometerPlugin:
                 }
             self._updated = received_at
             self._valid_count += 1
+
+        if not was_degraded and not child_frame_ok:
+            print(
+                f"[odometer] unexpected child_frame_id={child_frame_id!r} "
+                f"(expected leaf in {self._MOTUS_ODOM_BODY_FRAME_LEAVES}); "
+                "pausing motus.odom/1 stream and degrading odom_interface",
+                flush=True,
+            )
+        elif was_degraded and child_frame_ok:
+            print(
+                f"[odometer] recovered body child_frame_id={child_frame_id!r}; "
+                "resuming motus.odom/1 stream",
+                flush=True,
+            )
 
     def _snapshot(self) -> dict:
         now = time.monotonic()

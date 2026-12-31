@@ -1036,6 +1036,13 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
         import tempfile
         import camera_specs
 
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        if not hasattr(yaml, "compose"):
+            self.skipTest("real PyYAML not installed")
+
         yaml_text = (
             "cam_0_1280_960:\n"
             "  image_width: 1280\n"
@@ -1097,6 +1104,31 @@ class TestT800NaviCameraAndOdomContracts(unittest.TestCase):
             valid_left, _ = camera_specs.load_odin2_calibration(calib)
         self.assertIsNotNone(valid_left)
         self.assertEqual(valid_left.width, 640)
+
+        # Multi-line flow sequences and nested mappings must parse cleanly without flattening.
+        multiline_text = (
+            "%YAML:1.0\n"
+            "cam_0:\n"
+            "  image_width: 640\n"
+            "  image_height: 480\n"
+            "  intrinsics: [300.0, 301.0, 320.0, 240.0]\n"
+            "  distortion_model: fisheye\n"
+            "  distortion_coeffs: [\n"
+            "    -0.1,\n"
+            "    0.02,\n"
+            "    0.0,\n"
+            "    0.0\n"
+            "  ]\n"
+            "  nested_meta:\n"
+            "    image_width: 9999\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            calib = Path(tmp) / "calib.yaml"
+            calib.write_text(multiline_text, encoding="utf-8")
+            ml_left, _ = camera_specs.load_odin2_calibration(calib)
+        self.assertIsNotNone(ml_left)
+        self.assertEqual(ml_left.width, 640)
+        self.assertEqual(ml_left.coeffs, (-0.1, 0.02, 0.0, 0.0))
 
     def test_odom_interface_and_sample_parse_with_common_odom(self):
         from common.odom import build_interface, build_sample, parse_interface
