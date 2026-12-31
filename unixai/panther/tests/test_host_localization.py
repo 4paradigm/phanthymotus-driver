@@ -483,6 +483,25 @@ class HostLocalizationTest(unittest.TestCase):
             self.assertEqual(count, 1 if should_filter else 0, (x, y))
             self.assertEqual(math.isnan(filtered.ranges[0]), should_filter, (x, y))
 
+    def test_bundled_max_bearing_drops_rays_grazing_the_rear_chassis(self):
+        import numpy as np
+        import yaml
+
+        cfg_path = Path(__file__).resolve().parents[1] / 'config.yaml'
+        cs = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))['plugins']['controlled_spatial']
+        base_from_laser = np.eye(4)
+        base_from_laser[0, 3] = 0.22584
+        scan = SimpleNamespace(
+            header=object(), angle_min=math.radians(-131), angle_increment=math.radians(13),
+            range_min=0.05, range_max=10.0, ranges=[0.50, 0.50],
+        )
+        filtered, count = filter_body_returns(
+            scan, base_from_laser, cs['self_filter_box_m'], math.radians(cs['self_filter_max_bearing_deg']),
+        )
+        self.assertEqual(count, 1)
+        self.assertTrue(math.isnan(filtered.ranges[0]))
+        self.assertEqual(filtered.ranges[1], 0.50)
+
 
 if __name__ == '__main__':
     unittest.main()

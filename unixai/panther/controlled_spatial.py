@@ -33,8 +33,8 @@ def yaw_of(q):
     return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
 
 
-def filter_body_returns(scan, base_from_laser, box):
-    """Invalidate endpoints inside the chassis without changing sensor geometry."""
+def filter_body_returns(scan, base_from_laser, box, max_bearing=math.inf):
+    """Invalidate chassis returns and rays grazing its rear without changing sensor geometry."""
     import numpy as np
 
     ranges = np.asarray(scan.ranges)
@@ -45,14 +45,14 @@ def filter_body_returns(scan, base_from_laser, box):
     endpoints = base_from_laser[:2, :2] @ points + base_from_laser[:2, 3, None]
     xmin, xmax, ymin, ymax = box
     x, y = endpoints
-    inside = (xmin <= x) & (x <= xmax) & (ymin <= y) & (y <= ymax)
-    if not inside.any():
+    body = ((xmin <= x) & (x <= xmax) & (ymin <= y) & (y <= ymax)) | (np.abs(angles) > max_bearing)
+    if not body.any():
         return scan, 0
     filtered = copy(scan)
     values = ranges.copy()
-    values[indices[inside]] = np.nan  # invalid ray, not a clear ray through the body
+    values[indices[body]] = np.nan  # invalid ray, not a clear ray through the body
     filtered.ranges = values.tolist()
-    return filtered, int(inside.sum())
+    return filtered, int(body.sum())
 
 
 class SpatialStore:
@@ -166,6 +166,7 @@ class ControlledSpatialPlugin:
             if (len(self.self_filter) != 4 or not all(math.isfinite(v) for v in self.self_filter)
                     or self.self_filter[0] >= self.self_filter[1] or self.self_filter[2] >= self.self_filter[3]):
                 raise ValueError('self_filter_box_m must be [xmin, xmax, ymin, ymax] in base_frame')
+        self.self_filter_max_bearing = math.radians(config.get('self_filter_max_bearing_deg', math.inf))
         self.grid = None
         self.grid_received = 0.0
         self.nav = None
@@ -369,7 +370,8 @@ class ControlledSpatialPlugin:
 
                 transform = self.tf_buffer.lookup_transform(self.config.get('base_frame', 'base_link'),
                                                             msg.header.frame_id, Time.from_msg(msg.header.stamp))
-                msg, removed = filter_body_returns(msg, transform_matrix(transform), self.self_filter)
+                msg, removed = filter_body_returns(
+                    msg, transform_matrix(transform), self.self_filter, self.self_filter_max_bearing)
             except Exception as exc:
                 with self.lock:
                     self.scan_filter_error = str(exc)[:240]

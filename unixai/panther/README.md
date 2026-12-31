@@ -289,7 +289,10 @@ input (`rear_missing`), so `/scan` and consequently SLAM have no data.
 relays its `LaserScan` to the vendor `/scan` input. `self_filter_box_m`
 (`[-0.28, 0.28, -0.23, 0.23]` m) uses the TF at scan time to identify chassis
 returns in `base_link`. Those rays become invalid (`NaN`), so any real obstacle
-inside that box is also ignored. The sensor frame, timestamps and beam geometry
+inside that box is also ignored. `self_filter_max_bearing_deg` (`120`) also
+invalidates rays past that laser bearing because they graze the rear of the
+chassis and create false close returns beside the robot; real obstacles in that
+sector are not seen either. The sensor frame, timestamps and beam geometry
 are preserved for the vendor SLAM node. `info` shows the number of filtered returns.
 If the vendor merger starts publishing real merged scans, the relay yields.
 Set this setting to `""` on a verified dual-lidar model with working native

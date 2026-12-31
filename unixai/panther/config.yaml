@@ -207,6 +207,9 @@ plugins:
     # (x +-0.277 m, y +-0.227 m). Leaked body returns become a Nav2 obstacle on
     # the robot itself. Ray frame and time stay intact for SLAM's own TF lookup.
     self_filter_box_m: [-0.28, 0.28, -0.23, 0.23]
+    # Rays further than this from the laser's forward axis graze the rear of the
+    # chassis and return mixed ranges outside the box, right next to the robot.
+    self_filter_max_bearing_deg: 120
     require_origin_localization: true
     navigator_state_service: "/bt_navigator/get_state"
     native_slam_pcd_dir: "/opt/phanthy-motus/data/maps"
