@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 from laser_mount import LaserMount, scan_deadline
-from telemetry import header_stamp_ns, planar_yaw, source_timing
+from telemetry import MS, ODOM_AGE_MS, OdomClock, header_stamp_ns, planar_yaw, source_timing
 
 
 _STALL_S = 5.
@@ -131,6 +131,7 @@ class SnapshotBackend:
         self._restart_stamps = {}
         self.laser_mount = LaserMount()
         self._wheel_poses = deque(maxlen=32)
+        self._odom_clock = OdomClock()
 
     def reset_subscriptions(self, source=None):
         # Called only after detaching the old subscriptions, on the spin thread.
@@ -148,6 +149,7 @@ class SnapshotBackend:
                     self._restart_stamps[source] = None
             if source is None or source == 'odom':
                 self._wheel_poses.clear()
+                self._odom_clock = OdomClock()
 
     def _new_clock_epoch(self, source, stamp, received):
         """After a full rebind, require a progressing stream before accepting a clock reset."""
@@ -192,6 +194,13 @@ class SnapshotBackend:
             data = message_dict(message)
         stamp = header_stamp_ns(data.get('header'))
         with self.lock:
+            if source == 'odom' and stamp and source in self.samples:
+                last_rx, _, previous = self.samples[source]
+                last_stamp = previous['timing'].get('source_stamp_ns')
+                if last_stamp and stamp - last_stamp > (received - last_rx) * 1e9 + ODOM_AGE_MS * MS:
+                    # One corrupt future stamp must not suppress every subsequent
+                    # good frame. Sustained jumps require a subscription rebind.
+                    return
             if (source != 'map' and stamp is not None and stamp <= self.source_stamps.get(source, -1)
                     and not self._new_clock_epoch(source, stamp, received)):
                 return
@@ -200,6 +209,9 @@ class SnapshotBackend:
             self._restart_stamps.pop(source, None)
             data['timing'] = source_timing(data, receipt_ns, receipt_monotonic_s=received)
             if source == 'odom':
+                self._odom_clock.observe(data['timing'], (
+                    (key, self.samples[key][2]['timing']) for key in ('pose', 'scan')
+                    if key in self.samples))
                 pose = _wheel_pose(data)
                 if stamp is None or pose is None:
                     self._wheel_poses.clear()

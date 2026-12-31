@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRed
 
 from common.vendor_runtime import tool
 from common.camera_info import build as build_camera_info
-from factory_ros import CAMERAS as FACTORY_RGBD, RECORD_COLOR, RECORD_FPS
+from factory_ros import CAMERAS as FACTORY_RGBD, RECORD_COLOR, RECORD_FPS, WRIST_IDS
 from head_calibration import HEAD_FRAME, matches_head_optics
 from head_camera import HEAD_ID, HeadCapture
 from laser_mount import checked_mount, scan_deadline
@@ -188,6 +188,7 @@ def camera_declarations(topic, fmt, camera_id, name, metadata):
     raw = metadata.get('camera_info_raw')
     if not factory and not raw:
         return []
+    malformed_wrist_info = camera_id in WRIST_IDS and raw is not None and not isinstance(raw, dict)
     raw = raw if isinstance(raw, dict) else {}
     transform = metadata.get('geometry_transform') or {}
     width, height = metadata.get('width'), metadata.get('height')
@@ -206,12 +207,17 @@ def camera_declarations(topic, fmt, camera_id, name, metadata):
 
     # Never use a calibration from a different source geometry or optical frame.
     status = 'ready'
-    if not raw:
+    if malformed_wrist_info:
+        status = 'invalid_camera_calibration'
+    elif not raw:
         status = 'waiting_for_camera_info'
+        if camera_id in WRIST_IDS:
+            status = metadata.get('camera_info_error', status)
     elif (type(width) is not int or type(height) is not int
           or (raw.get('width'), raw.get('height')) != (width, height)):
         status = 'camera_info_size_mismatch'
-    elif info_frame and frame and info_frame != frame:
+    elif ((info_frame and frame and info_frame != frame)
+          or (camera_id in WRIST_IDS and (not isinstance(frame, str) or not frame or not info_frame))):
         status = 'camera_info_frame_mismatch'
     elif (not finite(k) or len(k) != 9 or k[0] <= 0 or k[4] <= 0
           or list(k[6:]) != [0, 0, 1] or not (0 <= k[2] < width and 0 <= k[5] < height)
@@ -281,6 +287,7 @@ class CameraPlugin:
         self._last_error = ""
         self._metadata = {}
         self._calibration_ready = threading.Event()
+        self._calibration_wait_expired = False
         self._pinned_optics = None
         self._last_capture_key = None
         self._encoder_thread = None
@@ -333,6 +340,7 @@ class CameraPlugin:
             self._frame_received_at = None
             self._metadata = {}
             self._calibration_ready.clear()
+            self._calibration_wait_expired = False
             self._pinned_optics = None
             self._last_capture_key = None
             self._last_error = ""
@@ -378,7 +386,9 @@ class CameraPlugin:
         # Core snapshots info() immediately after start. Wait outside all
         # lifecycle locks and keep an unavailable camera bounded.
         if self._camera_id in FACTORY_RGBD:
-            self._calibration_ready.wait(timeout_s)
+            ready = self._calibration_ready.wait(timeout_s)
+            if not ready and self._camera_id in WRIST_IDS:
+                self._calibration_wait_expired = True
 
     @staticmethod
     def _frame_key(frame):
@@ -450,11 +460,18 @@ class CameraPlugin:
             # different calibration under an already negotiated topic.
             optics = None
             if self._camera_id in FACTORY_RGBD:
+                wrist = self._camera_id in WRIST_IDS
+                if wrist and frame.get('camera_info_error') == 'factory_rgbd_calibration_mismatch':
+                    metadata.update(camera_info_raw=None, camera_info_error=frame['camera_info_error'])
                 declaration, = camera_declarations(self._topic, self.FORMAT, self._camera_id,
                                                     self._name, metadata)
                 vendor = declaration['vendor']
                 status = vendor['calibration_status']
-                if status not in ('ready', 'waiting_for_camera_info'):
+                if wrist and status != 'ready' and self._pinned_optics is None:
+                    # Keep the reason, not untrusted (possibly non-finite)
+                    # calibration data. This frame cannot complete negotiation.
+                    metadata.update(camera_info_raw=None, camera_info_error=status)
+                elif status not in ('ready', 'waiting_for_camera_info'):
                     raise ValueError(status)
                 calibrated_head = bool(self._head and matches_head_optics(metadata['camera_info_raw']))
                 if status == 'ready':
@@ -591,6 +608,13 @@ class CameraPlugin:
                   "max_receipt_age_s": self.MAX_RECEIPT_AGE_S,
                   "frames_published": self._frames, "frames_replaced": self._frames_replaced,
                   "metadata": dict(metadata), "camera_info": self._camera_info(metadata)}
+        if self._camera_id in WRIST_IDS and state == 'running':
+            if metadata.get('camera_info_error'):
+                result['preview_only'] = True
+                result['message'] = metadata['camera_info_error']
+            elif self._calibration_wait_expired:
+                # A downstream consumer may have cached unknown optics at start.
+                result['downstream_refresh_required'] = True
         if self._head:
             status = self._head.status
             if not self._running:

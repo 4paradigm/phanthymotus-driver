@@ -125,9 +125,10 @@ Y1 只注册一张连续速度执行卡 `base_servo`。Navi 负责目标跟踪�
   - `validated_interval_ms` 是相邻两次校验通过的间隔，含有效零速，受排队影响。`drive_interval_ms` 统计连续运动段内相邻两次 Drive 请求的发起间隔，含刷新，归零后重新起算。`rpc_ms` 统计 Drive 请求耗时，含异常返回。核查断流或停车还要看 `stop_reason` 和逐帧记录。
 - `last_command` 包含序号、观测及指令时间、接收时间、处理时间、排队耗时和限幅前后速度。`step_clamped` 表示共享限步生效，`vector_scaled` 表示合速约束生效。`last_drive` 显示最近一次请求、是否刷新、回执和往返时间。两者按 `seq` 关联。`stop_reason` 记录最近一次归零原因。若 10 Hz 时观测已过 420 ms，只剩 80 ms，下一帧到来前仍应停车。此时先排查上游延迟和时钟偏差。
 - `measured` 是最近一条有效的 `motus.odom/1` 机身速度，未知轴为 null。缺少有效反馈或样本超过 500 ms 时整项为 null。按时间戳对齐时检查 `clock_verified`。空跑拟输出、厂商接受和实车运动是三项独立证据。
-- 原厂 ROS 里程计未验证时钟同步时，`loco_state` 始终以外挂板读取进程首次收帧时间发布 `stamp_ms`（`vendor.stamp_source=received`），即使两端时差小于 2 秒。`vendor.timing` 保留原始 ROS 时间、首收时间及偏差，`vendor.stamp_reason` 说明选择原因。首收时间无法反映上游采集和传输耗时。
-- 里程计 500 ms 有效期同时受选用的时间戳和本机首收时间约束。读缓存、查询底盘状态或再次收到同一帧都不能延长有效期。速度指令和看门狗沿用原有时限。
-- **里程计回放与待验项**　旧版在源时钟偏差绝对值超过 2 秒时也会回退到首收时间。030 过门（`a47767a0`，327 帧）和第二轮人体导航（`8a4c13de`，443 帧）的 770 条里程计记录均属于该情况。将归档时间字段送入当前选时逻辑，全部与记录的 `stamp_ms` 一致。两批数据未覆盖小偏差下的选时变化，也无法证明首收之前的时延。新镜像仍需按[验收记录](LOCO_CALIBRATION.md#时效与看门狗依据)补做真机核验。
+- 原厂 ROS 里程计保留原始时间和首次接收时间。源时间与外挂板首收时间偏差在 2 秒内时，直接以源时间发布 `stamp_ms`。未来帧、过期帧和无源时间的 ROS 帧拒绝发布。已验证的时钟不允许回退。偏差绝对值超过 2 秒但未超过 2.5 秒时也拒绝发布，避免在回退边界上把过期帧当成新帧。
+- 对 030 上相差数月的两路时钟，读取进程使用已有的 `/scan` 或 `/slam/pose` 作为时间参照，无需增加画布连线。偏差绝对值超过 2.5 秒时，至少连续取得 3 帧里程计且跨度达到 100 ms 才可换算。最近 500 ms 内无有效参照，或任一有效参照的时差与里程计相差超过 500 ms 时，暂停输出。重建订阅、断流或发生时间跳变后需重新积累样本。
+- 里程计与参照流从源时间到本机单调时钟的最小观测差用于估算基准。在首次接收时间中扣除高于基准的排队延迟后得到 `stamp_ms`。排队、读缓存和订阅处理共用 500 ms 预算。初始各流共有的固定时延无法从单向记录推算，`verified=false`，不据此认定板卡已同步。速度指令和看门狗时限保持不变。
+- **里程计回放与待验项**　030 过门、第二轮人体导航和 12 月 31 日人体跟随共 1,302 帧。按归档时间从头回放，每组前 2 帧等待基准，其余 1,296 帧通过时效检查。前两组只复核时间字段。新镜像仍需按[验收记录](LOCO_CALIBRATION.md#时效与看门狗依据)核对板卡时钟、Navi 和伺服反馈。
 - 030 的原厂 `/odom` 平移速度在多次不同航向的测试中与里程计坐标下的位移方向一致。随附配置和缺省值均为 `plugins.loco_state.ros_twist_frame: odom`，只对原厂 ROS `odom → base_link` 反馈按同帧姿态反向旋转一次，保留原始数据和角速度。错误坐标系、缺失速度或无效姿态会阻止该帧输出。升级旧配置时，若固件已经按机身坐标报告 ROS 速度，须显式选择 `body`。非 ROS 输入仍按机身坐标处理。通过 `loco_state.info.twist_conversion` 核对。
 - 在 `loco_state.info.odom_clock`、相机 `metadata.timing`、雷达 `latest.timing` 查看 `stamp_skew_ms`（接收减源时间）。`source_offset_large` 表示绝对偏差超过 2 秒，`source_unverified` 表示偏差小但未校时，`receipt_only` 表示仅知道接收时间。跨板接收时延包含在偏差中。驱动保留原始 ROS 时间，不校准板卡时钟。匹配 030 标定的头部相机另行估算采集时间到 `host_realtime` 的映射，见下文「030 号头部相机动态外参」。
 
@@ -212,6 +213,7 @@ Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用Com
 - RGB-D从板端到Jetson仍使用rosbridge JSON，解码一次后走本地原图二进制传输；缓存帧用时间戳条件读取避免重复传图。未降低JPEG质量或源分辨率。
 - 头部彩色实际640×360 YUY2，Pillow按BT.601转JPEG，无NumPy隐式依赖。JPEG按当前Core二进制预览要求保持偶数字节，使用合法COM段，不改前端。
 - RGB-D的RGB和深度都为640×360，预览统一上下补60行至640×480，原像素不缩小、不裁剪，内参同步平移。深度为16UC1、image/depth-zlib。
+- 左右腕部相机启动时如果标定缺失、尺寸不符或参数无效，仍可预览。`info.preview_only=true` 和 `message` 标明限制和原因，内参及畸变系数为空。标定恢复后若出现 `downstream_refresh_required`，需让下游重新读取声明。有效标定一经锁定，不再向同一话题发送标定冲突的帧。头部相机仍执行原有严格检查。
 - ToF原生240×90，之前居中补黑边导致显示很小。现在最近邻放大到640×240、上下各补120行，保持8:3视场比例及原深度值；geometry_transform与内参同步变换。显示放大不会增加传感器细节。
 - 实机原厂三组RGB-D均启用depth_registration，实际RGB/depth的K、D和frame一致，驱动不重复做D2C。独立最新帧不保证时间同步（采样曾相差48–475ms），动态物体仍可能错位。逐像素精度、跨板时钟及camera IMU外参未验证，计算接口仍为unavailable。参考[Tianyi PR519](https://github.com/4paradigm/phanthymotus-driver/pull/519)保留源/接收时间，不捏造外参或时钟映射。
 
@@ -286,7 +288,7 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 
 工具发现和 `info` 均提供与话题对应的 `odom_interface`、`scan_interface`。导航启动后可核对 `navi.info.odom_timing.interface.topic` 是否为当前连接的里程计话题。若接口为空，说明本次启动没有取得声明。驱动不把 500 ms 有效期冒充实测传输延迟上限。当前点云格式不带时间戳，Navi 仍按收到点云的时间计龄，驱动不会擅自平移点云或更改时钟。
 
-`odom_interface.vendor.stamp_policy.unverified_ros=received` 声明未校时 ROS 里程计的首收时间策略。若 ROS 时钟已经验证，过期或来自未来的采样时间仍会被拒绝，即使偏差超过 2 秒也不会用较新的接收时间替换它。旧版同步读取接口沿用 `resolve_stamp_ms` 的选时规则。有效期仍为 500 ms。`timing.stamp_source` 是查询时的快照，首帧前默认 `received`，有数据后跟随最新样本。缓存工具声明的客户端应逐帧读取 `vendor.stamp_source`，也可以在 `info.odom_clock` 查看最近一次选择及回退原因。
+`odom_interface.vendor.stamp_policy.unverified_ros=source_or_relative_delay` 描述 ROS 里程计的选时策略。以每帧 `vendor.stamp_source` 为准。使用原厂时间时为 `robot`，使用外挂板接收时间估算时为 `received`。后者在 `vendor.timing.clock_mapping` 中标明 `method=ros_relative_delay`、参照流 `reference`、换算偏移 `offset_ns` 和额外延迟 `extra_delay_ns`。在 `info.odom_clock` 可查看近期选择。旧版同步读取接口仍沿用 `resolve_stamp_ms`。
 
 雷达 `info.latest` 和第二口 JSON 提供下列诊断字段。它们仅用于复盘，缺失时不影响近点保留。
 

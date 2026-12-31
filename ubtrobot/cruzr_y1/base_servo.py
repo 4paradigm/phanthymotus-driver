@@ -9,6 +9,7 @@ import uuid
 
 from common import odom
 from device import WorkerClient
+from telemetry import MS, ODOM_AGE_MS
 from loco_settings import configure, defaults, definition, descriptor
 from loco_stream import NaviContract, VelocityStream, finite, latency_stats, monotonic_ms, wall_ms
 
@@ -88,7 +89,7 @@ class BaseServoPlugin:
                     if waiting else '实控' if armed else '空跑')
             feedback = self.feedback
             if feedback and (monotonic_ms() > self.feedback_deadline
-                             or not odom.is_fresh(feedback, wall_ms(), 500)):
+                             or not odom.is_fresh(feedback, wall_ms(), ODOM_AGE_MS)):
                 feedback = None
             limits = self.raw['limits']['upper']
             last = stream.last if stream else None
@@ -175,7 +176,7 @@ class BaseServoPlugin:
         if (not isinstance(sample, dict) or sample.get('schema') != odom.SCHEMA or
                 sample.get('frame') != odom.BODY_FRAME or
                 not isinstance(sample.get('twist'), list) or len(sample['twist']) != 6 or
-                not finite(sample.get('stamp_ms')) or not odom.is_fresh(sample, received, 500)):
+                not finite(sample.get('stamp_ms')) or not odom.is_fresh(sample, received, ODOM_AGE_MS)):
             return
         units = sample.get('units')
         if not isinstance(units, dict) or units.get('linear') != 'm/s' or units.get('angular') != 'rad/s':
@@ -190,12 +191,16 @@ class BaseServoPlugin:
         mapping = timing.get('clock_mapping')
         # Preserve the unused portion of the 500 ms window across clock steps.
         # The local reader and the subscriber share the Jetson monotonic clock.
-        deadline = now + 500 - (received - sample['stamp_ms'])
+        deadline = now + ODOM_AGE_MS - (received - sample['stamp_ms'])
         first = timing.get('receipt_monotonic_s')
         if first is not None:
-            if not finite(first) or not 0 <= now - first * 1000 <= 500:
+            receipt = timing.get('receipt_stamp_ns')
+            if receipt is not None and (type(receipt) is not int or receipt <= 0):
                 return
-            deadline = min(deadline, first * 1000 + 500)
+            spent = max(0, receipt // MS - sample['stamp_ms']) if receipt else 0
+            if not finite(first) or not 0 <= now - first * 1000 <= ODOM_AGE_MS - spent:
+                return
+            deadline = min(deadline, first * 1000 + ODOM_AGE_MS - spent)
         with self.lock:
             # A backwards wall-clock correction must not block subsequent
             # reader samples. Legacy publishers only have the wall stamp.

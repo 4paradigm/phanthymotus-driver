@@ -10,6 +10,81 @@ import time
 
 from common.odom import MAX_CLOCK_SKEW_MS
 
+MS = 1_000_000
+ODOM_AGE_MS = 500
+_CLOCK_JUMP_NS = 40 * MS
+
+
+class OdomClock:
+    """Estimate extra transport delay on the robot-domain reader's monotonic clock.
+
+    The smallest observed delay still includes an unknown one-way component.
+    No amount of agreement between sensors verifies clock synchronisation.
+    """
+
+    def __init__(self):
+        self.last = self.minimum = None
+        self.count = 0
+
+    def observe(self, timing, references):
+        source = timing.get('source_stamp_ns')
+        # Do not revive a stale measurement merely because jitter carried it
+        # across the shared helper's 2 s fallback boundary.
+        if not source or abs(timing['stamp_skew_ms']) <= MAX_CLOCK_SKEW_MS + ODOM_AGE_MS:
+            self.last = self.minimum = None
+            self.count = 0
+            return
+        rx = round(timing['receipt_monotonic_s'] * 1e9)
+        wall = timing['receipt_stamp_ns']
+        offset = rx - source
+        mapping = dict(method='ros_relative_delay', verified=False, uncertainty_ns=None)
+        timing['clock_mapping'] = mapping
+        if self.last is not None:
+            previous, mono, receipt = self.last
+            dt = rx - mono
+            # A different epoch or a stream restart needs a new reference.
+            if (not 0 < dt <= ODOM_AGE_MS * MS or source <= previous
+                    or source - previous > dt + _CLOCK_JUMP_NS
+                    or abs(wall - receipt - dt) > _CLOCK_JUMP_NS):
+                # Neither a gap nor a partially drained queue may replace a
+                # faster baseline. Only a new source epoch invalidates it.
+                if source <= previous:
+                    self.minimum = None
+                self.count = 0
+        self.last = source, rx, wall
+
+        # Check against already subscribed factory streams. A cold start with
+        # a backlogged /odom alone must never establish its own time origin.
+        peers = []
+        for name, ref in references:
+            stamp = ref.get('source_stamp_ns')
+            if not stamp:
+                continue
+            peer_rx = round(ref['receipt_monotonic_s'] * 1e9)
+            if 0 <= rx - peer_rx <= ODOM_AGE_MS * MS:
+                other = peer_rx - stamp
+                # Include the faster stream even when the other two are
+                # backlogged together. Never just select the peer that agrees.
+                if abs(offset - other) > ODOM_AGE_MS * MS:
+                    self.count = 0
+                    mapping['error'] = 'odom_clock_reference_conflict'
+                    return
+                peers.append((other, name))
+        if not peers:
+            self.count = 0
+            mapping['error'] = 'odom_clock_reference_unavailable'
+            return
+        reference, mapping['reference'] = min(peers)
+        self.minimum = min(offset, reference) if self.minimum is None else min(self.minimum, offset, reference)
+        if self.count == 0:
+            self.start = rx
+        self.count += 1
+        if self.count < 3 or rx - self.start < 100 * MS:
+            mapping['error'] = 'odom_clock_warming_up'
+            return
+        delay = offset - self.minimum
+        mapping.update(extra_delay_ns=delay, offset_ns=wall - rx + self.minimum)
+
 
 def header_stamp_ns(header):
     stamp = (header or {}).get('stamp') or {}

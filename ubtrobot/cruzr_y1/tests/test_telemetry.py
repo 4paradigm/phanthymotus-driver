@@ -79,15 +79,18 @@ class TimingTests(unittest.TestCase):
 
     def test_pose_keeps_independent_time_and_never_replaces_navi_twist(self):
         backend = SnapshotBackend()
-        backend.receive('odom', _ros_odom(header={'stamp': {'sec': 100, 'nanosec': 10}, 'frame_id': 'odom'}))
+        import time
+        now = time.time_ns()
+        backend.receive('odom', _ros_odom(header={'stamp': {'sec': now // 10**9, 'nanosec': now % 10**9},
+                                                  'frame_id': 'odom'}))
         backend.receive('pose', {'header': {'stamp': {'sec': 90, 'nanosec': 20}, 'frame_id': 'map'},
                                 'pose': {'position': {'x': 4}}})
         raw = asyncio.run(backend.dispatch('chassis.odometry', {}))
         card = LocoStatePlugin({}, 'test', MappingWorker({'chassis.odometry': raw}), None)
         result = card._read()
-        self.assertEqual(raw['timing']['receipt_stamp_ns'] // 1_000_000, result['stamp_ms'])
-        self.assertEqual('received', result['vendor']['stamp_source'])
-        self.assertEqual(100_000_000_010, result['vendor']['timing']['source_stamp_ns'])
+        self.assertEqual(now // 1_000_000, result['stamp_ms'])
+        self.assertEqual('robot', result['vendor']['stamp_source'])
+        self.assertEqual(now, result['vendor']['timing']['source_stamp_ns'])
         self.assertEqual('robot', card._display['odom_timing']['stamp_source'])
         self.assertEqual(90_000, card._display['timestamp_ms'])
         self.assertEqual(.3, result['twist'][0])
@@ -114,12 +117,12 @@ class TimingTests(unittest.TestCase):
                     self.assertEqual(source, card._state()['odom_interface']['timing']['stamp_source'])
                     self.assertFalse(sample['vendor']['timing']['clock_mapping']['verified'])
 
-    def test_ros_odom_unverified_clock_uses_reader_receipt_across_skew_boundary(self):
+    def test_unverified_ros_never_renews_stale_samples_at_skew_boundary(self):
         receipt = 1_798_192_800_000
         worker = MappingWorker({})
         card = LocoStatePlugin({}, 'test', worker, None)
         with patch('cards.time') as clock:
-            for seq, offset in enumerate((-2001, -2000, -501, -500, -1, 0, 1, 500, 501, 2000, 2001)):
+            for seq, offset in enumerate((-2001, -2000, -1900, -501, -500, -376, -375, -1, 0, 1, 500, 501, 2000, 2001)):
                 with self.subTest(source_minus_receipt_ms=offset):
                     source_ns = (receipt + offset) * 1_000_000
                     timing = source_timing({'source_stamp_ns': source_ns},
@@ -127,17 +130,31 @@ class TimingTests(unittest.TestCase):
                     worker.replies['chassis.odometry'] = _ros_odom(timestamp=seq, timing=timing)
                     clock.time_ns.return_value = (receipt + 125) * 1_000_000
                     clock.monotonic.return_value = 10.125
-                    card._last = sample = card._read()
-                    self.assertEqual(receipt, sample['stamp_ms'])
-                    self.assertEqual('received', sample['vendor']['stamp_source'])
-                    self.assertEqual(-offset, sample['vendor']['stamp_skew_ms'])
-                    self.assertEqual(source_ns, sample['vendor']['timing']['source_stamp_ns'])
-                    self.assertEqual('received', card.get_tool()['odom_interface']['timing']['stamp_source'])
+                    if not -375 <= offset <= 0:
+                        with self.assertRaisesRegex(ValueError, 'odom_stale_or_future|odom_clock_unavailable'):
+                            card._read()
+                    else:
+                        card._last = sample = card._read()
+                        self.assertEqual(receipt + offset, sample['stamp_ms'])
+                        self.assertEqual('robot', sample['vendor']['stamp_source'])
+                        self.assertEqual(-offset, sample['vendor']['stamp_skew_ms'])
+                        self.assertEqual(source_ns, sample['vendor']['timing']['source_stamp_ns'])
+                        self.assertFalse(sample['vendor']['timing']['clock_mapping']['verified'])
                     self.assertIsNone(card._read())
+
+    def test_source_older_than_budget_before_rounding_to_ms_is_rejected(self):
+        receipt = 1_798_192_800_000_000_001
+        timing = source_timing({'source_stamp_ns': receipt - 500_000_001}, receipt, receipt_monotonic_s=10.)
+        card = LocoStatePlugin({}, 'test', MappingWorker({'chassis.odometry': _ros_odom(timing=timing)}), None)
+        with patch('cards.time') as clock:
+            clock.time_ns.return_value = receipt
+            clock.monotonic.return_value = 10.
+            with self.assertRaisesRegex(ValueError, 'odom_stale_or_future'):
+                card._read()
 
     def test_ros_odom_clock_offset_never_renews_old_receipt_at_publish(self):
         receipt = 1_798_192_800_000
-        timing = source_timing({'source_stamp_ns': (receipt + 900) * 1_000_000},
+        timing = source_timing({'source_stamp_ns': receipt * 1_000_000},
                                receipt * 1_000_000, receipt_monotonic_s=10.)
         worker = MappingWorker({'chassis.odometry': _ros_odom(timing=timing)})
         card = LocoStatePlugin({}, 'test', worker, None)
@@ -181,7 +198,7 @@ class TimingTests(unittest.TestCase):
         card = LocoStatePlugin({}, 'test', worker, None)
         initial = card.get_tool()['odom_interface']
         self.assertEqual({'preferred': 'robot', 'fallback': 'received', 'max_skew_ms': 2000,
-                          'unverified_ros': 'received'},
+                          'unverified_ros': 'source_or_relative_delay', 'max_age_ms': 500},
                          initial['vendor']['stamp_policy'])
         with patch('cards.time') as clock:
             clock.monotonic.return_value = 10.
@@ -222,13 +239,14 @@ class TimingTests(unittest.TestCase):
                     clock.monotonic.return_value += .55
                     clock.time_ns.return_value += 550_000_000
                     return {}
-                return _ros_odom(timing=source_timing({}, clock.time_ns(), receipt_monotonic_s=clock.monotonic()))
+                return _ros_odom(timing=source_timing({'source_stamp_ns': clock.time_ns()}, clock.time_ns(),
+                                                     receipt_monotonic_s=clock.monotonic()))
             worker.call.side_effect = call
             self.assertEqual(first // 1_000_000 + 550, card._read()['stamp_ms'])
 
     def test_odom_info_expires_from_reader_receipt(self):
         start = 1_798_192_800_000_000_000
-        raw = _ros_odom(timing=source_timing({}, start, receipt_monotonic_s=10.))
+        raw = _ros_odom(timing=source_timing({'source_stamp_ns': start}, start, receipt_monotonic_s=10.))
         card = LocoStatePlugin({}, 'test', MappingWorker({'chassis.odometry': raw}), None)
         with patch('cards.time') as clock, patch('device.time', clock):
             clock.monotonic.return_value = 10.4
@@ -241,7 +259,8 @@ class TimingTests(unittest.TestCase):
             self.assertEqual('stale', card._state()['state'])
 
     def test_delayed_status_cannot_renew_odom_even_if_wall_clock_stands_still(self):
-        raw = _ros_odom(timestamp=1, timing=source_timing({}, 1_798_192_800_000_000_000, receipt_monotonic_s=10.))
+        t = 1_798_192_800_000_000_000
+        raw = _ros_odom(timestamp=1, timing=source_timing({'source_stamp_ns': t}, t, receipt_monotonic_s=10.))
         worker = Mock()
         card = LocoStatePlugin({}, 'test', worker, None)
         with patch('cards.time') as clock:
@@ -297,3 +316,127 @@ class TimingTests(unittest.TestCase):
         self.assertEqual((123, 456), (message.header.stamp.sec, message.header.stamp.nanosec))
         self.assertFalse(card._metadata['computation']['available'])
         self.assertEqual('robot', card._metadata['timing']['stamp_source'])
+
+
+class OdomClockTests(unittest.TestCase):
+    """Move two independent ROS clocks through the reader and the publishing card."""
+    wall = 1_798_192_800_000
+
+    def setUp(self):
+        self.ms = 0
+        self.reader = SnapshotBackend(clock=lambda: 10 + self.ms/1000)
+        self.worker = MappingWorker({})
+        self.card = LocoStatePlugin({}, 'test', self.worker, None)
+
+    def receive(self, ms, *, skew=30_000, delay=0, scan=0, pose=None, wall_step=0):
+        self.ms = ms
+        def header(lag, name):
+            sec, milli = divmod(self.wall + ms - skew - lag, 1000)
+            return {'frame_id': name, 'stamp': {'sec': sec, 'nanosec': milli*10**6}}
+        with patch('external_ros.time.time_ns', return_value=(self.wall+ms+wall_step)*10**6):
+            for name, lag in (('scan', scan), ('pose', pose)):
+                if lag is not None:
+                    self.reader.receive(name, {'header': header(lag, name)})
+            self.reader.receive('odom', _ros_odom(header=header(delay, 'odom')))
+        raw = asyncio.run(self.reader.dispatch('chassis.odometry', {}))
+        self.worker.replies['chassis.odometry'] = raw
+        return raw
+
+    def read(self, age=0, wall_step=0):
+        with patch('cards.time') as clock:
+            clock.monotonic.return_value = 10 + (self.ms+age)/1000
+            clock.time_ns.return_value = (self.wall+self.ms+age+wall_step)*10**6
+            return self.card._read()
+
+    def test_clock_needs_progress_and_independent_reference(self):
+        for ms in (0, 100, 200):
+            self.receive(ms, scan=None)
+            with self.assertRaisesRegex(ValueError, 'reference_unavailable'):
+                self.read()
+        for ms in (300, 315, 325):
+            self.receive(ms)
+            with self.assertRaisesRegex(ValueError, 'warming_up'):
+                self.read()
+        self.receive(400)
+        self.assertEqual(self.wall+400, self.read()['stamp_ms'])
+        self.reader.reset_subscriptions('odom')
+        self.receive(500)
+        with self.assertRaisesRegex(ValueError, 'warming_up'):
+            self.read()
+
+    def test_queue_delay_consumes_publication_budget_and_never_becomes_the_baseline(self):
+        for ms in (0, 100, 200):
+            self.receive(ms)
+        self.receive(600, delay=300, scan=300)
+        sample = self.read(199)
+        self.assertEqual(self.wall+300, sample['stamp_ms'])
+        timing = sample['vendor']['timing']
+        self.assertEqual(300_000_000, timing['clock_mapping']['extra_delay_ns'])
+        self.assertEqual(self.wall+600, timing['receipt_stamp_ns']//10**6)
+        self.assertFalse(timing['clock_mapping']['verified'])
+        # Wall time has stalled since receipt. The original monotonic clock
+        # and the 300 ms already spent still expire this sample.
+        with patch('cards.time') as clock:
+            clock.time_ns.return_value = (self.wall+600)*10**6
+            clock.monotonic.return_value = 10.801
+            with self.assertRaisesRegex(ValueError, 'odom_stale_or_future'):
+                self.card._check_odom_age(sample)
+        for ms in (1000, 1100, 1200, 1300):
+            self.receive(ms, delay=600, scan=600)
+            with self.assertRaisesRegex(ValueError, 'odom_stale_or_future'):
+                self.read()
+
+    def test_partial_catchup_does_not_make_backlogged_streams_fresh(self):
+        for ms in (0, 100, 200):
+            self.receive(ms)
+        self.receive(1200, delay=800, scan=800)
+        for ms in (1300, 1400):
+            self.receive(ms, delay=600, scan=600)
+            with self.assertRaisesRegex(ValueError, 'warming_up'):
+                self.read()
+        self.receive(1500, delay=600, scan=600)
+        with self.assertRaisesRegex(ValueError, 'odom_stale_or_future'):
+            self.read()
+
+    def test_conflicting_reference_must_not_be_discarded_in_favour_of_delayed_scan(self):
+        for ms in (0, 100, 200, 900, 1000, 1100):
+            self.receive(ms, delay=600, scan=600, pose=0)
+            with self.assertRaisesRegex(ValueError, 'reference_conflict'):
+                self.read()
+
+    def test_near_two_second_skew_never_falls_back_to_a_fresh_receipt(self):
+        for ms in (0, 100, 200, 300):
+            self.receive(ms, skew=2001)
+            with self.assertRaisesRegex(ValueError, 'odom_clock_unavailable'):
+                self.read()
+
+    def test_future_outlier_does_not_poison_the_next_good_sample(self):
+        for ms in (0, 100, 200):
+            self.receive(ms)
+        good = self.read()
+        outlier = self.receive(300, delay=-3_600_000)
+        self.assertEqual(good['vendor']['timestamp'], outlier['timestamp'])
+        self.assertIsNone(self.read())
+        self.receive(400)
+        self.assertEqual(self.wall+400, self.read()['stamp_ms'])
+
+    def test_host_clock_step_needs_new_pairs(self):
+        for ms in (0, 100, 200):
+            self.receive(ms)
+        for ms in (300, 400):
+            self.receive(ms, wall_step=200)
+            with self.assertRaisesRegex(ValueError, 'warming_up'):
+                self.read(wall_step=200)
+        self.receive(500, wall_step=200)
+        self.assertEqual(self.wall+700, self.read(wall_step=200)['stamp_ms'])
+
+    def test_missing_or_forged_mapping_cannot_refresh_odom(self):
+        for ms in (0, 100, 200):
+            raw = self.receive(ms)
+        raw['timing']['clock_mapping']['offset_ns'] += 1
+        with self.assertRaisesRegex(ValueError, 'odom_clock_unavailable'):
+            self.read()
+        self.worker.replies['chassis.odometry'] = _ros_odom(
+            timing=source_timing({}, self.wall*10**6, receipt_monotonic_s=10.))
+        with self.assertRaisesRegex(ValueError, 'odom_source_stamp_missing'):
+            self.read()

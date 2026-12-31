@@ -1,6 +1,7 @@
 """Y1-specific conversion from the factory ROS planar twist to body axes."""
 from copy import deepcopy
 import math
+import time
 import unittest
 
 from cards import LocoStatePlugin
@@ -11,7 +12,7 @@ from test_adapters import MappingWorker
 def sample(yaw=math.pi / 2):
     return {
         'source': 'ros-adapter', 'header': {'frame_id': 'odom'}, 'child_frame_id': 'base_link',
-        'timing': source_timing({'source_stamp_ns': 100_000_000_000}),
+        'timing': source_timing({'source_stamp_ns': time.time_ns()}),
         'pose': {'pose': {'orientation': {'x': 0., 'y': 0., 'z': math.sin(yaw / 2),
                                           'w': math.cos(yaw / 2)}}},
         'twist': {'twist': {'linear': {'x': -.1, 'y': .2}, 'angular': {'z': -.3}}},
@@ -63,9 +64,10 @@ class Y1OdometryTests(unittest.TestCase):
         self.assertEqual(state['display']['frame_id'], 'map')
         self.assertAlmostEqual(state['display']['yaw_rad'], 0.)
         self.assertAlmostEqual(state['display']['velocity_body_mps']['x'], .2)
-        self.assertEqual(state['odom_clock']['stamp_source'], 'received')
-        self.assertEqual(state['odom_clock']['clock_status'], 'source_offset_large')
-        self.assertEqual(state['odom_clock']['stamp_skew_ms'], result['stamp_ms'] - 100_000)
+        self.assertEqual(state['odom_clock']['stamp_source'], 'robot')
+        self.assertEqual(state['odom_clock']['clock_status'], 'source_unverified')
+        self.assertEqual(state['odom_clock']['stamp_skew_ms'],
+                         raw['timing']['receipt_stamp_ns'] // 1_000_000 - result['stamp_ms'])
         self.assertFalse(state['source_timing']['clock_mapping']['verified'])
 
     def test_roundtrip_for_reverse_lateral_and_turning(self):

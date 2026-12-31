@@ -172,6 +172,105 @@ class CameraTests(unittest.TestCase):
             factory.read(device, 'depth')
         self.assertEqual('color', factory.read(device, 'color')['stream_id'])
 
+    def test_wrist_preview_can_gain_but_never_silently_lose_calibration(self):
+        import json, sys
+        from types import SimpleNamespace as Obj
+        from device import CameraPlugin, DepthCameraPlugin
+        modules = {'std_msgs.msg': Obj(Header=lambda: Obj(stamp=Obj())),
+                   'sensor_msgs.msg': Obj(CompressedImage=Obj)}
+        for side in ('left', 'right'):
+            frame_id = f'wrist_{side}_rgbd_color_frame'
+            raw = {'width': 640, 'height': 360, 'header': {'frame_id': frame_id},
+                   'k': [346, 0, 322, 0, 346, 181, 0, 0, 1]}
+            for cls, encoding in ((CameraPlugin, 'YUY2'), (DepthCameraPlugin, '16UC1')):
+                with self.subTest(side=side, encoding=encoding), patch.dict(sys.modules, modules):
+                    node = cls({'camera_id': f'camera-{side}-arm-rgbd'}, 'test', Mock(), None)
+                    node._running = True
+                    node._publisher = Mock()
+                    def send(n, info):
+                        node._publish_frame(dict(source='factory_rosbridge', frame_id=frame_id,
+                            width=640, height=360, step=1280, encoding=encoding, data_bytes=bytes(1280*360),
+                            source_stamp_ns=n, camera_info_raw=info))
+                        return node._state()
+
+                    for n, (info, reason) in enumerate([
+                            (None, 'waiting_for_camera_info'),
+                            (['malformed'], 'invalid_camera_calibration'),
+                            (dict(raw, height=480), 'camera_info_size_mismatch'),
+                            (dict(raw, header={}), 'camera_info_frame_mismatch'),
+                            (dict(raw, header={'frame_id':'other'}), 'camera_info_frame_mismatch'),
+                            (dict(raw, k=[0]*9), 'invalid_camera_calibration'),
+                            (dict(raw, d=[float('nan')]), 'invalid_camera_calibration')], 1):
+                        state = send(n, info)
+                        self.assertEqual(('running', n, True, reason),
+                            (state['state'], state['frames_published'], state['preview_only'], state['message']))
+                        decl, = state['camera_info']
+                        self.assertEqual((640, 480, None, None, 'unknown'),
+                            (decl['width'], decl['height'], decl['K'], decl['D'], decl['source']))
+                        self.assertEqual(reason, decl['vendor']['calibration_status'])
+                        self.assertNotEqual('registered', decl['vendor'].get('registration_to_color'))
+                        self.assertFalse(node._calibration_ready.is_set())
+                        json.dumps(state, allow_nan=False)
+
+                    if side == 'right':
+                        node.wait_for_calibration(timeout_s=0)
+                    good = send(n+1, raw)
+                    self.assertTrue(node._calibration_ready.is_set())
+                    self.assertNotIn('preview_only', good)
+                    self.assertNotIn('message', good)
+                    self.assertEqual(side == 'right', good.get('downstream_refresh_required', False))
+                    self.assertEqual(241, good['camera_info'][0]['K'][5])
+                    for i, info in enumerate((None, dict(raw, height=480), dict(raw, k=[350]+raw['k'][1:])), n+2):
+                        bad = send(i, info)
+                        self.assertEqual('error', bad['state'])
+                        self.assertEqual(good['camera_info'], bad['camera_info'])
+                        self.assertEqual(n+1, node._publisher.publish.call_count)
+                    self.assertEqual('running', send(i+1, raw)['state'])
+                    self.assertEqual(n+2, node._publisher.publish.call_count)
+
+    def test_wrist_rgbd_conflict_only_allows_unnegotiated_depth_preview(self):
+        import sys, time
+        from types import SimpleNamespace as Obj
+        from device import DepthCameraPlugin
+        from factory_ros import FactorySensors, Subscription
+        factory = FactorySensors()
+        self.addCleanup(factory.close)
+        device = 'camera-left-arm-rgbd'
+        frame_id = 'wrist_left_rgbd_color_frame'
+        raw = dict(width=640, height=360, header={'frame_id':frame_id},
+                   k=[346, 0, 322, 0, 346, 181, 0, 0, 1])
+        node = DepthCameraPlugin({'camera_id':device}, 'test', Mock(), None)
+        node._running = True
+        node._publisher = Mock()
+        with patch.object(Subscription, 'start', lambda self:self), patch.dict(sys.modules, {
+                'std_msgs.msg':Obj(Header=lambda:Obj(stamp=Obj())), 'sensor_msgs.msg':Obj(CompressedImage=Obj)}):
+            for stream in ('color', 'depth'):
+                factory.start(device, stream)
+                reader = factory.readers[device, stream]
+                reader.latest = dict(source='factory_rosbridge', stream_id=stream, frame_id=frame_id,
+                    width=640, height=360, step=1280, encoding='16UC1', data_bytes=bytes(1280*360))
+                reader.info, reader.received = raw, time.monotonic()
+            conflict = dict(raw, k=[350]+raw['k'][1:])
+            reader.info = dict(raw, header='bad')
+            self.assertEqual('factory_rgbd_calibration_mismatch', factory.read(device, 'depth')['camera_info_error'])
+            for n, info in enumerate((conflict, raw, conflict, raw), 1):
+                reader.info = info
+                sample = factory.read(device, 'depth')
+                node._publish_frame(dict(sample, source_stamp_ns=n))
+                state = node._state()
+                if n == 1:
+                    self.assertTrue(state['preview_only'])
+                    self.assertIsNone(state['camera_info'][0]['K'])
+                    self.assertEqual('factory_rgbd_calibration_mismatch', state['message'])
+                elif n == 3:
+                    self.assertEqual('error', state['state'])
+                    self.assertEqual(2, node._publisher.publish.call_count)
+                else:
+                    self.assertEqual('running', state['state'])
+                    self.assertEqual('registered', state['camera_info'][0]['vendor']['registration_to_color'])
+            self.assertEqual(3, node._publisher.publish.call_count)
+            self.assertEqual(raw, factory.read(device, 'color')['camera_info_raw'])
+
     def test_stale_factory_frame_does_not_refresh_on_decode(self):
         import sys, time
         from device import DepthCameraPlugin

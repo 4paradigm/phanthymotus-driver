@@ -579,8 +579,13 @@ class ServoTests(unittest.TestCase):
             'pose': {'pose': {'orientation': {'x': 0., 'y': 0., 'z': -math.sqrt(.5), 'w': math.sqrt(.5)}}},
             'twist': {'twist': {'linear': {'x': -.01, 'y': -.2}, 'angular': {'z': .12}}},
         }
-        with patch('external_ros.time.time_ns', return_value=10**15):
-            reader.receive('odom', sample)
+        for step in (-200, -100, 0):
+            source = 100_000_000_100 + step*10**6
+            sample['header']['stamp'] = {'sec':source//10**9, 'nanosec':source%10**9}
+            reader.clock = lambda: 1000. + step/1000
+            with patch('external_ros.time.time_ns', return_value=10**15 + step*10**6):
+                reader.receive('scan', {'header': sample['header']})
+                reader.receive('odom', sample)
         worker = Mock()
         worker.call.side_effect = lambda method: ({} if method == 'chassis.status'
                                                   else asyncio.run(reader.dispatch(method, {})))
@@ -598,30 +603,37 @@ class ServoTests(unittest.TestCase):
         self.assertFalse(measured['clock_verified'])
         self.worker.call.assert_not_called()
 
-    def test_skewed_odom_uses_first_reader_receipt_through_state_and_servo(self):
+    def test_skewed_odom_charges_queue_delay_through_state_and_servo(self):
         self.activate(dry=True)
         receipt = 1_798_192_800_000
         source = 1_777_322_907_311_000_000
-        self._check_reader_stamp_and_feedback(receipt, source)
+        self._check_reader_stamp_and_feedback(receipt, source, delay=80)
 
-    def test_odom_clock_one_second_behind_does_not_drop_servo_feedback(self):
+    def test_odom_clock_one_second_behind_cannot_refresh_servo_feedback(self):
         self.activate(dry=True)
         receipt = 1_798_192_800_000
         self._check_reader_stamp_and_feedback(receipt, (receipt - 1000) * 10**6)
 
-    def test_odom_clock_one_second_ahead_does_not_drop_servo_feedback(self):
+    def test_odom_clock_one_second_ahead_cannot_refresh_servo_feedback(self):
         self.activate(dry=True)
         receipt = 1_798_192_800_000
         self._check_reader_stamp_and_feedback(receipt, (receipt + 1000) * 10**6)
 
-    def _check_reader_stamp_and_feedback(self, receipt, source):
+    def _check_reader_stamp_and_feedback(self, receipt, source, delay=None):
         reader = SnapshotBackend(clock=lambda: 1000. + self.ms / 1000)
         sample = {'header': {'frame_id': 'odom', 'stamp': {'sec': source//10**9, 'nanosec': source%10**9}},
                   'child_frame_id': 'base_link',
                   'pose': {'pose': {'orientation': {'x': 0., 'y': 0., 'z': 0., 'w': 1.}}},
                   'twist': {'twist': {'linear': {'x': .05, 'y': -.01}, 'angular': {'z': 0.}}}}
-        with patch('external_ros.time.time_ns', return_value=receipt*10**6):
-            reader.receive('odom', sample)
+        for self.ms in (-200, -100, 0):
+            stamp = source + self.ms * 10**6
+            latest = stamp + (delay or 0)*10**6
+            if self.ms:
+                stamp = latest
+            sample['header']['stamp'] = {'sec':stamp//10**9, 'nanosec':stamp%10**9}
+            with patch('external_ros.time.time_ns', return_value=(receipt+self.ms)*10**6):
+                reader.receive('pose', {'header': {'stamp':{'sec':latest//10**9, 'nanosec':latest%10**9}}})
+                reader.receive('odom', sample)
         self.ms = 300
         worker = Mock()
         worker.call.side_effect = lambda method: ({} if method == 'chassis.status'
@@ -630,8 +642,13 @@ class ServoTests(unittest.TestCase):
         with patch('cards.time') as clock, patch('base_servo.wall_ms', side_effect=lambda: receipt+self.ms):
             clock.time_ns.return_value = (receipt+self.ms)*10**6
             clock.monotonic.return_value = 1000.3
+            if delay is None:
+                with self.assertRaisesRegex(ValueError, 'odom_stale_or_future'):
+                    state._read()
+                self.assertIsNone(self.call('info')['measured'])
+                return
             result = state._read()
-            self.assertEqual(receipt, result['stamp_ms'])
+            self.assertEqual(receipt-delay, result['stamp_ms'])
             self.assertIn('stamp_reason', result['vendor'])
             msg = SimpleNamespace(data=json.dumps(result))
             self.card._odom(msg, self.card.stream)
@@ -641,9 +658,9 @@ class ServoTests(unittest.TestCase):
             self.assertEqual(source, measured['source_stamp_ns'])
             self.assertEqual(receipt*10**6, measured['reader_receipt_ns'])
             self.assertFalse(measured['clock_verified'])
-            self.ms = 500
+            self.ms = 500 - delay
             self.assertIsNotNone(self.call('info')['measured'])
-            self.ms = 501
+            self.ms += 1
             self.card._odom(msg, self.card.stream)
             self.assertIsNone(self.call('info')['measured'])
         self.worker.call.assert_not_called()

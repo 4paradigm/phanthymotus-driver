@@ -29,7 +29,7 @@
 | 项目 | 采样依据 | 记录 |
 |---|---|---|
 | 指令 TTL | 上游逐帧 `ttl_ms` 与接收上限，`last_command.receive_age_ms`、`wait_ms` 和剩余有效期 `remaining_ms` | 待测 |
-| 里程计反馈 | 记录实测镜像、`loco_state.info.odom_clock`、独立里程计话题和 `base_servo.info.measured`。按 `source_stamp_ns` 对齐，核对 `stamp_source`、`clock_verified`，统计 `received_ms - reader_receipt_ns / 1e6` 和反馈缺失次数。未校时的 ROS 帧应满足 `stamp_ms == reader_receipt_ns // 1000000`，首收前的传输耗时标为未知。 | 待测 |
+| 里程计反馈 | 记录镜像与提交号、板卡对时证据、`loco_state.info.odom_clock`、里程计话题、Navi 对应决策与 `base_servo.info.measured`。按 `source_stamp_ns` 对齐，核对选时、反馈延迟、缺失和恢复情况。记录时钟基准建立前被拒绝的样本。 | 待测 |
 | 观测有效期 | `obs_stamp_ms` 到处理时的 `observation_age_ms`、`max_obs_age_ms`，核对源时钟及 `measured.clock_verified` | 待测 |
 | 软件看门狗 | `control_interface.rate.watchdog_ms`、有效新指令间隔、断流后停车耗时和 `last_command.expiry_basis`。若 TTL 或观测先到期，单独标注 | 待测 |
 | 硬件看门狗 | 配置 `hardware_watchdog_ms`、实际下发 `last_drive.watchdog_ms`、厂商记录的 `watchdog_timeout`（ns 转 ms）、相邻 Drive 间隔及 `last_drive.rpc_ms`。区分 `refresh` 与新帧，核对同帧 `expires_wall_ms` 未被延长。主动 Stop 不能证明独立硬件超时生效 | 待测 |
@@ -74,7 +74,8 @@ python3 calibrate_loco.py capture.json
 | `min_wz_moving` | 沿同一轴以相同速度稳定移动时左转和右转，平移量见 `moving_vx_vy` | rad/s |
 
 - 只使用当前控制方获得成功回执的 `last_drive.values`，与驱动输出、有效期和对应指令序号核对。使用 `measured` 作为实际响应。用本机收到回执和反馈的时间匹配同一稳态窗口，差值不超过 150 ms。若 `clock_verified=false`，工具会标明源端未对时，不能据此推断传感器延迟。仍检查源时间顺序和反馈新鲜度。
-- 记录 `measured.stamp_source`。若为 `received`，`stamp_ms` 取自外挂板读取器首收时间 `reader_receipt_ns`，`received_ms` 是伺服卡收到反馈的时间。`source_stamp_ns` 保留可用的原厂时间。跨板时钟未验证时，请把首收之前的延迟标为未知。
+- `measured.stamp_source=robot` 时校验 `stamp_ms == source_stamp_ns // 1000000`。若为 `received` 且里程计话题的 `vendor.timing.clock_mapping.method=ros_relative_delay`，校验 `stamp_ms == (source_stamp_ns + offset_ns) // 1000000 == (reader_receipt_ns - extra_delay_ns) // 1000000` 并记录参照流。
+- 统计 `received_ms - stamp_ms` 及反馈缺失次数，确认超过 500 ms 的帧不会继续作为有效反馈。记录 `clock_verified`。缺少独立校时证据时，将共有的传输时延和采集绝对时间误差标为未知。核对 Navi 对相同样本的接收和决策，不能用回放结果代替该镜像的实机记录。
 - 三轴分别以静止时绝对速度峰值的 3 倍作为噪声门槛。每个受测档位都要高于该门槛。反馈全在门槛内记为无响应。稳定响应要求每个样本都超过门槛，与指令同向，实测与指令的比值在 0.5 至 1.5 之间，极差不超过 0.4。未指令轴偏移不得超过该轴噪声门槛和速度上限 1% 中的较大值。以上为工具的数据筛选规则，不代表厂家规格。
 - 每个方向和速度至少有两段独立、结论一致的试验。每个方向都要有较低的无响应档和较高的稳定档。若更高档反而无响应、反馈反向、缺轴、超限或数据不足，整次分析失败，不生成部分配置。
 - `evidence` 按有符号指令列出速度档、试验段数和响应结论。Navi 每个轴只接受一个绝对值，`candidates` 取正反方向都验证稳定的最低共同档。它受已测档位的间距限制。核对正反两向结果、静止噪声及现场运动后，再考虑将四项值录入卡片。未验证时保持 0。不要用模拟记录设置实车阈值。

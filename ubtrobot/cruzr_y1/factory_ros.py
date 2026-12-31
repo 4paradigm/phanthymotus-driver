@@ -15,6 +15,7 @@ from head_camera import HEAD_ID, JOINT_PERIOD_MS, HeadTimeline
 
 CAMERAS = {'camera-head-rgbd': 'head_front_rgbd',
            'camera-left-arm-rgbd': 'wrist_left_rgbd', 'camera-right-arm-rgbd': 'wrist_right_rgbd'}
+WRIST_IDS = ('camera-left-arm-rgbd', 'camera-right-arm-rgbd')
 # Private RGB-D reader key, not a vendor stream type. It shares the color
 # topic with preview but owns its own subscription, throttle and lifetime.
 RECORD_COLOR = 'record_color'
@@ -215,11 +216,19 @@ class FactorySensors:
             depth_info = sample.get('camera_info_raw')
             if color_info and depth_info:
                 def optics(info):
+                    if camera_id in WRIST_IDS and (not isinstance(info, dict)
+                            or not isinstance(info.get('header') or {}, dict)):
+                        return None
                     return ((info.get('header') or {}).get('frame_id'), info.get('width'),
                             info.get('height'), info.get('distortion_model'),
                             info.get('k', info.get('K')), info.get('d', info.get('D')))
                 if optics(color_info) != optics(depth_info):
-                    raise RuntimeError('factory_rgbd_calibration_mismatch')
+                    if camera_id not in WRIST_IDS:
+                        raise RuntimeError('factory_rgbd_calibration_mismatch')
+                    # Preserve the wrist image for preview, never its disputed
+                    # registration. The publisher enforces any pinned optics.
+                    sample['camera_info_raw'] = None
+                    sample['camera_info_error'] = 'factory_rgbd_calibration_mismatch'
         if (head_sync and camera_id == HEAD_ID and stream in ('color', 'depth')
                 and matches_head_optics(sample.get('camera_info_raw'))):
             # Separate reader: image traffic must not bias the offset estimator.

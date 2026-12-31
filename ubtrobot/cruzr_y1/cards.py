@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 from common.odom import MAX_CLOCK_SKEW_MS, build_interface, build_sample, is_fresh, resolve_stamp_ms
-from telemetry import display_fields, planar_yaw, source_timing
+from telemetry import MS, ODOM_AGE_MS, display_fields, planar_yaw, source_timing
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
 from device import (_JsonSensorPlugin, WorkerClient, WorkerError, _finite_number,
@@ -89,7 +89,7 @@ class LocoStatePlugin(_JsonSensorPlugin):
         self._odom_contract["topic"] = self._topic
         self._odom_contract["vendor"] = {"stamp_policy": {
             "preferred": "robot", "fallback": "received", "max_skew_ms": MAX_CLOCK_SKEW_MS,
-            "unverified_ros": "received"}}
+            "unverified_ros": "source_or_relative_delay", "max_age_ms": ODOM_AGE_MS}}
         self._display_topic = f"/{namespace}/loco/state"
         self._display_publisher = None
         self._source_stamp = object()
@@ -175,22 +175,33 @@ class LocoStatePlugin(_JsonSensorPlugin):
         receipt_ns, source_ns = timing.get('receipt_stamp_ns'), timing.get('source_stamp_ns')
         if type(receipt_ns) is not int or receipt_ns <= 0:
             raise ValueError('odom_reader_receipt_invalid')
-        # A small skew is not proof of synchronized clocks. Navi and base_servo
-        # age stamp_ms on the host, so use the original reader receipt throughout
-        # an unverified ROS stream, even as skew crosses the shared 2 s threshold.
-        mapping = timing.get('clock_mapping')
-        verified = isinstance(mapping, dict) and mapping.get('verified') is True
-        source_ms = source_ns // 1_000_000 if type(source_ns) is int else None
-        use_receipt = ros_sample and not verified
-        stamp_ms, provenance = resolve_stamp_ms(
-            vendor_ms=None if use_receipt else source_ms, received_ms=receipt_ns // 1_000_000)
-        if use_receipt and source_ms is not None:
-            provenance.update(stamp_reason="unverified ROS clock, using first reader receipt",
-                              stamp_skew_ms=stamp_ms - source_ms)
-        elif ros_sample and verified and source_ms is not None and provenance['stamp_source'] != 'robot':
-            # A known measurement outside the skew window cannot be made fresh
-            # by the shared helper's fallback to a recent receipt.
-            raise ValueError('odom_stale_or_future')
+        source_ms = source_ns // MS if type(source_ns) is int and source_ns > 0 else None
+        stamp_ms, provenance = resolve_stamp_ms(vendor_ms=source_ms, received_ms=receipt_ns // MS)
+        if ros_sample:
+            if source_ms is None:
+                raise ValueError('odom_source_stamp_missing')
+            if provenance['stamp_source'] == 'robot':
+                if not 0 <= receipt_ns - source_ns <= ODOM_AGE_MS * MS:
+                    raise ValueError('odom_stale_or_future')
+            else:
+                # A known measurement may not fall back to a newer host receipt.
+                # For disjoint clocks use the reader's paired, host-based estimate.
+                mapping = timing.get('clock_mapping')
+                if not isinstance(mapping, dict):
+                    raise ValueError('odom_clock_unavailable')
+                if mapping.get('verified') is True:
+                    raise ValueError('odom_stale_or_future')
+                delay = mapping.get('extra_delay_ns')
+                if (mapping.get('method') != 'ros_relative_delay'
+                        or mapping.get('reference') not in ('pose', 'scan')
+                        or timing.get('receipt_monotonic_s') is None or type(delay) is not int
+                        or delay < 0 or type(mapping.get('offset_ns')) is not int
+                        or source_ns + mapping['offset_ns'] != receipt_ns - delay):
+                    raise ValueError(mapping.get('error') or 'odom_clock_unavailable')
+                if delay > ODOM_AGE_MS * MS:
+                    raise ValueError('odom_stale_or_future')
+                stamp_ms = (receipt_ns - delay) // MS
+                provenance['stamp_reason'] = 'first reader receipt minus estimated ROS queue delay'
         sample = build_sample(stamp_ms=stamp_ms, twist=values, pose=raw.get("pose"),
                               vendor={**raw, 'timing': timing, **provenance,
                                       "twist_conversion": conversion})
@@ -223,10 +234,12 @@ class LocoStatePlugin(_JsonSensorPlugin):
     def _check_odom_age(sample):
         timing = sample['vendor']['timing']
         first = timing.get('receipt_monotonic_s')
-        now_ms = time.time_ns() // 1_000_000
-        if (not is_fresh(sample, now_ms, 500)
-                or not 0 <= now_ms - timing['receipt_stamp_ns'] // 1_000_000 <= 500
-                or (first is not None and not 0 <= time.monotonic() - first <= .5)):
+        now_ms = time.time_ns() // MS
+        receipt_ms = timing['receipt_stamp_ns'] // MS
+        spent = max(0, receipt_ms - sample['stamp_ms'])
+        if (not is_fresh(sample, now_ms, ODOM_AGE_MS)
+                or not 0 <= now_ms - receipt_ms <= ODOM_AGE_MS
+                or (first is not None and not 0 <= time.monotonic() - first <= (ODOM_AGE_MS - spent) / 1000)):
             raise ValueError('odom_stale_or_future')
 
     def _publish_payload(self, payload):
@@ -254,7 +267,7 @@ class LocoStatePlugin(_JsonSensorPlugin):
                 out.update(state="stale", message=str(exc))
         out['odom_clock'] = {key: vendor.get(key) for key in ('stamp_source', 'stamp_reason')}
         out['odom_clock'].update({key: out['source_timing'].get(key)
-                                  for key in ('clock_status', 'stamp_skew_ms')})
+                                  for key in ('clock_status', 'stamp_skew_ms', 'clock_mapping')})
         out["odom_interface"] = self._odom_interface(vendor)
         return out
 
