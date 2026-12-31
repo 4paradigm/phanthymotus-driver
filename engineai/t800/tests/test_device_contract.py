@@ -18,7 +18,10 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 class Message:
@@ -764,20 +767,31 @@ class DevicePluginContractTests(unittest.TestCase):
 
         self.assertEqual(first["stamp_ms"], second["stamp_ms"])
         self.assertEqual(second["vendor"]["stamp_source"], "received")
+        self.assertIn("not a wall clock", second["vendor"]["stamp_reason"])
         now_ms = int(time.time() * 1000)
         self.assertFalse(is_fresh(second, now_ms=now_ms, max_age_ms=250))
 
     def test_odometer_motus_odom_rejects_position_jump_and_omits_world_pose(self):
+        from common.odom import parse_interface
+
         plugin = self.device.OdometerPlugin(CONFIG, "robot", self.ros)
         iface = plugin.dispatch("info", {})["odom_interface"]
+        parsed = parse_interface(iface)
+        self.assertEqual("body", parsed.frame)
+        self.assertTrue(parsed.usable_for_control)
         self.assertEqual("none", iface["pose_drift"])
         self.assertEqual(["vx", "vy", "wz"], iface["provides"])
 
-        plugin._on_odometry(odometry_message(x=0.0, linear=(0.1, 0.0, 0.0), stamp=1.0))
+        # Multiple samples in one publish window are averaged via mean_twist.
+        plugin._on_odometry(odometry_message(x=0.0, linear=(0.1, 0.0, 0.0), angular=(0.0, 0.0, 0.2), stamp=1.0))
+        plugin._on_odometry(odometry_message(x=0.02, linear=(0.3, 0.0, 0.0), angular=(0.0, 0.0, 0.4), stamp=1.05))
         plugin._publish()
         self.assertEqual(1, len(plugin._motus_odom_publisher.messages))
         first = json.loads(plugin._motus_odom_publisher.messages[-1].data)
         self.assertIsNone(first["pose"])
+        self.assertAlmostEqual(0.2, first["twist"][0], places=5)
+        self.assertAlmostEqual(0.3, first["twist"][5], places=5)
+        self.assertEqual(2, first["vendor"]["samples"])
         self.assertIsNone(first["twist"][2])
         self.assertIsNone(first["twist"][3])
         self.assertIsNone(first["twist"][4])
@@ -795,6 +809,7 @@ class DevicePluginContractTests(unittest.TestCase):
         resumed = json.loads(plugin._motus_odom_publisher.messages[-1].data)
         self.assertIsNone(resumed["pose"])
         self.assertAlmostEqual(0.12, resumed["twist"][0], places=5)
+        self.assertEqual(1, resumed["vendor"]["samples"])
 
     def test_motion_events_is_one_shot_status_actuator_without_topic_stream(self):
         plugin = self.device.MotionEventsPlugin(CONFIG, "robot", self.ros)
@@ -3308,6 +3323,10 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("image/jpeg", tools["camera"]["topic_out"][0]["format"])
         self.assertEqual(2, len(tools["camera"]["topic_out"]))
         self.assertEqual("image/depth-zlib", tools["depth"]["topic_out"][0]["format"])
+        self.assertEqual(1, len(plugin._mount_pub.messages))
+        mount_payload = json.loads(plugin._mount_pub.messages[-1].data)
+        self.assertEqual("motus.camera_mount/1", mount_payload["schema"])
+        self.assertEqual("/robot/vision/depth/body_mount", mount_payload["topic"])
 
         # Resolution mismatch between received depth image (4x3) and calibrated
         # intrinsics (640x544) must degrade camera_info to source="unknown".
@@ -3326,6 +3345,9 @@ class DevicePluginContractTests(unittest.TestCase):
         destroyed_nodes = []
 
         class FakeFastExecutor:
+            gate = None
+            in_spin = None
+
             def __init__(self, context=None):
                 self.context = context
                 self.nodes = []
@@ -3346,6 +3368,11 @@ class DevicePluginContractTests(unittest.TestCase):
                 self.removed.append(node)
 
             def spin_once(self, timeout_sec=0.05):
+                if self.gate is not None:
+                    if self.in_spin is not None:
+                        self.in_spin.set()
+                    self.gate.wait(2.0)
+                    return
                 time.sleep(0.005)
 
             def shutdown(self):
@@ -3417,6 +3444,39 @@ class DevicePluginContractTests(unittest.TestCase):
             self.assertIsNone(plugin._fast_thread)
             plugin.dispatch("start", {"_tool_name": "depth"})
             self.assertTrue(plugin._fast_thread.is_alive())
+
+            # A stuck worker thread must return a degraded dict from dispatch("stop")
+            # rather than raising RuntimeError or corrupting _enabled_tools.
+            stuck_node = plugin._fast_sub_node
+            stuck_thread = plugin._fast_thread
+            gate = threading.Event()
+            in_spin = threading.Event()
+            FakeFastExecutor.gate = gate
+            FakeFastExecutor.in_spin = in_spin
+            self.assertTrue(in_spin.wait(1.0))
+            orig_join = stuck_thread.join
+            try:
+                with mock.patch.object(stuck_thread, "join", side_effect=lambda timeout=None: orig_join(0.01)):
+                    degraded = plugin.dispatch("stop", {"_tool_name": "depth"})
+                    self.assertEqual("error", degraded["state"])
+                    self.assertTrue(degraded["stopping"])
+                    self.assertIn("still stopping", degraded["error"])
+                    self.assertIn("depth", plugin._enabled_tools)
+                    self.assertNotIn(stuck_node, destroyed_nodes)
+
+                    blocked_start = plugin.dispatch("start", {"_tool_name": "camera"})
+                    self.assertEqual("error", blocked_start["state"])
+                    self.assertNotIn("camera", plugin._enabled_tools)
+            finally:
+                FakeFastExecutor.gate = None
+                FakeFastExecutor.in_spin = None
+                gate.set()
+
+            recovered = plugin.dispatch("stop", {"_tool_name": "depth"})
+            self.assertEqual("idle", recovered["state"])
+            self.assertNotIn("stopping", recovered)
+            self.assertIsNone(plugin._fast_thread)
+            self.assertIn(stuck_node, destroyed_nodes)
             plugin.stop()
         finally:
             if prev_exec is None:

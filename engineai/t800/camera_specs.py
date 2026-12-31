@@ -10,13 +10,6 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
-import sys
-
-for _parent in Path(__file__).resolve().parents:
-    if (_parent / "common").is_dir():
-        if str(_parent) not in sys.path:
-            sys.path.append(str(_parent))
-        break
 
 CAMERA_ID_LEFT = "engineai/t800/odin2_left"
 CAMERA_ID_RIGHT = "engineai/t800/odin2_right"

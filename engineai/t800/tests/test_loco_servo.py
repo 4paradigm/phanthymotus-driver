@@ -68,14 +68,16 @@ def make_cmd(
 
 class TestT800LocoServoDescriptor(unittest.TestCase):
     def test_descriptor_parses_and_derives_step_limits_from_si_accel(self):
-        raw = loco_servo.build_descriptor(expected_hz=10.0, min_vx=0.15, min_wz=0.25)
+        raw = loco_servo.build_descriptor(expected_hz=10.0)
         desc = parse_descriptor(raw)
         self.assertEqual(desc.mode, "twist")
         self.assertEqual(desc.dof, 6)
         self.assertEqual(raw["joint_names"], ["vx", "vy", "vz", "wx", "wy", "wz"])
         self.assertTrue(raw["limits"]["zero_immediate"])
-        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][0], 0.15)
-        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][5], 0.25)
+        # Floored at standstill deadband per README_dev.md § limits.min_magnitude
+        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][0], loco_servo.DEFAULT_MIN_VX)
+        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][1], 0.10)
+        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][5], loco_servo.DEFAULT_MIN_WZ)
         self.assertEqual(raw["footprint"]["shape"], "box")
         self.assertEqual(raw["footprint"]["half_width"], loco_servo.FOOTPRINT_HALF_WIDTH_M)
 
