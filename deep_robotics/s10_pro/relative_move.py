@@ -1005,6 +1005,9 @@ class RelativeController:
         self.turn_coast_peak = 0.
         self.coast_radius_used = False
         self.quiet_recovery = False
+        self.lagged_launch = self.counter_pulse = self.lio_waited = False
+        self.launch_recheck = self.coast_recheck = False
+        self.lio_problem = self.lio_wait_at = None
         self.coast_verified = False
         self.coast_spike_stamp = None
         self.reverse_lead_credit = self.reverse_credit_now = 0.
@@ -1034,8 +1037,46 @@ class RelativeController:
         if not sample.stationary():
             raise ValueError('NOT_STATIONARY')
 
+    def wait_for_lio(self, now):
+        # Only a previously confirmed turn at zero may miss one tick. Do not
+        # renew the feedback clocks, extend a deadline or synthesize a pose.
+        if (self.lio_waited or not self.coast_verified or self.guard_zero_at is not None
+                or self.coast_recheck or self.command != ZERO or self.zero_since is None
+                or now >= self.deadline or now-self.zero_since >= SETTLE_TIMEOUT
+                or not 0 < now-self.last_tick <= .15 or not self.target_met()
+                or not (self.previous.stationary() or (self.trial_bias is not None
+                        and _near_bias(self.previous.velocity, self.trial_bias, SETTLE_BIAS_TOLERANCE)))):
+            return False
+        self.lio_waited = True
+        self.lio_wait_at = now
+        self.settling = None
+        self.settle_wait = 'fresh_lio'
+        return True
+
+    def _lagged_launch_pair(self, sample, now, imu, lio):
+        # 10 Hz LIO may be identical for two ticks. Its previous real step can
+        # corroborate ONE rate pair, but cannot widen the radius or buy time.
+        sign = self.yaw_plan.sign
+        stamp, at = sample.clocks[2]
+        return (not self.lagged_launch and not self.yaw_plan.trial and not self.response.observed
+                and self.response.forward == 1 and self.yaw_plan.evidence.confirmed_at is None
+                and self.command[2]*sign > 0 and now-self.response.since <= .5
+                and (stamp, at) == self.previous.clocks[2] and at > self.response.since
+                and now-at <= .125 and sample.position == self.previous.position
+                and all(t > old[0] and now-arrival <= .10 and arrival > self.response.since
+                        for (t, arrival), old in zip(sample.clocks[:2], self.previous.clocks))
+                and min(sign*sample.velocity[2], sign*self.previous.velocity[2]) >= .15
+                and sign*imu >= math.radians(2.) and sign*(imu-self.turn) >= TURN_PROGRESS
+                and sign*lio >= TURN_PROGRESS and abs(imu-lio) <= math.radians(2.)
+                and math.hypot(self.dx, self.dy) <= .015)
+
     def _validate(self, sample, now):
         self._validate_feedback(sample, now)
+        if self.lio_wait_at is not None:
+            if (now-self.lio_wait_at > .15 or any(t <= old[0] or at <= self.lio_wait_at
+                    for (t, at), old in zip(sample.clocks, self.previous.clocks))):
+                raise ValueError('STALE_FEEDBACK')
+            self.lio_wait_at = None
         vx, vy, wz = sample.velocity
         speed = math.hypot(vx, vy)
         if self.angle:
@@ -1092,36 +1133,65 @@ class RelativeController:
                 # This narrower path never accepts an isolated yaw pulse.
                 paired_launch = (not self.response.observed and self.response.forward == 1
                                  and sign*wz >= .15 and radius <= .015)
-        # Bound weight-transfer pulses from the first zero, independently of
-        # the much larger start-relative radius of a long turn.
-        coast = (self.coast_verified and self.command == ZERO and self.guard_zero_at is None
-                 and now-self.zero_since <= TURN_COAST_WINDOW
-                 and all(at > self.zero_since for _, at in sample.clocks)
-                 and abs(wz) <= .30
-                 and max(abs(self.angle-imu), abs(self.angle-lio)) <= ANGLE_TOLERANCE
-                 and self.turn_coast_peak <= TURN_ZERO_TRAVEL
-                 and math.dist(_local(sample.position[0]-self.start.position[0],
-                                      sample.position[1]-self.start.position[1], self.start.position[2]),
-                               self.turn_stop_xy) <= TURN_ZERO_TRAVEL)
+        lagged = fresh_turn and max_speed < speed <= .11 and self._lagged_launch_pair(sample, now, imu, lio)
+        recheck_failed = False
+        if self.launch_recheck:
+            sign = self.yaw_plan.sign
+            recheck_failed = not (now-self.last_tick <= .15
+                                  and all(t > old[0] and now-at <= .125
+                                          for (t, at), old in zip(sample.clocks, self.previous.clocks))
+                                  and sign*(lio-self.heading) >= TURN_PROGRESS
+                                  and sign*imu >= math.radians(2.) and sign*wz >= -.05)
+            self.launch_recheck = False
+        if self.coast_recheck:
+            recheck_failed = not (now-self.last_tick <= .15
+                                  and all(t > old[0] and now-at <= .125
+                                          for (t, at), old in zip(sample.clocks, self.previous.clocks))
+                                  and speed <= .10 and abs(wz) <= .15
+                                  and max(abs(self.angle-imu), abs(self.angle-lio)) <= ANGLE_TOLERANCE)
+            self.coast_recheck = False
+        coast = counter = False
+        if (self.coast_verified and self.command == ZERO and self.guard_zero_at is None
+                and now-self.zero_since <= TURN_COAST_WINDOW
+                and all(at > self.zero_since for _, at in sample.clocks)
+                and max(abs(self.angle-imu), abs(self.angle-lio)) <= ANGLE_TOLERANCE):
+            xy = _local(sample.position[0]-self.start.position[0], sample.position[1]-self.start.position[1],
+                        self.start.position[2])
+            peak = max(self.turn_coast_peak, math.dist(xy, self.turn_stop_xy))
+            coast = abs(wz) <= .30 and peak <= TURN_ZERO_TRAVEL
+            # 020: isolated opposite-rate pulse after zero. Not an increase
+            # to the normal 0.18 m/s band or the active radial guard.
+            counter = (not self.counter_pulse and .10 < speed <= .11 and peak <= .085
+                       and -.42 <= wz*self.yaw_plan.sign < -.30 and self._heading_in_tolerance()
+                       and abs(self.previous.velocity[2]) <= .10 and math.hypot(*self.previous.velocity[:2]) <= .10
+                       and math.dist(xy, (self.dx, self.dy)) <= .02
+                       and max(abs(self.turn-imu), abs(self.heading-lio)) <= math.radians(1.)
+                       and all(t > old[0] and now-at <= .10
+                               for (t, at), old in zip(sample.clocks, self.previous.clocks)))
         effective_speed_limit = max_speed
         if progressing:
             effective_speed_limit = .25
         elif confirming:
             effective_speed_limit = .15
-        elif paired_launch:
+        elif paired_launch or lagged or counter:
             effective_speed_limit = .11
         elif coast:
             effective_speed_limit = TURN_SETTLE_SPEED
-        if coast and max_speed < speed <= TURN_SETTLE_SPEED:
+        if lagged:
+            self.lagged_launch = self.launch_recheck = True
+        if counter:
+            self.counter_pulse = self.coast_recheck = True
+        if (coast or counter) and max_speed < speed <= effective_speed_limit:
             self.coast_spike_stamp = sample.clocks[0][0]
         if self.angle and sample.clocks[0][0] > self.previous.clocks[0][0]:
             self.peak_horizontal_speed = max(self.peak_horizontal_speed, speed)
-            if (progressing or confirming or paired_launch or coast) and max_speed < speed <= effective_speed_limit:
+            if not recheck_failed and max_speed < speed <= effective_speed_limit:
                 self.turn_speed_warnings += 1
                 if self.first_turn_speed_warning is None:
                     self.first_turn_speed_warning = self._turn_event(sample, now, imu, lio)
-        if speed > effective_speed_limit or abs(wz) > max_yaw or translation_without_yaw or launch_surge:
+        if recheck_failed or speed > effective_speed_limit or abs(wz) > max_yaw or translation_without_yaw or launch_surge:
             self.motion_guard = {
+                'recheck_failed': recheck_failed,
                 'translation_without_yaw': translation_without_yaw, 'delta_vx_m_s': delta_vx,
                 'launch_surge': launch_surge, 'frame_imu_deg': math.degrees(imu),
                 'frame_lio_deg': math.degrees(lio), 'prior_yaw_command_rad_s': self.command[2],
@@ -1240,7 +1310,8 @@ class RelativeController:
                                    turn_coast_xy_m=[self.dx-x, self.dy-y],
                                    turn_coast_peak_m=self.turn_coast_peak)
             evidence = self.yaw_plan.evidence
-            diagnostics.update(coast_spike_observed=self.coast_spike_stamp is not None,
+            diagnostics.update(lagged_launch=self.lagged_launch, counter_pulse=self.counter_pulse,
+                               lio_waited=self.lio_waited, coast_spike_observed=self.coast_spike_stamp is not None,
                                turn_speed_warnings=self.turn_speed_warnings,
                                first_turn_speed_warning=(self.first_turn_speed_warning.copy()
                                                          if self.first_turn_speed_warning else None),
@@ -1284,7 +1355,7 @@ class RelativeController:
                                  'angle_deg': math.degrees(self.angle-self.turn),
                                  'lio_angle_deg': math.degrees(self.angle-self.heading)},
                 'motion_response': self.response.result(), 'launch_waited': self.launch_wait,
-                'quiet_recovery': self.quiet_recovery,
+                'quiet_recovery': self.quiet_recovery, 'lio_problem': self.lio_problem,
                 'stage': stage, 'settled': self.settled, 'corrections': self.corrections, 'speed': self.speed,
                 'feedback': 'imu' if self.angle else source, 'pose_source': source,
                 'x_m': self.x, 'actual_x_m': self.dx, 'actual_y_m': self.dy,
@@ -1652,7 +1723,8 @@ class RelativeController:
                                 forward_step=self.dx-previous_x if self.x > 0 and not self.corrections else 0.)
             if self.angle:
                 evidence = self.yaw_plan.evidence
-                evidence.observe(sample, self.turn, self.heading, self.response, now)
+                if not self.launch_recheck:
+                    evidence.observe(sample, self.turn, self.heading, self.response, now)
                 # Never promote a failed launch, trial or post-zero movement.
                 if (not self.yaw_plan.trial and evidence.state == 'turning'
                         and evidence.high_water >= TURN_DRIFT_CONFIRM):

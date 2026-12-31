@@ -21,7 +21,7 @@ from common.vendor_runtime import action_schema, tool
 from common.snapshot_archive import AdmittedAction, CompletionGate
 from camera_imu import CameraImu, imu_preview
 from domain_bridge import CoreBridge
-from display_odometry import DisplayOdometry
+from display_odometry import ControlPoseUnavailable, DisplayOdometry
 from odom_state import OdomTelemetry
 from deep_robotics.s10_pro import relative_move
 from media_workers import MediaWorkers, encode_pointcloud
@@ -129,7 +129,7 @@ def _notify_acp_async(action_id, status, result, tool_name, gate=None):
                       'turn_evidence', 'confirmed_progress_deg', 'turn_confirmed_ms', 'launch_yaw_rate_rad_s',
                       'coast_spike_observed', 'turn_speed_warnings', 'peak_horizontal_speed_m_s', 'first_turn_speed_warning',
                       'nominal_turn_s', 'turn_command_s', 'turn_drive_budget_s', 'estimated_coast_s',
-                      'coast_estimate_rejected',
+                      'coast_estimate_rejected', 'lagged_launch', 'counter_pulse', 'lio_waited', 'lio_problem',
                       'turn_confirmed_after_zero',
                       'turn_displacement_m', 'turn_drift_limit_m', 'heading_target_met',
                       'turn_stop_xy_m', 'turn_stop_pose_age_ms', 'turn_coast_xy_m', 'turn_coast_peak_m',
@@ -1627,7 +1627,8 @@ class S10MotionPlugin:
                 'speed': c.speed, 'action_id': event['action_id']}
         if terminal:
             for key in ('reason', 'stop_confirmed', 'settled', 'zero_commands_sent',
-                        'coast_radius_used', 'quiet_recovery', 'coast_spike_observed'):
+                        'coast_radius_used', 'quiet_recovery', 'coast_spike_observed',
+                        'lagged_launch', 'counter_pulse', 'lio_waited', 'lio_problem'):
                 if key in terminal:
                     view[key] = terminal[key]
             for key in ('coast_x_m', 'rebound_m', 'reverse_lead_credit_m', 'reverse_stop_credit_m',
@@ -1687,7 +1688,17 @@ class S10MotionPlugin:
                 else:
                     command['next_send'] = time.monotonic() + .1
                 return
-            sample = relative_move.feedback(self, controller.trial_bias, source=controller.start.segment[0])
+            try:
+                sample = relative_move.feedback(self, controller.trial_bias, source=controller.start.segment[0])
+            except ControlPoseUnavailable as exc:
+                controller.lio_problem = exc.reason
+                now = time.monotonic()
+                if not (exc.briefly_stale and command['zero_count'] > 0 and controller.wait_for_lio(now)):
+                    raise
+                # Retain ownership but do not publish the old pose as a new observation.
+                self._relative_zero(command)
+                command['next_send'] = now + .1
+                return
             now = time.monotonic()
             if controller.guard_zero_at is not None:
                 observed = controller.observe_guard_stop(sample, now)

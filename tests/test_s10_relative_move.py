@@ -609,6 +609,42 @@ def test_020_v17_right_turn_original_speed_guard_is_advisory(rm, goal, rows):
     assert c.dx == pytest.approx(.003)
 
 
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('case', ['fresh', 'repeat', 'no_advance', 'late', 'speed', 'reversal'])
+def test_020_lagged_launch_requires_next_pose(rm, direction, case):
+    # aef4a869: two distinct rate reports straddled one 10 Hz LIO sample.
+    c = rm.RelativeController((0., 0., direction*math.radians(30)), sample(rm, 0), 0)
+    def frame(t, imu, lio, vx, wz, age=0.):
+        obs = sample(rm, t, x=.0063, y=.0027, yaw=direction*math.radians(lio),
+                     velocity=(vx, -.0214, direction*wz))
+        return replace(obs, yaw=direction*math.radians(imu),
+                       clocks=(*obs.clocks[:2], (1000+t-age,t-age)))
+    c.step(sample(rm,.202),.202)
+    c.step(frame(.302,.371,0.,.004,.0117),.302)
+    prior = frame(.403,1.587,.89,.0553,.2116,.02 if case=='late' else .008)
+    c.step(prior,.403)
+    obs = frame(.511,2.707,.89,.11 if case=='speed' else .10646,.2119)
+    obs = replace(obs, clocks=(*obs.clocks[:2],prior.clocks[2]))
+    if case in ('late','speed'):
+        with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+            c.step(obs,.511)
+        return
+    assert c.step(obs,.511)[2] == pytest.approx(direction*.30)
+    assert c.result()['lagged_launch'] and c.turn_drift_limit == .05
+    assert c.yaw_plan.evidence.confirmed_at is None
+    next_obs = frame(.630,3.899,.89 if case=='no_advance' else 3.788,.0919,
+                     -.12 if case=='reversal' else -.0334)
+    if case=='repeat':
+        next_obs = replace(next_obs, position=prior.position, clocks=(*next_obs.clocks[:2],prior.clocks[2]))
+    if case!='fresh':
+        with pytest.raises(ValueError, match='UNEXPECTED_MOTION'):
+            c.step(next_obs,.630)
+        assert c.motion_guard['recheck_failed']
+    else:
+        assert c.step(next_obs,.630)[2] == pytest.approx(direction*.30)
+        assert c.yaw_plan.evidence.confirmed_at == .630 and not c.launch_recheck
+
+
 def test_repeated_lio_cannot_refresh_dual_progress(rm):
     c = rm.RelativeController((0., 0., 1.), sample(rm, 0), 0)
     c.step(sample(rm, .1), .1)
@@ -887,6 +923,44 @@ def test_post_zero_weight_transfer_020(rm,case):
             assert c.step(sample(rm, t+.1+j/10, x=dx, yaw=yaw,
                                  velocity=(.08,-.034,.08)), t+.1+j/10)==rm.ZERO
         raise AssertionError('radius never crossed')
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('case', ['slow', 'fast', 'repeat', 'too_fast', 'same_sign', 'too_far', 'no_recovery'])
+def test_020_counter_pulse_never_restarts(rm, direction, case):
+    c = rm.RelativeController((0.,0.,direction*math.radians(20)), sample(rm,0),0)
+    for i in range(15):
+        t = (i+1)/10
+        if c.step(sample(rm,t,x=.009*i,yaw=direction*.026*i,
+                         velocity=(0.,0.,direction*.25 if i else 0.)),t)==rm.ZERO:
+            break
+    assert c.coast_verified
+    x0=c.turn_stop_xy[0]
+    def tick(i,dx,angle,v):
+        return c.step(sample(rm,t+i/10,x=x0+dx,yaw=direction*math.radians(angle),
+                             velocity=(*v[:2],direction*v[2])),t+i/10)
+    fast = case=='fast'
+    for i in range(1,5):
+        assert tick(i,(.009 if fast else .016)*i,20.34 if fast else 19.904,(.06,0.,.047))==rm.ZERO
+    v = (.08922,-.04944,-.39415) if fast else (.09627,-.0458,-.37526)
+    dx = .047 if fast else .0801
+    if case in ('too_fast','same_sign','too_far'):
+        with pytest.raises(ValueError,match='UNEXPECTED_MOTION'):
+            tick(5,.086 if case=='too_far' else dx,19.38,(*v[:2],{'same_sign':.375,'too_fast':-.43}.get(case,v[2])))
+        return
+    assert tick(5,dx,20.06 if fast else 19.38,v)==rm.ZERO
+    assert c.result()['counter_pulse'] and not c.settled and c.settling is None
+    if case in ('repeat','no_recovery'):
+        with pytest.raises(ValueError,match='UNEXPECTED_MOTION'):
+            tick(6,dx,20.,v if case=='repeat' else (0.,0.,-.28))
+        assert c.motion_guard['recheck_failed']
+        return
+    for i in range(6,15):
+        cmd=tick(i,dx,20.,(.04,-.05,.088) if i==6 else (0.,0.,0.))
+        if cmd is None:
+            break
+        assert cmd==rm.ZERO
+    assert c.settled and i>=11
 
 
 def _short_coast_020(rm):
@@ -2519,6 +2593,83 @@ def test_calibrated_standing_requires_recent_continuous_stable_pose(device):
     assert not reader.stationary_pose(key, points[-1])
     reader._invalidate(key, 'reset')
     assert not reader.stationary_pose(key, points[-1])
+
+
+@pytest.mark.parametrize('case', ['recover', 'repeat', 'segment', 'stale_pose', 'moving', 'deadline'])
+def test_one_lio_wait_resets_stable_window_without_extending_stop(rm, case):
+    c = rm.RelativeController((0.,0.,.16), sample(rm,0),0)
+    for i,yaw in enumerate((0., .05, .14, .16, .16),1):
+        v = (.08,0.,0.) if i==5 and case=='moving' else (0.,0.,.2 if i in (2,3) else 0.)
+        cmd = c.step(sample(rm,i/10,yaw=yaw,velocity=v),i/10)
+    assert cmd == rm.ZERO and c.coast_verified
+    if case=='deadline':
+        c.deadline = .60
+    if case in ('moving','deadline'):
+        assert not c.wait_for_lio(.60)
+        return
+    assert c.settling and c.wait_for_lio(.60)
+    assert c.settling is None and c.last_tick==.5 and c.zero_since==.3
+    if case=='repeat':
+        assert not c.wait_for_lio(.61)
+        return
+    if case in ('segment','stale_pose'):
+        obs = sample(rm,.7,yaw=.16)
+        if case=='segment':
+            obs = replace(obs, segment=('NEW',))
+        else:
+            obs = replace(obs, clocks=(*obs.clocks[:2],c.previous.clocks[-1]))
+        with pytest.raises(ValueError, match='LIO_SEGMENT_CHANGED' if case=='segment' else 'STALE_FEEDBACK'):
+            c.step(obs,.7)
+        return
+    for i in range(7,14):
+        cmd=c.step(sample(rm,i/10,yaw=.16),i/10)
+        if cmd is None:
+            break
+        assert cmd==rm.ZERO
+    assert i>=11 and c.settled and c.result()['lio_waited']
+
+
+@pytest.mark.parametrize('case', ['short_gap','publisher','zero_failed','no_zero'])
+def test_lio_wait_worker_keeps_owner_and_only_sends_zero(rig, device, monkeypatch, case):
+    rm = device.relative_move
+    with rig.motion._condition:
+        rig.card.dispatch('rotate', {'angle_deg': 20, 'confirm': True})
+        active = rig.motion._active
+        c = active['relative']
+        now = time.monotonic()
+        c.last_tick, c.zero_since = now-.1, now-.6
+        c.turn = c.heading = c.angle
+        c.coast_verified = True
+        active['zero_count'] = 0 if case=='no_zero' else 2
+        def gap(*args, **kwargs):
+            if case=='publisher':
+                raise device.ControlPoseUnavailable('odometry_publisher_changed')
+            raise device.ControlPoseUnavailable('stale_control_pose', briefly_stale=True)
+        monkeypatch.setattr(rm, 'feedback', gap)
+        rig.native.fail_zero = case=='zero_failed'
+        rig.motion._relative_tick(active)
+        if case=='short_gap':
+            assert rig.motion._active is active and active['zero_count']==3 and not rig.events
+            assert c.lio_waited and c.command==rm.ZERO and c.settle_wait=='fresh_lio'
+            rig.motion._relative_tick(active)
+        assert rig.motion._active is None and len(rig.events)==1
+        assert rig.events[0][1]=='error' and not rig.events[0][2]['settled']
+        assert rig.events[0][2]['lio_problem']==('odometry_publisher_changed' if case=='publisher' else 'stale_control_pose')
+        assert all(not any(v.values()) for v in rig.native.writes)
+
+
+@pytest.mark.parametrize('age,brief', [(.27,True),(.35,False)])
+def test_control_pose_carries_locked_stream_expiry(device, age, brief):
+    reader = device.DisplayOdometry()
+    key = '/LIO_ODOM'
+    now = time.monotonic()
+    item = SimpleNamespace(frame='map', stamp_ns=int((10-age)*1e9), arrival=now-age)
+    reader._publishers[key] = b'publisher'
+    reader._motion_clock = (10000, now)
+    reader._latest[key] = (item, SimpleNamespace(stamp_ns=9000000000))
+    with pytest.raises(device.ControlPoseUnavailable, match='NO_CONTINUOUS_LIO') as exc:
+        reader.control_sample(source=key)
+    assert exc.value.reason=='stale_control_pose' and exc.value.briefly_stale is brief
 
 
 def test_actual_lio_cache_excludes_stale_and_single_samples(device):

@@ -414,11 +414,30 @@ rate may complete the first consecutive pair on the same frame: up to
 0.11 m/s is advisory only when the previous tick was one positive pulse,
 |rate| ≥0.15 rad/s, IMU ≥1° and LIO ≥0.5° with fresh paired clocks and
 ≤1.5 cm displacement. An isolated pulse cannot complete the pair.
+During the first 0.5 s of full-mode demand, `lagged_launch` permits one
+unchanged post-launch LIO pose aged ≤125 ms at ≤0.11 m/s with two same-sign
+rates ≥0.15 rad/s, IMU ≥2° advancing ≥0.5°, LIO ≥0.5°, disagreement ≤2° and
+radius ≤1.5 cm. It neither confirms the turn nor widens the initial radius.
+The next tick must have all clocks advancing and ≥0.5° new signed LIO progress
+within 150 ms, or stop.
 For up to 0.8 s after normal zero on a verified full-mode turn, horizontal
 speed up to 0.18 m/s is advisory only with all reports newer than zero,
 both headings in tolerance, |yaw rate| ≤0.30 rad/s and peak displacement
 from the zero pose ≤8 cm. Each pulse above 0.10 m/s clears the stationary
 window and sets `coast_spike_observed`. No restart or timeout extension.
+Within the same zero-only window, `counter_pulse` permits one opposite yaw
+rate of 0.30–0.42 rad/s at horizontal speed >0.10 and ≤0.11 m/s, with a
+quiet prior rate, fresh paired headings still at target, ≤1° heading change,
+≤2 cm step and ≤8.5 cm peak from first zero. The next tick must show fresh
+feedback, ≤0.10 m/s and ≤0.15 rad/s within 150 ms or the action fails.
+
+`lio_problem` records the selected stream's rejection reason. Only when
+already quiet and at target after a verified turn and a successful zero write,
+a pose rejected solely for age (≤300 ms on both clocks) can cause one extra
+zero-only tick (`lio_waited`). No old pose is published as fresh. The next
+sample must arrive within 150 ms with new reports on all clocks, same source
+and segment, and rebuild the full stable window within existing deadlines.
+No recovery while driving, on missing publishers or across localization resets.
 
 A fixed-rate large turn may cross its radial limit **after** zero while
 heading stays in tolerance and the stop pose is near the first-zero vector.

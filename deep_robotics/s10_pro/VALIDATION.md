@@ -132,7 +132,37 @@ An aborted run's last observation is not a verified final pose.
 | 7e94fd2 | normal | −30° | −30.20 | −30.29 | 16.98 | completed |
 | 70dc936 | normal | +30° | 30.80 | 30.93 | 19.24 | completed |
 
-### Iteration 27 · pending official image and hardware retest
+### Iteration 27 · official `release.261231.548b0ab`, commit `a1a7df53`
+
+020, 2026-12-31 10:13–10:21 CST, container `cebd340f362f`, site configuration
+only, no source overrides. Stand-up, preparation and lowering completed.
+21 ACP HTTP 200 responses. All 18 motions reported final zero writes;
+17 last observations in tolerance, **14/18 completed and settled**. No
+external reference included. Moves 9/9, mean planar error 0.36 cm forward,
+3.40 cm reverse; maximum 3.72 cm. Turns 5/9 completed, 8/9 last angles in
+tolerance. No observed rejection of the initial coast estimate in this run.
+
+| Action ID prefix | Turn | Last IMU / LIO ° | Outcome |
+|---|---|---|---|
+| 06302e69 | slow +20° | 19.53 / 19.57 | UNEXPECTED_MOTION after zero |
+| a40cb99c | slow −20° | −19.44 / −19.54 | completed |
+| b8a376ae | fast +20° | 20.56 / 20.60 | UNEXPECTED_MOTION after zero |
+| 44c7af5e | fast −20° | −19.05 / −19.08 | completed |
+| aef4a869 | normal +30° | 5.70 / 5.70 | UNEXPECTED_MOTION during launch |
+| 307a4aa8 | normal +30° | 30.94 / 31.10 | completed on retry |
+| 4fcc7b26 | normal −30° | −29.90 / −30.07 | completed |
+| 55fe8af3 | normal +45° | 43.82 / 43.92 | completed |
+| d300f467 | normal −45° | −44.50 / −44.63 | NO_CONTINUOUS_LIO during settling |
+
+### Iteration 28 · offline only
+
+Recheck the three velocity guards with their next reports. A launch replay
+cannot establish the result after a changed command. The old −45° log has
+no stream rejection detail: transient expiry is a hypothesis, not a diagnosis.
+Retest short turns before increasing the target. Preserve the failed attempts
+and record `lagged_launch`, `counter_pulse`, `lio_problem` and `lio_waited`.
+
+### Additional acceptance cases
 
 Retest fb42ae5 and 0c584bc (zero at 7.68° and 12.72°): log initial coast
 estimate, rejection flag, first-zero angle and measured coast. For 9948764

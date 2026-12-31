@@ -152,6 +152,14 @@ class _MileageFile:
             self.lock.close()
 
 
+class ControlPoseUnavailable(ValueError):
+    """Keep the public error code while recording the locked source's failure."""
+    def __init__(self, reason, *, briefly_stale=False):
+        super().__init__('NO_CONTINUOUS_LIO')
+        self.reason = reason
+        self.briefly_stale = briefly_stale
+
+
 class DisplayOdometry:
     """One bounded pair per source. Never join origins from different epochs."""
 
@@ -454,10 +462,18 @@ class DisplayOdometry:
                     continue
                 sample, first = self._latest.get(key, (None, None))
                 if first is None or key not in self._publishers:
+                    if source is not None:
+                        raise ControlPoseUnavailable(self._rejections.get(key, 'no_continuous_pair'))
                     continue
-                if self._control_problem(sample, now) is None:
+                problem = self._control_problem(sample, now)
+                if problem is None:
                     return key, sample, first
-        raise ValueError('NO_CONTINUOUS_LIO')
+                if source is not None:
+                    clock = self._robot_now(now) if sample.frame == 'map' else time.time()
+                    late = (problem == 'stale_control_pose' and clock is not None
+                            and 0 <= now-sample.arrival <= .30 and 0 <= clock-sample.stamp_ns/1e9 <= .30)
+                    raise ControlPoseUnavailable(problem, briefly_stale=late)
+        raise ControlPoseUnavailable('no_control_source')
 
     def read(self, now, robot_ms=None):
         with self._lock:
