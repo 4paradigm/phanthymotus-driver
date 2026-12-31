@@ -27,8 +27,7 @@ def load(name, path):
 
 
 device = load("lynx_m20_foundation_device", DRIVER / "device.py")
-with patch.dict(sys.modules, {"device": device}):
-    entry = load("lynx_m20_foundation_entry", DRIVER / "main.py")
+entry = load("lynx_m20_foundation_entry", DRIVER / "main.py")
 bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
 
 class DeploymentTests(unittest.TestCase):
@@ -125,8 +124,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
-        removed = {"motion_info", "errors", "capabilities", "ros_graph"}
+        removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
         self.assertTrue(expected.isdisjoint(removed))
+        self.assertIn("hibernation", expected)
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
@@ -139,7 +139,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
-                                          "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
+                                          "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
                 with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}, clear=True), patch.object(device, "BasicServerClient", return_value=native):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
@@ -147,8 +147,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation", "laser_scan"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "gas_sensor", "laser_scan"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        for plugin in plugins:
+                            if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
+                                                   device.M20ProNavigationPlugin)):
+                                self.assertIs(nodes, plugin.nodes)
+                        nodes.sleep_interlock = True
+                        self.assertEqual("sleep_not_cleared", bundle.dispatch("motion", {"action": "axis"})["reason"])
+                        if variant == "pro":
+                            goal = {"action": "goal", "x": 1, "y": 2, "yaw": 0}
+                            self.assertEqual("sleep_not_cleared", bundle.dispatch("navigation", goal)["reason"])
+                        nodes.sleep_interlock = False
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
@@ -167,6 +177,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             for card in cards:
                                 name = card["name"]
                                 with self.subTest(card=name):
+                                    if name == "gas_sensor":
+                                        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
+                                            start = bundle.dispatch(name, {"action": "start"})
+                                            self.assertEqual("ready", start["state"])
+                                            self.assertIn("M20_GAS_RELAY_EXCLUSIVE", start["error"])
+                                            info = bundle.dispatch(name, {"action": "info"})
+                                            self.assertEqual("ready", info["state"])
+                                            self.assertIn("M20_GAS_RELAY_EXCLUSIVE", info["error"])
+                                            self.assertFalse(info["fresh"])
+                                            self.assertEqual("idle", bundle.dispatch(name, {"action":"stop"})["state"])
+                                            sock.assert_not_called()
+                                        continue
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
                                         continue
@@ -182,7 +204,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                         if name in ("joints", "imu"):
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
-                        native.request.assert_not_called()
+                        self.assertTrue(native.request.call_count)
+                        self.assertTrue(all(call.args[:2] == (1101, 7)
+                                            for call in native.request.call_args_list))
                         native.close.assert_not_called()
                         core.destroy_node.assert_not_called()
                         robot.destroy_node.assert_not_called()
@@ -200,6 +224,41 @@ class RuntimeIntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "worker unavailable"):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)
+
+    def test_optional_gas_failures_are_isolated_from_pro_registration(self):
+        from common.vendor_runtime import DriverBundle
+
+        module = "deep_robotics.lynx_m20.gas_sensor"
+        string_module = {"std_msgs.msg": SimpleNamespace(String=Mock())}
+        failures = {
+            "missing module": (patch.dict(sys.modules, {module: None}), None),
+            "constructor": (patch(module + ".GasSensorPlugin", side_effect=KeyError("cfg")), None),
+            "no publisher": (patch.dict(sys.modules, string_module), None),
+            "duplicate lane": (patch.dict(sys.modules, string_module), RuntimeError("duplicate lane")),
+        }
+        for name, (failure, publisher_error) in failures.items():
+            nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+            nodes.laser_scan = SimpleNamespace(get_tool=lambda: {"name": "laser_scan", "type": "sensor"})
+            nodes.core.create_publisher.return_value = None
+            nodes.core.create_publisher.side_effect = publisher_error
+            with (
+                self.subTest(failure=name),
+                patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": "true"}, clear=True),
+                patch.object(device, "M20Nodes", return_value=nodes),
+                failure,
+                patch("socket.socket") as sock,
+                self.assertLogs(level="WARNING") as logs,
+            ):
+                plugins = device.build_plugins({"battery": {"enabled": False}}, "test", Mock())
+                bundle = DriverBundle(plugins)
+                names = {tool["name"] for tool in bundle.get_all_tools()}
+                self.assertNotIn("gas_sensor", names)
+                self.assertTrue({"state", "motion", "navigation", "laser_scan"} <= names)
+                self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
+                nodes.core.start.assert_called_once()
+                nodes.close.assert_not_called()
+                sock.assert_not_called()
+            self.assertTrue(any("gas_sensor" in line for line in logs.output))
 
     def test_bridge_worker_failure_triggers_existing_shutdown_path(self):
         instance = object.__new__(bridge.CoreBridge)
