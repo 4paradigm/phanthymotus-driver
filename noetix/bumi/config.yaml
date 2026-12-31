@@ -4,6 +4,14 @@ ros_namespace: ""   # 留空则自动使用 hostname
 plugins:
   state:
     enabled: true
+    posture:
+      tilt_warn_deg: 25.0
+      fall_deg: 55.0
+      knee_folded_rad: 1.5
+      knee_extended_rad: 0.6
+      loaded_tau_nm: 4.0
+      debounce_sec: 0.25
+      stale_sec: 1.0
   loco:
     enabled: true
   # 底盘的流式控制卡片（motus.control/1 的 twist）。和上面的 loco 是同一个身体的

@@ -36,6 +36,8 @@ from std_msgs.msg import String
 from audio_msgs.msg import AudioChunk
 from sensor_msgs.msg import CompressedImage, Image as SensorImage
 
+from posture import PostureEvaluator
+
 
 _LOW_LAT_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -232,16 +234,19 @@ class _BumiStateNode(Node):
     _IMU_INTERVAL    = 0.05    # 20 Hz
     _BMS_INTERVAL    = 1.0     # 1 Hz
 
-    def __init__(self, namespace: str, high_ctrl):
+    def __init__(self, namespace: str, high_ctrl, posture_evaluator: PostureEvaluator | None = None):
         super().__init__("bumi_state")
         self._high_ctrl = high_ctrl
+        self._posture = posture_evaluator or PostureEvaluator()
         self._imu_topic     = f"/{namespace}/state/imu"
         self._battery_topic = f"/{namespace}/state/battery"
         self._joints_topic  = f"/{namespace}/state/joints"
+        self._posture_topic = f"/{namespace}/state/posture"
 
         self._imu_pub     = self.create_publisher(String, self._imu_topic,     _LOW_LAT_QOS)
         self._battery_pub = self.create_publisher(String, self._battery_topic, _LOW_LAT_QOS)
         self._joints_pub  = self.create_publisher(String, self._joints_topic,  _LOW_LAT_QOS)
+        self._posture_pub = self.create_publisher(String, self._posture_topic, _LOW_LAT_QOS)
 
         self._running = False
         self._thread: threading.Thread | None = None
@@ -253,6 +258,9 @@ class _BumiStateNode(Node):
 
     def stop_polling(self):
         self._running = False
+
+    def get_posture(self) -> dict:
+        return self._posture.snapshot()
 
     def _poll_loop(self):
         last_joints_time = 0.0
@@ -309,6 +317,16 @@ class _BumiStateNode(Node):
                     joints_out.data = json.dumps(joints_data)
                     self._joints_pub.publish(joints_out)
 
+                    rpy = _quaternion_xyzw_to_rpy([float(imu.ori[i]) for i in range(4)])
+                    if rpy is not None:
+                        hip_rads = [float(joint_state[idx].pos) for idx in PostureEvaluator.HIP_PITCH_INDICES]
+                        knee_rads = [float(joint_state[idx].pos) for idx in PostureEvaluator.KNEE_INDICES]
+                        knee_taus = [float(joint_state[idx].tau) for idx in PostureEvaluator.KNEE_INDICES]
+                        posture_data = self._posture.update(rpy, hip_rads, knee_rads, knee_taus)
+                        posture_out = String()
+                        posture_out.data = json.dumps(posture_data)
+                        self._posture_pub.publish(posture_out)
+
                 # Battery: 1 Hz
                 if now - last_bms_time >= self._BMS_INTERVAL:
                     last_bms_time = now
@@ -336,7 +354,24 @@ class StatePlugin:
     def __init__(self, plugin_config: dict, namespace: str, executor, high_ctrl):
         self._namespace = namespace
         self._high_ctrl = high_ctrl
-        self._node = _BumiStateNode(namespace, high_ctrl)
+        posture_cfg = plugin_config.get("posture") or {}
+        try:
+            posture_evaluator = PostureEvaluator(**{
+                k: posture_cfg[k]
+                for k in (
+                    "tilt_warn_deg",
+                    "fall_deg",
+                    "knee_folded_rad",
+                    "knee_extended_rad",
+                    "loaded_tau_nm",
+                    "debounce_sec",
+                    "stale_sec",
+                )
+                if k in posture_cfg
+            })
+        except (TypeError, ValueError):
+            posture_evaluator = PostureEvaluator()
+        self._node = _BumiStateNode(namespace, high_ctrl, posture_evaluator=posture_evaluator)
         executor.add_node(self._node)
 
     def get_tools(self) -> list:
@@ -367,6 +402,14 @@ class StatePlugin:
                 "topic_out": [{"topic": f"/{ns}/state/joints", "format": "sensor/skeleton"}],
             },
             {
+                "name": "posture",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": f"Bumi physical posture, leg load and fall/tilt state (ok/tilted/fallen/unknown). Publishes at 10Hz to /{ns}/state/posture",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": f"/{ns}/state/posture", "format": "data/json"}],
+            },
+            {
                 "name": "model",
                 "type": "resource",
                 "multiInstance": False,
@@ -382,6 +425,16 @@ class StatePlugin:
         self._node.stop_polling()
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        if args.get("_tool_name") == "posture":
+            if action == "info":
+                return {"state": "running", **self._node.get_posture()}
+            if action == "posture":
+                return self._node.get_posture()
+            if action == "start":
+                return {"state": "running"}
+            if action == "stop":
+                return {"state": "idle"}
+            return None
         if action == "start":
             return {"state": "running"}
         if action == "stop":
@@ -3015,6 +3068,9 @@ class _MotionStateNode(Node):
 
     def stop_polling(self):
         self._running = False
+
+    def get_posture(self) -> dict:
+        return self._posture.snapshot()
         for thread in (self._thread, self._odom_thread):
             if thread and thread.is_alive():
                 thread.join(timeout=1.0)

@@ -16,6 +16,7 @@ cards:
   - { name: imu,               type: sensor }
   - { name: battery,           type: sensor }
   - { name: joints,            type: sensor }
+  - { name: posture,           type: sensor }
   - { name: model,             type: resource }
   - { name: loco,              type: actuator }
   - { name: loco_relative_move,       type: actuator }
