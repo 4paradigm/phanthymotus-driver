@@ -5822,7 +5822,7 @@ class SafetyControlPlugin:
             if (
                 action == "soft_stop"
                 and not isinstance(control, LocomotionPlugin)
-                and getattr(control, "PREFIX", "") != "loco_servo"
+                and not getattr(control, "SOFT_STOP_ELIGIBLE", False)
             ):
                 continue
             halt = getattr(control, "halt", None)
@@ -6548,7 +6548,6 @@ class VisionPlugin:
         self._fast_thread: threading.Thread | None = None
         self._fast_stop = threading.Event()
         self._fast_stopping = False
-        self._fallback_fast_subs_created = False
         self._running = False
         self._initialized = False
         self._enabled_tools: set[str] = set()
@@ -6716,13 +6715,7 @@ class VisionPlugin:
             if not self._stop_fast_vision():
                 return "T800 vision worker is still stopping"
 
-        try:
-            from rclpy.executors import SingleThreadedExecutor
-        except ImportError:
-            if not self._fallback_fast_subs_created:
-                self._subscribe_images(self._sub_node)
-                self._fallback_fast_subs_created = True
-            return None
+        from rclpy.executors import SingleThreadedExecutor
 
         ctx = self._ros2.ctx_robot
         self._fast_sub_node = Node("t800_vision_fast_sub", context=ctx)

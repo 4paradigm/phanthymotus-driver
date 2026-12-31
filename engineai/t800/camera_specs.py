@@ -217,6 +217,12 @@ def load_odin2_calibration(calib_path: str | Path | None = None) -> tuple[Intrin
         if path.is_file():
             target = path
             break
+        if path.exists():
+            print(
+                f"[vision] calib_path exists but is not a regular file "
+                f"(missing host bind-mount?): {path}",
+                flush=True,
+            )
     if target is None:
         return None, None
 

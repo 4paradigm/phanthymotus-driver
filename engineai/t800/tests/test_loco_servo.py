@@ -74,9 +74,12 @@ class TestT800LocoServoDescriptor(unittest.TestCase):
         self.assertEqual(desc.dof, 6)
         self.assertEqual(raw["joint_names"], ["vx", "vy", "vz", "wx", "wy", "wz"])
         self.assertTrue(raw["limits"]["zero_immediate"])
-        # Floored at standstill deadband per README_dev.md § limits.min_magnitude
+        # Floored at standstill deadband per README_dev.md § limits.min_magnitude;
+        # unmeasured lateral vy is pinned to 0.0 (PINNED_ACCEL).
         self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][0], loco_servo.DEFAULT_MIN_VX)
-        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][1], 0.10)
+        self.assertAlmostEqual(raw["limits"]["lower"][1], 0.0)
+        self.assertAlmostEqual(raw["limits"]["upper"][1], 0.0)
+        self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][1], loco_servo.PINNED_ACCEL)
         self.assertAlmostEqual(raw["limits"]["max_delta_per_step"][5], loco_servo.DEFAULT_MIN_WZ)
         self.assertEqual(raw["footprint"]["shape"], "box")
         self.assertEqual(raw["footprint"]["half_width"], loco_servo.FOOTPRINT_HALF_WIDTH_M)
@@ -198,18 +201,20 @@ class TestT800LocoServoPlugin(unittest.TestCase):
         plugin = self._make_plugin({"dry_run": False, "rotate_only": True})
         started = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         desc = started["control_interface"]
-        plugin.handle_command(make_cmd([0.20, 0.10, 0.0, 0.0, 0.0, 0.50], ts=self.clock(), seq=1, descriptor=desc))
+        plugin.handle_command(make_cmd([0.20, 0.0, 0.0, 0.0, 0.0, 0.50], ts=self.clock(), seq=1, descriptor=desc))
         self.assertEqual(self.published[-1], (0.0, 0.0, 0.50))
         info = plugin.dispatch("info", {})
         self.assertEqual(info["suppressed_translations"], 1)
         # In rotate_only mode, moving yaw floor lifts to standstill min_wz (0.50),
-        # while normal walking mode declares 0.0 (unmeasured while-moving floor).
+        # and ControlSink's own descriptor is reconfigured in lockstep.
         self.assertAlmostEqual(info["control_interface"]["limits"]["min_magnitude_moving"][5], 0.50)
+        self.assertIs(plugin._sink.descriptor, plugin._descriptor)
         plugin.dispatch("config", {"rotate_only": False})
         self.assertAlmostEqual(
             plugin.dispatch("info", {})["control_interface"]["limits"]["min_magnitude_moving"][5],
             0.0,
         )
+        self.assertIs(plugin._sink.descriptor, plugin._descriptor)
 
     def test_posture_gate_refuses_non_walk_and_brakes_mid_motion(self):
         plugin = self._make_plugin({"dry_run": False, "require_standing": True})
@@ -923,7 +928,7 @@ class TestT800LocoServoPlugin(unittest.TestCase):
 
         # Disabling rotate_only after suppressed forward commands must not drive
         # forward when the next command asks to move backward.
-        live = self._make_plugin({"dry_run": False, "rotate_only": True})
+        live = self._make_plugin({"dry_run": False, "rotate_only": True, "max_vy": 0.30})
         started = live.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
         desc = started["control_interface"]
         live.handle_command(

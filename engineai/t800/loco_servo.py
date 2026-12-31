@@ -57,11 +57,13 @@ FOOTPRINT_HALF_WIDTH_M = 0.325
 FOOTPRINT_HALF_LENGTH_M = 0.125
 FOOTPRINT_HEIGHT_M = 1.74
 
-# Autonomous navigation velocity bounds aligned with merged Unitree G1
-# (always capped by config.yaml control.max_vx / max_vy / max_vyaw).
+# Autonomous navigation velocity bounds (always capped by config.yaml
+# control.max_vx / max_vy / max_vyaw). Lateral vy is pinned to 0.0 until
+# lateral gait response is measured on T800; max_wz=1.00 is an estimate
+# inherited from Unitree G1 covering the measured 0.50 rad/s turn deadband.
 DEFAULT_MAX_VX_FORWARD = 0.60
 DEFAULT_MAX_VX_BACKWARD = 0.50
-DEFAULT_MAX_VY = 0.30
+DEFAULT_MAX_VY = 0.0
 DEFAULT_MAX_WZ = 1.00
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
@@ -111,10 +113,14 @@ def build_descriptor(
     footprint_half_length: float = FOOTPRINT_HALF_LENGTH_M,
     footprint_height: float = FOOTPRINT_HEIGHT_M,
     footprint_source: str = "measured",
+    rotate_only: bool = False,
 ) -> dict:
     """Authoritative motus.control/1 descriptor for EngineAI T800 base twist."""
     if not math.isfinite(expected_hz) or expected_hz <= 0.0:
         raise ValueError(f"expected_hz must be positive, got {expected_hz}")
+    vy_bound = float(max_vy)
+    vy_step = _step_limit(VY_ACCEL_MPS2, expected_hz, DEFAULT_MIN_VY) if vy_bound > 0.0 else PINNED_ACCEL
+    wz_moving = float(min_wz) if rotate_only else min(DEFAULT_MIN_WZ_MOVING, float(min_wz))
     return {
         "control_interface": "motus.control/1",
         "mode": "twist",
@@ -122,11 +128,11 @@ def build_descriptor(
         "joint_names": list(AXIS_NAMES),
         "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
         "limits": {
-            "lower": [-float(max_vx_backward), -float(max_vy), 0.0, 0.0, 0.0, -float(max_wz)],
-            "upper": [float(max_vx_forward), float(max_vy), 0.0, 0.0, 0.0, float(max_wz)],
+            "lower": [-float(max_vx_backward), -vy_bound, 0.0, 0.0, 0.0, -float(max_wz)],
+            "upper": [float(max_vx_forward), vy_bound, 0.0, 0.0, 0.0, float(max_wz)],
             "max_delta_per_step": [
                 _step_limit(VX_ACCEL_MPS2, expected_hz, min_vx),
-                _step_limit(VY_ACCEL_MPS2, expected_hz, DEFAULT_MIN_VY),
+                vy_step,
                 PINNED_ACCEL,
                 PINNED_ACCEL,
                 PINNED_ACCEL,
@@ -139,7 +145,7 @@ def build_descriptor(
                 0.0,
                 0.0,
                 0.0,
-                min(DEFAULT_MIN_WZ_MOVING, float(min_wz)),
+                wz_moving,
             ],
             # Explicit zero on any velocity axis must bypass max_delta_per_step
             # slew clamping so a single stop command brakes immediately.
@@ -190,6 +196,7 @@ def _default_motion_reader(state) -> Callable[[], dict]:
 
 class T800LocoServoPlugin:
     PREFIX = "loco_servo"
+    SOFT_STOP_ELIGIBLE = True
     _TOGGLES = ("dry_run", "rotate_only", "require_standing")
 
     def __init__(
@@ -236,12 +243,9 @@ class T800LocoServoPlugin:
         if not math.isfinite(self._publish_rate_hz) or not (10.0 <= self._publish_rate_hz <= 200.0):
             raise ValueError("loco_servo.publish_rate_hz must be in [10, 200]")
 
-        self._motion_max_age_s = float(
-            cfg.get(
-                "motion_state_max_age_s",
-                self._root_config.get("ros", {}).get("source_timeout_sec", MOTION_STATE_MAX_AGE_S),
-            )
-        )
+        # Dedicated admission timeout (never borrowed from ros.source_timeout_sec,
+        # which controls unrelated dashboard state-topic staleness).
+        self._motion_max_age_s = float(cfg.get("motion_state_max_age_s", MOTION_STATE_MAX_AGE_S))
         if not math.isfinite(self._motion_max_age_s) or self._motion_max_age_s <= 0.0:
             raise ValueError("loco_servo.motion_state_max_age_s must be positive")
 
@@ -253,8 +257,11 @@ class T800LocoServoPlugin:
         max_vx_bwd = min(abs(float(cfg.get("max_vx_backward", DEFAULT_MAX_VX_BACKWARD))), hard_vx)
         max_vy = min(abs(float(cfg.get("max_vy", DEFAULT_MAX_VY))), hard_vy)
         max_wz = min(abs(float(cfg.get("max_wz", DEFAULT_MAX_WZ))), hard_wz)
-        if not all(math.isfinite(v) and v > 0.0 for v in (max_vx_fwd, max_vx_bwd, max_vy, max_wz)):
-            raise ValueError("loco_servo velocity limits must be finite and positive")
+        if (
+            not all(math.isfinite(v) and v > 0.0 for v in (max_vx_fwd, max_vx_bwd, max_wz))
+            or not (math.isfinite(max_vy) and max_vy >= 0.0)
+        ):
+            raise ValueError("loco_servo velocity limits must be finite (vx/wz > 0, vy >= 0)")
 
         self._min_vx = float(cfg.get("min_vx", DEFAULT_MIN_VX))
         self._min_wz = float(cfg.get("min_wz", DEFAULT_MIN_WZ))
@@ -275,18 +282,20 @@ class T800LocoServoPlugin:
         self._rotate_only = _bool_cfg("rotate_only", False)
         self._require_standing = _bool_cfg("require_standing", True)
 
+        self._descriptor_params = {
+            "max_vx_forward": max_vx_fwd,
+            "max_vx_backward": max_vx_bwd,
+            "max_vy": max_vy,
+            "max_wz": max_wz,
+            "min_vx": self._min_vx,
+            "min_wz": self._min_wz,
+            "footprint_half_width": float(cfg.get("footprint_half_width", FOOTPRINT_HALF_WIDTH_M)),
+            "footprint_half_length": float(cfg.get("footprint_half_length", FOOTPRINT_HALF_LENGTH_M)),
+            "footprint_height": float(cfg.get("footprint_height", FOOTPRINT_HEIGHT_M)),
+            "footprint_source": str(cfg.get("footprint_source", "measured")),
+        }
         self._descriptor_raw = build_descriptor(
-            self._expected_hz,
-            max_vx_forward=max_vx_fwd,
-            max_vx_backward=max_vx_bwd,
-            max_vy=max_vy,
-            max_wz=max_wz,
-            min_vx=self._min_vx,
-            min_wz=self._min_wz,
-            footprint_half_width=float(cfg.get("footprint_half_width", FOOTPRINT_HALF_WIDTH_M)),
-            footprint_half_length=float(cfg.get("footprint_half_length", FOOTPRINT_HALF_LENGTH_M)),
-            footprint_height=float(cfg.get("footprint_height", FOOTPRINT_HEIGHT_M)),
-            footprint_source=str(cfg.get("footprint_source", "measured")),
+            self._expected_hz, rotate_only=self._rotate_only, **self._descriptor_params
         )
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
@@ -580,6 +589,7 @@ class T800LocoServoPlugin:
             return {}
         need_brake = False
         enabled_live = False
+        reconfigured_desc = None
         with self._lock:
             will_be_live = (
                 "dry_run" in changed
@@ -623,13 +633,25 @@ class T800LocoServoPlugin:
             if "rotate_only" in changed:
                 if not self._rotate_only and changed["rotate_only"] and owns_chassis:
                     need_brake = True
-                self._rotate_only = changed["rotate_only"]
+                if self._rotate_only != changed["rotate_only"]:
+                    self._rotate_only = changed["rotate_only"]
+                    self._descriptor_raw = build_descriptor(
+                        self._expected_hz, rotate_only=self._rotate_only, **self._descriptor_params
+                    )
+                    self._descriptor = parse_descriptor(self._descriptor_raw)
+                    reconfigured_desc = self._descriptor
             if "require_standing" in changed:
                 if not self._require_standing and changed["require_standing"] and owns_chassis:
                     need_brake = True
                 self._require_standing = changed["require_standing"]
             if need_brake:
                 self._holding_count += 1
+        if reconfigured_desc is not None:
+            with self._submit_lock:
+                with self._lock:
+                    sink = self._sink
+                if sink is not None:
+                    sink.reconfigure(reconfigured_desc)
         if enabled_live:
             self._rebase_zero()
             print("[loco_servo] live control enabled (dry_run=False)", flush=True)
@@ -967,18 +989,12 @@ class T800LocoServoPlugin:
         return {"state": "idle"}
 
     def _interface(self) -> dict:
-        out = dict(self._descriptor_raw)
-        if self._dry_run:
-            out["dry_run"] = True
-        if self._rotate_only:
-            out["rotate_only"] = True
-            # In rotate_only mode the robot never translates, so Navi must use
-            # the standstill yaw deadband (min_wz) instead of the walking floor.
-            limits = dict(out["limits"])
-            moving = list(limits["min_magnitude_moving"])
-            moving[5] = float(self._min_wz)
-            limits["min_magnitude_moving"] = moving
-            out["limits"] = limits
+        with self._lock:
+            out = dict(self._descriptor_raw)
+            if self._dry_run:
+                out["dry_run"] = True
+            if self._rotate_only:
+                out["rotate_only"] = True
         return out
 
     def _info(self) -> dict:

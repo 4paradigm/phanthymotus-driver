@@ -173,19 +173,33 @@ class FakeNode:
     def count_clients(self, _name):
         return 0
 
+    def destroy_node(self):
+        pass
+
 
 class FakeExecutor:
-    def __init__(self):
+    def __init__(self, context=None):
+        self.context = context
         self.nodes = []
 
     def add_node(self, node):
         self.nodes.append(node)
 
+    def remove_node(self, node):
+        if node in self.nodes:
+            self.nodes.remove(node)
+
+    def spin_once(self, timeout_sec=0.05):
+        pass
+
+    def shutdown(self):
+        pass
+
 
 class FakeRos:
     def __init__(self):
-        self.ctx_robot = object()
-        self.ctx_core = object()
+        self.ctx_robot = types.SimpleNamespace(ok=lambda: False)
+        self.ctx_core = types.SimpleNamespace(ok=lambda: False)
         self.executor_robot = FakeExecutor()
         self.executor_core = FakeExecutor()
 
@@ -193,12 +207,15 @@ class FakeRos:
 def install_ros_stubs():
     rclpy_node = types.ModuleType("rclpy.node")
     rclpy_node.Node = FakeNode
+    rclpy_executors = types.ModuleType("rclpy.executors")
+    rclpy_executors.SingleThreadedExecutor = FakeExecutor
     rclpy_qos = types.ModuleType("rclpy.qos")
     rclpy_qos.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
     rclpy_qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
     rclpy_qos.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
     rclpy_qos.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
     sys.modules["rclpy.node"] = rclpy_node
+    sys.modules["rclpy.executors"] = rclpy_executors
     sys.modules["rclpy.qos"] = rclpy_qos
     groups = types.ModuleType("rclpy.callback_groups")
     groups.MutuallyExclusiveCallbackGroup = object
