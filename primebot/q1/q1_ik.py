@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections import deque
 from threading import Event, RLock, Thread
 import time
 
@@ -91,6 +92,44 @@ def plan_circle(model, right, waist, cancelled):
                 or any(p[1] > shoulder_y - 0.03 for p in current["chain_points"][3:])):
             raise ValueError("右腕圆轨迹超出精度或外侧工作区限制")
     return frames.tolist()
+
+
+def standalone_circle_frames(model, feedback, cancel, prepared):
+    """Settle on the original command before measuring right-arm progress."""
+    held, _ = prepared
+
+    def sample():
+        measured, age = feedback()
+        if np.max(np.abs(measured[:2] - held[:2])) > 0.01:
+            raise RuntimeError("画圆期间腰部偏移超限")
+        if np.max(np.abs(measured[2:6] - held[2:6])) > 0.02:
+            raise RuntimeError("画圆期间左臂偏移超限")
+        return measured, age
+
+    # Hold all ten pre-entry targets through the controller's initial
+    # transient. Do not count this motion towards the circle.
+    recent = deque(maxlen=RATE_HZ // 3)
+    origin = model.fk_arm("right", held[6:], waist=held[:2])["position"]
+    for i in range(2 * RATE_HZ):
+        if cancel.is_set():
+            return
+        measured, age = sample()
+        if np.max(np.abs(measured - held)) > START_DRIFT_RAD:
+            raise RuntimeError("接管后上肢偏移超限，已取消画圆")
+        recent.append(measured)
+        if i >= RATE_HZ and np.max(np.ptp(recent, axis=0)) <= 0.002:
+            break
+        actual = model.fk_arm("right", measured[6:], waist=measured[:2])["position"]
+        yield held[:2], held[2:], age, None, {
+            "phase": "settling", "frame_index": i, "waiting": True,
+            "waist_rad": measured[:2].tolist(), "actual_rad": measured[6:].tolist(),
+            "target_rad": held[6:].tolist(), "command_rad": held[6:].tolist(),
+            "actual_m": actual, "actual_pelvis_m": actual, "target_m": origin, "command_m": origin,
+            "error_m": math.dist(actual, origin),
+        }
+    else:
+        raise RuntimeError("接管后上肢未稳定，已取消画圆")
+    yield from circle_steps(model, sample, cancel, lambda: not cancel.is_set(), prepared=prepared)
 
 
 def circle_steps(model, feedback, cancel, valid, *, prepared=None):

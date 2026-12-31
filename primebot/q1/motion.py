@@ -7,6 +7,7 @@ from threading import Event, Lock, Thread
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
 import joints
 import joint_command
+from imu_source import CircleTiltGuard
 import waist
 
 import rclpy
@@ -25,6 +26,7 @@ SHUTDOWN_BUDGET_S = 6
 # On the robot the MC reports BIPED_CUSTOM_UPPER 12–14 ms after the request.
 # Until then the MC ignores hold frames and stop_move cannot interrupt the wait.
 ENTRY_WAIT_S = 2
+CIRCLE_MAX_SPEED_RAD_S = 0.25
 STANDING_MODES = waist.STANDING_MODES
 ZERO = (0.0, 0.0, 0.0)
 HELD_MESSAGE = "腰部保持中，请先用 waist 的 center 回正"
@@ -53,6 +55,8 @@ class MotionController:
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
         self.sample = None
+        self.imu = {}
+        self.circle_trace = []
         self.feedback = RelativeMotion()
         self.set_mode = self.node.create_client(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction")
         self.mode = self.node.create_client(GetMcAction, "/aimdk_5Fmsgs/srv/GetMcAction")
@@ -116,6 +120,10 @@ class MotionController:
             if action == "info":
                 mode = self.sample[1].action_info.action_desc if self.sample else None
                 return {**self.state, "last_mode": mode, "tool": self.active_tool}
+            if action == "circle_trace" and tool_name == joint_command.TOOL:
+                if self.state["busy"]:
+                    return {"state": "busy", "message": "请在动作结束后读取轨迹"}
+                return {"samples": list(self.circle_trace)}
             if action == "start":
                 self.disabled_tools.discard(tool_name)
                 return {"state": "ready"}
@@ -149,6 +157,8 @@ class MotionController:
                 return {"error": str(exc), **self.state}
             self.cancel.clear()
             self.state = {"state": "preparing", "busy": True, "action": action}
+            if action == joint_command.CIRCLE:
+                self.circle_trace.clear()
             if action == "move":
                 self.state.update(requested_duration_s=args["duration"], applied_duration_s=args["publish_duration"])
             self.worker = Thread(target=self.run, args=(action, args), daemon=True)
@@ -186,6 +196,8 @@ class MotionController:
                 result = self.turn_waist(args)
             elif action == joint_command.ACTION:
                 result = self.turn_waist(args, single_joint=True)
+            elif action == joint_command.CIRCLE:
+                result = self.turn_waist(args, circle=True)
             else:
                 result = self.move(action, args) or {}
             outcome = {"state": "failed" if result.get("message") else "completed", "busy": False, **result}
@@ -451,19 +463,33 @@ class MotionController:
 
     # -- waist turn through BIPED_CUSTOM_UPPER --------------------------------
 
-    def turn_waist(self, args, *, single_joint=False):
+    def turn_waist(self, args, *, single_joint=False, circle=False):
         """Run a bounded custom upper-body motion and restore WALK."""
-        self.prepare_walking()
+        if circle:
+            if self.confirmed_mode(WALK).action_desc != WALK:
+                raise RuntimeError("请先让 Q1 在走跑模式下静止站稳")
+        else:
+            self.prepare_walking()
         if self.cancel.is_set():
             raise MotionCancelled()
         joint_state = {"sample": None}
-        feed = self.node.create_subscription(
-            JointStateArray, joints.JOINT_TOPIC,
-            lambda msg: joint_state.update(sample=(time.monotonic(), waist.upper_pose(msg.joints))),
-            qos_profile_sensor_data)
+
+        def observe_upper(msg):
+            received = time.monotonic()
+            pose = waist.upper_pose(msg.joints)
+            if circle:
+                stamp = msg.header.stamp
+                age = time.time() - (stamp.sec + stamp.nanosec / 1e9)
+                if not -0.05 <= age < waist.JOINT_FRESH_S:
+                    pose = None
+                received -= max(0.0, age)
+            joint_state["sample"] = (received, pose)
+
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT) if circle else qos_profile_sensor_data
+        feed = self.node.create_subscription(JointStateArray, joints.JOINT_TOPIC, observe_upper, qos)
         publisher = None
         stream = {"sequence": 0, "pose": None}
-        if single_joint:
+        if single_joint or circle:
             stream["joint_state"] = joint_state
 
         def keep():
@@ -478,20 +504,37 @@ class MotionController:
             # SDK: Best Effort / Volatile / depth 10 at 100 Hz.
             publisher = self.node.create_publisher(McCustomJointCommand, "/aima/mc/custom/joint/command",
                                                    QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
-            # Pose and subscriber do not depend on the mode: get both while still walking, so
-            # hold frames go out from the moment BIPED_CUSTOM_UPPER is requested.
+            # Discover the peer and read the starting pose before changing modes.
+            # Circle commands wait for the mode to be confirmed.
             start = self.fresh_upper_pose(joint_state)
             self.wait_for_subscriber(publisher)
+            if circle:
+                try:
+                    model, prepared = joint_command.prepare_circle(args["urdf_path"], start, self.cancel)
+                except ValueError:
+                    if self.cancel.is_set():
+                        raise MotionCancelled()
+                    raise
+                # Re-read after IK. Never take over with a plan for an old pose.
+                current = self.fresh_upper_pose(joint_state)
+                if max(abs(start[name] - current[name]) for name in start) > 0.005:
+                    raise RuntimeError("画圆预检后关节起点已变化，未接管上肢")
+                self.custom_state((WALK,), waist.MC_FRESH_S)
+                self.standing_mode()
+                stream["tilt"] = CircleTiltGuard(self.imu)
             if self.cancel.is_set():
                 raise MotionCancelled()
-            stream["pose"] = start
+            stream["pose"] = dict(start)
             requested = True
             try:
-                self.switch_mode(*waist.CUSTOM_UPPER, (WALK,), keep=keep, timeout=ENTRY_WAIT_S)
+                self.switch_mode(*waist.CUSTOM_UPPER, (WALK,),
+                                 keep=stream["tilt"].check if circle else keep, timeout=ENTRY_WAIT_S)
             except MotionCancelled:
                 # Only possible before SetMcAction was dispatched. No WALK cleanup is needed.
                 requested = False
                 raise
+            if circle:
+                return self.draw_right_circle(publisher, stream, model, prepared)
             targets = {args["name"]: args["angle_rad"]} if single_joint else waist.waist_targets(args)
             target = {**start, **targets}
             span = waist.transition_time(start, target, args["duration_s"])
@@ -532,11 +575,14 @@ class MotionController:
                 if requested:
                     with self.lock:
                         self.state = {**self.state, "state": "leaving_custom_upper"}
+                        if circle:
+                            self.state.update(stream["tilt"].status, sent_count=stream["sequence"])
                     # After a full return, hold the start pose until WALK is confirmed.
                     # A sample within 0.5 s still permits one WALK request, but keep()
                     # sends no frames once the sample exceeds MC_FRESH_S or reports
                     # a fall, lift or mode takeover.
-                    self.switch_mode(WALK, WALK_ACTION, (waist.CUSTOM_UPPER[0],), keep=keep)
+                    # A cancelled or faulted circle must never replay its last arm target.
+                    self.switch_mode(WALK, WALK_ACTION, (waist.CUSTOM_UPPER[0],), keep=None if circle else keep)
             except Exception as exc:
                 recovery = "机器人可能仍在 BIPED_CUSTOM_UPPER 或另一控制者选择的模式，请用遥控器切回走跑模式"
                 if self.closing.is_set():
@@ -553,6 +599,52 @@ class MotionController:
                 self.node.destroy_subscription(feed)
                 if publisher is not None:
                     self.node.destroy_publisher(publisher)
+
+    def draw_right_circle(self, publisher, stream, model, prepared):
+        """Interpolate right-arm IK directly on joint_command's 100 Hz vendor stream."""
+        from q1_ik import CLOSE_TIMEOUT_FRAMES, MAX_DURATION_S, RADIUS_M, RATE_HZ, standalone_circle_frames
+        from teleop_kinematics import RIGHT_ARM_JOINTS
+
+        def feedback():
+            live = self.upper_sample(stream["joint_state"])
+            if live is None:
+                raise RuntimeError("画圆关节反馈过期或不完整")
+            stamp = stream["joint_state"]["sample"][0]
+            return joint_command.checked_upper(model, live), time.monotonic() - stamp
+
+        next_tick = time.monotonic()
+        deadline = next_tick + 2 + MAX_DURATION_S + CLOSE_TIMEOUT_FRAMES / RATE_HZ
+        previous = prepared[0][6:]
+        closure = None
+        frames = standalone_circle_frames(model, feedback, self.cancel, prepared)
+        for i, (_, arms, age, closure, point) in enumerate(frames):
+            stamp_ms = time.time_ns() // 1_000_000
+            # 30 Hz waypoints use alternating groups of 3, 3 and 4 vendor ticks.
+            steps = (i + 1) * waist.RATE_HZ // RATE_HZ - i * waist.RATE_HZ // RATE_HZ
+            target = arms[4:]
+            if max(abs(a - b) for a, b in zip(previous, target)) > CIRCLE_MAX_SPEED_RAD_S * steps / waist.RATE_HZ:
+                raise RuntimeError("右手画圆指令超过关节速度限制")
+            for step in range(1, steps + 1):
+                if self.cancel.is_set():
+                    raise MotionCancelled()
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("右手画圆超时")
+                for name, a, b in zip(RIGHT_ARM_JOINTS, previous, target):
+                    stream["pose"][name] = float(a + (b - a) * step / steps)
+                next_tick = self.tick(publisher, stream, next_tick)
+            previous = target
+            status = {**stream["tilt"].status, "sent_count": stream["sequence"]}
+            with self.lock:
+                self.circle_trace.append(dict(point, **status, stamp_ms=stamp_ms,
+                                              observation_ms=stamp_ms - math.ceil(age * 1000)))
+                self.state.update(status, state=point["phase"], radius_m=RADIUS_M,
+                                  frame_index=point["frame_index"], error_m=point["error_m"],
+                                  target_m=point["target_m"], actual_m=point["actual_m"], closure=closure)
+        if self.cancel.is_set():
+            raise MotionCancelled()
+        if not closure or not closure["ok"]:
+            raise RuntimeError("右腕反馈未确认完成整圈")
+        return {"closure": closure, "sent_count": stream["sequence"]}
 
     def keep_held(self, publisher, stream, start, joints, angles, span):
         """Report the arrival, then hold until center or a stop; relative turns ease in between.
@@ -722,6 +814,12 @@ class MotionController:
             self.custom_state((waist.CUSTOM_UPPER[0],), waist.MC_FRESH_S)
             if self.upper_sample(stream["joint_state"]) is None:
                 raise RuntimeError("Q1 关节状态过期或不完整，已停止单关节控制")
+        if "tilt" in stream:
+            if self.cancel.is_set():
+                raise MotionCancelled()
+            stream["tilt"].check()
+            if not publisher.get_subscription_count():
+                raise RuntimeError("关节指令话题已失去订阅者，停止画圆")
         self.publish_upper(publisher, stream)
         self.executor.spin_once(timeout_sec=0)
         # While frames stream, a stale MC state stops them within MC_FRESH_S.
@@ -795,7 +893,7 @@ class MotionController:
                     self.worker.join(timeout=min(.02, max(0, deadline - time.monotonic())))
         running = self.worker is not None and self.worker.is_alive()
         if running:
-            if self.state.get("action") in (waist.ACTION, joint_command.ACTION):
+            if self.state.get("action") in (waist.ACTION, joint_command.ACTION, joint_command.CIRCLE):
                 print("[waist] 关闭时腰部动作仍在运行，机器人可能仍在 BIPED_CUSTOM_UPPER，请用遥控器切回走跑模式", flush=True)
             else:
                 print("[loco] 关闭时运动线程仍在运行，机器人状态未知，请确认 Q1 已停稳", flush=True)

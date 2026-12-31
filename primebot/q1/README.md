@@ -504,7 +504,27 @@ and the measured arc start and singularity-aware damping from
 [PR #558](https://github.com/4paradigm/phanthymotus/pull/558). The Q1 arm uses
 four joints and retains its own workspace and tracking limits.
 
-## Single-joint control with `joint_command`
+## Right-hand circle and single-joint control with `joint_command`
+
+Use one `joint_command` card with no connections. The action uses the same
+motion worker as `move_joint`. It runs the Q1 wrist planner locally and sends
+the four right-arm targets at 100 Hz, keeping the other six upper-body targets
+at their starting positions. It requires the mounted Q1 URDF.
+
+1. Run `preview_right_circle` to check the current wrist posture and path.
+   This does not switch modes, enable motion or send commands.
+2. With the Q1 stationary in `BIPED_WALK_RUN`, both arms clear and the emergency
+   stop available, run `start`. Select `draw_right_circle` and confirm with
+   `confirm=true` to trace one horizontal circle of radius 6 mm.
+3. Use `stop_move` to cancel. The action checks body tilt during takeover and
+   execution, and stops on stale feedback or excessive tilt. The controller
+   requests walk-run mode again when leaving custom upper control.
+4. Check `info` for the terminal state, `sent_count`, `peak_tilt_deg` and
+   `closure`. A completed circle requires a measured wrist sweep and a stable
+   return within 2 mm of the settled starting point. Use `circle_trace` after
+   the motion ends for the planned and measured samples.
+
+### Moving one joint
 
 `move_joint` accepts one exact joint name and one absolute target. It supports
 the ten waist and arm joints exposed by the SDK's `BIPED_CUSTOM_UPPER` mode.

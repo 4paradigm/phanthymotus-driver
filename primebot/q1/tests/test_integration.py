@@ -59,7 +59,8 @@ class IntegratedEntryContract(unittest.TestCase):
         link = constructors["TeleopVendorLink"].return_value
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
         constructors["WaistCard"].assert_called_once_with(link)
-        constructors["JointCommandCard"].assert_called_once_with(link)
+        constructors["JointCommandCard"].assert_called_once_with(
+            link, constructors["make_joints_reader"].return_value, constructors["JointsCard"].return_value.model_path)
         self.assertTrue(constructors["JointsCard"].call_args.kwargs["publish_angles"])
         constructors["make_joints_reader"].assert_called_once_with(constructors["JointsCard"].return_value)
         self.assertIs(constructors["Q1TeleopLinkClient"].call_args.args[0], link)

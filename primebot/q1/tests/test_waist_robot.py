@@ -26,6 +26,7 @@ if RUN:
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from sensor_msgs.msg import Imu
     from common.vendor_runtime import DriverBundle, DualDomainROS2
     from main import build_plugins
     from motion import SHUTDOWN_BUDGET_S
@@ -66,6 +67,7 @@ class WaistRobotFixture(unittest.TestCase):
         self.lifted = False
         self.publish_joints = True
         self.publish_mc = True
+        self.imu_pitch = 0.0
         self.positions = {**STAND, "left_knee_joint": .3, "right_knee_joint": .3}
         self.commands = []
         self.stamps = []
@@ -129,7 +131,9 @@ class WaistRobotFixture(unittest.TestCase):
             if self.publish_joints:
                 with self.lock:
                     joints = [JointState(name=name, position=value) for name, value in self.positions.items()]
-                joint_pub.publish(JointStateArray(joints=joints))
+                sample = JointStateArray(joints=joints)
+                sample.header.stamp = self.robot.get_clock().now().to_msg()
+                joint_pub.publish(sample)
 
         self.robot.create_timer(.02, publish_state)  # 50 Hz, as on the robot
         self.robot.create_timer(.05, publish_joints)  # the Q1 publishes about 19 Hz
@@ -172,6 +176,86 @@ class WaistRobotFixture(unittest.TestCase):
     def frames(self):
         with self.lock:
             return list(self.commands)
+
+
+@unittest.skipUnless(Path(os.environ.get("Q1_MODEL_PATH", "/opt/phanthy-motus/models/q1/q1_v3.urdf")).is_file(),
+                     "requires a mounted Q1 URDF")
+class RightCircleTest(WaistRobotFixture):
+    """The driver image needs its Q1 URDF mounted for these isolated tests."""
+
+    def setUp(self):
+        super().setUp()
+        from joints import JOINT_NAMES
+        with self.lock:
+            self.positions = {name: STAND.get(name, 0.0) for name in JOINT_NAMES}
+        imu = self.robot.create_publisher(Imu, "/aima/hal/imu/state", qos_profile_sensor_data)
+
+        def publish_imu():
+            msg = Imu()
+            msg.header.stamp = self.robot.get_clock().now().to_msg()
+            msg.orientation.w = math.cos(self.imu_pitch / 2)
+            msg.orientation.y = math.sin(self.imu_pitch / 2)
+            imu.publish(msg)
+
+        self.robot.create_timer(.02, publish_imu)
+        self.mode = WALK
+        self.wait(lambda: self.call("info", "joint_command").get("last_mode") == WALK)
+        self.wait(lambda: self.call("info", "imu")["data"]["state"] == "live")
+        self.wait(lambda: self.call("info", "joints")["data"]["state"] == "live")
+
+    def test_circle_tracks_on_joint_command_and_releases(self):
+        card = "joint_command"
+        self.assertEqual(self.call("draw_right_circle", card, confirm=True)["state"], "idle")
+        preview = self.call("preview_right_circle", card)
+        self.assertTrue(preview["ok"], preview)
+        self.assertEqual(self.mode_requests, [])
+        self.assertEqual(self.frames(), [])
+        self.call("start", card)
+        result = self.expect(self.call("draw_right_circle", card, confirm=True), "completed", 35, card=card)
+        self.assertEqual(self.mode_requests, [CUSTOM, WALK])
+        self.assertTrue(result["closure"]["ok"])
+        self.assertAlmostEqual(result["closure"]["sweep_deg"], 360, delta=5)
+        self.assertLessEqual(result["closure"]["pelvis_error_m"], .002)
+        trace = self.call("circle_trace", card)["samples"]
+        self.assertEqual(trace[0]["phase"], "settling")
+        self.assertEqual(trace[-1]["phase"], "closing")
+        self.assertEqual(trace[-1]["sent_count"], result["sent_count"])
+        frames = self.frames()
+        self.assertGreater(len(frames), preview["steps"])
+        self.assertTrue(any(abs(frame["right_elbow_joint"] - STAND["right_elbow_joint"]) > .01
+                            for _, frame, _ in frames))
+        for _, frame, _ in frames:
+            self.assertEqual(tuple(frame), waist.UPPER_JOINTS)
+            for name in waist.UPPER_JOINTS[:6]:
+                self.assertAlmostEqual(frame[name], STAND[name])
+        self.assertFalse(self.velocity)
+
+    def test_backward_tilt_aborts_the_circle(self):
+        self.call("start", "joint_command")
+        reply = self.call("draw_right_circle", "joint_command", confirm=True)
+        self.wait(lambda: len(self.frames()) > 25)
+        self.imu_pitch = -.05
+        result = self.expect(reply, "failed", card="joint_command")
+        self.assertIn("倾斜", result["message"])
+        self.assertGreater(result["peak_tilt_deg"], 2)
+        self.assertEqual(self.mode, WALK)
+
+    def test_stop_move_cancels_the_circle(self):
+        self.call("start", "joint_command")
+        reply = self.call("draw_right_circle", "joint_command", confirm=True)
+        self.wait(lambda: self.call("status", "joint_command")["state"] == "drawing")
+        self.call("stop_move", "joint_command")
+        self.expect(reply, "stopped", card="joint_command")
+        self.assertEqual(self.mode, WALK)
+
+    def test_missing_joint_feedback_aborts_the_circle(self):
+        self.call("start", "joint_command")
+        reply = self.call("draw_right_circle", "joint_command", confirm=True)
+        self.wait(lambda: len(self.frames()) > 25)
+        self.publish_joints = False
+        result = self.expect(reply, "failed", card="joint_command")
+        self.assertIn("过期", result["message"])
+        self.assertEqual(self.mode, WALK)
 
 
 class WaistStartupTest(WaistRobotFixture):

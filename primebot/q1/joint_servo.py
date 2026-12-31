@@ -1,7 +1,6 @@
 """ActuCore joint-position stream for the Q1's two four-axis arms."""
 import json
 import math
-from collections import deque
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -11,7 +10,7 @@ import time
 from common.control.sink import ControlSink, Verdict
 from common.teleop_contract import unique_json_pairs
 from common.vendor_runtime import action_schema, tool
-from imu_source import FULL_IMU, imu_quaternion, roll_pitch_yaw
+from imu_source import CircleTiltGuard
 from teleop_kinematics import (
     BASE_LINK, DUAL_ARM_INDICES, DUAL_ARM_JOINTS, Q1ArmKinematics, UPPER_BODY_JOINTS, WAIST_INDICES,
 )
@@ -28,11 +27,6 @@ WAIT_FOR_TRAJECTORY_S = 8
 MAX_WAIT_FOR_TRAJECTORY_S = 25
 OWNER = "joint_servo"
 JOINT_STREAM_SOURCE = "primebot:q1_ik"
-# Conservative bounds for the standalone demonstration, in radians.
-MAX_ENTRY_TILT = math.radians(5)
-MAX_TILT_CHANGE = math.radians(2)
-MAX_WAIST_DRIFT = 0.01
-MAX_LEFT_DRIFT = 0.02
 
 
 class JointServoVendorBackend(UpperBodyTeleopBackend):
@@ -42,47 +36,29 @@ class JointServoVendorBackend(UpperBodyTeleopBackend):
         super().__init__(motion, wait_for_state)
         self._stream = {"sequence": 0, "pose": None}
         self._imu = imu
-        self._entry_rp = None
-        self._tilt = {}
+        self._circle_guard = None
 
-    def _attitude(self):
-        sample = self._imu.get(FULL_IMU)
-        if sample and 0 <= time.monotonic() - sample[0] <= 0.25:
-            quat = imu_quaternion(FULL_IMU, sample[1])
-            if quat is not None:
-                return roll_pitch_yaw(quat)[:2]
-        raise RuntimeError("机身 IMU 姿态不可用或已过期")
-
-    def _check_tilt(self):
-        rp = self._attitude()
-        delta = math.dist(rp, self._entry_rp)
-        peak = max(math.degrees(delta), self._tilt.get("peak_tilt_deg", 0.0))
-        self._tilt = {"entry_rp_rad": self._entry_rp, "body_rp_rad": rp,
-                      "tilt_change_deg": math.degrees(delta), "peak_tilt_deg": peak}
-        if math.hypot(*rp) > MAX_ENTRY_TILT or delta > MAX_TILT_CHANGE:
-            raise RuntimeError("机身倾斜超限，已停止画圆")
+    @property
+    def _tilt(self):
+        return self._circle_guard.status if self._circle_guard else {}
 
     def _switch_mode(self, mode_desc, mode_code, timeout_s=8.0, *, check_cancel=None):
         def watch_entry():
             if check_cancel is not None:
                 check_cancel()
-            self._check_tilt()
+            self._circle_guard.check()
 
-        monitor = self._entry_rp is not None and mode_desc == CUSTOM_UPPER_MODE
+        monitor = self._circle_guard is not None and mode_desc == CUSTOM_UPPER_MODE
         return super()._switch_mode(mode_desc, mode_code, timeout_s,
                                     check_cancel=watch_entry if monitor else check_cancel)
 
     def acquire(self, *, circle=False, **options):
         if not self.active:
-            self._entry_rp = None
-            self._tilt = {}
+            self._circle_guard = None
             if circle:
                 try:
                     self._motion.custom_state((WALK[0],), MC_FRESH_S)
-                    rp = self._attitude()
-                    if math.hypot(*rp) > MAX_ENTRY_TILT:
-                        raise RuntimeError("机身倾斜超过 5°，未接管上肢")
-                    self._entry_rp = rp
+                    self._circle_guard = CircleTiltGuard(self._imu)
                 except (RuntimeError, ValueError) as exc:
                     return {"ok": False, "error": str(exc)}
         return {**super().acquire(**options), **self._tilt}
@@ -95,8 +71,8 @@ class JointServoVendorBackend(UpperBodyTeleopBackend):
                 if not self._authority:
                     raise RuntimeError("上肢控制权已释放")
                 self._check_standing(require_custom_upper=True)
-                if self._entry_rp is not None:
-                    self._check_tilt()
+                if self._circle_guard is not None:
+                    self._circle_guard.check()
                 positions = (*payload["waist_position"], *payload["arm_position"])
                 pose = dict(zip(UPPER_BODY_JOINTS, positions, strict=True))
                 if not self._pub.get_subscription_count():
@@ -461,45 +437,15 @@ class JointServoCard:
 
     def _circle_frames(self, cancel, prepared):
         import numpy as np
-        from q1_ik import START_DRIFT_RAD, circle_steps
-
-        held, _ = prepared
+        from q1_ik import standalone_circle_frames
 
         def sample():
             upper, age = self._observation()
             with self._lock:
                 self._last_measured = list(upper[2:])
-            measured = np.asarray(upper)
-            if np.max(np.abs(measured[:2] - held[:2])) > MAX_WAIST_DRIFT:
-                raise RuntimeError("画圆期间腰部偏移超限")
-            if np.max(np.abs(measured[2:6] - held[2:6])) > MAX_LEFT_DRIFT:
-                raise RuntimeError("画圆期间左臂偏移超限")
-            return measured, age
+            return np.asarray(upper), age
 
-        # Hold all ten pre-entry targets through the controller's initial
-        # transient. Do not count this motion towards the circle.
-        recent = deque(maxlen=RATE_HZ // 3)
-        origin = self._model.fk_arm("right", held[6:], waist=held[:2])["position"]
-        for i in range(2 * RATE_HZ):
-            if cancel.is_set():
-                return
-            measured, age = sample()
-            if np.max(np.abs(measured - held)) > START_DRIFT_RAD:
-                raise RuntimeError("接管后上肢偏移超限，已取消画圆")
-            recent.append(measured)
-            if i >= RATE_HZ and np.max(np.ptp(recent, axis=0)) <= 0.002:
-                break
-            actual = self._model.fk_arm("right", measured[6:], waist=measured[:2])["position"]
-            yield held[:2], held[2:], age, None, {
-                "phase": "settling", "frame_index": i, "waiting": True,
-                "waist_rad": measured[:2].tolist(), "actual_rad": measured[6:].tolist(),
-                "target_rad": held[6:].tolist(), "command_rad": held[6:].tolist(),
-                "actual_m": actual, "actual_pelvis_m": actual, "target_m": origin, "command_m": origin,
-                "error_m": math.dist(actual, origin),
-            }
-        else:
-            raise RuntimeError("接管后上肢未稳定，已取消画圆")
-        yield from circle_steps(self._model, sample, cancel, lambda: not cancel.is_set(), prepared=prepared)
+        yield from standalone_circle_frames(self._model, sample, cancel, prepared)
 
     def _draw_circle(self, cancel, prepared):
         from q1_ik import CLOSE_TIMEOUT_FRAMES, MAX_DURATION_S

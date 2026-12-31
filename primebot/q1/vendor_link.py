@@ -187,6 +187,8 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
+            if motion is not None:
+                motion.imu = transport.imu
             session = session_factory(transport, conn.send, motion, LedTransport(node, conn.send))
             speech = TtsSession(node, conn.send)
             inbox, closing = deque(), False
@@ -366,7 +368,7 @@ class VendorLink:
         # stop_motion can issue DEFAULT_POS or a mode switch. No preset can
         # be active under a teaching reservation, so never reset the arms here.
         changes_pose = kind in ("motion", "stop_motion") or (
-            kind == "locomotion" and payload[0] not in ("info", "status", "start", "stop", "stop_move"))
+            kind == "locomotion" and payload[0] not in ("info", "status", "start", "stop", "stop_move", "circle_trace"))
         if exclusive:
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
             if changes_pose:

@@ -67,7 +67,7 @@ def build_plugins(config, namespace, ros):
         LocoCard(link),
         WaistCard(link),
         joints,
-        JointCommandCard(link),
+        JointCommandCard(link, read_joints, joints.model_path),
         Q1IKCard(namespace, ros, read_joints, joints.model_path, servo.ik_session),
         servo,
         Q1TeleopControlCard(
