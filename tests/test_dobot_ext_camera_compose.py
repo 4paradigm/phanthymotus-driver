@@ -60,7 +60,7 @@ def sdk(tmp_path):
     return root
 
 
-def test_usb_only_targets_exact_node_and_keeps_base_opt_in(host, capsys):
+def test_usb_only_targets_exact_node_and_masks_production_mounts(host, capsys):
     probe.main(["--usb-only"])
     captured = capsys.readouterr()
     assert "SDK not checked" in captured.err
@@ -71,12 +71,28 @@ def test_usb_only_targets_exact_node_and_keeps_base_opt_in(host, capsys):
     assert "privileged" not in service and "device_cgroup_rules" not in service
     assert service["cap_drop"] == ["MKNOD"] and service["restart"] == "no"
     assert service["environment"]["DOBOT_CONTROLLER_IP"] == ""
-    assert [m["source"] for m in service["volumes"]] == [str(probe.LIBUSB.resolve())]
+    assert service["environment"]["PYTHONPATH"] == "/work"
+    assert service["volumes"][:2] == [
+        {"type": "tmpfs", "target": "/dev/bus/usb"},
+        {"type": "tmpfs", "target": "/opt/dobot-camera"},
+    ]
+    assert [m["source"] for m in service["volumes"][2:]] == [str(probe.LIBUSB.resolve())]
+
+
+def test_standard_deployment_uses_usbfs_and_same_runtime_as_staged_sdk(host, staged_sdk):
     base = yaml.safe_load(Path(probe.__file__).with_name("service.yml").read_text())["dobot-cra"]
+    assert base["container_name"] == "embodied-dobot-cra"
+    assert base["restart"] == "always" and base["network_mode"] == "host"
     assert "DOBOT_CONTROLLER_IP=${DOBOT_CONTROLLER_IP:-192.168.200.1}" in base["environment"]
     assert not base.get("devices") and not base.get("privileged")
-    assert not base.get("device_cgroup_rules")
-    assert all(not str(v).startswith("/dev") for v in base["volumes"])
+    assert base["device_cgroup_rules"] == ["c 189:* rw"]
+    assert base["cap_drop"] == ["MKNOD"]
+    assert [v for v in base["volumes"] if ":/dev" in v] == [
+        "${DOBOT_CAMERA_USB_DIR:-/dev/bus/usb}:/dev/bus/usb:ro"]
+    assert "${DOBOT_CAMERA_SDK_DIR:-/opt/dobot-camera}:/opt/dobot-camera:ro" in base["volumes"]
+    env = dict(value.split("=", 1) for value in base["environment"])
+    for key, value in probe._staged_runtime(staged_sdk)[1].items():
+        assert env[key] == value
 
 
 def test_compose_preserves_arm_defaults_and_only_camera_overlay_clears_ip(host, staged_sdk, tmp_path):
@@ -92,20 +108,40 @@ def test_compose_preserves_arm_defaults_and_only_camera_overlay_clears_ip(host, 
     fragment = Path(probe.__file__).with_name("service.yml").read_text()
     base = tmp_path / "base.yml"
     base.write_text("services:\n" + indent(fragment.replace("__IMAGE__", "dobot:compose-test"), "  "))
-    overlay = json.dumps(probe.override(None, staged_sdk))
 
-    def resolve(*extra):
+    def resolve(override=None):
+        extra = ["-f", "-"] if override is not None else []
         result = subprocess.run(
             [*compose, "-p", "dobot-camera-test", "-f", str(base), *extra, "config"],
-            cwd=tmp_path, env=env, input=overlay, capture_output=True, text=True, check=True, timeout=10,
+            cwd=tmp_path, env=env, input=json.dumps(override), capture_output=True, text=True,
+            check=True, timeout=10,
         )
-        return yaml.safe_load(result.stdout)["services"]["dobot-cra"]["environment"]["DOBOT_CONTROLLER_IP"]
+        return yaml.safe_load(result.stdout)["services"]["dobot-cra"]
 
+    env.update(DOBOT_CAMERA_SDK_DIR="", DOBOT_CAMERA_USB_DIR="")
     for address, expected in [(None, "192.168.200.1"), ("", "192.168.200.1"), ("192.0.2.10", "192.0.2.10")]:
         if address is not None:
             env["DOBOT_CONTROLLER_IP"] = address
-        assert resolve() == expected
-        assert resolve("-f", "-") == ""
+        default = resolve()
+        assert default["environment"]["DOBOT_CONTROLLER_IP"] == expected
+        mounts = {v["target"]: v for v in default["volumes"]}
+        for path in ("/dev/bus/usb", "/opt/dobot-camera"):
+            assert mounts[path]["source"] == path and mounts[path]["read_only"]
+        single = resolve(probe.override(None, staged_sdk))
+        assert single["environment"]["DOBOT_CONTROLLER_IP"] == ""
+        assert single["restart"] == "no"
+        assert {v["target"] for v in single["volumes"] if v["type"] == "tmpfs"} == {
+            "/dev/bus/usb", "/opt/dobot-camera"}
+        assert len(single["devices"]) == 1
+        assert single["devices"][0]["target"] == "/dev/bus/usb/002/005"
+
+    env.update(DOBOT_CAMERA_SDK_DIR="/opt/hik/staged", DOBOT_CAMERA_USB_DIR="/dev/camera-usb")
+    mounts = {v["target"]: v for v in resolve()["volumes"]}
+    assert mounts["/opt/dobot-camera"]["source"] == "/opt/hik/staged"
+    assert mounts["/dev/bus/usb"]["source"] == "/dev/camera-usb"
+    usb_only = resolve(probe.override(None, None))
+    assert usb_only["environment"]["PYTHONPATH"] == "/work"
+    assert not any(v.get("source") in ("/dev/camera-usb", "/opt/hik/staged") for v in usb_only["volumes"])
 
 
 @pytest.mark.parametrize("field,value", [
@@ -144,10 +180,9 @@ def test_reject_regular_file_instead_of_device(host, monkeypatch):
 
 def test_sdk_mounts_are_narrow_readonly_and_keep_work(host, sdk):
     service = probe.override(None, sdk)["services"]["dobot-cra"]
-    mounts = service["volumes"]
+    mounts = [v for v in service["volumes"] if v["type"] == "bind"]
     assert len(mounts) == 3
-    assert all(v["type"] == "bind" and v["read_only"]
-               and not v["bind"]["create_host_path"] for v in mounts)
+    assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in mounts)
     assert [v["source"] for v in mounts[1:]] == [
         str(sdk.resolve() / "lib"), str(sdk.resolve() / "python/Mv3dRgbdImport")]
     assert service["environment"]["PYTHONPATH"] == "/work:/opt/dobot-camera/python"
@@ -208,9 +243,9 @@ def test_staged_sdk_uses_bundled_usb_and_separate_component_roots(host, staged_s
     assert env["MV3D_RGBD_SDK_PATH"] + "/lib/aarch64" == rgbd
     assert env["DOBOT_CONTROLLER_IP"] == ""
     assert env["PYTHONPATH"] == "/work:/opt/dobot-camera/python"
-    assert [m["target"] for m in service["volumes"]] == [
+    assert [m["target"] for m in service["volumes"] if m["type"] == "bind"] == [
         rgbd, mvcc, "/opt/dobot-camera/python/Mv3dRgbdImport"]
-    assert all(m["read_only"] for m in service["volumes"])
+    assert all(m["read_only"] for m in service["volumes"] if m["type"] == "bind")
 
 
 def test_broken_staged_runtime_cannot_fall_back_to_flat_runtime(host, staged_sdk):

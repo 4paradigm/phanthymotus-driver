@@ -126,11 +126,17 @@ def override(port, sdk_dir):
             env["PYTHONPATH"] = f"/work:{RUNTIME}/python"
             env["LD_LIBRARY_PATH"] += f":{RUNTIME}/lib"
     env["DOBOT_CONTROLLER_IP"] = ""
+    # Compose merges volumes by target. Mask both standard directory binds
+    # before mounting just the selected node and the validated SDK pieces.
+    # Otherwise --usb-only would inherit a working SDK and the entire USB bus.
+    isolated = [{"type": "tmpfs", "target": path} for path in (str(DEV_USB), RUNTIME)]
+    if sdk_dir is None:
+        env["PYTHONPATH"] = "/work"
     node = _camera(port)
     return {"services": {"dobot-cra": {
         "devices": [f"{node}:{node}:rw"],
         "cap_drop": ["MKNOD"],
-        "volumes": volumes,
+        "volumes": isolated + volumes,
         "environment": env,
         # A later boot can assign the same device number to unrelated hardware.
         "restart": "no",

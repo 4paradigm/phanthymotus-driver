@@ -93,7 +93,7 @@ SDK 及构建工具固定版本，源码校验 SHA-256；构建机需访问 GitH
 只启用机械臂时也会安装 Pillow。旧版 ARM64 镜像 `release.261230.9673710` 的本机 Docker 报告大小为 1,230,483,388 字节，未单独测量 Pillow 所占空间。
 部署使用 `/deploy/service.yml`、host 网络、平台 DDS loopback 配置，domain 42，
 MCP 端口 `15746`，容器名 `embodied-dobot-cra`。机械臂组件无需主机 SDK 或 privileged。相机所需的厂商库、模式参数和 USB 访问条件见[外接相机说明](EXT_CAMERA.md)。
-相机联调使用临时 Compose 覆盖配置。USB 节点、SDK 目录、`PYTHONPATH` 或 `LD_LIBRARY_PATH` 变动后，需重新生成并核对合并配置。
+GitHub 的标准部署命令会只读挂载主机预先准备的 `/opt/dobot-camera` 和 `/dev/bus/usb`。默认容器可读写 USB 总线中的字符设备。首次准备 SDK、限制可见 USB 目录和临时单节点联调步骤见[标准部署](EXT_CAMERA.md#github-标准部署)。
 
 ```bash
 python3 -m venv .venv

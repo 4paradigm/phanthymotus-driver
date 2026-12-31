@@ -2,6 +2,12 @@
 
 [操作步骤](README.md) · [设计约束](DESIGN.md) · [运行依赖和离线测试命令](../../EXT_CAMERA.md)
 
+## 标准部署复验
+
+本轮修改了镜像中的服务模板和单相机检查脚本。按 GitHub 部署脚本的格式，将服务片段置于 `services` 下并替换镜像名，离线验证 Compose 的标准挂载、自定义目录、控制器默认地址和临时单节点配置。
+
+使用 `db29c78b` 镜像和本轮服务配置在本地 ARM64 Docker 中复验。网络关闭，宿主 USB 目录换成测试目录，未启动机械臂服务。挂载实际暂存的海康 V1.4.0.3 后，版本接口返回 1.4.0，MVCC、USB3 Vision 传输库和 libusb 均可加载。无相机时返回 `NO_DEVICE`。改挂空 SDK 目录后返回 `SDK_MISSING`，两种情况下五个工具均可列出。真实 USB 访问、热插拔和取流仍待在 Jetson 上验收。
+
 ## 复验清单
 
 先运行离线测试，覆盖[实例与共享会话](../../../../tests/test_dobot_ext_camera.py)、[海康适配器](../../../../tests/test_dobot_hikrobot_camera.py)和[图像编解码](../../../../tests/test_dobot_camera_codec.py)。现场验收需另外记录驱动版本、运行镜像、SDK、固件、USB 速率、各路接收计数与时间窗口。

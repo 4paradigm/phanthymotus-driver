@@ -19,10 +19,32 @@
 - 彩色 JPEG 编码和校验需要运行环境安装 [requirements.txt](requirements.txt) 固定的 `Pillow==12.2.0`，深度转换使用 NumPy。Pillow 随 CRA 镜像安装，只使用机械臂时也会占用这部分空间。旧版 CRA 镜像可能缺少 Pillow。挂载厂商 SDK 不会补装 Python 依赖，联调前需核对容器内的版本和 JPEG 支持。
 - 机械臂已有的越疆 Python SDK 与相机的海康 RGB-D SDK 各自独立。仓库不分发海康二进制包。实机需核实支持本机型、系统和 Linux aarch64 的厂商发行包、授权、动态库、Python 版本以及运行账号的最小 USB 访问范围。
 - 适配器延迟导入厂商的 `Mv3dRgbdImport.Mv3dRgbdApi` 和 `Mv3dRgbdImport.Mv3dRgbdDefine`。按厂商提供的结构调用，参考 [RGB-D SDK 说明](https://www.v-club.com/home/article/1467)、[SDK 头文件](https://gitee.com/Hikrobot/Mv3dRgbdSDK/blob/master/Include/Mv3dRgbdApi.h) 和 [Python 调用示例](https://www.iotword.com/34784.html)。每次取帧后复制数据再请求下一帧。使用现有设备模式，不改相机参数。
-- 部署配置不自动挂载全部 USB，也不放开设备权限。基础服务中 `DOBOT_CONTROLLER_IP` 未设置或为空时，仍使用原 LAN2 默认地址。仅相机模式须使用下文的临时 Compose 覆盖文件，核对合并后的容器环境中控制器地址为空，并确认平台未恢复旧的关节连接参数。只在主机环境中留空无法禁用反馈。
+- 标准部署启动完整驱动。`DOBOT_CONTROLLER_IP` 未设置或为空时，仍使用原 LAN2 默认地址。只在主机环境中留空无法禁用反馈。临时单相机检查见下文。
 - 经验证的模式参数放在 [config.yaml](config.yaml) 的 `ext_camera` 节中，或由 `CONFIG_PATH` 指向的配置提供。四项默认均为 `null`。不同设备若标定或输出模式不同，不应共用同一份参数。
 
-### Jetson 单相机联调检查
+### GitHub 标准部署
+
+首次在 Jetson 准备 SDK 时，使用可信的 Linux V1.4.0.3 ZIP 和仓库里的[暂存脚本](deploy/stage_ext_camera_sdk.py)。在管理员管理的目录中保留三部分运行库，避免将普通用户可写的目录加入驱动的 Python 和动态库搜索路径。以下示例在仓库根目录执行，目标目录需要尚不存在。若旧部署已自动创建空目录，先用 `sudo rmdir /opt/dobot-camera` 移除空目录，保留任何已有内容。
+
+```bash
+sdk_zip=/path/to/SDK_Mv3dRgbd_Linux_V1.4.0.3_250213.zip
+sudo python3 -B dobot/cra/deploy/stage_ext_camera_sdk.py "$sdk_zip" /opt/dobot-camera
+```
+
+停下画布项目并确认机械臂停稳后，执行 GitHub 构建回执里的 `run-pr-image.sh` 命令。脚本直接读取镜像内的[服务模板](deploy/service.yml)，无需额外覆盖文件。原有 PR 项目可原地更新，其他项目中的同名容器或占用 15746 的旧服务需要先安排切换。更新 SDK 目录或改挂载后请重建容器。
+
+- `DOBOT_CAMERA_SDK_DIR` 默认取宿主机 `/opt/dobot-camera`。容器内固定只读挂载到 `/opt/dobot-camera`。保留 `/work`，同时加载 `python` 绑定和两组 ARM64 库。缺少厂商包时，其他卡仍可使用，相机报告 `SDK_MISSING`。
+- `DOBOT_CAMERA_USB_DIR` 默认取 `/dev/bus/usb`。目录只读挂载，允许读写其中的 USB 字符设备（主设备号 189）。这允许热插拔后发现新编号，**容器的 USB 权限覆盖总线内的其他设备**，型号过滤只在适配器中生效。未开启特权模式，移除 `MKNOD`，不映射整个 `/dev`。要求更小范围时可将该变量指向只含指定相机节点的受管目录，保留 `BBB/DDD` 层级。纯机械臂可指定空目录。
+
+以下命令仅核对容器挂载、加载 SDK 并列出 USB 节点，不启动取流。正式验收还需检查设备序列号、彩色和深度解码、停止与重开。
+
+```bash
+sudo docker inspect -f '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}' embodied-dobot-cra
+sudo docker exec embodied-dobot-cra python3 -B -c 'from Mv3dRgbdImport.Mv3dRgbdApi import Mv3dRgbd; print("RGB-D SDK OK")'
+sudo docker exec embodied-dobot-cra ls -lR /dev/bus/usb
+```
+
+### Jetson 临时单相机联调检查
 
 [检查脚本](deploy/ext_camera_compose.py)在 Linux ARM64 主机上执行，读取 sysfs，按 VID、PID 和型号选中相机并核对字符设备号。多台时请用 `--port` 指定脚本列出的物理路径。路径用于本轮挂载，画布仍按 SDK 序列号绑定。两个实例可共享这一个节点。
 
@@ -50,9 +72,9 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 - `Mv3dRgbdSDK/lib/aarch64` 提供 RGB-D 动态库及配置。暂存脚本检查 ARM64 文件头，未做厂商签名认证。
 - `MVS/lib/aarch64` 提供相机控制库、USB 传输库和相对链接。在 `CommonParameters.ini` 副本的 `[U3V]` 下设置 `TransferWays=1`。实测保留默认传输块 1 MiB 与缓存 5 即可启动，未调整主机 `usbfs_memory_mb`。
 - `python/Mv3dRgbdImport` 提供两个厂商绑定文件。仅在副本中把写死的 linux64 主库路径改成容器内对应的 ARM64 绝对路径。
-- 这是独立相机联调配置，显式清空控制器地址、关闭自动重启并移除 MKNOD。默认服务保持不变，平台不会自动应用它。不要将其直接用于运行中的机械臂项目。检查前确认基础服务未启用特权或全量设备挂载，合并后的配置不会自动移除已有映射。
+- 临时配置用两个空的 tmpfs 替换标准服务的 USB 和 SDK 目录挂载，再加入指定节点和已检查的库。它显式清空控制器地址并关闭自动重启。核对合并后的配置没有其他设备映射，平台未恢复旧关节参数。完整镜像仍包含机械臂插件。不要将该配置直接用于运行中的机械臂项目。
 
-### 何时重新生成覆盖配置
+### 何时重新生成临时覆盖配置
 
 使用暂存目录的 `--sdk-dir` 会将 `PYTHONPATH` 设为 `/work:/opt/dobot-camera/python`，将 `LD_LIBRARY_PATH` 设为 `/opt/dobot-camera/Mv3dRgbdSDK/lib/aarch64:/opt/dobot-camera/MVS/lib/aarch64`。`--usb-only` 仅将库搜索路径 `LD_LIBRARY_PATH` 设为 `/opt/dobot-camera/usb`。Compose 会替换基础服务中对应变量的整项值，不会自动拼接原有路径。
 
