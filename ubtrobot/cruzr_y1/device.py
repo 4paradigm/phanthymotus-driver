@@ -963,20 +963,11 @@ class LidarSensorPlugin:
         return result
 
     def _scan_interface(self):
-        # The physical mount is applied once before publication.
-        interface = {"schema": "motus.scan/1", "frame_id": "base_link",
-                     "points_topic": self._points_topic, "rate_hz": self._hz,
-                     "mount_to_base": {"x": 0., "y": 0., "yaw": 0., "source": "chassis_sdk"}}
-        if self._self_filter_enabled:
-            # Navi applies a top-level self_filter_box to the float32 wire
-            # points. Describe the mask already applied before rounding without
-            # asking it to drop additional points on the boundary.
-            interface["vendor"] = {"self_filter_box": {
-                "front": LaserSelfFilter.HALF_LENGTH_M,
-                "rear": LaserSelfFilter.HALF_LENGTH_M,
-                "half_width": LaserSelfFilter.HALF_WIDTH_M,
-            }}
-        return interface
+        # Transform and optional self-filter run before float32 encoding.
+        # A consumer-side box would discard retained points rounded onto the edge.
+        return {"schema": "motus.scan/1", "frame_id": "base_link",
+                "points_topic": self._points_topic, "rate_hz": self._hz,
+                "mount_to_base": {"x": 0., "y": 0., "yaw": 0., "source": "chassis_sdk"}}
 
     def _topics(self):
         return [{"topic": self._points_topic, "format": "sensor/pointcloud",

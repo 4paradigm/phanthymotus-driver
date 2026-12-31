@@ -203,12 +203,8 @@ class FrontendContracts(unittest.TestCase):
                 self.assertEqual(scan['ranges'][index], native.ranges[index])
             info = card.dispatch('info', {})
             self.assertNotIn('self_filter_box', info['scan_interface'])
+            self.assertNotIn('vendor', info['scan_interface'])
             self.assertEqual(card.get_tool()['scan_interface'], info['scan_interface'])
-            box = info['scan_interface'].get('vendor', {}).get('self_filter_box')
-            if card is enabled:
-                self.assertEqual({'front': .35, 'rear': .35, 'half_width': .35}, box)
-            else:
-                self.assertIsNone(box)
             self.assertEqual(.35, info['self_filter_half_length_m'])
             self.assertEqual(.35, info['self_filter_half_width_m'])
             self.assertEqual(0., info['self_filter_corner_cut_m'])
@@ -242,7 +238,7 @@ class FrontendContracts(unittest.TestCase):
         from laser_self_filter import LaserSelfFilter
         card, _ = self.laser_card(self_filter_enabled=True)
         interface = card.get_tool()['scan_interface']
-        edge = interface['vendor']['self_filter_box']['front']
+        edge = card.dispatch('info', {})['self_filter_half_length_m']
         # A return outside the mask may round down when encoded as float32.
         outside = math.nextafter(edge, math.inf)
         payload = {'points': [{'x': edge, 'y': 0.}, {'x': outside, 'y': 0.}]}

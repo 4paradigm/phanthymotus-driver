@@ -29,6 +29,7 @@
 | 项目 | 采样依据 | 记录 |
 |---|---|---|
 | 指令 TTL | 上游逐帧 `ttl_ms` 与接收上限，`last_command.receive_age_ms`、`wait_ms` 和剩余有效期 `remaining_ms` | 待测 |
+| 里程计反馈 | 记录实测镜像、`loco_state.info.odom_clock`、独立里程计话题和 `base_servo.info.measured`。按 `source_stamp_ns` 对齐，核对 `stamp_source`、`clock_verified`，统计 `received_ms - reader_receipt_ns / 1e6` 和反馈缺失次数。未校时的 ROS 帧应满足 `stamp_ms == reader_receipt_ns // 1000000`，首收前的传输耗时标为未知。 | 待测 |
 | 观测有效期 | `obs_stamp_ms` 到处理时的 `observation_age_ms`、`max_obs_age_ms`，核对源时钟及 `measured.clock_verified` | 待测 |
 | 软件看门狗 | `control_interface.rate.watchdog_ms`、有效新指令间隔、断流后停车耗时和 `last_command.expiry_basis`。若 TTL 或观测先到期，单独标注 | 待测 |
 | 硬件看门狗 | 配置 `hardware_watchdog_ms`、实际下发 `last_drive.watchdog_ms`、厂商记录的 `watchdog_timeout`（ns 转 ms）、相邻 Drive 间隔及 `last_drive.rpc_ms`。区分 `refresh` 与新帧，核对同帧 `expires_wall_ms` 未被延长。主动 Stop 不能证明独立硬件超时生效 | 待测 |
