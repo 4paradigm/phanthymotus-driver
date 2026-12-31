@@ -1035,3 +1035,118 @@ def test_head_gesture_preempts_head_servo_and_preserves_arm_lease(rig):
     assert rig.router.status()["active_owner"] == "arm_gesture"
     assert servo.dispatch("resume", {})["ok"]
 
+
+def test_start_and_resume_auto_activate_from_ready(rig):
+    plugin = rig.make(False)
+    calls = []
+    plugin._interlocks.prime = lambda: calls.append("prime")
+
+    def fake_activate(client, stop_event=None):
+        calls.append(("activate", stop_event is plugin._shutdown))
+        rig.robot["state"] = 4
+
+    plugin._interlocks.ensure_active = fake_activate
+    rig.robot["state"] = 3
+
+    result = plugin.dispatch("start", WIRE)
+    assert result["ok"] and result["state"] == "loading"
+    assert calls == ["prime", ("activate", True), "prime"]
+    assert any(e["event"] == "activated" and "READY -> ACTIVE" in e["reason"] for e in result["events"])
+    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1])
+    assert len(rig.router.messages) == 1
+
+    # Pause, drop back to READY (3), and verify resume also auto-activates.
+    assert plugin.dispatch("pause", {})["ok"]
+    calls.clear()
+    rig.robot["state"] = 3
+    resumed = plugin.dispatch("resume", {})
+    assert resumed["ok"] and resumed["state"] == "loading"
+    assert calls == ["prime", ("activate", True), "prime"]
+
+
+def test_ready_auto_activation_gates_unsafe_states_and_never_fires_mid_stream(rig):
+    plugin = rig.make(False)
+    activations = []
+    plugin._interlocks.ensure_active = lambda client, stop_event=None: (
+        activations.append(1), rig.robot.__setitem__("state", 4)
+    )
+
+    # Non-READY states (E_STOP, IDLE, stale READY) must NOT trigger activation.
+    for state_val, fresh in ((7, True), (2, True), (3, False)):
+        rig.robot["state"] = state_val
+        rig.robot["fresh"] = fresh
+        res = plugin.dispatch("start", WIRE)
+        assert not res["ok"] and "fresh ACTIVE" in res["error"]
+    assert activations == []
+
+    # Active blocking fault, non-idle MPC, or head lease conflict must block before activation.
+    rig.robot["state"] = 3
+    rig.robot["fresh"] = True
+    plugin._interlocks.blocking_fault = "neck_yaw_joint fault 9"
+    assert not plugin.dispatch("start", WIRE)["ok"]
+    plugin._interlocks.blocking_fault = None
+    plugin._interlocks.idle = lambda now: False
+    assert not plugin.dispatch("start", WIRE)["ok"]
+    plugin._interlocks.idle = lambda now: True
+    assert rig.router.acquire("head_control")
+    assert not plugin.dispatch("start", WIRE)["ok"]
+    rig.router.release("head_control")
+    assert activations == []
+
+    # dry_run=True must never touch /activate_service.
+    dry = rig.make(True)
+    assert dry.dispatch("start", WIRE)["ok"]
+    assert dry.dispatch("stop", {})["ok"]
+    assert activations == []
+
+    # Activation failure aborts cleanly without taking head ownership or subscribing.
+    def fail_activate(client, stop_event=None):
+        raise RuntimeError("Q5 /activate_service did not confirm activation")
+
+    before_cfg = list(rig.bridge.configured)
+    plugin._interlocks.ensure_active = fail_activate
+    failed = plugin.dispatch("start", WIRE)
+    assert not failed["ok"] and "activate_service" in failed["error"]
+    assert rig.router.owner is None and rig.bridge.configured == before_cfg
+
+    # Mid-stream ACTIVE -> READY drop must fault/pause instead of auto-reactivating.
+    plugin._interlocks.ensure_active = lambda client, stop_event=None: (
+        activations.append("mid"), rig.robot.__setitem__("state", 4)
+    )
+    rig.robot["state"] = 4
+    assert plugin.dispatch("start", WIRE)["ok"]
+    rig.tick(plugin)
+    rig.robot["state"] = 3
+    waits = iter((False, True))
+    plugin._shutdown.wait = lambda timeout: next(waits)
+    plugin._run()
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "paused" and "fresh ACTIVE" in info["fault_reason"]
+    assert activations == []
+
+
+def test_interlocks_ensure_active_delegates_to_control_contract(monkeypatch):
+    interlocks = head_servo._RobotInterlocks.__new__(head_servo._RobotInterlocks)
+    interlocks.node = object()
+    interlocks.activate_client = None
+    seen = []
+    cached = object()
+
+    def fake_ensure(client, node, act_client, stop_event):
+        seen.append((client, node, act_client, stop_event))
+        return cached, None
+
+    monkeypatch.setattr(head_servo, "q5_ensure_active", fake_ensure)
+    stop_ev = threading.Event()
+    interlocks.ensure_active("client_obj", stop_event=stop_ev)
+    assert interlocks.activate_client is cached
+    assert seen == [("client_obj", interlocks.node, None, stop_ev)]
+
+    monkeypatch.setattr(
+        head_servo,
+        "q5_ensure_active",
+        lambda client, node, act_client, stop_event: (cached, {"ok": False, "message": "boom"}),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        interlocks.ensure_active("client_obj", stop_event=stop_ev)
+

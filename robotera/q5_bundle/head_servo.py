@@ -11,6 +11,7 @@ import time
 
 from body_command import get_router
 from common.control import ControlSink, Verdict, parse_descriptor
+from control_contract import q5_ensure_active
 from joint_limits import JOINT_LIMITS, limits_for
 from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH
 
@@ -120,12 +121,24 @@ class _RobotInterlocks:
             raise
         self.pending = None
         self.sent_at = self.idle_at = float("-inf")
+        self.activate_client = None
 
     def reset(self):
         if self.pending is not None:
             self.client.remove_pending_request(self.pending)
             self.pending = None
         self.sent_at = self.idle_at = float("-inf")
+
+    def ensure_active(self, client, stop_event=None):
+        """Transition Q5 from READY(3) to ACTIVE(4) via /activate_service without moving arms."""
+        self.activate_client, err = q5_ensure_active(
+            client,
+            self.node,
+            self.activate_client,
+            stop_event,
+        )
+        if err is not None:
+            raise RuntimeError(err.get("message") or "Q5 /activate_service activation failed")
 
     def prime(self):
         # ROS spins on a separate thread. Require fresh evidence on each start.
@@ -524,6 +537,7 @@ class Plugin:
             if self._interlocks is None:
                 raise RuntimeError("Q5 interlocks unavailable")
             self._interlocks.prime()
+            self._maybe_activate_from_ready()
             self._check_hardware(time.monotonic())
             if not self._router.acquire(CARD):
                 raise RuntimeError("another Q5 card owns the head")
@@ -606,6 +620,43 @@ class Plugin:
                 raise RuntimeError(problem)
             return None
         return {name: positions[name] for name in JOINTS}
+
+    def _maybe_activate_from_ready(self):
+        """Auto-transition Q5 from fresh READY(3) to ACTIVE(4) on start/resume.
+
+        Follows head_gesture / leg_control (control_contract.q5_ensure_active):
+        calls /activate_service without moving the arms, only after every other
+        pre-activation safety gate (MPC idle, no faults, active motion_manager,
+        verified body publisher graph, and free head lease) passes. Never runs
+        during dry_run or mid-stream polling.
+        """
+        state = self._client.sensor_snapshot("robot_status") or {}
+        age = state.get("age_ms")
+        if (state.get("state") != 3 or not state.get("fresh")
+                or age is None or not 0 <= age <= FSM_AGE_MS):
+            return
+        ensure_active = getattr(self._interlocks, "ensure_active", None)
+        if not callable(ensure_active):
+            return
+        now = time.monotonic()
+        if not self._interlocks.idle(now):
+            raise RuntimeError("Q5 MPC idle state has not been confirmed")
+        if self._interlocks.blocking_fault is not None:
+            raise RuntimeError(self._interlocks.blocking_fault)
+        if self._client.get_lifecycle_state(max_age_s=LIFECYCLE_MAX_AGE_S) != "active":
+            raise RuntimeError("Q5 must report fresh ACTIVE with an active motion manager")
+        graph = self._router.status()
+        if not (graph["ros_publisher_available"] and graph["endpoint_query_available"]
+                and graph["same_name_publisher_count"] == 1):
+            raise RuntimeError("Q5 body publisher could not be verified")
+        if any(p["node_name"] != "mpc_policy_node" for p in graph["other_publishers"]):
+            raise RuntimeError("another publisher is present on the Q5 body command topic")
+        if graph["head_owner"] not in (None, CARD):
+            raise RuntimeError("another Q5 card owns the head")
+        ensure_active(self._client, stop_event=self._shutdown)
+        self._announce("activated", "READY -> ACTIVE")
+        # Refresh MPC idle evidence because /activate_service can exceed MPC_MAX_AGE_S.
+        self._interlocks.prime()
 
     def _check_hardware(self, now):
         if self._interlocks is None or not self._interlocks.idle(now):
