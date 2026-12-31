@@ -30,6 +30,15 @@ python -m pytest -q tests/test_piper_grasp_feedback.py
 
 驱动默认注册 `grasp_anything`。旧部署如果通过 `CONFIG_PATH` 挂载了 [config.yaml](../config.yaml)，请检查是否仍有显式的 `enabled: false`。改为 `true` 后重启驱动，刷新工具列表。注册卡片不会自动打开相机或使能运动。
 
+### 在画布选择手臂
+
+在抓取卡配置的 **Preview arm** 中选择 **Right arm (can_a)** 或 **Left arm (can_b)**。本工位默认右臂。选臂只决定这张卡的关节、夹爪反馈与规划基座，独立的 `arm_control` 和 `joints` 仍使用驱动顶层 `can_interface`。画布选择不会发送切模式、使能、夹爪或运动指令。
+
+1. 保存选臂配置后用 `info` 核对 `arm` 与 `can_interface`。调用 `read_arm` 读取所选机械臂的关节、控制模式、夹爪及故障，不需要相机标定。接口不可用时拒绝，不切换到另一臂。和顶层接口相同时复用监控快照，其他 SocketCAN 接口按需启动 PiPER 反馈接收，切换或停止时关闭这个接收器。
+2. 在 `grasp_anything.arm_interfaces` 配置左右臂的实际总线。`default_arm` 指定启动选项。`calibration_arm` 指定下方原有测量数据所属的手臂，两者独立。另一侧的基座变换、标定版本、工具、开度范围、桌高及固定障碍须在 `arm_calibrations.left` 或 `arm_calibrations.right` 中单独设置。共用相机时沿用相机参数。
+3. 换臂会清除已有观测，请重新 `observe`。每个结果都标明手臂和总线。一次只预览单臂，模型不包含另一臂的实时碰撞几何。当前仍不支持真机执行。
+4. 旧单臂配置没有指定 `arm_interfaces` 时，原有接口作为默认反馈源。在本工位若需要 `arm_control` 和 `joints` 同样绑定右臂，将部署的顶层 `can_interface` 显式配置为 `can_a`，重建容器后核对。仓库保留通用驱动的 `can0` 默认值。
+
 ### 画布接线
 
 选择下表中的一组，启动两张上游卡，将输出拖到抓取卡对应输入，启动抓取卡。两张上游卡与抓取卡须来自同一 PiPER 驱动实例。通过画布连接后无需手填 `rgb_instance`、`depth_instance`。

@@ -12,6 +12,7 @@ import numpy as np
 
 from common.vendor_runtime import action_schema, tool
 
+from .arms import ArmInputs
 from .inputs import live_pair, live_samples, ports, resolve_topics
 from .kinematics import TCP
 from .planner import preview
@@ -79,7 +80,8 @@ class GraspPreview:
         self.live = live
         self.topics = ()
         self.disconnected = False
-        self.runtime, self.camera, self.cfg = runtime, camera, config
+        self.arms = ArmInputs(runtime, config)
+        self.runtime, self.camera, self.cfg = runtime, camera, self.arms.profile
         self.lock = threading.Lock()
         self.snap = None
         self.closed = False
@@ -91,6 +93,7 @@ class GraspPreview:
     def stop(self):
         with self.lock:
             self.closed = True
+            self.arms.close()
             self.topics = ()
             self.disconnected = True
             self.snap = None
@@ -99,6 +102,7 @@ class GraspPreview:
         schema = action_schema(
             {
                 "start": ([], "Bind the connected PiPER RGB and depth streams."),
+                "read_arm": ([], "Read joints and gripper from the selected arm. No motion."),
                 "info": ([], "Check connected streams and calibration requirements."),
                 "stop": ([], "Forget inputs without stopping the camera cards."),
                 "observe": ([], "Freeze the current table and list numbered regions."),
@@ -122,13 +126,32 @@ class GraspPreview:
                 },
             },
         )
-        return tool(
+        definition = tool(
             "grasp_anything",
             "actuator",
             "Read-only fixed camera grasp preview. Never commands the arm.",
             schema,
             topic_in=ports(self.topics),
         )
+        definition["configSchema"] = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "arm": {
+                    "title": "Preview arm",
+                    "scope": "instance",
+                    "type": "string",
+                    "enum": ["right", "left"],
+                    "enumNames": [
+                        f"Right arm ({self.arms.interfaces['right']})",
+                        f"Left arm ({self.arms.interfaces['left']})",
+                    ],
+                    "description": "Feedback and planning only. Does not switch Arm control.",
+                    "default": self.arms.default,
+                }
+            },
+        }
+        return definition
 
     def _live_bound(self):
         return bool(self.topics and self.topics == tuple(sensor.topic for sensor in self.live))
@@ -195,7 +218,7 @@ class GraspPreview:
             if self._live_bound()
             else self.camera.aligned_snapshot(cfg["serial"], *self._ext_ids())
         )
-        arm = self.runtime.read_monitor_snapshot()
+        arm = self.arms.snapshot()
         grip = arm.get("gripper") or {}
         now = time.time()
         if not 0 <= time.monotonic() - pair["received"] <= 0.6:
@@ -250,6 +273,8 @@ class GraspPreview:
             "obstacles_mm": obstacles if obstacles.size else np.empty((0, 6)),
         }
         source = (
+            self.arms.side,
+            self.arms.interface,
             json.dumps(cfg, sort_keys=True),
             pair["stream"],
             pair["generation"],
@@ -289,7 +314,42 @@ class GraspPreview:
             raise ValueError("SCENE_CHANGED")
 
     def _run(self, action, args):
+        if action in ("config", "start", "read_arm", "observe"):
+            if "arm" in args and args["arm"] != self.arms.side:
+                self.snap = None
+                self.arms.select(args["arm"])
+                self.cfg = self.arms.profile
+            if action == "config":
+                return {"ok": True}
+        elif "arm" in args and args["arm"] != self.arms.side and action != "stop":
+            raise ValueError("ARM_SELECTION_CHANGED")
+        if action == "read_arm":
+            data = self.arms.snapshot()
+            grip = data.get("gripper") or {}
+            now = time.time()
+            if (
+                not data.get("connected")
+                or not data.get("fresh")
+                or not grip
+                or not 0 <= now - data["feedback_time"] <= 0.5
+                or not 0 <= now - grip["feedback_time"] <= 0.5
+            ):
+                raise ValueError("ARM_FEEDBACK_UNAVAILABLE")
+            return {
+                key: data.get(key)
+                for key in (
+                    "control_mode",
+                    "enabled",
+                    "joints_deg",
+                    "feedback_time",
+                    "gripper",
+                    "faults",
+                    "busy",
+                )
+            }
         if action in ("start", "stop"):
+            if action == "stop":
+                self.arms.close()
             self.snap = None
             self.topics = ()
             self.disconnected = True
@@ -357,6 +417,20 @@ class GraspPreview:
                 raise RuntimeError("Preview stopped")
             try:
                 result = self._run(action, args)
-            except (ValueError, KeyError, TypeError, OverflowError, cv2.error, zlib.error) as exc:
-                return {"state": "REJECTED", "reason": str(exc), "executable": False, "executed": False}
-            return dict(result, executable=False, executed=False)
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                OverflowError,
+                RuntimeError,
+                cv2.error,
+                zlib.error,
+            ) as exc:
+                result = {"state": "REJECTED", "reason": str(exc)}
+            return dict(
+                result,
+                arm=self.arms.side,
+                can_interface=self.arms.interface,
+                executable=False,
+                executed=False,
+            )

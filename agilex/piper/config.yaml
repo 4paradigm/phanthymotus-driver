@@ -16,6 +16,12 @@ gripper_limits_mm: [0, 70]
 # Read-only preview. Canvas wiring selects the RGB/depth instances.
 grasp_anything:
   enabled: true
+  # Only the preview card reads these interfaces. Arm control stays on can_interface.
+  default_arm: right
+  arm_interfaces: {right: can_a, left: can_b}
+  calibration_arm: right  # owner of the top-level workcell measurements below
+  arm_calibrations:
+    left: {}  # separate base_from_camera, calibration_id, table_z_mm, tcp_mm, opening_mm, obstacles_mm
   serial: null
   rgb_instance: null
   depth_instance: null
