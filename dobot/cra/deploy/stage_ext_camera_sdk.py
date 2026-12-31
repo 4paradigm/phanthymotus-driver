@@ -10,18 +10,53 @@ import shutil
 import stat
 from zipfile import BadZipFile, ZipFile
 
-if __package__:
-    from .ext_camera_compose import RUNTIME, _arm64_library, _staged_runtime
-else:
-    from ext_camera_compose import RUNTIME, _arm64_library, _staged_runtime
 
-
+RUNTIME = "/opt/dobot-camera"
 RGBD = "Mv3dRgbdSDK/lib/aarch64"
 MVS = "MVS/lib/aarch64"
 PACKAGE = "python/Mv3dRgbdImport"
 OLD_PATH = b"/opt/Mv3dRgbdSDK/lib/linux64/libMv3dRgbd.so"
 NEW_PATH = f"{RUNTIME}/{RGBD}/libMv3dRgbd.so".encode()
 LIBRARY = re.compile(r"lib[A-Za-z0-9_.+-]+\.so(?:\.\d+)*|[A-Za-z0-9_]+\.cti")
+
+
+def _arm64_library(path):
+    if not path.is_file():
+        raise ValueError(f"Missing library: {path}")
+    with path.open("rb") as stream:
+        header = stream.read(64)
+    # ELF64 little endian, ET_DYN, EM_AARCH64. Do not run ldd on a supplied SDK.
+    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+            or header[16:20] != b"\x03\x00\xb7\x00"):
+        raise ValueError(f"Expected an AArch64 shared object: {path}")
+
+
+def _check_files(directory, *names):
+    if directory.resolve(strict=True) != directory or not directory.is_dir():
+        raise ValueError(f"Use a dedicated SDK directory: {directory}")
+    for name in names:
+        path = directory / name
+        if (not path.is_file() or not path.resolve().is_relative_to(directory)
+                or path.stat().st_size == 0):
+            raise ValueError(f"Missing or external SDK file: {path}")
+        if ".so" in name:
+            _arm64_library(path)
+
+
+def _staged_runtime(root):
+    # The two SDK components look up their ini files next to the ARM64 libraries.
+    _check_files(root / PACKAGE, "Mv3dRgbdApi.py", "Mv3dRgbdDefine.py")
+    _check_files(root / RGBD, "libMv3dRgbd.so", "libMv3dCalibUtil.so",
+                 "libMv3DDataProcess.so", "Mv3dRgbdCfg.ini")
+    _check_files(root / MVS, "libMvCameraControl.so", "libMvUsb3vTL.so",
+                 "libMediaProcess.so", "libusb-1.0.so.0", "CommonParameters.ini")
+    return (RGBD, MVS, PACKAGE), {
+        "PYTHONPATH": f"/work:{RUNTIME}/python",
+        "LD_LIBRARY_PATH": f"{RUNTIME}/{RGBD}:{RUNTIME}/{MVS}",
+        "MV3D_RGBD_SDK_PATH": f"{RUNTIME}/Mv3dRgbdSDK",
+        "MV3D_RGBD_COMMON_RUNENV": f"{RUNTIME}/Mv3dRgbdSDK/lib",
+        "MVCAM_COMMON_RUNENV": f"{RUNTIME}/MVS/lib",
+    }
 
 
 def _usb_config(data):

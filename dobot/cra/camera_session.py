@@ -146,6 +146,7 @@ class CameraSession:
         self._ready = threading.Condition(self._lock)
         self._pending = {}
         self._epoch = 0
+        self._last_encoded_epoch = None
         self._routes = set()
         self._stop = threading.Event()
         self._failure = None
@@ -237,7 +238,7 @@ class CameraSession:
                 if self._stop.is_set() or epoch != self._epoch:
                     break
                 if error is None:
-                    self._delay = self._retry_s
+                    self._last_encoded_epoch = epoch
                 for route in readers:
                     if error is not None:
                         route.fail(error)
@@ -257,7 +258,7 @@ class CameraSession:
             encoder.join()
 
     def _grab(self):
-        self._delay = self._retry_s
+        delay = self._retry_s
         while not self._stop.is_set():
             stream = None
             try:
@@ -270,6 +271,9 @@ class CameraSession:
                 if error.close_error:
                     self.close_error = error.close_error
                 with self._lock:
+                    # Opening a handle alone does not prove that streaming recovered.
+                    if self._last_encoded_epoch == self._epoch:
+                        delay = self._retry_s
                     # Discard queued work and any late result from this handle.
                     self._epoch += 1
                     self._pending.clear()
@@ -293,6 +297,6 @@ class CameraSession:
                 return
             if self._failure.code not in ("DEVICE_OFFLINE", "READ_FAILED"):
                 return  # Explicit stop/start after fixing permissions, mode, etc.
-            if self._stop.wait(self._delay):
+            if self._stop.wait(delay):
                 return
-            self._delay = min(8.0, 2 * self._delay)
+            delay = min(8.0, 2 * delay)

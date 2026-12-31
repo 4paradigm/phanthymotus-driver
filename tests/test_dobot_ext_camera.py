@@ -399,6 +399,85 @@ def test_disconnect_retries_only_bound_device_and_other_device_keeps_running(rig
     assert rig.sdk.opens == ["A-1", "B 2", "A-1"] and second.closed == 0
 
 
+@pytest.mark.parametrize("failure", ["open", "read"])
+def test_reconnect_backoff_grows_without_a_valid_frame(monkeypatch, failure):
+    from dobot.cra.camera_session import CameraSession
+
+    sdk = FakeSDK()
+    if failure == "open":
+        sdk.open_error = CameraError("DEVICE_OFFLINE", "unplugged")
+    else:
+        original_open = sdk.open
+
+        def open_then_fail(serial):
+            stream = original_open(serial)
+            stream.input.put(CameraError("READ_FAILED", "no frames"))
+            return stream
+
+        sdk.open = open_then_fail
+
+    session = CameraSession(sdk, "A-1", time.monotonic, retry_s=2)
+    delays = []
+
+    def record_wait(seconds):
+        delays.append(seconds)
+        return len(delays) == 4
+
+    monkeypatch.setattr(session._stop, "wait", record_wait)
+    session._grab()
+    assert delays == [2, 4, 8, 8]
+    assert sdk.opens == ["A-1"] * 4
+    assert all(stream.closed == 1 for stream in sdk.streams)
+
+
+def test_only_valid_frame_from_current_connection_resets_backoff(rig, monkeypatch):
+    from dobot.cra import camera_session
+
+    rig.plugin._retry_s = 2
+    rig.call("start")
+    wait(lambda: len(rig.sdk.streams) == 1)
+    stop = rig.plugin._sessions["A-1"]._stop
+    original_wait, original_encode = stop.wait, camera_session.encode_frame
+    entered, release = threading.Event(), threading.Event()
+    delays = []
+
+    def skip_backoff(seconds):
+        if seconds < 2:  # Preserve the idle read loop's short wait.
+            return original_wait(seconds)
+        delays.append(seconds)
+        return False
+
+    def delayed(channel, frame):
+        entered.set()
+        release.wait(2)
+        return original_encode(channel, frame)
+
+    monkeypatch.setattr(stop, "wait", skip_backoff)
+    monkeypatch.setattr(camera_session, "encode_frame", delayed)
+
+    def disconnect():
+        count = len(rig.sdk.streams)
+        rig.sdk.streams[-1].input.put(CameraError("DEVICE_OFFLINE", "unplugged"))
+        wait(lambda: len(rig.sdk.streams) == count + 1)
+
+    try:
+        rig.sdk.streams[0].input.put({"rgb": RGB})
+        assert entered.wait(1)
+        disconnect()
+        # The old encode completes after reconnect, ahead of the new bad frame.
+        rig.sdk.streams[1].input.put({"rgb": RawFrame(b"", 4, 4, "rgb8_planar")})
+    finally:
+        release.set()
+    wait(lambda: rig.call()["error_code"] == "FRAME_INVALID")
+    assert not rig.pubs[0].data
+    disconnect()
+    rig.sdk.streams[2].input.put({"rgb": RGB})
+    wait(lambda: rig.call()["fresh"])
+    disconnect()
+    disconnect()
+    assert delays == [2, 4, 2, 4]
+
+
 def test_last_stop_cancels_reconnect_for_all_subscribers(rig):
     rig.plugin._retry_s = .2
     rig.call("start")

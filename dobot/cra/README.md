@@ -90,10 +90,10 @@ bash build.sh --mirror none dobot/cra
 
 SDK 及构建工具固定版本，源码校验 SHA-256；构建机需访问 GitHub codeload。
 多阶段构建仅在 builder 中安装构建工具，运行镜像按 [requirements.txt](requirements.txt) 安装越疆 SDK、NumPy、Pillow、requests 和 PyYAML。外接相机的彩色 JPEG 编码与校验依赖 `Pillow==12.2.0`。
-只启用机械臂时也会安装 Pillow。旧版 ARM64 镜像 `release.261230.9673710` 的本机 Docker 报告大小为 1,230,483,388 字节，未单独测量 Pillow 所占空间。
+只启用机械臂时也会安装 Pillow 和海康运行库。在相同 ARM64 Docker 环境中，`docker image inspect` 的 Size 从已带 Pillow 的外部挂载版 `5e5d5bd` 的 1,230,455,168 字节增至内置版 `8a9b9a3` 的 1,257,033,294 字节，增加 26,578,126 字节。此为两版整镜像差值，包含层元数据等差异。按安装后的常规文件长度合计，海康目录为 20,099,217 字节（19.17 MiB），Pillow 12.2.0 为 23,255,318 字节（22.18 MiB，按发行包文件清单统计）。两者均不代表网络传输量。
 部署使用 `/deploy/service.yml`、host 网络、平台 DDS loopback 配置，domain 42，
 MCP 端口 `15746`，容器名 `embodied-dobot-cra`。机械臂组件无需主机 SDK 或 privileged。相机所需的厂商库、模式参数和 USB 访问条件见[外接相机说明](EXT_CAMERA.md)。
-镜像构建时获取并校验海康 SDK，部署后直接在画布选设备并开启智能控制。无需在 Jetson 安装 SDK。默认容器可读写 USB 总线中的字符设备。构建依赖、限制可见 USB 目录和单节点联调步骤见[标准部署](EXT_CAMERA.md#github-标准部署)。
+镜像构建时按[固定摘要](third_party/README.md)复制海康运行库并断网校验加载，部署后直接在画布选设备并开启智能控制。无需在 Jetson 安装 SDK。默认容器可读写 USB 总线中的字符设备。构建依赖、限制可见 USB 目录和单节点联调步骤见[标准部署](EXT_CAMERA.md#github-标准部署)。
 
 ```bash
 python3 -m venv .venv

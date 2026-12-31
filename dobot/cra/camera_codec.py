@@ -140,7 +140,8 @@ def _depth(frame: RawFrame) -> EncodedFrame:
     preview = np.zeros((DEPTH_HEIGHT, DEPTH_WIDTH), dtype="<u2")
     content = preview[top:top + h, left:left + w]
     if float(scale) == 0.001 and frame.invalid_values in ((), (0,)):
-        # The device already reports millimetres with zero for invalid depth.
+        # Only for native uint16 millimetres. Raw values already fit 0..65535
+        # and zero stays zero. Any other scale needs the range checks below.
         content[:] = raw
     else:
         with np.errstate(over="ignore", invalid="ignore"):

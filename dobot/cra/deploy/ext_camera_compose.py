@@ -12,11 +12,22 @@ import platform
 import stat
 import sys
 
+if __package__:
+    from . import stage_ext_camera_sdk as sdk
+else:
+    # The documented python3 -IB invocation excludes the script directory.
+    # Load this sibling directly without adding directories to sys.path.
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    _path = Path(__file__).resolve().with_name("stage_ext_camera_sdk.py")
+    _spec = spec_from_file_location("stage_ext_camera_sdk", _path)
+    sdk = module_from_spec(_spec)
+    _spec.loader.exec_module(sdk)
+
 
 SYS_USB = Path("/sys/bus/usb/devices")
 DEV_USB = Path("/dev/bus/usb")
 LIBUSB = Path("/lib/aarch64-linux-gnu/libusb-1.0.so.0")
-RUNTIME = "/opt/dobot-camera"
 
 
 def _read(device, field):
@@ -58,54 +69,12 @@ def _camera(port):
     return str(node)
 
 
-def _arm64_library(path):
-    if not path.is_file():
-        raise ValueError(f"Missing library: {path}")
-    with path.open("rb") as stream:
-        header = stream.read(64)
-    # ELF64 little endian, ET_DYN, EM_AARCH64. Do not run ldd on a supplied SDK.
-    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
-            or header[16:20] != b"\x03\x00\xb7\x00"):
-        raise ValueError(f"Expected an AArch64 shared object: {path}")
-
-
 def _bind(source, target):
     source = source.resolve(strict=True)
     if "$" in str(source) or "\n" in str(source):
         raise ValueError("Unsupported Compose source path")
-    return {"type": "bind", "source": str(source), "target": f"{RUNTIME}/{target}",
+    return {"type": "bind", "source": str(source), "target": f"{sdk.RUNTIME}/{target}",
             "read_only": True, "bind": {"create_host_path": False}}
-
-
-def _check_files(directory, *names):
-    if directory.resolve(strict=True) != directory or not directory.is_dir():
-        raise ValueError(f"Use a dedicated SDK directory: {directory}")
-    for name in names:
-        path = directory / name
-        if (not path.is_file() or not path.resolve().is_relative_to(directory)
-                or path.stat().st_size == 0):
-            raise ValueError(f"Missing or external SDK file: {path}")
-        if ".so" in name:
-            _arm64_library(path)
-
-
-def _staged_runtime(root):
-    # The two SDK components look up their ini files next to the ARM64 libraries.
-    rgbd = "Mv3dRgbdSDK/lib/aarch64"
-    mvcc = "MVS/lib/aarch64"
-    python = "python/Mv3dRgbdImport"
-    _check_files(root / python, "Mv3dRgbdApi.py", "Mv3dRgbdDefine.py")
-    _check_files(root / rgbd, "libMv3dRgbd.so", "libMv3dCalibUtil.so",
-                 "libMv3DDataProcess.so", "Mv3dRgbdCfg.ini")
-    _check_files(root / mvcc, "libMvCameraControl.so", "libMvUsb3vTL.so",
-                 "libMediaProcess.so", "libusb-1.0.so.0", "CommonParameters.ini")
-    return [_bind(root / sub, sub) for sub in (rgbd, mvcc, python)], {
-        "PYTHONPATH": f"/work:{RUNTIME}/python",
-        "LD_LIBRARY_PATH": f"{RUNTIME}/{rgbd}:{RUNTIME}/{mvcc}",
-        "MV3D_RGBD_SDK_PATH": f"{RUNTIME}/Mv3dRgbdSDK",
-        "MV3D_RGBD_COMMON_RUNENV": f"{RUNTIME}/Mv3dRgbdSDK/lib",
-        "MVCAM_COMMON_RUNENV": f"{RUNTIME}/MVS/lib",
-    }
 
 
 def override(port, sdk_dir):
@@ -113,23 +82,24 @@ def override(port, sdk_dir):
         raise ValueError("Run this check on the Linux ARM64 Jetson host")
     root = sdk_dir.resolve(strict=True) if sdk_dir is not None else None
     if root is not None and ((root / "Mv3dRgbdSDK").exists() or (root / "MVS").exists()):
-        volumes, env = _staged_runtime(root)
+        folders, env = sdk._staged_runtime(root)
+        volumes = [_bind(root / sub, sub) for sub in folders]
     else:
         # USB-only check or a previously prepared, flat runtime directory.
-        _arm64_library(LIBUSB)
+        sdk._arm64_library(LIBUSB)
         volumes = [_bind(LIBUSB, "usb/libusb-1.0.so.0")]
-        env = {"LD_LIBRARY_PATH": f"{RUNTIME}/usb"}
+        env = {"LD_LIBRARY_PATH": f"{sdk.RUNTIME}/usb"}
         if root is not None:
-            _check_files(root / "lib", "libMv3dRgbd.so")
-            _check_files(root / "python/Mv3dRgbdImport", "Mv3dRgbdApi.py", "Mv3dRgbdDefine.py")
-            volumes.extend(_bind(root / sub, sub) for sub in ("lib", "python/Mv3dRgbdImport"))
-            env["PYTHONPATH"] = f"/work:{RUNTIME}/python"
-            env["LD_LIBRARY_PATH"] += f":{RUNTIME}/lib"
+            sdk._check_files(root / "lib", "libMv3dRgbd.so")
+            sdk._check_files(root / sdk.PACKAGE, "Mv3dRgbdApi.py", "Mv3dRgbdDefine.py")
+            volumes.extend(_bind(root / sub, sub) for sub in ("lib", sdk.PACKAGE))
+            env["PYTHONPATH"] = f"/work:{sdk.RUNTIME}/python"
+            env["LD_LIBRARY_PATH"] += f":{sdk.RUNTIME}/lib"
     env["DOBOT_CONTROLLER_IP"] = ""
     # Compose merges volumes by target. Mask usbfs and the in-image SDK
     # before mounting just the selected node and the validated SDK pieces.
     # Otherwise --usb-only would inherit a working SDK and the entire USB bus.
-    isolated = [{"type": "tmpfs", "target": path} for path in (str(DEV_USB), RUNTIME)]
+    isolated = [{"type": "tmpfs", "target": path} for path in (str(DEV_USB), sdk.RUNTIME)]
     if sdk_dir is None:
         env["PYTHONPATH"] = "/work"
     node = _camera(port)

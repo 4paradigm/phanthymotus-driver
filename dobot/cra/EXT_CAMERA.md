@@ -26,8 +26,7 @@
 
 停止画布项目，确认机械臂停稳后，使用 GitHub 本次构建回执中的 `run-pr-image.sh` 命令。标准镜像已包含相机运行库，Jetson 无需安装 SDK、运行准备脚本或下载厂商包。刷新画布，选择海康设备和通道后开启智能控制。原有 PR 项目可原地更新，其他项目中的同名容器或占用 15746 的旧服务需要先安排切换。
 
-- [构建脚本](deploy/build_camera_sdk.py)从[经销商公开资料包](https://forum.youyeetoo.com/t/fhl-d435i-ros-library-arm64/1207)读取 Linux V1.4.0.3 ZIP 所在的字节范围。校验压缩分段后再解压，对 ZIP 复核大小和[实测样本 SHA-256](docs/ext_camera/ACCEPTANCE.md)。这两个哈希用于确认输入一致性，不代表厂商签名。构建机可通过 `--build-arg HIKROBOT_SDK_URL=<HTTPS 地址>` 改用相同 ZIP 的镜像源，校验保持不变。下载、校验或依赖加载失败会中止构建。
-- [多阶段构建](Dockerfile)复用[暂存逻辑](deploy/stage_ext_camera_sdk.py)，只保留 ARM64 库、配置、Python 绑定和随包开源许可说明。构建时断网测试 Python 导入和 USB3 Vision 传输库加载。标准服务不挂载宿主机 `/opt/dobot-camera`。手工添加过该挂载的用户应先移除对应的 Compose 覆盖项，避免遮住镜像内的文件。
+- [多阶段构建](Dockerfile)默认从腾讯云镜像仓库按固定摘要复制[海康 ARM64 运行目录](third_party/README.md)，仅包含库、配置、绑定与开源许可声明。构建机须能读取该摘要。可选的归档源通过校验后复用[暂存逻辑](deploy/stage_ext_camera_sdk.py)。构建时断网检查 Python 导入和 USB3 Vision 传输库。标准服务不挂载宿主机 `/opt/dobot-camera`，请移除自行添加过的同路径挂载，以免遮住镜像内文件。
 - `DOBOT_CAMERA_USB_DIR` 默认取 `/dev/bus/usb`。目录只读挂载，允许读写其中的 USB 字符设备（主设备号 189）。这允许热插拔后发现新编号，**容器的 USB 权限覆盖总线内的其他设备**，型号过滤只在适配器中生效。未开启特权模式，移除 `MKNOD`，不映射整个 `/dev`。要求更小范围时可将该变量指向只含指定相机节点的受管目录，保留 `BBB/DDD` 层级。纯机械臂可指定空目录。
 
 以下为可选排障命令，仅核对容器挂载、加载 SDK 并列出 USB 节点，不启动取流。正式验收还需检查设备序列号、彩色和深度解码、停止与重开。
@@ -40,7 +39,7 @@ sudo docker exec embodied-dobot-cra ls -lR /dev/bus/usb
 
 ### Jetson 临时单相机联调检查
 
-下列操作只用于专项排障和外部 SDK 对照，标准部署跳过本节。
+标准部署跳过本节。保留单节点配置用于两种现场检查。一是让联调容器只接触一台已确认的相机并关闭控制器反馈，二是将候选 SDK 与镜像内置版作对照。覆盖文件用空的 tmpfs 遮住总线目录，只映射选中的设备节点。基础服务的 189 通配规则仍由 Compose 继承，容器已移除创建节点的 MKNOD 能力。设备编号改变时须重新生成覆盖文件。构建和标准启动均不使用这个脚本。
 
 [检查脚本](deploy/ext_camera_compose.py)在 Linux ARM64 主机上执行，读取 sysfs，按 VID、PID 和型号选中相机并核对字符设备号。多台时请用 `--port` 指定脚本列出的物理路径。路径用于本轮挂载，画布仍按 SDK 序列号绑定。两个实例可共享这一个节点。
 
@@ -121,11 +120,24 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 
 使用核心域的 `sensor_msgs/msg/CompressedImage` 和传感器 QoS。通过 [stream_semantics](../../common/camera_contract.py) 声明光学帧 ID、编码和单位。消息采用本机 ROS 发布时间，未提供硬件采集时间，深度流未执行到彩色图的配准。因此 `hardware_capture_timestamp_available` 和深度通道的 `depth_aligned_to_rgb` 均为 `false`。这两个字段描述当前输出，设备能力需另行验证。
 
+与 RM75 一样，工具清单的 `image/jpeg` 是静态占位。画布（agent-core `79e5402`）在 `web/js/canvas.js` 的 `_openTopicDetailFor` 中用实例 ID 查询 `info.topic_out`，将实际话题和格式交给右栏。深度实例按 `image/depth-zlib` 选择 `web/js/renderers/camera.js` 的深度渲染器。若查询失败可能沿用旧端口。换路后重新打开右栏，确认帧计数持续增长，避免把初次缓存误认为新帧。
+
 按实例查询时，`info.camera_info` 中的一条[相机声明](../../common/camera_info.py)与 `topic_out` 的话题和格式一致。彩色尺寸在首帧发布后填写，深度始终声明 **640 × 480**。深度首帧发布后，`vendor.content_xywh` 给出有效区域的左上角坐标和宽高。停止或重连时清除上一轮测得的尺寸和区域。镜头未标定，`source="unknown"`，视场角、内参和畸变系数留空。预览不能直接推导机械臂坐标。
 
 彩色只接收适配器输出的平面 RGB8、JPEG、已确认顺序的 YUV422 或 NV12/NV21。深度仅接收小端 C16，输出小端 uint16 毫米值，zlib 解压后 614400 字节。无效码、换算溢出和低于 1 mm 的读数置零。仅对同一通道连续重复的非零帧号去重，避免帧号一直为零时预览卡住。
 
 深度按最近邻等比适配，保留源尺寸及有效矩形。旧版实测 1536 × 1280 缩至 576 × 480，左右各补 32 列。今后填入 `K` 或视场角时须换算到 640 × 480 输出坐标系，计入缩放与补边。若使用原始标定参数，须先通过 `vendor.content_xywh` 把有效像素映射回源图。
+
+### 海康字段依据
+
+对照 V1.4.0.3 原包的 `Res/demo/python/Mv3dRgbdImport/Mv3dRgbdDefine.py`。第 328 行的 `MV3D_RGBD_FRAME_DATA.nValidInfo` 为 0 表示有效，位 0 表示丢包，位 1 表示触发标识符无效。适配器拒绝非零标志的整组图像。第 50、51、53、54 行定义的错误码如下。
+
+| SDK 常量 | 数值 | 驱动错误 |
+| --- | --- | --- |
+| `MV3D_RGBD_E_ABNORMAL_IMAGE` | `0x8006000A` | `FRAME_INVALID` |
+| `MV3D_RGBD_E_LOAD_LIBRARY` | `0x8006000B` | `SDK_MISSING` |
+| `MV3D_RGBD_E_DEVICE_OFFLINE` | `0x8006000D` | `DEVICE_OFFLINE` |
+| `MV3D_RGBD_E_ACCESS_DENIED` | `0x8006000E` | `ACCESS_DENIED` |
 
 ## 诊断和恢复
 
@@ -141,7 +153,7 @@ printf '%s\n' "$overlay" | docker compose -f "$base" -f - config --quiet dobot-c
 | `COLOR_FORMAT_UNKNOWN`、`DEPTH_UNIT_UNKNOWN`、`FRAME_INVALID` | 核对采集模式、比例、无效码、字节顺序和缓冲长度。不用伪色或未经证实的比例替代数值深度 |
 | `MODE_CONFLICT` | 保留已开通道，核对当前模式。未知组合只按实际出帧判断，缺路可能报首帧超时 |
 | `FIRST_FRAME_TIMEOUT`、`STREAM_STALLED` | 10 秒未收到首帧或已有图像 3 秒未更新。停止把旧帧视作有效，检查模式和带宽。若设备继续输出新帧可自行恢复 |
-| `DEVICE_OFFLINE`、`READ_FAILED` | 按原序列号重开，间隔从 2 秒递增至最多 8 秒。停止最后一路取消重连 |
+| `DEVICE_OFFLINE`、`READ_FAILED` | 按原序列号重开，默认依次等待 2、4、8 秒，随后维持 8 秒。当前连接成功编码有效帧后才重置。仅打开句柄、无效帧和旧连接迟到帧都不会重置。停止最后一路取消重连 |
 | `STOPPING`、`STOP_TIMEOUT` | 正在释放或超过驱动的等待时间时，`stop` 和 `info` 返回 `state=stopping`，期间拒绝重启。继续查询 `info`，释放完成后返回 `idle` |
 | `CLOSE_FAILED` | SDK 明确报告关闭失败。返回 `state=error`，阻止重开和后台枚举，需排查设备释放情况 |
 

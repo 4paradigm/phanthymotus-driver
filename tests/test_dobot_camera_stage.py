@@ -1,11 +1,17 @@
 """Offline staging with synthetic ARM64 file headers and inert SDK fixtures."""
 
+from hashlib import sha256
 import os
+from pathlib import Path
+import shutil
 import stat
+import subprocess
+import sys
 from zipfile import ZipFile, ZipInfo
 
 import pytest
 
+from dobot.cra.deploy import build_camera_sdk as build
 from dobot.cra.deploy import stage_ext_camera_sdk as sdk
 
 
@@ -62,6 +68,33 @@ def test_stage_private_copy_with_relative_aliases_and_only_usb_change(tmp_path, 
     with pytest.raises(FileExistsError):
         sdk.stage(archive, output)
     assert (mvs / "libMvUsb3vTL.so").read_bytes() == ELF
+
+
+def test_mirror_build_stages_synthetic_sdk_and_license(tmp_path, members, monkeypatch):
+    members[build.NOTICE] = b"synthetic notice"
+    archive = make_zip(tmp_path, members)
+    monkeypatch.setattr(build, "SHA256", sha256(archive.read_bytes()).hexdigest())
+    output = tmp_path / "runtime"
+    build.install(archive, output)
+    assert (output / Path(build.NOTICE).name).read_bytes() == members[build.NOTICE]
+    assert not list(output.rglob("*.zip"))
+    assert not list(output.rglob("*.sh"))
+    assert (output / sdk.RGBD / "libMv3dRgbd.so").read_bytes() == ELF
+    assert (output / sdk.MVS / "libMvUsb3vTL.so").is_symlink()
+
+
+def test_builder_can_stage_without_host_compose_script(tmp_path, members):
+    deploy = Path(sdk.__file__).parent
+    for script in ("build_camera_sdk.py", "stage_ext_camera_sdk.py"):
+        shutil.copyfile(deploy / script, tmp_path / script)
+    make_zip(tmp_path, members)
+    subprocess.run(
+        [sys.executable, "-BS", "-c",
+         "from build_camera_sdk import stage; from pathlib import Path; "
+         "stage(Path('sdk.zip'), Path('runtime'))"],
+        cwd=tmp_path, check=True, timeout=10, env={},
+    )
+    assert (tmp_path / "runtime" / sdk.RGBD / "libMv3dRgbd.so").read_bytes() == ELF
 
 
 def test_existing_u3v_parameter_is_replaced_not_duplicated():

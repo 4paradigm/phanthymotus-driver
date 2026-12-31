@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 from textwrap import indent
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ import pytest
 import yaml
 
 from dobot.cra.deploy import ext_camera_compose as probe
+from dobot.cra.deploy import stage_ext_camera_sdk as stage
 
 
 ELF = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + b"\x03\x00\xb7\x00" + bytes(44)
@@ -60,6 +62,14 @@ def sdk(tmp_path):
     return root
 
 
+def test_preflight_supports_isolated_python_invocation(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-IB", probe.__file__, "--help"],
+        cwd=tmp_path, text=True, capture_output=True, check=True, timeout=10,
+    )
+    assert all(flag in result.stdout for flag in ("--usb-only", "--sdk-dir", "--port"))
+
+
 def test_usb_only_targets_exact_node_and_masks_production_mounts(host, capsys):
     probe.main(["--usb-only"])
     captured = capsys.readouterr()
@@ -94,7 +104,7 @@ def test_standard_deployment_uses_usbfs_and_same_runtime_as_staged_sdk(host, sta
     dockerfile = Path(probe.__file__).parents[1].joinpath("Dockerfile").read_text()
     assert "COPY --from=camera-sdk /opt/dobot-camera/ /opt/dobot-camera/" in dockerfile
     assert "RUN --network=none" in dockerfile and "libMvUsb3vTL.so" in dockerfile
-    for key, value in probe._staged_runtime(staged_sdk)[1].items():
+    for key, value in stage._staged_runtime(staged_sdk)[1].items():
         assert f"{key}={value}" in dockerfile
         assert not any(item.startswith(key + "=") for item in base["environment"])
 
