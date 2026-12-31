@@ -37,9 +37,11 @@ Compose 部署的 Standard 和 Pro 都按到 `basic_server.host` 的 IPv4 路由
 
 Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 HTTP 端口再注册。退出时由同一处停止插件，回收 M20 的 DDS 发布进程，再关闭 ROS 上下文并等待执行器线程退出。
 
-- `basic_server` 原生协议：TCP `10.21.31.103:30001` 可靠指令与 1 Hz 心跳，UDP `10.21.31.103:30000` 高频运动指令；包含官方 16 字节帧头、JSON ASDU、响应关联与状态上报缓存。
+- `basic_server` 原生协议：TCP `10.21.31.103:30001` 可靠指令与 0.5 秒间隔的心跳，UDP `10.21.31.103:30000` 高频运动指令；包含官方 16 字节帧头、JSON ASDU、响应关联与状态上报缓存。
 - ROS 2 / Fast DDS：`/MOTION_STATE`、`/GAIT`、`/NAV_CMD`、`/MOTION_INFO`、`/IMU`、前后雷达、硬急停、选配充电和 GNSS。
-- 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
+- `loco` 运动卡（原 `motion`，旧画布需更新工具名）支持起立、趴下、软急停、4 种步态、原生 `axis` 和导航模式 `velocity`。定时移动默认 1 秒，到期归零并通过 ACP 回报执行结果。`duration=0` 持续刷新，使用 `stopmotion` 停止，不登记等待。保留 0.5 秒看门狗。
+- 起立、趴下、切步态和非零速度依赖最近 1 秒的运动反馈。趴下和切步态还要求最近 0.25 秒内有 3 帧稳定的 `/MOTION_INFO`。再次切换或趴下前需确认上一次目标步态。控制回执和 ACP 结果只描述驱动执行情况，实机状态以反馈为准。
+- [M20 Pro 静止采样与验收记录](acceptance/basic-loco.md) 说明常规模式敏捷平地步态的静止偏置。未校准的设备请将 `pro_agile_flat_rest` 设为 `null`。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。

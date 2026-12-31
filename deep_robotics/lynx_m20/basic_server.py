@@ -13,6 +13,11 @@ from datetime import datetime
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
 
+GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
+MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+_SAFETY_FIELDS = {"MotionState": MOTION_STATES.values(), "ControlUsageMode": (0, 1, 2), "HES": (0, 1)}
+_STOP_VALUES = {"HES": 1, "MotionState": MOTION_STATES["soft_estop"]}
+
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
     payload = json.dumps(
@@ -69,7 +74,7 @@ class StreamDecoder:
 
 
 class BasicServerClient:
-    """可靠指令走 TCP，高频速度指令走 UDP，并用 1Hz 心跳接收状态上报。"""
+    """可靠指令走 TCP，高频速度指令走 UDP，心跳与命令共用 TCP 连接接收状态上报。"""
 
     def __init__(self, config: dict):
         native = config.get("basic_server", {})
@@ -84,7 +89,7 @@ class BasicServerClient:
         # Reliable TCP requests may block for up to ``timeout`` while waiting
         # for a reply.  Keep them independent from the 20 Hz UDP velocity
         # stream so a slow heartbeat can never delay motion or its zero frame.
-        self._tcp_lock = threading.Lock()
+        self._tcp_lock = threading.RLock()
         self._udp_lock = threading.Lock()
         self._message_id_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -93,6 +98,7 @@ class BasicServerClient:
         self._thread = None
         self.latest = {}
         self._received_at = {}
+        self._basic_status = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -106,11 +112,39 @@ class BasicServerClient:
             self._tcp.settimeout(self.timeout)
 
     def _remember(self, payload: dict) -> None:
+        if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
+            raise ValueError("basic_server 响应格式无效")
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
             self._received_at[key] = time.monotonic()
+            if key != "1002:6":
+                return
+            items = body.get("Items")
+            status = items.get("BasicStatus", {}) if isinstance(items, dict) else None
+            if not isinstance(status, dict) or any(str(part.get("ErrorCode", 0)) != "0"
+                                                   for part in (payload, body, items, status)):
+                return
+            # Partial reports can assert a stop, but only consistent fields can release one.
+            fields = [(k, part[k]) for part in (items, status) for k in _SAFETY_FIELDS if k in part]
+            updates = dict(fields)
+            if any(type(v) is not int or v not in _SAFETY_FIELDS[k] or v != updates[k] for k, v in fields):
+                updates = {k: v for k, v in fields if type(v) is int and _STOP_VALUES.get(k) == v}
+            elif "Gait" in status:
+                gait = status["Gait"]
+                if type(gait) is int and (gait in GAITS.values() or (gait == 0 and updates.get("MotionState") == 4)):
+                    updates["Gait"] = gait
+                else:
+                    self._basic_status.pop("Gait", None)
+            self._basic_status.update(updates)
+            self._received_at.update(dict.fromkeys(updates, self._received_at[key]))
+
+    def basic_status(self, *, since=0.0):
+        with self._state_lock:
+            # Only explicit reports can clear a stop or mode restriction.
+            return {k: v for k, v in self._basic_status.items() if self._received_at.get(k, 0) > since
+                    or k == "ControlUsageMode" or _STOP_VALUES.get(k) == v}
 
     def read_report(self, key: str, *, since: float, max_age: float) -> dict | None:
         with self._state_lock:
@@ -119,13 +153,21 @@ class BasicServerClient:
                 return None
             return self.latest.get(key)
 
-    def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
+    def request(self, message_type: int, command: int, items: dict | None = None, *, write=None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
         with self._tcp_lock:
+            return self._exchange(message_type, command, items, write)
+
+    def _exchange(self, message_type, command, items, write):
+        try:
             self._connect_tcp()
             message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
+            frame = encode_frame(message_id, message_type, command, items)
+            if write is None:
+                self._tcp.sendall(frame)
+            elif cancelled := write(self._tcp.sendall, frame):
+                return cancelled
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
                 data = self._tcp.recv(65536)
@@ -141,6 +183,9 @@ class BasicServerClient:
                 if reply is not None:
                     return reply
             raise TimeoutError("basic_server TCP 响应超时")
+        except (OSError, ValueError):
+            self._close_tcp()
+            raise
 
     def send_velocity(self, command: int, items: dict) -> dict:
         if not self.enabled:
@@ -156,13 +201,12 @@ class BasicServerClient:
         if not self.enabled or self._thread:
             return
         def heartbeat():
-            while not self._stop.wait(1.0):
+            while not self._stop.wait(0.5):
                 try:
                     self.request(100, 100)
                     self.last_error = None
                 except Exception as exc:
                     self.last_error = str(exc)
-                    self._close_tcp()
         self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
         self._thread.start()
 

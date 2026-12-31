@@ -55,6 +55,8 @@ class HibernateCardTests(unittest.TestCase):
         )
         self.nodes.motion_active.return_value = False
         self.nodes.motion_summary.side_effect = lambda: self.motion.copy()
+        self.nodes._motion_feedback.side_effect = lambda: (self.nodes.motion_summary()["state"], {}, ())
+        self.nodes._stand_started = time.monotonic()
         self.plugin = device.M20HibernatePlugin(self.nodes)
         self.bundle = DriverBundle([self.plugin])
 
@@ -169,7 +171,7 @@ class HibernateCardTests(unittest.TestCase):
     def test_unconfirmed_hibernation_requires_verified_wake(self):
         # A single read is enough to exercise the non-matching reply branches.
         self.plugin.CONFIRM_WAIT_S = 0
-        motion = device.M20MotionPlugin(self.nodes)
+        motion = device.M20LocoPlugin(self.nodes)
         nav = device.M20ProNavigationPlugin(self.nodes)
         goal = {"x": 1, "y": 2, "yaw": 0}
         self.native.request.side_effect = [TimeoutError(), reply({"Sleep": False})]
@@ -198,8 +200,9 @@ class HibernateCardTests(unittest.TestCase):
         self.native.request.return_value = reply({"ErrorCode": 0})
         motion.dispatch("stopmotion", {})
         self.nodes.stop_velocity.assert_called_once_with(reason="command")
+        self.nodes.change_motion.return_value = {"state": "acknowledged"}
         motion.dispatch("soft_estop", {})
-        self.native.request.assert_called_with(2, 22, {"MotionParam": 2})
+        self.nodes.change_motion.assert_called_with("soft_estop", "native", 22, {"MotionParam": 2})
         nav.dispatch("cancel", {})
         self.native.request.assert_called_with(1004, 1)
 
@@ -208,6 +211,7 @@ class HibernateCardTests(unittest.TestCase):
         nav.dispatch("goal", goal)
         self.assertEqual((1003, 1), self.native.request.call_args.args[:2])
 
+    @patch.object(time, "monotonic", time.perf_counter)
     def test_wake_refreshes_mode_feedback_before_hibernating(self):
         native = device.BasicServerClient({})
         native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 1}}})
@@ -303,19 +307,16 @@ class HibernateCardTests(unittest.TestCase):
         self.nodes.motion_summary.return_value = {"state": 1}
         self.nodes.motion_summary.side_effect = None
         self.nodes.publish_motion_state.side_effect = lambda state: {"motion_state": state}
-        motion = device.M20MotionPlugin(self.nodes)
-        with patch.object(device.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)):
-            motion.dispatch("stand", {"transport": "ros2"})
+        self.nodes.run_motion(self.nodes.publish_motion_state, 1)
+        self.assertIsNone(device.M20Nodes._advance_stand_locked(self.nodes))
         self.assertEqual([call(1), call(17)], self.nodes.publish_motion_state.call_args_list)
 
     def test_blocked_ros_stand_transition_reports_failure(self):
         self.motion["state"] = 1
         with self.nodes.chassis_command_lock:
-            device.M20MotionPlugin(self.nodes)._enter_rl()
+            event, details = device.M20Nodes._advance_stand_locked(self.nodes)
         self.nodes.publish_motion_state.assert_not_called()
-        self.nodes.publish_motion_event.assert_called_once_with(
-            "motion_command_failed", action="stand", transport="ros2", error="chassis_busy",
-        )
+        self.assertEqual(("motion_command_failed", "chassis_busy"), (event, details["error"]))
 
     def test_sleep_interlock_blocks_docking_but_allows_reset_and_lights(self):
         self.nodes.sleep_interlock = True

@@ -149,11 +149,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         extra = {"odometry", "navigation", "gas_sensor"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         for plugin in plugins:
-                            if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
+                            if isinstance(plugin, (device.M20HibernatePlugin, device.M20LocoPlugin,
                                                    device.M20ProNavigationPlugin)):
                                 self.assertIs(nodes, plugin.nodes)
                         nodes.sleep_interlock = True
-                        self.assertEqual("sleep_not_cleared", bundle.dispatch("motion", {"action": "axis"})["reason"])
+                        self.assertEqual("sleep_not_cleared", bundle.dispatch("loco", {"action": "axis"})["reason"])
                         if variant == "pro":
                             goal = {"action": "goal", "x": 1, "y": 2, "yaw": 0}
                             self.assertEqual("sleep_not_cleared", bundle.dispatch("navigation", goal)["reason"])
@@ -248,7 +248,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 bundle = DriverBundle(plugins)
                 names = {tool["name"] for tool in bundle.get_all_tools()}
                 self.assertNotIn("gas_sensor", names)
-                self.assertTrue({"state", "motion", "navigation"} <= names)
+                self.assertTrue({"state", "loco", "navigation"} <= names)
                 self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
                 nodes.core.start.assert_called_once()
                 nodes.close.assert_not_called()

@@ -11,15 +11,22 @@ import struct
 import threading
 import time
 from array import array
+from collections import deque
+from concurrent.futures import Future
+from uuid import uuid4
 
-from deep_robotics.lynx_m20.basic_server import BasicServerClient
+from common.motion.relative import coerce_number
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, jsonable, tool
+from deep_robotics.lynx_m20.basic_server import GAITS, MOTION_STATES, BasicServerClient
 from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
 
-GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
-MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 STREAM_STALE_AFTER_S = 3.0
+MOTION_FEEDBACK_MAX_AGE_S = 1.0
+STILL_SAMPLE_MAX_AGE_S = 0.25
+STILL_SPEED_M_S, STILL_YAW_RAD_S = 0.01, 0.01
+TRANSITION_TIMEOUT_S = 10.0
 MAX_LIDAR_POINTS = 10000
 LIDAR_CARDS = ("lidar", "lidar_rear")
 
@@ -98,6 +105,13 @@ def resolve_model_variant(config):
     return variant
 
 
+class _TimedMove(str):
+    response_mark = "m20_loco_move"
+
+    def __init__(self, value):
+        self.outcome = Future()
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
@@ -142,7 +156,7 @@ class M20Nodes:
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
         self._motion_event_seq = 0
-        self._active_motion = None
+        self._init_motion()
         self._last_motion_state = None
         self._last_gait = None
         self.rtsp_streams = {
@@ -207,6 +221,8 @@ class M20Nodes:
             self.values[key] = value
             if received_at is not None:
                 self._received_at[key] = received_at
+                if key == "motion_info":
+                    self._motion_samples.append((received_at, value.get("data", {})))
         return value
 
     def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
@@ -312,9 +328,8 @@ class M20Nodes:
         with self._event_lock:
             self._motion_event_seq += 1
             sequence = self._motion_event_seq
-        payload = {"event": event, "seq": sequence, "timestamp": time.time(), **data}
-        msg = String(); msg.data = json.dumps(payload, ensure_ascii=False)
-        self.motion_event_pub.publish(msg)
+            payload = {"event": event, "seq": sequence, "timestamp": time.time(), **data}
+            self._publish_json("motion_events", self.motion_event_pub, String, _state_json_value(payload))
         return payload
 
     def _header(self, msg):
@@ -323,6 +338,21 @@ class M20Nodes:
             frame_id = self.frame_id
         msg.header.frame_id = frame_id
         msg.header.stamp = self.robot.get_clock().now().to_msg()
+
+    def _init_motion(self):
+        self._pending_estops = 0
+        self._motion_cancelled = False
+        self._stand_started = self._pending_gait = None
+        self._motion_after = self._stopped_at = 0.0
+        self._motion_samples = deque(maxlen=3)
+        self._rest = self.config.get("pro_agile_flat_rest") if self.is_pro else None
+        if self._rest is not None:
+            center = self._rest.get("center_m_s") if isinstance(self._rest, dict) else None
+            tolerance = self._rest.get("tolerance_m_s") if center else None
+            if (not isinstance(center, (list, tuple)) or len(center) != 2 or
+                    not all(type(v) in (int, float) and math.isfinite(v) for v in (*center, tolerance)) or
+                    not 0 < tolerance <= STILL_SPEED_M_S):
+                raise ValueError("pro_agile_flat_rest 需要二维静止速度和有效容差")
 
     def publish_motion_state(self, state: int) -> dict:
         from drdds.msg import MotionState
@@ -337,25 +367,12 @@ class M20Nodes:
     def set_ros_velocity(self, x: float, y: float, yaw: float, duration: float = 0) -> dict:
         velocity = (float(x), float(y), float(yaw))
         motion = {"action": "velocity", "transport": "ros2", "x": velocity[0], "y": velocity[1], "yaw": velocity[2], "duration": duration}
-        previous = self._start_motion_stream("ros2", None, velocity, duration, motion)
-        self.publish_motion_event("motion_updated" if previous else "motion_started", previous=previous, current=motion)
-        return {
-            "state": "streaming", "topic": self.config["topics"]["nav_cmd"],
-            "frequency_hz": 10, "watchdog_seconds": self.config.get("velocity_command_timeout", 0.5),
-            "duration": duration, "auto_stop": duration > 0,
-        }
+        return self._start_motion_stream(None, velocity, motion)
 
     def set_native_velocity(self, command: int, values: dict, duration: float = 0) -> dict:
-        self.native_velocity_command = int(command)
         action = "axis" if int(command) == 21 else "velocity"
         motion = {"action": action, "transport": "native", "x": values.get("X", 0.0), "y": values.get("Y", 0.0), "yaw": values.get("Yaw", 0.0), "duration": duration}
-        previous, result = self._start_motion_stream("native", int(command), dict(values), duration, motion, return_result=True)
-        self.publish_motion_event("motion_updated" if previous else "motion_started", previous=previous, current=motion)
-        return {
-            **result, "state": "streaming", "frequency_hz": 20,
-            "watchdog_seconds": self.config.get("velocity_command_timeout", 0.5),
-            "duration": duration, "auto_stop": duration > 0,
-        }
+        return self._start_motion_stream(int(command), dict(values), motion)
 
     def _publish_nav_cmd(self, velocity):
         from drdds.msg import NavCmd
@@ -369,6 +386,8 @@ class M20Nodes:
 
     def _send_stream_frame_locked(self, command, zero=False, repeats=1):
         values = (0.0, 0.0, 0.0) if zero and command["transport"] == "ros2" else command["values"]
+        if not zero and command["moving"]:
+            self._check_motion_ready(command["motion"]["action"])
         result = None
         for _ in range(repeats):
             if command["transport"] == "native":
@@ -379,28 +398,55 @@ class M20Nodes:
                 result = {"state": "published", "topic": self.config["topics"]["nav_cmd"]}
         return result
 
-    def _stop_stream_locked(self, command):
+    def _stop_stream_locked(self, command, reason="stopmotion", error=None):
         # Repeat the zero frame like G1 SmartMotion's StopMove safeguard.  All
         # frames are serialized by the condition lock, so an old non-zero
         # command can never be sent after this stop sequence.
-        self._send_stream_frame_locked(command, zero=True, repeats=3)
+        self._motion_command = None
+        self._motion_condition.notify_all()
+        failure = None
+        for _ in range(3):
+            try:
+                self._send_stream_frame_locked(command, zero=True)
+            except Exception as exc:
+                failure = exc
+        if command.get("moving"):
+            self._stopped_at = time.monotonic()
+        if action_id := command.get("action_id"):
+            result = {"reason": reason, "physical_state_confirmed": False}
+            status = "completed" if reason == "duration_expired" else "cancelled"
+            if error or failure or reason == "stream_watchdog_expired":
+                status = "error"
+            action_id.outcome.set_result((status, result))
+        return failure
 
-    def _start_motion_stream(self, transport, native_command, values, duration, motion, return_result=False):
+    def _start_motion_stream(self, native_command, values, motion):
+        transport, duration = motion["transport"], motion["duration"]
+        moving = any(motion[k] for k in ("x", "y", "yaw"))
+        frequency = 20 if transport == "native" else 10
         with self._motion_condition:
-            if self._motion_shutdown:
+            if self._motion_shutdown or self._motion_cancelled:
                 raise RuntimeError("Driver is stopping")
             previous_command = self._motion_command
             previous = previous_command["motion"] if previous_command else None
             if previous_command:
-                self._stop_stream_locked(previous_command)
+                if moving:
+                    self._check_motion_ready(motion["action"])
+                if failure := self._stop_stream_locked(previous_command, "replaced"):
+                    raise failure
             command = {
                 "transport": transport,
                 "command": native_command,
                 "values": values,
-                "interval": 0.05 if transport == "native" else 0.1,
+                "interval": 1 / frequency,
+                "moving": moving,
                 "motion": motion,
             }
             result = self._send_stream_frame_locked(command)
+            if transport == "native":
+                self.native_velocity_command = native_command
+            if duration > 0:
+                command["action_id"] = result["action_id"] = _TimedMove(f"m20_loco_{uuid4().hex}")
             started = time.monotonic()
             command.update({
                 "started": started,
@@ -409,35 +455,40 @@ class M20Nodes:
                 "next_send": started + command["interval"],
                 "duration": duration,
             })
+            self._stand_started = None
             self._motion_command = command
-            self._active_motion = motion
             self._motion_condition.notify_all()
-        return (previous, result) if return_result else previous
+        self.publish_motion_event("motion_updated" if previous else "motion_started", previous=previous, current=motion)
+        return {**result, "state": "streaming", "frequency_hz": frequency,
+                "watchdog_seconds": self.config.get("velocity_command_timeout", 0.5),
+                "duration": duration, "auto_stop": duration > 0}
 
     def _motion_stream_loop(self):
         watchdog = float(self.config.get("velocity_command_timeout", 0.5))
+        event = None
         while True:
+            if event:
+                self.publish_motion_event(event[0], **event[1])
             event = None
             with self._motion_condition:
-                while not self._motion_shutdown and self._motion_command is None:
+                while not self._motion_shutdown and self._motion_command is None and self._stand_started is None:
                     self._motion_condition.wait()
                 if self._motion_shutdown:
                     return
+                if self._stand_started is not None:
+                    event = self._advance_stand_locked()
+                    continue
                 command = self._motion_command
                 now = time.monotonic()
                 wake_at = min(command["next_send"], command["deadline"])
                 if now < wake_at:
                     self._motion_condition.wait(wake_at - now)
                     continue
-                if command is not self._motion_command:
-                    continue
                 try:
                     # If scheduling was delayed beyond the robot watchdog,
                     # fail closed.  Never revive a stale movement command.
                     if now - command["last_send"] >= watchdog:
-                        self._stop_stream_locked(command)
-                        self._motion_command = None
-                        self._active_motion = None
+                        failure = self._stop_stream_locked(command, "stream_watchdog_expired")
                         event = ("motion_stopped", {
                             "reason": "stream_watchdog_expired",
                             "previous": command["motion"],
@@ -445,10 +496,8 @@ class M20Nodes:
                             "stop_frames": 3,
                         })
                     elif now >= command["deadline"]:
-                        self._stop_stream_locked(command)
+                        failure = self._stop_stream_locked(command, "duration_expired")
                         stopped = time.monotonic()
-                        self._motion_command = None
-                        self._active_motion = None
                         actual = stopped - command["started"]
                         event = ("motion_stopped", {
                             "reason": "duration_expired",
@@ -463,33 +512,172 @@ class M20Nodes:
                         sent = time.monotonic()
                         command["last_send"] = sent
                         command["next_send"] = sent + command["interval"]
-                except OSError as exc:
-                    self.native.last_error = str(exc)
-                    self._motion_command = None
-                    self._active_motion = None
+                    if event and failure:
+                        event[1].pop("stop_frames")
+                        event[1]["stop_error"] = str(failure)
+                except Exception as exc:
+                    self._stop_stream_locked(command, "refresh_failed", exc)
                     event = ("motion_command_failed", {
                         "transport": command["transport"], "error": str(exc),
                     })
-            if event:
-                self.publish_motion_event(event[0], **event[1])
 
     def stop_velocity(self, reason="command"):
         with self._motion_condition:
+            self._motion_cancelled = True
+            self._stand_started = None
             command = self._motion_command
-            active = command["motion"] if command else self._active_motion
+            active = command["motion"] if command else None
             if command:
-                self._stop_stream_locked(command)
+                error = self._stop_stream_locked(command)
             else:
                 # A stop remains useful even after an event was missed: clear
                 # both possible transports, using the last native command.
                 fallback = {"transport": "native", "command": self.native_velocity_command, "values": self._native_zero()}
-                self._stop_stream_locked(fallback)
-                for _ in range(3):
-                    self._publish_nav_cmd((0.0, 0.0, 0.0))
-            self._motion_command = None
-            self._active_motion = None
-            self._motion_condition.notify_all()
-        self.publish_motion_event("motion_stopped", reason=reason, previous=active)
+                error = self._stop_stream_locked(fallback) if self.native.enabled else None
+                error = self._stop_stream_locked({"transport": "ros2"}) or error
+        self.publish_motion_event("motion_stopped", reason=reason, previous=active, stop_error=str(error) if error else None)
+        if error:
+            raise error
+
+    def _motion_feedback(self):
+        with self.lock:
+            samples = tuple(self._motion_samples)
+            estop = self.values.get("hard_estop", {}).get("value")
+        received, data = samples[-1] if samples else (0, {})
+        state = data.get("motion_state", {}).get("state")
+        cutoff = max(self._motion_after, time.monotonic() - MOTION_FEEDBACK_MAX_AGE_S)
+        basic = self.native.basic_status(since=cutoff)
+        if estop == 1 or basic.get("HES") == 1:
+            raise ValueError("硬急停已触发")
+        if self._pending_estops or 2 in (state, basic.get("MotionState")):
+            raise ValueError("软急停请求中或 MOTION_INFO / BasicStatus 上报软急停")
+        return state if received > cutoff else None, basic, samples
+
+    def _check_still(self, samples, basic):
+        now = time.monotonic()
+        cutoff = max(self._motion_after, self._stopped_at, now - STILL_SAMPLE_MAX_AGE_S)
+        waiting = "需要连续稳定的 /MOTION_INFO 确认静止，速度缺失、过期或仍在切换"
+        if len(samples) != 3 or samples[-1][0] - samples[0][0] < 0.05:
+            raise ValueError(waiting)
+        gait = samples[-1][1].get("gait_state", {}).get("gait")
+        calibrated = (self._rest and type(gait) is int and gait == basic.get("Gait") == GAITS["agile_flat"]
+                      and basic.get("MotionState") == 17 and basic.get("ControlUsageMode") == 0)
+        rest_bands = set()
+        for received, data in samples:
+            if (received <= cutoff or data.get("motion_state", {}).get("state") != 17
+                    or data.get("gait_state", {}).get("gait") != gait):
+                raise ValueError(waiting)
+            cutoff = received
+            x, y, yaw = (data.get(k) for k in ("vel_x", "vel_y", "vel_yaw"))
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, yaw)):
+                raise ValueError("无法确认静止，/MOTION_INFO 速度字段缺失或无效")
+            speed = math.hypot(x, y)
+            near_bias = calibrated and math.dist((x, y), self._rest["center_m_s"]) <= self._rest["tolerance_m_s"]
+            if abs(yaw) > STILL_YAW_RAD_S or (speed > STILL_SPEED_M_S and not near_bias):
+                raise ValueError(f"未确认静止，最近反馈超限，平面速度 {speed:.4f} m/s，偏航角速度 {yaw:.4f} rad/s")
+            rest_bands.add(near_bias)
+        if len(rest_bands) != 1:
+            raise ValueError(waiting)
+
+        if self._pending_gait:
+            target, deadline = self._pending_gait
+            gaits = [g for g in (gait, basic.get("Gait")) if g is not None]
+            if not gaits or any(type(g) is not int or g != target for g in gaits):
+                if now < deadline:
+                    raise ValueError(f"等待步态切换确认 Gait={target}")
+                self._pending_gait = None
+                raise ValueError(f"步态切换确认超时 Gait={target}")
+            self._pending_gait = None
+
+    def _check_motion_ready(self, action):
+        state, basic, samples = self._motion_feedback()
+        states = [s for s in (state, basic.get("MotionState")) if s is not None]
+        if not states:
+            raise ValueError("缺少最新的 /MOTION_INFO 或 BasicStatus 运动状态")
+        allowed = (0, 3, 4) if action == "stand" else (17,)
+        for state in states:
+            if type(state) is not int or state not in allowed:
+                raise ValueError(f"MotionState={state} 不允许 {action}")
+        mode = basic.get("ControlUsageMode")
+        if mode is not None and ((action == "axis" and mode == 1) or (action == "velocity" and mode != 1)):
+            raise ValueError(f"ControlUsageMode={mode} 不允许 {action}")
+        if action in ("lie", "gait"):
+            self._check_still(samples, basic)
+
+    def change_motion(self, action, transport, command_id, params):
+        target = params["GaitParam" if action == "gait" else "MotionParam"]
+        estop = action == "soft_estop"
+        with self._motion_condition:
+            command = self._motion_command
+            if estop:
+                self._motion_cancelled = True
+                self._pending_estops += 1
+            else:
+                self._check_motion_ready(action)
+                if command and command["moving"]:
+                    raise ValueError("请先执行 stopmotion 并确认机器人静止")
+            self._stand_started = None
+            error = self._stop_stream_locked(command, action) if command else None
+
+        def write(send, value):
+            # Stop must be able to cancel a queued write without waiting for its reply.
+            with self._motion_condition:
+                if self._motion_shutdown or (not estop and self._motion_cancelled):
+                    return {"state": "cancelled", "reason": "stopped_or_superseded"}
+                if not estop:
+                    try:
+                        self._check_motion_ready(action)
+                    except ValueError as exc:
+                        return {"state": "cancelled", "reason": str(exc)}
+                result = send(value)
+                self._motion_after = time.monotonic()
+                if action == "gait":
+                    self._pending_gait = (target, self._motion_after + TRANSITION_TIMEOUT_S)
+                elif action == "stand" and transport == "ros2":
+                    self._stand_started = self._motion_after
+                    self._motion_condition.notify_all()
+                    result["transition"] = [1, 17]
+                return result if transport == "ros2" else None
+
+        try:
+            if error and not estop:
+                raise error
+            if transport == "ros2":
+                result = write(self.publish_gait if action == "gait" else self.publish_motion_state, target)
+            else:
+                result = _send_native_command(self.native, 2, command_id, params, write=write)
+            if action == "gait" and result["state"] == "rejected":
+                self._pending_gait = None
+            if result["state"] not in ("acknowledged", "published"):
+                self.publish_motion_event("motion_command_failed", action=action, transport=transport, response=result)
+            return {**result, "physical_state_confirmed": False}
+        finally:
+            if estop:
+                with self._motion_condition:
+                    self._pending_estops -= 1
+            if error:
+                self.publish_motion_event("motion_stopped", previous=command["motion"], error=str(error), stop_error=str(error))
+
+    def _advance_stand_locked(self):
+        try:
+            if time.monotonic() - self._stand_started >= TRANSITION_TIMEOUT_S:
+                raise TimeoutError("等待 ROS 2 起立反馈超时")
+            state, basic, _ = self._motion_feedback()
+            native_state = basic.get("MotionState")
+            if state != 17 and native_state != 17:
+                if type(state) is not int or state != 1 or native_state not in (None, 1):
+                    self._motion_condition.wait(0.1)
+                    return
+                if not self.sleep_state_known or self.sleep_interlock:
+                    raise ValueError("sleep_not_cleared")
+                result = self.run_motion(self.publish_motion_state, 17)
+                if result.get("state") == "precondition_failed":
+                    raise ValueError(result["reason"])
+                self._motion_after = time.monotonic()
+        except Exception as exc:
+            self._stand_started = None
+            return "motion_command_failed", {"action": "stand", "transport": "ros2", "error": str(exc)}
+        self._stand_started = None
 
     def motion_summary(self):
         with self.lock:
@@ -506,13 +694,14 @@ class M20Nodes:
 
     def motion_active(self):
         with self._motion_condition:
-            return self._motion_command is not None
+            return self._motion_command is not None or self._stand_started is not None
 
     def run_motion(self, command, *args, allow_while_asleep=False):
         # Never queue a new movement behind a sleep or wake command.
         if not self.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
         try:
+            self._motion_cancelled = False
             if not allow_while_asleep and (not self.sleep_state_known or self.sleep_interlock):
                 self.refresh_sleep_interlock()
             if self.sleep_interlock and not allow_while_asleep:
@@ -645,7 +834,7 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
 
 
-class M20MotionPlugin:
+class M20LocoPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
         "lie": (["transport"], "静止后趴下"),
@@ -653,7 +842,7 @@ class M20MotionPlugin:
         "gait": (["transport", "gait"], "切换四种官方步态"),
         "axis": (["x", "y", "yaw", "duration"], "原生 Cmd=21 归一化轴控制；duration>0 时到期自动停止，0 表示持续到显式 stopmotion"),
         "velocity": (["transport", "x", "y", "yaw", "duration"], "导航模式速度控制；duration>0 时到期自动停止，0 表示持续到显式 stopmotion"),
-        "stopmotion": (["transport"], "立即发送零速度，停止当前移动或转向"),
+        "stopmotion": ([], "立即发送零速度，停止当前移动或转向"),
     }
     def __init__(self, nodes):
         self.nodes = nodes
@@ -679,7 +868,17 @@ class M20MotionPlugin:
             "duration": {"type": "number", "minimum": 0, "maximum": 60, "default": 1, "description": "持续秒数；留空默认 1 秒，1-60 秒后自动停止，明确输入 0 表示持续到显式 stopmotion"},
         })
         schema["x-resource"] = "base"
-        return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", schema)
+        schema["x-completion"] = {"actions": ["axis", "velocity"], "timeout": 70}
+        schema["x-hooks"] = {key: {"action": "stopmotion"} for key in ("on_interrupt_motion", "on_interrupt_all")}
+        return tool("loco", "actuator", "山猫 M20 官方运动状态、步态和速度控制", schema)
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, _TimedMove):
+            def report(outcome):
+                args = (action_id, *outcome.result(), "loco")
+                threading.Thread(target=acp_notify, args=args, kwargs={"verify_ack": True}, daemon=False).start()
+            action_id.outcome.add_done_callback(report)
+
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
     def dispatch(self, action, args):
@@ -688,8 +887,6 @@ class M20MotionPlugin:
                 result = self.nodes.run_motion(self._dispatch, action, args)
             else:
                 result = self._dispatch(action, args)
-            if action == "stand" and args.get("transport", "native") != "native" and "transition" in result:
-                threading.Thread(target=self._enter_rl, daemon=True).start()
             return result
         except Exception as exc:
             self.nodes.publish_motion_event(
@@ -698,18 +895,6 @@ class M20MotionPlugin:
             )
             raise
 
-    def _enter_rl(self):
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if self.nodes.motion_summary()["state"] == 1:
-                result = self.nodes.run_motion(self.nodes.publish_motion_state, 17)
-                if result.get("state") == "precondition_failed":
-                    self.nodes.publish_motion_event(
-                        "motion_command_failed", action="stand", transport="ros2", error=result["reason"],
-                    )
-                return
-            time.sleep(0.1)
-
     def _dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop":
@@ -717,28 +902,37 @@ class M20MotionPlugin:
             return {"state": "idle"}
         transport = args.get("transport", "native")
         self.nodes.publish_motion_event("motion_requested", action=action, transport=transport, arguments={key: value for key, value in args.items() if not key.startswith("_")})
+        if action not in self.ACTIONS or (action != "stopmotion" and transport not in ("native", "ros2")):
+            raise ValueError(f"Unsupported loco command: {action}, {transport}")
+        if action not in ("stopmotion", "soft_estop") and transport == "native" and not self.nodes.native.enabled:
+            self.nodes.publish_motion_event("motion_command_failed", action=action, transport=transport, error="disabled")
+            return {"state": "disabled"}
         if action in ("stand", "lie", "soft_estop"):
-            target = {"stand": 1, "lie": 4, "soft_estop": 2}[action]
-            if transport == "native":
-                result = self.nodes.native.request(2, 22, {"MotionParam": target})
+            result = self.nodes.change_motion(action, transport, 22, {"MotionParam": MOTION_STATES[action]})
+            if result["state"] == "acknowledged":
                 self.nodes.publish_motion_event("motion_request_accepted", action=action, transport=transport, response=result)
-                return result
-            result = self.nodes.publish_motion_state(target)
-            if action == "stand":
-                result["transition"] = [1, 17]
             return result
         if action == "gait":
+            if args.get("gait") not in GAITS:
+                raise ValueError(f"gait 必须是 {', '.join(GAITS)}")
             gait = GAITS[args["gait"]]
-            result = self.nodes.native.request(2, 23, {"GaitParam": gait}) if transport == "native" else self.nodes.publish_gait(gait)
-            self.nodes.publish_motion_event("gait_requested", gait=args["gait"], gait_value=gait, transport=transport, accepted=True)
+            result = self.nodes.change_motion(action, transport, 23, {"GaitParam": gait})
+            if result["state"] in ("acknowledged", "published"):
+                self.nodes.publish_motion_event("gait_requested", gait=args["gait"], gait_value=gait, transport=transport,
+                                                accepted=True if transport == "native" else None)
             return result
-        values = {"X": float(args.get("x", 0)), "Y": float(args.get("y", 0)), "Z": 0.0, "Roll": 0.0, "Pitch": 0.0, "Yaw": float(args.get("yaw", 0))}
-        duration = float(args["duration"]) if "duration" in args else 1.0
+        def number(name, default=0.0):
+            value = args.get(name) if action != "stopmotion" else None
+            return default if value is None or not str(value).strip() else coerce_number(value, name)
+
+        values = dict(M20Nodes._native_zero(), X=number("x"), Y=number("y"), Yaw=number("yaw"))
+        if not all(-1 <= v <= 1 for v in values.values()):
+            raise ValueError(f"{action} 的 x/y/yaw 必须在 [-1, 1]")
+        duration = number("duration", 1.0)
         if duration < 0 or duration > 60:
             raise ValueError("duration 必须在 [0, 60] 秒；0 表示持续到显式 stopmotion")
         if action == "axis":
             if transport != "native": raise ValueError("axis 仅对应 basic_server Cmd=21")
-            if any(abs(values[key]) > 1 for key in ("X", "Y", "Yaw")): raise ValueError("axis 的 x/y/yaw 必须在 [-1, 1]")
             return self.nodes.set_native_velocity(21, values, duration)
         if action in ("velocity", "stopmotion"):
             if action == "stopmotion":
@@ -809,7 +1003,7 @@ def _native_reply(reply: object) -> dict:
     if not isinstance(reply, dict):
         return {"state": "invalid_reply"}
     result = _state_json_value(reply)
-    if result.get("state") == "disabled":
+    if result.get("state") in ("disabled", "cancelled"):
         return result
     body = result.get("PatrolDevice")
     # BasicServerClient.request already matched the reply's Type/Command.
@@ -830,9 +1024,9 @@ def _native_reply(reply: object) -> dict:
     return {**result, "state": "acknowledged"}
 
 
-def _send_native_command(native, message_type: int, command: int, items: dict | None = None) -> dict:
+def _send_native_command(native, message_type: int, command: int, items: dict | None = None, **kwargs) -> dict:
     try:
-        reply = native.request(message_type, command, items)
+        reply = native.request(message_type, command, items, **kwargs)
     except TimeoutError:
         return {"state": "unconfirmed", "reason": "reply_timeout"}
     except OSError:
@@ -1131,7 +1325,7 @@ def build_plugins(config, namespace, ros2):
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [
-        M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes),
+        M20StatePlugin(nodes), M20LocoPlugin(nodes), M20MotionEventsPlugin(nodes),
         M20ChargePlugin(nodes), M20HibernatePlugin(nodes), M20LightsPlugin(nodes),
     ]
     if nodes.is_pro:
