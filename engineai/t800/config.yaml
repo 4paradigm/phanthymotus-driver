@@ -93,7 +93,7 @@ plugins:
     max_vx_forward: 0.60       # T800 实机自主行走验证通过（refused=0），与 G1 上限一致
     max_vx_backward: 0.50      # T800 倒退保守上限，与 G1 一致
     max_vy: 0.0                # 侧移尚未在 T800 实机标定，固定为 0 禁止下发横移
-    max_wz: 0.60               # T800 实机实测 0.50 rad/s 起转死区与 0.55 rad/s 原地转向，上限收紧至实测范围
+    max_wz: 1.00               # 多轮 T800 真机 navigate_to（含绕障转向）已在 wz_max=1.00 下稳定验证通过，覆盖实测 0.50 rad/s 起转死区
     min_vx: 0.40               # 实机实测：0.35 m/s 不起步，0.40 m/s 稳定迈步
     min_wz: 0.50               # 实机实测：0.3/0.4 rad/s 原地不转，0.50 rad/s 稳定起转
     footprint_half_width: 0.325 # 站立裸机实测总宽 0.65m -> 半宽 0.325m（Navi 侧另加避障裕度）

@@ -59,12 +59,12 @@ FOOTPRINT_HEIGHT_M = 1.74
 
 # Autonomous navigation velocity bounds (always capped by config.yaml
 # control.max_vx / max_vy / max_vyaw). Lateral vy is pinned to 0.0 until
-# lateral gait response is measured on T800; max_wz=0.60 stays within the
-# measured T800 turn range (0.50 rad/s deadband, 0.55 rad/s measured turn).
+# lateral gait response is measured on T800; max_wz=1.00 covers the measured
+# 0.50 rad/s turn deadband and was exercised across real T800 navigate_to runs.
 DEFAULT_MAX_VX_FORWARD = 0.60
 DEFAULT_MAX_VX_BACKWARD = 0.50
 DEFAULT_MAX_VY = 0.0
-DEFAULT_MAX_WZ = 0.60
+DEFAULT_MAX_WZ = 1.00
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
 # build_descriptor() to obtain per-step deltas, then floored at each axis's
