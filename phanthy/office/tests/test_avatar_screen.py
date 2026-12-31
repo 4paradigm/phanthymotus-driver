@@ -593,6 +593,32 @@ class ConversationTapTest(unittest.TestCase):
         self.assertEqual(ignored.get("reason"), "filtered_order_source")
         self.assertEqual(plug._order["status"], "AWAITING_PAYMENT")
 
+        # 4. Restart rotates _hook_token: stale pre-restart token is rejected, refreshed token succeeds
+        old_token = plug._hook_token
+        restarted = avatar_screen.AvatarScreenPlugin({"order_tools": ["armcafe/coffee_maker"]}, hub)
+        restarted._stop.clear()
+        self.assertNotEqual(old_token, restarted._hook_token)
+        stale_res = restarted._order_overlay({
+            "_hook_token": old_token,
+            "hook_id": "on_order_updated",
+            "order_id": "ord_rot_1",
+            "status": "AWAITING_PAYMENT",
+            "total_fen": 1200,
+            "mcp_id": "armcafe",
+            "tool_name": "coffee_maker",
+        })
+        self.assertEqual(stale_res.get("code"), "unauthorized_hook")
+        fresh_res = restarted._order_overlay({
+            "_hook_token": restarted._hook_token,
+            "hook_id": "on_order_updated",
+            "order_id": "ord_rot_1",
+            "status": "AWAITING_PAYMENT",
+            "total_fen": 1200,
+            "mcp_id": "armcafe",
+            "tool_name": "coffee_maker",
+        })
+        self.assertEqual(fresh_res.get("order_id"), "ord_rot_1")
+
 
 if __name__ == "__main__":
     unittest.main()

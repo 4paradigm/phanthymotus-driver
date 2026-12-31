@@ -212,6 +212,7 @@ class CoffeePlugin:
                 self._payment_required = True
         self._grant_verifier = grant_verifier or PaymentGrantVerifier("qarmbot-armcafe")
         self._hosted_orders: dict[str, dict[str, Any]] = {}
+        self._hosted_orders_corrupt: bool = False
         hosted_env = os.environ.get("ARMCAFE_HOSTED_ORDERS_PATH", "").strip()
         if hosted_env:
             self._hosted_orders_path: Path | None = Path(hosted_env)
@@ -1415,15 +1416,37 @@ class CoffeePlugin:
                 self._order_in_progress and self._in_flight_commerce_order_id == order_id
             )
         disk_rec = self._grant_verifier.get_order_record(order_id)
+        hosted_rec = self._get_hosted_order(order_id)
         rec = mem_rec or disk_rec
         if rec is None:
             if in_flight_same_order:
                 return {"ok": True, "order_id": order_id, "status": "running", "item_outcomes": []}
-            return {"ok": True, "order_id": order_id, "status": "not_found", "item_outcomes": []}
+            # Safety invariant: NEVER return `not_found` for a known hosted order or when the
+            # local hosted-order ledger is corrupted, because hosted orders auto-brew on payment
+            # and returning `not_found` could trigger a blind auto-refund.
+            if self._hosted_orders_corrupt:
+                return {"ok": True, "order_id": order_id, "status": "ambiguous", "item_outcomes": []}
+            if hosted_rec is not None:
+                rec = {
+                    "order_code": hosted_rec.get("order_code"),
+                    "order_uuid": hosted_rec.get("vendor_order_id"),
+                    "otd_uuids": list(hosted_rec.get("otd_uuids") or []),
+                    "otd_states": {},
+                    "item_keys": list(hosted_rec.get("item_keys") or []),
+                    "corp_uuid": hosted_rec.get("corp_uuid"),
+                    "equipment_id": hosted_rec.get("equipment_id"),
+                    "status": "ambiguous",
+                }
+            else:
+                return {"ok": True, "order_id": order_id, "status": "not_found", "item_outcomes": []}
 
         otd_uuids = list(rec.get("otd_uuids") or [])
         otd_states = dict(rec.get("otd_states") or {})
         item_keys = list(rec.get("item_keys") or [])
+        rec_corp_uuid = rec.get("corp_uuid") or (hosted_rec or {}).get("corp_uuid")
+        rec_equipment_id = rec.get("equipment_id")
+        if rec_equipment_id is None and hosted_rec is not None:
+            rec_equipment_id = hosted_rec.get("equipment_id")
 
         # Refresh any non-terminal cup status read-only against cloud if available.
         if otd_uuids and self.client.configured:
@@ -1433,7 +1456,11 @@ class CoffeePlugin:
                 if cur_st == "SUCCESS" or cur_st in TERMINAL_FAILURE_STATES:
                     continue
                 try:
-                    res = self.client.query_otd_status(uid)
+                    res = self.client.query_otd_status(
+                        uid,
+                        corp_uuid=rec_corp_uuid,
+                        equipment_id=rec_equipment_id,
+                    )
                     otd_states[uid] = str(res.get("makeState") or res.get("state") or cur_st).upper()
                     refreshed = True
                     self._last_fulfill_poll_err = None
@@ -1576,15 +1603,27 @@ class CoffeePlugin:
             return
         try:
             raw = json.loads(self._hosted_orders_path.read_text(encoding="utf-8") or "{}")
-            if isinstance(raw, dict):
-                self._hosted_orders = {
-                    str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)
-                }
+            if not isinstance(raw, dict):
+                raise ValueError(f"hosted orders root must be an object, got {type(raw).__name__}")
+            self._hosted_orders = {
+                str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)
+            }
+            self._hosted_orders_corrupt = False
         except Exception as exc:
-            print(f"[armcafe] WARNING: failed to load hosted orders ledger: {exc}", flush=True)
+            # Fail-Closed: mark corrupt so we NEVER overwrite the file or classify missing hosted
+            # orders as `PRE_DISPATCH_REJECTED` / `not_found` (which could blind-refund brewing cups).
+            self._hosted_orders_corrupt = True
+            print(
+                f"[armcafe] CRITICAL: failed to load hosted orders ledger ({self._hosted_orders_path}): {exc}",
+                flush=True,
+            )
 
     def _save_hosted_order(self, order_id: str, record: dict[str, Any]) -> None:
+        if self._hosted_orders_corrupt:
+            raise OSError("Hosted orders ledger is corrupted; refusing to overwrite")
         with self._lock:
+            # Refresh MRU position on update so long-lived active hosted orders are not evicted early.
+            self._hosted_orders.pop(order_id, None)
             self._hosted_orders[order_id] = dict(record)
             while len(self._hosted_orders) > 500:
                 oldest = next(iter(self._hosted_orders))
@@ -1609,6 +1648,15 @@ class CoffeePlugin:
                 os.fsync(fh.fileno())
             tmp_path.replace(self._hosted_orders_path)
             tmp_path = None
+            # Best-effort POSIX parent-directory fsync matching common/payment_grant._save_ledger_locked.
+            try:
+                dir_fd = os.open(str(self._hosted_orders_path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
@@ -1980,21 +2028,45 @@ class CoffeePlugin:
                     if isinstance(vendor_order_ref, dict) else ""
                 )
                 hosted_rec = self._get_hosted_order(commerce_order_id)
-                if not (
-                    commerce_order_id
-                    and commerce_grant_jti
-                    and ref_vid
-                    and hosted_rec is not None
-                    and str(hosted_rec.get("vendor_order_id") or "") == ref_vid
-                ):
+                if not (commerce_order_id and commerce_grant_jti and ref_vid):
+                    with self._lock:
+                        self._order_in_progress = False
+                        self._in_flight_commerce_order_id = None
+                    return {
+                        "error": f"Hosted _vendor_order_ref missing required fields for order={commerce_order_id}",
+                        "error_code": "AMBIGUOUS",
+                    }
+                if self._hosted_orders_corrupt or hosted_rec is None:
+                    # CRITICAL money-safety invariant: with auto_fulfills_on_pay=True the vendor
+                    # cloud ALREADY created & accepted this paid order. If our local hosted-orders
+                    # file was lost or corrupted, NEVER return PRE_DISPATCH_REJECTED (which would
+                    # auto-refund a brewing cup) and NEVER release the reservation — mark AMBIGUOUS!
+                    with self._lock:
+                        self._order_in_progress = False
+                        self._in_flight_commerce_order_id = None
+                    if commerce_order_id:
+                        try:
+                            self._grant_verifier.update_order_record(
+                                commerce_order_id, status="ambiguous", order_uuid=ref_vid,
+                            )
+                        except (PaymentGrantError, OSError):
+                            pass
+                    return {
+                        "error": (
+                            f"Local hosted order record missing/corrupted for already-paid order={commerce_order_id} "
+                            f"(vendor_order_id={ref_vid!r}); escalating AMBIGUOUS instead of blind-refunding"
+                        ),
+                        "error_code": "AMBIGUOUS",
+                    }
+                if str(hosted_rec.get("vendor_order_id") or "") != ref_vid:
                     with self._lock:
                         self._order_in_progress = False
                         self._in_flight_commerce_order_id = None
                     self._safe_release_unused_reservation(commerce_order_id, commerce_grant_jti)
                     return {
                         "error": (
-                            f"Hosted _vendor_order_ref mismatch or unknown for order={commerce_order_id} "
-                            f"(ref={ref_vid!r})"
+                            f"Hosted _vendor_order_ref mismatch for order={commerce_order_id} "
+                            f"(expected={hosted_rec.get('vendor_order_id')!r}, got={ref_vid!r})"
                         ),
                         "error_code": "PRE_DISPATCH_REJECTED",
                     }
@@ -2003,6 +2075,10 @@ class CoffeePlugin:
                 item_keys = [str(k) for k in (hosted_rec.get("item_keys") or [])]
                 cloud_items = list(hosted_rec.get("items") or [])
                 total_cups = int(hosted_rec.get("total_cups") or len(otd_uuids) or 1)
+                if hosted_rec.get("corp_uuid") is not None:
+                    corp_uuid = hosted_rec["corp_uuid"]
+                if hosted_rec.get("equipment_id") is not None:
+                    equipment_id = hosted_rec["equipment_id"]
                 pre_dispatch_phase = False
             else:
                 busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
@@ -2093,6 +2169,8 @@ class CoffeePlugin:
                     otd_uuids=otd_uuids,
                     otd_states=dict(order_record["otd_states"]),
                     item_keys=item_keys,
+                    corp_uuid=corp_uuid,
+                    equipment_id=equipment_id,
                 )
             with self._lock:
                 self._active_order = order_record

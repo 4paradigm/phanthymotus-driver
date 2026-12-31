@@ -535,8 +535,10 @@ class AvatarScreenPlugin:
             with self._lock:
                 allowed_sources = [str(s).strip() for s in (self._cfg.get("order_tools") or []) if str(s).strip()]
                 cur = dict(self._order) if self._order else None
-            if allowed_sources and (src_mcp or src_tool):
-                candidates = {src_tool, src_mcp, f"{src_mcp}/{src_tool}" if src_mcp and src_tool else ""}
+            if allowed_sources:
+                eff_mcp = src_mcp or (cur or {}).get("mcp_id", "")
+                eff_tool = src_tool or (cur or {}).get("tool_name", "")
+                candidates = {eff_tool, eff_mcp, f"{eff_mcp}/{eff_tool}" if eff_mcp and eff_tool else ""}
                 if not any(s in candidates for s in allowed_sources):
                     return {"state": "running", "ignored": True, "reason": "filtered_order_source"}
             with self._lock:

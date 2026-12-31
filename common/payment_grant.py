@@ -84,6 +84,8 @@ def grant_signing_bytes(grant_body: dict[str, Any]) -> bytes:
 class PaymentGrantVerifier:
     """Verifies Core-issued `_payment_grant` tokens and persists a crash-safe anti-replay ledger."""
 
+    # 7-day anti-replay retention covers WeChat/Alipay T+1 settlement & dispute windows;
+    # 30s clock-skew tolerance accommodates normal NTP drift between Core and driver containers.
     RETENTION_SECONDS = 7 * 86400
     CLOCK_SKEW_SECONDS = 30
 
@@ -232,13 +234,14 @@ class PaymentGrantVerifier:
         if self._ledger_path is None:
             return
         cutoff = time.time() - self.RETENTION_SECONDS
-        orders = self._ledger.get('orders') or {}
-        jtis = self._ledger.get('jtis') or {}
+        orders = dict(self._ledger.get('orders') or {})
+        jtis = dict(self._ledger.get('jtis') or {})
         stale_orders = [oid for oid, rec in orders.items() if float(rec.get('updated_at', 0)) < cutoff]
         for oid in stale_orders:
             rec = orders.pop(oid, None)
             if rec and rec.get('jti'):
                 jtis.pop(rec['jti'], None)
+        payload_to_write = {'orders': orders, 'jtis': jtis}
 
         self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: Path | None = None
@@ -248,10 +251,13 @@ class PaymentGrantVerifier:
                 prefix='.grant-', delete=False,
             ) as fh:
                 tmp_path = Path(fh.name)
-                json.dump(self._ledger, fh, ensure_ascii=False)
+                json.dump(payload_to_write, fh, ensure_ascii=False)
                 fh.flush()
                 os.fsync(fh.fileno())
             tmp_path.replace(self._ledger_path)
+            tmp_path = None
+            # Commit pruned snapshot to in-memory ledger ONLY after durable rename succeeds.
+            self._ledger = payload_to_write
             # Best-effort directory fsync so the rename itself survives sudden power loss on POSIX.
             try:
                 dir_fd = os.open(str(self._ledger_path.parent), os.O_RDONLY)

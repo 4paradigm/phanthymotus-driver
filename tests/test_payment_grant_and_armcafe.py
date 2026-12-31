@@ -1587,4 +1587,62 @@ def test_armcafe_hosted_payment_actions_and_anti_double_brew(tmp_path):
     })
     assert replay['idempotent_replay'] is True
     assert replay['state'] == 'running'
+
+    # 10. Lost or corrupted armcafe_hosted_orders.json MUST return AMBIGUOUS (NEVER PRE_DISPATCH_REJECTED!)
+    #     and fulfill_status MUST return 'ambiguous' (NEVER 'not_found') + pass corp_uuid/equipment_id to query_otd_status!
+    otd_queries: list[dict] = []
+    orig_q_otd = plugin.client.query_otd_status
+
+    def spy_query_otd(uid, *, corp_uuid=None, equipment_id=None):
+        otd_queries.append({'uid': uid, 'corp_uuid': corp_uuid, 'equipment_id': equipment_id})
+        return orig_q_otd(uid, corp_uuid=corp_uuid, equipment_id=equipment_id)
+
+    plugin.client.query_otd_status = spy_query_otd
+    plugin._grant_verifier.update_order_record(
+        'ord_hosted_1',
+        status='running',
+        otd_states={'otd_99_0': 'WAIT_MAKE'},
+        corp_uuid='corp_1',
+        equipment_id=12,
+    )
+    with plugin._lock:
+        plugin._active_order = None
+        plugin._last_order = None
+    fs_res = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_hosted_1'})
+    assert fs_res['ok'] is True
+    assert len(otd_queries) == 1
+    assert otd_queries[0]['corp_uuid'] == 'corp_1'
+    assert otd_queries[0]['equipment_id'] == 12
+
+    # Simulate lost hosted order record -> _vendor_order_ref returns AMBIGUOUS and preserves grant reservation
+    with plugin._lock:
+        plugin._hosted_orders.clear()
+    qhash_lost = compute_quote_hash(
+        currency='CNY', machine_ref=quote['machine_ref'],
+        items_priced=priced, total_fen=1800, canonical_request=quote['canonical_request'],
+    )
+    grant_lost = _sign_hmac_grant(
+        hmac_key=hmac_key, order_id='ord_hosted_lost', jti='jti_hosted_lost',
+        tool='coffee_maker', quote_hash=qhash_lost, paid_fen=1800,
+    )
+    lost_res = bundle.dispatch('coffee_maker', {
+        **quote['canonical_request'],
+        '_payment_grant': grant_lost,
+        '_priced_items': priced,
+        '_total_fen': 1800,
+        '_currency': 'CNY',
+        '_machine_ref': quote['machine_ref'],
+        '_vendor_order_ref': {'vendor_order_id': 'vend_lost_77'},
+    })
+    assert lost_res['error_code'] == 'AMBIGUOUS'
+    assert plugin._grant_verifier.get_order_record('ord_hosted_lost')['status'] == 'ambiguous'
+    fs_lost = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_hosted_lost'})
+    assert fs_lost['status'] == 'ambiguous'
+
+    # Corrupt hosted_orders file -> _load_hosted_orders sets _hosted_orders_corrupt and fulfill_status returns ambiguous
+    plugin._hosted_orders_path.write_text('{corrupt json', encoding='utf-8')
+    plugin._load_hosted_orders()
+    assert plugin._hosted_orders_corrupt is True
+    fs_corrupt = bundle.dispatch('coffee_maker', {'action': 'fulfill_status', 'order_id': 'ord_unknown_after_corrupt'})
+    assert fs_corrupt['status'] == 'ambiguous'
     plugin.stop()
