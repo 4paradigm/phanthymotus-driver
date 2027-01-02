@@ -107,6 +107,7 @@ class Q5SdkClient:
         self._node = None
         self._snapshot: dict = {"fresh": False}
         self._last_joint_stamp = 0.0
+        self._joint_seq = 0
         self._sensor_snapshots = {}
         self._last_sensor_received = {}
         self._imu_streams = {}
@@ -216,12 +217,16 @@ class Q5SdkClient:
             for i, name in enumerate(msg.name):
                 if i < len(msg.position):
                     position = float(msg.position[i])
-                    joint_map[name] = math.radians(position) if self._joint_state_position_unit == "degrees" else position
+                    if math.isfinite(position):
+                        joint_map[name] = math.radians(position) if self._joint_state_position_unit == "degrees" else position
                 if i < len(msg.velocity):
                     velocity = float(msg.velocity[i])
-                    velocity_map[name] = math.radians(velocity) if self._joint_state_position_unit == "degrees" else velocity
+                    if math.isfinite(velocity):
+                        velocity_map[name] = math.radians(velocity) if self._joint_state_position_unit == "degrees" else velocity
                 if i < len(msg.effort):
-                    effort_map[name] = float(msg.effort[i])
+                    effort = float(msg.effort[i])
+                    if math.isfinite(effort):
+                        effort_map[name] = effort
 
             received_at_ms = int(time.time() * 1000)
             stamp = getattr(getattr(msg, "header", None), "stamp", None)
@@ -230,10 +235,12 @@ class Q5SdkClient:
                 message_timestamp_ms = int(stamp.sec * 1000 + stamp.nanosec / 1_000_000)
             with self._lock:
                 self._last_joint_stamp = time.time()
+                self._joint_seq += 1
                 self._snapshot = {
                     "available": True,
                     "fresh": True,
                     "stale": False,
+                    "seq": self._joint_seq,
                     "timestamp_ms": received_at_ms,
                     "received_at_ms": received_at_ms,
                     "message_timestamp_ms": message_timestamp_ms,

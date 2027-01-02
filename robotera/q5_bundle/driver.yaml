@@ -27,8 +27,10 @@ cards:
   - { name: camera_depth,      type: sensor }
   - { name: camera_pointcloud, type: sensor }
   - { name: arm_control,       type: actuator }
+  - { name: arm_move,          type: actuator }
   - { name: hand_control,      type: actuator }
   - { name: hand_gesture,      type: actuator }
+  - { name: hand_grasp,        type: actuator }
   - { name: arm_gesture,       type: actuator }
   - { name: head_control,      type: actuator }
   - { name: head_gesture,      type: actuator }

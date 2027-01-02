@@ -72,9 +72,12 @@ COPY simple_action.py /work/simple_action.py
 COPY body_command.py /work/body_command.py
 COPY hand_command.py /work/hand_command.py
 COPY arm_control.py /work/arm_control.py
+COPY q5_kinematics.py /work/q5_kinematics.py
+COPY arm_move.py /work/arm_move.py
 COPY joint_limits.py /work/joint_limits.py
 COPY hand_control.py /work/hand_control.py
 COPY hand_gesture.py /work/hand_gesture.py
+COPY hand_grasp.py /work/hand_grasp.py
 COPY arm_gesture.py /work/arm_gesture.py
 COPY head_control.py /work/head_control.py
 COPY head_gesture.py /work/head_gesture.py
