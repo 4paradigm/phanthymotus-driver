@@ -715,27 +715,28 @@ class Plugin:
 
         return None, None, None, _failure("INVALID_ARGUMENT", f"Unsupported action: {action}")
 
-    def _hold_pose(self, pose: dict[str, float], stop_event: threading.Event | None = None) -> bool:
-        ok = False
+    def _hold_pose(
+        self, active_joints: tuple[str, ...], pose: dict[str, float] | None,
+        stop_event: threading.Event | None = None,
+    ) -> dict | None:
         dt = 1.0 / self._rate
-        for idx in range(self._hold_repetitions):
+        for index in range(self._hold_repetitions):
             if stop_event is not None and stop_event.is_set():
-                break
-            ok = bool(self._router.publish(pose)) or ok
-            if idx + 1 < self._hold_repetitions:
-                if stop_event is not None:
-                    if stop_event.wait(dt):
-                        break
-                else:
+                return None
+            live, err = self._read_joints(active_joints, require_active=True)
+            if err is not None:
+                return err
+            if pose is None:
+                pose = {j: live[j] for j in active_joints}
+            if not self._router.publish(pose):
+                return _failure("PUBLISH_FAILED", "Failed to hold arm_move pose")
+            if index + 1 < self._hold_repetitions:
+                if stop_event is None:
                     time.sleep(dt)
-        return ok
-
-    def _hold_if_safe(self, active_joints: tuple[str, ...], pose: dict[str, float] | None) -> bool:
-        live, err = self._read_joints(active_joints, require_active=True)
-        if err is not None or live is None:
-            return False
-        target = pose if pose is not None else {j: live[j] for j in active_joints}
-        return self._hold_pose(target)
+                elif stop_event.wait(dt):
+                    return None
+        _, err = self._read_joints(active_joints, require_active=True)
+        return err
 
     def _wait_settled(
         self,
@@ -821,20 +822,15 @@ class Plugin:
                     break
 
             if error is None and not stop_event.is_set():
-                if not self._hold_pose(final_target, stop_event):
-                    if not stop_event.is_set():
-                        error = _failure("PUBLISH_FAILED", "Failed to hold final arm_move target")
-                else:
-                    last_cmd = dict(final_target)
-                    settle_err = self._wait_settled(active_joints, final_target, stop_event, total_path_rad)
-                    if settle_err is not None:
-                        error = settle_err
+                error = self._hold_pose(active_joints, final_target, stop_event)
+                if error is None and not stop_event.is_set():
+                    error = self._wait_settled(active_joints, final_target, stop_event, total_path_rad)
         except Exception as exc:
             error = _failure("UNEXPECTED_ERROR", f"{type(exc).__name__}: {exc}")
         finally:
             try:
-                if stop_event.is_set():
-                    self._hold_if_safe(active_joints, last_cmd)
+                if stop_event.is_set() and error is None:
+                    error = self._hold_pose(active_joints, last_cmd)
             except Exception:
                 pass
             finally:

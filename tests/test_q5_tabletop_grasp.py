@@ -527,7 +527,7 @@ class TestQ5HandGraspCard(unittest.TestCase):
 
         def _trip_estop_on_second_step(cmd: dict[str, float]) -> None:
             client.joints.update(cmd)
-            if len(client.hand_router.published) >= 2:
+            if len(client.hand_router.published) == 2:
                 client.fsm_state = 7  # E_STOP mid-grasp!
                 published_when_estopped["count"] = len(client.hand_router.published)
 
@@ -541,6 +541,49 @@ class TestQ5HandGraspCard(unittest.TestCase):
         # Zero hold/last_cmd packets may be published after E_STOP is observed!
         self.assertEqual(len(client.hand_router.published), published_when_estopped["count"])
         self.assertIsNone(client.hand_router.owner)
+
+    def test_interpolation_stops_at_hand_feedback_timeout(self):
+        for action in ("prepare", "release", "grasp"):
+            with self.subTest(action=action):
+                plugin, client = self._make_plugin(feedback_timeout_s=0.1)
+                client.joints["right_hand_index_joint1"] = 0.5
+                client.on_hand_cmd = lambda cmd: setattr(client, "age_ms", 101)
+                res = plugin.dispatch(action, {})
+                st, payload, _ = _acp_recorder.wait_for(res["action_id"])
+                self.assertEqual((st, payload["error"]["code"]), ("error", "JOINT_STATE_STALE"))
+                self.assertEqual(len(client.hand_router.published), 1)
+                self.assertIsNone(client.hand_router.owner)
+
+    def test_contact_preload_and_estop_during_hold(self):
+        for estop in (False, True):
+            with self.subTest(estop=estop):
+                plugin, client = self._make_plugin(close_step_rad=0.02, hold_repetitions=3)
+                client.joints["right_hand_thumb_rota_joint1"] = 0.90
+                cmds = client.hand_router.published
+                finger = "right_hand_index_joint1"
+
+                def contact(cmd):
+                    client.joints.update(cmd)
+                    client.efforts.update({j: -500.0 for j in cmd})
+                    if estop and len(cmds) > 1 and cmd == cmds[-2]:
+                        client.fsm_state = 7
+
+                client.on_hand_cmd = contact
+                res = plugin.dispatch("grasp", {"tightness": "firm"})
+                st, payload, _ = _acp_recorder.wait_for(res["action_id"])
+                if estop:
+                    self.assertEqual(st, "error")
+                    self.assertEqual(payload["error"]["code"], "Q5_FSM_NOT_READY")
+                    self.assertFalse(payload["grasped"])
+                    self.assertNotEqual(cmds[-3], cmds[-2])
+                else:
+                    self.assertEqual(st, "completed")
+                    self.assertTrue(payload["grasped"])
+                    report = payload["hands"]["right"]["joints"][finger]
+                    self.assertAlmostEqual(cmds[-1][finger], report["contact_angle_rad"] + 0.07)
+                    for prev, cur in zip(cmds, cmds[1:]):
+                        self.assertLessEqual(abs(cur[finger] - prev[finger]), 0.020001)
+                self.assertIsNone(client.hand_router.owner)
 
     def test_non_finite_joint_feedback_is_rejected_at_sdk_and_card_boundaries(self):
         # 1. Q5SdkClient drops NaN/Inf at the ROS subscription source.
@@ -609,6 +652,52 @@ class TestQ5HandGraspCard(unittest.TestCase):
         self.assertEqual(payload["error"]["code"], "SETTLE_TIMEOUT")
         self.assertFalse(payload["released"])
         self.assertIsNone(client.hand_router.owner)
+
+    def test_partial_thumb_opposition_at_072_rad_interpolates_without_step_jump(self):
+        # Exact reproduction: thumb_rota starts right at opposition_ready_min (0.72 rad), skipping
+        # Phase 1 prep, while default prep_step_rad=0.04 and close_step_rad=0.02.
+        client = _FakeQ5Client()
+        client.joints["right_hand_thumb_rota_joint1"] = 0.72
+        initial_pos = {
+            k: v for k, v in client.joints.items() if k.startswith("right_hand_")
+        }
+        plugin, _ = self._make_plugin(
+            client,
+            publish_rate_hz=200.0,
+            prep_step_rad=0.04,
+            close_step_rad=0.02,
+        )
+        res = plugin.dispatch("grasp", {"side": "right", "mode": "cylinder"})
+        self.assertTrue(res["ok"])
+        st, payload, _ = _acp_recorder.wait_for(res["action_id"], timeout=3.0)
+        self.assertEqual(st, "completed")
+        self.assertAlmostEqual(payload["targets_rad"]["right_hand_thumb_rota_joint1"], 0.90, places=4)
+
+        # Verify first command vs initial feedback AND every consecutive command pair obey step bounds!
+        cmds = client.hand_router.published
+        self.assertGreaterEqual(len(cmds), 5)
+        prev = initial_pos
+        for idx, cmd in enumerate(cmds):
+            rota_delta = abs(cmd["right_hand_thumb_rota_joint1"] - prev["right_hand_thumb_rota_joint1"])
+            self.assertLessEqual(
+                rota_delta,
+                0.04 + 1e-6,
+                f"thumb_rota jumped {rota_delta:.4f} rad (> 0.04) at command index {idx}",
+            )
+            for j in (
+                "right_hand_thumb_bend_joint",
+                "right_hand_index_joint1",
+                "right_hand_mid_joint1",
+                "right_hand_ring_joint1",
+                "right_hand_pinky_joint1",
+            ):
+                finger_delta = abs(cmd[j] - prev[j])
+                self.assertLessEqual(
+                    finger_delta,
+                    0.02 + 1e-6,
+                    f"{j} jumped {finger_delta:.4f} rad (> 0.02) at command index {idx}",
+                )
+            prev = cmd
 
 
 class TestQ5ArmMoveCard(unittest.TestCase):
@@ -703,6 +792,23 @@ class TestQ5ArmMoveCard(unittest.TestCase):
         self.assertAlmostEqual(math.degrees(client.joints["right_shoulder_pitch_joint"]), -20.0, places=2)
         self.assertAlmostEqual(math.degrees(client.joints["right_elbow_pitch_joint"]), -60.0, places=2)
         self.assertAlmostEqual(client.joints["right_wrist_roll_joint"], orig_wrist, places=5)
+
+    def test_arm_estop_during_hold_stops_repetitions(self):
+        plugin, client = self._make_plugin(hold_repetitions=3)
+        cmds = client.body_router.published
+
+        def follow(cmd):
+            client.joints.update(cmd)
+            if len(cmds) > 1 and cmd == cmds[-2]:
+                client.fsm_state = 7
+
+        client.on_body_cmd = follow
+        res = plugin.dispatch("move_joints", {"shoulder_pitch_deg": -2.0})
+        st, payload, _ = _acp_recorder.wait_for(res["action_id"])
+        self.assertEqual(st, "error")
+        self.assertEqual(payload["error"]["code"], "Q5_FSM_NOT_READY")
+        self.assertNotEqual(cmds[-3], cmds[-2])
+        self.assertIsNone(client.body_router.owner)
 
     def test_info_exposes_live_palm_and_camera_coordinates(self):
         plugin, _ = self._make_plugin()

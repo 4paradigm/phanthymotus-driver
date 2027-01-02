@@ -99,6 +99,13 @@ def _hands_for_side(side: str) -> tuple[str, ...]:
     return ("left", "right")
 
 
+def _step_toward(current: float, target: float, max_step: float) -> float:
+    delta = target - current
+    if abs(delta) <= max_step:
+        return target
+    return current + math.copysign(max_step, delta)
+
+
 def _sample_token(snap: dict) -> tuple | None:
     """Extract an identity token for a specific /joint_states ROS message.
 
@@ -323,8 +330,6 @@ class Plugin:
     def _read_hand_feedback(
         self,
         hands: tuple[str, ...],
-        *,
-        max_age_ms: float | None = None,
     ) -> tuple[dict[str, float] | None, dict[str, float] | None, tuple | None, dict | None]:
         status = self._safety()
         if not status["ros_publisher_available"]:
@@ -342,7 +347,8 @@ class Plugin:
         if not snap.get("fresh"):
             return None, None, None, failure("JOINT_STATE_UNAVAILABLE", "Refusing hand grasp without fresh /joint_states", status=status)
         age_ms = snap.get("age_ms")
-        if max_age_ms is not None and isinstance(age_ms, (int, float)) and not isinstance(age_ms, bool) and age_ms > max_age_ms:
+        max_age_ms = self._feedback_timeout_s * 1000.0
+        if isinstance(age_ms, (int, float)) and not isinstance(age_ms, bool) and age_ms > max_age_ms:
             return None, None, None, failure(
                 "JOINT_STATE_STALE",
                 f"Q5 /joint_states age ({age_ms} ms) exceeds closed-loop budget ({max_age_ms:g} ms)",
@@ -421,22 +427,26 @@ class Plugin:
                 return last_cmd, None
         return last_cmd, None
 
-    def _hold_pose(self, pose: dict[str, float], stop_event: threading.Event | None = None) -> bool:
-        if not pose:
-            return False
-        ok = False
+    def _hold_pose(
+        self, hands: tuple[str, ...], pose: dict[str, float],
+        stop_event: threading.Event | None = None,
+    ) -> dict | None:
         dt = 1.0 / self._publish_rate
         for index in range(self._hold_repetitions):
             if stop_event is not None and stop_event.is_set():
-                break
-            ok = bool(self._router.publish(pose)) or ok
+                return None
+            _, _, _, err = self._read_hand_feedback(hands)
+            if err is not None:
+                return err
+            if not self._router.publish(pose):
+                return failure("PUBLISH_FAILED", "Failed to hold XHand Lite pose")
             if index + 1 < self._hold_repetitions:
-                if stop_event is not None:
-                    if stop_event.wait(dt):
-                        break
-                else:
+                if stop_event is None:
                     time.sleep(dt)
-        return ok
+                elif stop_event.wait(dt):
+                    return None
+        _, _, _, err = self._read_hand_feedback(hands)
+        return err
 
     def _wait_hand_settled(
         self,
@@ -446,7 +456,6 @@ class Plugin:
         baseline_token: tuple | None,
     ) -> tuple[dict[str, float] | None, dict | None]:
         """Verify physical XHand Lite feedback reached ``target_pose`` on a post-command ROS message."""
-        max_age_ms = self._feedback_timeout_s * 1000.0
         deadline = time.monotonic() + self._settle_timeout_s
         dt = 1.0 / self._publish_rate
         saw_new_sample = False
@@ -455,7 +464,7 @@ class Plugin:
         while True:
             if stop_event.is_set():
                 return None, None
-            live_pos, _, token, err = self._read_hand_feedback(hands, max_age_ms=max_age_ms)
+            live_pos, _, token, err = self._read_hand_feedback(hands)
             if err is not None or live_pos is None:
                 return None, err
             if token is not None and token != baseline_token:
@@ -505,9 +514,8 @@ class Plugin:
         error: dict | None = None
         last_cmd: dict[str, float] = {}
         actual_settled: dict[str, float] | None = None
-        max_age_ms = self._feedback_timeout_s * 1000.0
         try:
-            pos, _, baseline_token, err = self._read_hand_feedback(hands, max_age_ms=max_age_ms)
+            pos, _, baseline_token, err = self._read_hand_feedback(hands)
             if err is not None or pos is None:
                 error = err
                 return
@@ -528,7 +536,9 @@ class Plugin:
             last_cmd, error = self._interpolate_segment(stop_event, hands, last_cmd, stage2, self._prep_step)
             if error is not None or stop_event.is_set():
                 return
-            self._hold_pose(stage2, stop_event)
+            error = self._hold_pose(hands, stage2, stop_event)
+            if error is not None or stop_event.is_set():
+                return
             last_cmd = dict(stage2)
             actual_settled, error = self._wait_hand_settled(stop_event, hands, stage2, baseline_token)
         except Exception as exc:
@@ -557,9 +567,8 @@ class Plugin:
         error: dict | None = None
         last_cmd: dict[str, float] = {}
         actual_open: dict[str, float] | None = None
-        max_age_ms = self._feedback_timeout_s * 1000.0
         try:
-            pos, _, baseline_token, err = self._read_hand_feedback(hands, max_age_ms=max_age_ms)
+            pos, _, baseline_token, err = self._read_hand_feedback(hands)
             if err is not None or pos is None:
                 error = err
                 return
@@ -594,7 +603,9 @@ class Plugin:
             last_cmd, error = self._interpolate_segment(stop_event, hands, last_cmd, stage2, self._prep_step)
             if error is not None or stop_event.is_set():
                 return
-            self._hold_pose(stage2, stop_event)
+            error = self._hold_pose(hands, stage2, stop_event)
+            if error is not None or stop_event.is_set():
+                return
             last_cmd = dict(stage2)
             actual_open, error = self._wait_hand_settled(stop_event, hands, stage2, baseline_token)
         except Exception as exc:
@@ -629,9 +640,8 @@ class Plugin:
         last_cmd: dict[str, float] = {}
         hand_reports: dict[str, dict] = {}
         grasped_overall = False
-        max_age_ms = self._feedback_timeout_s * 1000.0
         try:
-            pos, _, last_token, err = self._read_hand_feedback(hands, max_age_ms=max_age_ms)
+            pos, _, last_token, err = self._read_hand_feedback(hands)
             if err is not None or pos is None:
                 error = err
                 return
@@ -648,10 +658,13 @@ class Plugin:
             opposition_target = min(self._max_position, DEFAULT_OPPOSITION_RAD[mode])
             park_rad = min(self._max_finger_curl, DEFAULT_PINCH_PARK_RAD)
 
-            # Phase 1: if thumb is not yet rotated into opposition (or hand started fully clenched),
-            # smoothly transition to an open-opposition posture before closing onto the object.
+            # Phase 1: if thumb is below opposition_ready_min, fingers started fully clenched, or any
+            # joint lies outside command bounds by more than prep_step, smoothly transition first.
             needs_prep = False
             prep_pose = {k: self._clamp_joint(k, v) for k, v in pos.items()}
+            for k, v in pos.items():
+                if abs(prep_pose[k] - v) > self._prep_step + 1e-9:
+                    needs_prep = True
             for hand in hands:
                 rota_j = f"{hand}_hand_thumb_rota_joint1"
                 closing_joints = [f"{hand}_{s}" for s in CLOSING_SUFFIXES[mode]]
@@ -662,7 +675,7 @@ class Plugin:
                     needs_prep = True
                 for s in PARKED_SUFFIXES[mode]:
                     park_j = f"{hand}_{s}"
-                    if abs(pos[park_j] - park_rad) > 0.05:
+                    if abs(pos[park_j] - park_rad) > self._prep_step + 1e-9:
                         prep_pose[park_j] = park_rad
                         needs_prep = True
                 if pos[rota_j] < self._opposition_ready_min:
@@ -684,7 +697,7 @@ class Plugin:
                 _, error = self._wait_hand_settled(stop_event, hands, prep_pose, last_token)
                 if error is not None or stop_event.is_set():
                     return
-                pos, _, last_token, err = self._read_hand_feedback(hands, max_age_ms=max_age_ms)
+                pos, _, last_token, err = self._read_hand_feedback(hands)
                 if err is not None or pos is None:
                     error = err
                     return
@@ -698,6 +711,8 @@ class Plugin:
                 last_cmd = {k: self._clamp_joint(k, v) for k, v in pos.items()}
 
             # Phase 2: progressive per-joint adaptive closing gated on distinct ROS /joint_states messages.
+            # Any remaining thumb opposition (e.g. 0.72 -> 0.90 rad) or parked-finger offset is stepped
+            # smoothly within prep_step / close_step rather than snapped in a single tick.
             closing_map: dict[str, list[str]] = {
                 hand: [f"{hand}_{s}" for s in CLOSING_SUFFIXES[mode]]
                 for hand in hands
@@ -705,11 +720,20 @@ class Plugin:
             all_closing = [j for joints in closing_map.values() for j in joints]
             start_angles = {j: pos[j] for j in all_closing}
             cmd_pose = dict(last_cmd)
+            aux_targets: list[tuple[str, float, float]] = []
             for hand in hands:
                 rota_j = f"{hand}_hand_thumb_rota_joint1"
-                cmd_pose[rota_j] = max(cmd_pose[rota_j], opposition_target)
+                aux_targets.append((rota_j, max(cmd_pose[rota_j], opposition_target), self._prep_step))
                 for s in PARKED_SUFFIXES[mode]:
-                    cmd_pose[f"{hand}_{s}"] = park_rad
+                    aux_targets.append((f"{hand}_{s}", park_rad, self._close_step))
+
+            def _advance_aux() -> bool:
+                moved = False
+                for aux_j, aux_goal, aux_step in aux_targets:
+                    if abs(cmd_pose[aux_j] - aux_goal) > 1e-6:
+                        cmd_pose[aux_j] = _step_toward(cmd_pose[aux_j], aux_goal, aux_step)
+                        moved = True
+                return moved
 
             latched: dict[str, dict] = {}
             effort_hits: dict[str, int] = {j: 0 for j in all_closing}
@@ -722,8 +746,9 @@ class Plugin:
                 10,
             )
 
-            # Issue the initial closing increment from the baseline snapshot so the next ROS message
-            # reflects actual hardware response to closing motion.
+            # Issue the initial closing & auxiliary increment from baseline so every first-tick delta
+            # strictly obeys prep_step_rad / close_step_rad.
+            _advance_aux()
             for j in all_closing:
                 limit = self._joint_max_curl(j)
                 if cmd_pose[j] < limit - 1e-6:
@@ -743,7 +768,10 @@ class Plugin:
             close_deadline = last_new_sample_at + max(5.0, max_steps * dt * 5.0)
             processed_samples = 0
 
-            while len(latched) < len(all_closing) and processed_samples < max_steps:
+            def _aux_pending() -> bool:
+                return any(abs(cmd_pose[aux_j] - aux_goal) > 1e-6 for aux_j, aux_goal, _ in aux_targets)
+
+            while (len(latched) < len(all_closing) or _aux_pending()) and processed_samples < max_steps:
                 if stop_event.wait(dt):
                     return
                 now_mono = time.monotonic()
@@ -751,7 +779,7 @@ class Plugin:
                     error = failure("GRASP_TIMEOUT", "Adaptive grasp exceeded closing time budget")
                     return
 
-                live_pos, live_eff, token, err = self._read_hand_feedback(hands, max_age_ms=max_age_ms)
+                live_pos, live_eff, token, err = self._read_hand_feedback(hands)
                 if err is not None or live_pos is None or live_eff is None:
                     error = err
                     return
@@ -804,7 +832,7 @@ class Plugin:
 
                     if contact_reason is not None:
                         hold_target = self._clamp_joint(j, actual + preload_rad)
-                        cmd_pose[j] = hold_target
+                        aux_targets.append((j, hold_target, self._close_step))
                         latched[j] = {
                             "reason": contact_reason,
                             "contact_angle_rad": round(actual, 4),
@@ -812,8 +840,8 @@ class Plugin:
                             "effort": round(eff_val, 1) if eff_val is not None else None,
                         }
 
-                # Advance remaining unlatched closing joints by one close_step for the next cycle.
-                still_moving = False
+                # Advance remaining unlatched closing joints and any auxiliary opposition/park joints.
+                still_moving = _advance_aux()
                 for j in all_closing:
                     if j in latched:
                         continue
@@ -834,11 +862,17 @@ class Plugin:
                     return
                 last_cmd = dict(cmd_pose)
 
-                if not still_moving and len(latched) == len(all_closing):
+                if not still_moving and len(latched) == len(all_closing) and not _aux_pending():
                     break
 
+            if len(latched) < len(all_closing) or _aux_pending():
+                error = failure("GRASP_TIMEOUT", "Grasp targets not reached within closing step budget")
+                return
+
             # Phase 3: latch holding pose and compute per-hand grasp verdict.
-            self._hold_pose(cmd_pose, stop_event)
+            error = self._hold_pose(hands, cmd_pose, stop_event)
+            if error is not None or stop_event.is_set():
+                return
             last_cmd = dict(cmd_pose)
 
             for hand in hands:
@@ -902,11 +936,9 @@ class Plugin:
             # check failed (error is not None or err is not None), stop publishing
             # immediately and release the router lease.
             if stop_event.is_set() and error is None:
-                pos, _, _, err = self._read_hand_feedback(
-                    hands, max_age_ms=self._feedback_timeout_s * 1000.0
-                )
-                if err is None and pos is not None:
-                    self._hold_pose(pos)
+                pos, _, _, error = self._read_hand_feedback(hands)
+                if error is None and pos is not None:
+                    error = self._hold_pose(hands, pos)
         except Exception:
             pass
         finally:
